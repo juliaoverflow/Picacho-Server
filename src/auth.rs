@@ -195,6 +195,18 @@ pub async fn login_service(state: &State, email: &str, password: &str, ip: IpAdd
     password_login(state, email, password, ip, local, ldap).await.map(|a| (a, Access::Write))
 }
 
+/// Sign in with a verified Kerberos principal (SASL GSSAPI). A ticket can't
+/// open a zero-access account's mail keys (only a Pinal app password can), so
+/// such accounts are refused on mail services, as with their account password
+/// in `zero_access_login`; filters keep working. `Invalid`: no mailbox here.
+pub async fn kerberos_login(state: &State, principal: &str, authzid: &str, svc: Service) -> Result<Account, AuthError> {
+    let account = crate::gssapi::account_for(state, principal, authzid).await.ok_or(AuthError::Invalid)?;
+    if matches!(svc, Service::Imap | Service::Jmap | Service::Smtp) && crate::za::is_zero_access(state, account.id).await {
+        return Err(AuthError::ZeroAccess);
+    }
+    Ok(account)
+}
+
 /// Zero-access accounts sign in to mail services only with a Pinal app
 /// password (Open mode), which also opens their mail keys in memory. Their
 /// account password, API tokens and Pinal access tokens can't read mail here

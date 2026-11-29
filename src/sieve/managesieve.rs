@@ -181,13 +181,13 @@ impl Session {
                     }
                 },
                 Ok(crate::gssapi::Step::Done { principal, authzid }) => {
-                    match crate::gssapi::account_for(&self.state, &principal, &authzid).await {
-                        Some(a) => {
+                    match crate::auth::kerberos_login(&self.state, &principal, &authzid, crate::auth::Service::Sieve).await {
+                        Ok(a) => {
                             self.state.event("info", "auth", &format!("managesieve kerberos login {principal} as {} from {}", a.email, self.peer));
                             self.account = Some(a);
                             self.ok("Logged in.");
                         }
-                        None => self.no("This Kerberos principal has no mailbox here."),
+                        Err(_) => self.no("This Kerberos principal has no mailbox here."),
                     }
                     return Ok(());
                 }

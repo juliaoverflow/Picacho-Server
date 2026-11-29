@@ -647,13 +647,14 @@ impl Session {
                             };
                         }
                         Ok(crate::gssapi::Step::Done { principal, authzid }) => {
-                            return match crate::gssapi::account_for(&self.state, &principal, &authzid).await {
-                                Some(a) => {
+                            return match crate::auth::kerberos_login(&self.state, &principal, &authzid, crate::auth::Service::Imap).await {
+                                Ok(a) => {
                                     self.state.event("info", "auth", &format!("imap kerberos login {principal} as {} from {}", a.email, self.peer));
                                     self.access = crate::auth::Access::Write;
                                     self.finish_login(a).await
                                 }
-                                None => Ok(Resp::No("[AUTHORIZATIONFAILED] This Kerberos principal has no mailbox here.".into())),
+                                Err(crate::auth::AuthError::ZeroAccess) => Ok(Resp::No("[AUTHORIZATIONFAILED] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app.".into())),
+                                Err(_) => Ok(Resp::No("[AUTHORIZATIONFAILED] This Kerberos principal has no mailbox here.".into())),
                             };
                         }
                         Err(e) => {

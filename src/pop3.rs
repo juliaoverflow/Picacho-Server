@@ -441,9 +441,10 @@ impl Session {
                     }
                 },
                 Ok(crate::gssapi::Step::Done { principal, authzid }) => {
-                    match crate::gssapi::account_for(&self.state, &principal, &authzid).await {
-                        Some(a) => self.open_mailbox(a, Access::Write).await?,
-                        None => self.err("[AUTH] This Kerberos principal has no mailbox here."),
+                    match crate::auth::kerberos_login(&self.state, &principal, &authzid, Service::Imap).await {
+                        Ok(a) => self.open_mailbox(a, Access::Write).await?,
+                        Err(crate::auth::AuthError::ZeroAccess) => self.err("[AUTH] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app."),
+                        Err(_) => self.err("[AUTH] This Kerberos principal has no mailbox here."),
                     }
                     return Ok(());
                 }
@@ -469,6 +470,7 @@ impl Session {
             }
             Err(crate::auth::AuthError::PasswordDisabled) => self.err("[AUTH] Account passwords are turned off; use an app password or OAuth."),
             Err(crate::auth::AuthError::Internal) => self.err("[SYS/TEMP] Sign-in is temporarily unavailable."),
+            Err(crate::auth::AuthError::ZeroAccess) => self.err("[AUTH] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app."),
             Err(_) => {
                 self.failures += 1;
                 tokio::time::sleep(Duration::from_millis(400)).await;
