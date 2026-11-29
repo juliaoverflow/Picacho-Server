@@ -204,6 +204,22 @@ On the **downstream** server, set live settings `relay.upstream = {enabled: true
 **Sending**: add a transport with `kind = "cloudflare"` and a Cloudflare API token with *Email Sending: Edit* as `password` (console: *Routing & relays → Cloudflare*), then route `*` or some domains to it. The sending domains must be onboarded for Email Sending in that Cloudflare account. Mail goes to `smtp.mx.cloudflare.net:465` as `api_token`. Cloudflare signs it with its own DKIM key and sets `Message-ID`, `Date` and `Return-Path`, and it refuses messages with headers outside its allowlist, so this server leaves those out: its own DKIM signature, `Received`, `Bcc` and unknown non-`X-` headers. `User-Agent`, `Autocrypt` and receipt requests are kept as `X-Original-*`. Each message is limited to 50 recipients per session (larger lists are split) and 25 MiB. Cloudflare's Email Service is meant for transactional mail.
 
 **Receiving**: on *Relay link*, choose *Set up the Worker*. This turns on `relay.cloudflare_inbound` with a new secret and shows the Worker script to deploy, with `PICACHO_URL` and the secret `PICACHO_SECRET`. In Cloudflare, enable Email Routing for the domain (it sets the MX records) and send its catch-all rule to the Worker. Each message is POSTed to `/api/inbound/v1/cloudflare` with an HMAC-SHA256 signature over `timestamp.body` (5-minute window). It is delivered like mail from the Internet: recipient checks (only local domains), content filter, Sieve and Junk. SPF/DKIM/DMARC come from the topmost `Authentication-Results: mx.cloudflare.net`, and a DMARC failure goes to Junk when quarantining is on. When the server refuses a message (an unknown user, or spam over the reject score), the Worker rejects it at Cloudflare, which bounces it. If the server can't be reached or answers with an error, the Worker throws and the delivery fails at Cloudflare.
+## Zero-access mail (Pinal)
+
+With `[zero_access]` set (see `config.example.toml`), accounts linked to Pinal
+Accounts can be **zero-access** (`src/za.rs`): once the person turns on Mail in
+the Privacy tab, every arriving message (and the existing mailbox, once) is
+sealed to their own mail key. Stored blobs (`z/<account>/…`) are `PZA1`
+ciphertext; the message row keeps only a sealed index and keyed hashes of
+Message-IDs (threading); full-text indexing and Bayes learning skip them.
+
+- **Private mode:** nothing on the server can open them; IMAP, JMAP and SMTP
+  refuse the account's password and tokens with a clear message.
+- **Open mode:** standard apps sign in with a Pinal app password. Pinal
+  Accounts checks it and returns the keys wrapped by it; they're opened in
+  memory, used while the app is connected, re-checked every minute (deleting
+  the password or going Private cuts apps off) and dropped when idle.
+- Filters, calendars and contacts are unchanged for now.
 
 ## Security
 

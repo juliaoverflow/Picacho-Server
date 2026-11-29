@@ -180,6 +180,8 @@ struct Session {
     notify: Option<notify::Watch>,
     /// Changes to any mailbox, while NOTIFY is set.
     notify_rx: Option<broadcast::Receiver<i64>>,
+    /// Keeps a zero-access account's keys open while connected (src/za.rs).
+    za: Option<crate::za::SessionGuard>,
 }
 
 pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
@@ -204,6 +206,7 @@ pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
         uidonly: false,
         notify: None,
         notify_rx: None,
+        za: None,
     };
     if s.state.limiter.is_banned(s.peer) && !crate::util::ip_in_list(s.peer, &s.state.settings().security.allowlist) {
         s.conn.push("* BYE Too many failed logins. Try again later.\r\n");
@@ -561,6 +564,7 @@ impl Session {
             *c += 1;
         }
         self.counted = Some(account.id);
+        self.za = crate::za::session(account.id);
         let _ = self.state.db.touch_login(account.id).await;
         self.account = Some(account);
         let caps = self.capabilities();
@@ -587,6 +591,7 @@ impl Session {
             Err(crate::auth::AuthError::Disabled) => Ok(Resp::No("[AUTHORIZATIONFAILED] Account disabled.".into())),
             Err(crate::auth::AuthError::NotPermitted) => Ok(Resp::No("[AUTHORIZATIONFAILED] Not allowed to use this server.".into())),
             Err(crate::auth::AuthError::Internal) => Ok(Resp::No("[UNAVAILABLE] Sign-in is temporarily unavailable.".into())),
+            Err(crate::auth::AuthError::ZeroAccess) => Ok(Resp::No("[AUTHORIZATIONFAILED] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app.".into())),
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 Ok(Resp::No("[AUTHENTICATIONFAILED] Authentication failed.".into()))
