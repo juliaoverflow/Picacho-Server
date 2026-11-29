@@ -43,6 +43,10 @@ pub struct AppState {
     pub acme_tokens: dashmap::DashMap<String, String>,
     /// WebDAV / CalDAV / CardDAV object stores.
     pub dav: crate::dav::Stores,
+    /// Zero-access: when each account's sessions were last ended (src/za.rs).
+    pub za_kicked: dashmap::DashMap<i64, std::time::Instant>,
+    /// SCRAM: (when checked, which hashes every credential has) (src/scram.rs).
+    pub scram_offer: parking_lot::Mutex<(i64, u8)>,
 }
 
 pub type State = Arc<AppState>;
@@ -97,6 +101,8 @@ impl AppState {
             peer_wake: Default::default(),
             acme_tokens: Default::default(),
             dav,
+            za_kicked: Default::default(),
+            scram_offer: Default::default(),
         }))
     }
 

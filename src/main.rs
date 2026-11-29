@@ -73,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
             picacho_server::auth::check_password_strength(pw, state.settings().security.password_min_length)
                 .map_err(|e| anyhow::anyhow!(e))?;
             state.db.set_password(acc.id, &picacho_server::auth::hash_password(pw)?).await?;
+            picacho_server::scram::remember(&state, acc.id, "password", pw).await;
             eprintln!("Password updated.");
             Ok(())
         }
@@ -137,6 +138,8 @@ fn redact_url(u: &str) -> String {
 
 async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
     init_logging(&cfg);
+    let anchors = picacho_server::smime::load_anchors(&cfg.smime.trust_anchors);
+    tracing::debug!("{anchors} S/MIME trust anchors");
     let state = AppState::with_path(cfg, path).await?;
     let mut failures = vec![];
     for addr in state.config.web.listen.clone() {
@@ -154,6 +157,8 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
         (l.managesieve, server::Proto::ManageSieve),
         (l.pop3, server::Proto::Pop3),
         (l.pop3s, server::Proto::Pop3s),
+        (l.mtqp, server::Proto::Mtqp),
+        (l.odmr, server::Proto::Odmr),
     ];
     for (addrs, proto) in groups {
         for a in addrs {
@@ -176,6 +181,7 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
         anyhow::bail!("no listeners could be started");
     }
     picacho_server::queue::spawn_worker(state.clone());
+    picacho_server::jmap::push::spawn(state.clone());
     picacho_server::submit::spawn_worker(state.clone());
     picacho_server::relay::spawn_puller(state.clone());
     picacho_server::ops::spawn_maintenance(state.clone());
@@ -211,6 +217,8 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
             loop {
                 let _ = st.db.prune_events(30).await;
                 let _ = st.db.prune_changes(30).await;
+                let _ = st.db.prune_tracking().await;
+                let _ = st.db.masked_expire().await;
                 if let Ok(blobs) = st.db.expire_uploads(24 * 3600).await {
                     for b in blobs {
                         if st.db.release_blob(&b).await.unwrap_or(false) {

@@ -411,6 +411,10 @@ pub const EXTENSIONS: &[&str] = &[
     "spamtest",
     "virustest",
     "include",
+    "environment",
+    "imapsieve",
+    "mime",
+    "foreverypart",
 ];
 
 /// A special-use attribute (RFC 6154): `\` followed by an IMAP atom.
@@ -471,6 +475,14 @@ fn validate(s: &Script, cmds: &[Command]) -> Result<(), Error> {
             "set" => need(c, "variables")?,
             "vacation" => need(c, "vacation")?,
             "include" | "return" | "global" => need(c, "include")?,
+            // RFC 5703 3: `foreverypart [:name n] { ... }` and `break [:name n];`.
+            "foreverypart" => {
+                need(c, "foreverypart")?;
+                if c.block.is_none() {
+                    return Err(Error { line: c.line, msg: "foreverypart needs a block".into() });
+                }
+            }
+            "break" => need(c, "foreverypart")?,
             other => return Err(Error { line: c.line, msg: format!("unknown command \"{other}\"") }),
         }
         let has_tag = |t: &str| c.args.iter().any(|a| a == &Arg::Tag(t.into()));
@@ -535,6 +547,7 @@ fn validate_test(s: &Script, t: &Test) -> Result<(), Error> {
         "specialuse_exists" => need("special-use")?,
         "spamtest" => need("spamtest")?,
         "virustest" => need("virustest")?,
+        "environment" => need("environment")?,
         other => return Err(Error { line: t.line, msg: format!("unknown test \"{other}\"") }),
     }
     for a in &t.args {
@@ -544,6 +557,7 @@ fn validate_test(s: &Script, t: &Test) -> Result<(), Error> {
                 "value" | "count" => need("relational")?,
                 "user" | "detail" => need("subaddress")?,
                 "index" | "last" => need("index")?,
+                "mime" | "anychild" | "type" | "subtype" | "contenttype" | "param" if matches!(t.name.as_str(), "header" | "address" | "exists") => need("mime")?,
                 _ => {}
             }
         }

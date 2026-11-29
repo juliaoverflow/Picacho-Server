@@ -24,6 +24,7 @@ pub struct Config {
     /// Kerberos sign-in (SASL GSSAPI) for mail apps; off unless set.
     pub kerberos: Option<Kerberos>,
     pub zero_access: ZeroAccess,
+    pub smime: Smime,
 }
 
 /// `[kerberos]`: accept Kerberos tickets (SASL GSSAPI, RFC 4752).
@@ -51,6 +52,15 @@ pub struct ZeroAccess {
     pub secret_file: Option<std::path::PathBuf>,
 }
 
+/// S/MIME signature checks for JMAP (RFC 9219, src/smime.rs).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Smime {
+    /// PEM or DER files of authorities trusted for S/MIME, besides the
+    /// system's certificate bundle.
+    pub trust_anchors: Vec<std::path::PathBuf>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Listen {
@@ -70,6 +80,12 @@ pub struct Listen {
     pub pop3: Vec<SocketAddr>,
     /// POP3 over implicit TLS (995). Off unless listed.
     pub pop3s: Vec<SocketAddr>,
+    /// Message tracking queries (MTQP, RFC 3887, 1038). MTRK is offered
+    /// on SMTP only while this listens.
+    pub mtqp: Vec<SocketAddr>,
+    /// On-Demand Mail Relay (ODMR, RFC 2645, 366): ATRN for domains whose
+    /// mail waits here. Off unless listed.
+    pub odmr: Vec<SocketAddr>,
     /// Accept PROXY protocol v1/v2 headers from these load balancers.
     pub proxy_protocol_from: Vec<String>,
 }
@@ -86,6 +102,8 @@ impl Default for Listen {
             managesieve: vec![a("0.0.0.0:4190")],
             pop3: vec![],
             pop3s: vec![],
+            mtqp: vec![a("0.0.0.0:1038")],
+            odmr: vec![],
             proxy_protocol_from: vec![],
         }
     }
@@ -104,6 +122,12 @@ pub struct TlsConfig {
     pub acme: Option<AcmeConfig>,
     /// Re-read `cert`/`key` when they change on disk (checked every minute).
     pub watch_files: bool,
+    /// PEM CA certificates whose client certificates may sign in to IMAP,
+    /// POP3, SMTP submission and ManageSieve with SASL EXTERNAL (RFC 4422
+    /// A): a certificate naming an account's address (subjectAltName
+    /// rfc822Name, or the subject's emailAddress) signs in as it. Mail
+    /// listeners then ask for (but don't require) a client certificate.
+    pub client_ca: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,6 +383,12 @@ pub struct Limits {
     /// IMAP commands running longer than this report progress (INPROGRESS,
     /// RFC 9585) this often, so clients keep waiting.
     pub imap_progress_ms: u64,
+    /// The most messages one IMAP command may name (MESSAGELIMIT, RFC
+    /// 9738); UID commands past it do the highest UIDs and say where they
+    /// stopped. 0: no limit.
+    pub imap_message_limit: usize,
+    /// The most messages one COPY, MOVE or APPEND may add (SAVELIMIT).
+    pub imap_save_limit: usize,
 }
 
 impl Default for Limits {
@@ -372,6 +402,8 @@ impl Default for Limits {
             auth_timeout_secs: 60,
             shutdown_grace_secs: 30,
             imap_progress_ms: 2000,
+            imap_message_limit: 100_000,
+            imap_save_limit: 10_000,
         }
     }
 }

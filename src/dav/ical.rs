@@ -349,7 +349,8 @@ fn overlaps(s: DateTime<Utc>, e: DateTime<Utc>, rs: DateTime<Utc>, re: DateTime<
 }
 
 fn rrule_set(c: &Comp, start: When) -> Option<rrule::RRuleSet> {
-    let rrules: Vec<&Prop> = c.props_named("RRULE").collect();
+    // RSCALE rules counted in another calendar are expanded apart (rscale.rs).
+    let rrules: Vec<&Prop> = c.props_named("RRULE").filter(|r| !super::rscale::needs_expansion(&r.value)).collect();
     let rdates: Vec<&Prop> = c.props_named("RDATE").collect();
     if rrules.is_empty() && rdates.is_empty() {
         return None;
@@ -364,7 +365,9 @@ fn rrule_set(c: &Comp, start: When) -> Option<rrule::RRuleSet> {
     let mut text = dtstart;
     for r in &rrules {
         // UNTIL must agree with DTSTART's form; normalize floating UNTIL to UTC.
-        let mut v = r.value.clone();
+        // A Gregorian RSCALE (or one that doesn't change a daily or weekly
+        // rule) is a plain rule.
+        let mut v = super::rscale::strip(&r.value);
         if let When::Date(_) = start {
             // rrule wants a DATE-TIME UNTIL; extend to the end of that day.
             if let Some(pos) = v.find("UNTIL=") {
@@ -409,6 +412,10 @@ pub fn instances(c: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>, max: u16) -> Ve
     }) else {
         return vec![];
     };
+    let rscaled: Vec<&Prop> = c.props_named("RRULE").filter(|r| super::rscale::needs_expansion(&r.value)).collect();
+    if !rscaled.is_empty() {
+        return rscale_instances(c, start, &rscaled, rs, re, max);
+    }
     let Some(set) = rrule_set(c, start) else { return vec![start] };
     let (s0, e0) = span(c, start);
     let len = e0 - s0;
@@ -426,6 +433,98 @@ pub fn instances(c: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>, max: u16) -> Ve
             },
         })
         .collect()
+}
+
+/// Instances of RSCALE rules (RFC 7529), with RDATEs, less EXDATEs.
+fn rscale_instances(c: &Comp, start: When, rules: &[&Prop], rs: DateTime<Utc>, re: DateTime<Utc>, max: u16) -> Vec<When> {
+    let (s0, e0) = span(c, start);
+    let len = e0 - s0;
+    let (local, tz) = match start {
+        When::Date(d) => (d.and_hms_opt(0, 0, 0).unwrap_or_default(), None),
+        When::Utc(t) => (t.naive_utc(), None),
+        When::Local(n, z) => (n, z),
+    };
+    let to_when = |n: NaiveDateTime| -> When {
+        match start {
+            When::Date(_) => When::Date(n.date()),
+            When::Utc(_) => When::Utc(Utc.from_utc_datetime(&n)),
+            When::Local(_, z) => When::Local(n, z),
+        }
+    };
+    let end_local = match tz {
+        Some(z) => re.with_timezone(&z).naive_local(),
+        None => re.naive_utc(),
+    } + Duration::days(1);
+    let mut out: Vec<When> = vec![];
+    for r in rules {
+        if let Ok(list) = super::rscale::expand(&r.value, local, end_local, max as usize * 4) {
+            out.extend(list.into_iter().map(to_when));
+        }
+    }
+    // The first instance is DTSTART itself (RFC 5545 3.8.5.3).
+    out.push(start);
+    for p in c.props_named("RDATE") {
+        out.extend(p.value.split(',').filter_map(|v| parse_when(v, p.param("TZID"))));
+    }
+    let ex: Vec<DateTime<Utc>> = c.props_named("EXDATE").flat_map(|p| p.value.split(',').filter_map(|v| parse_when(v, p.param("TZID"))).map(|w| w.utc()).collect::<Vec<_>>()).collect();
+    out.retain(|w| !ex.contains(&w.utc()));
+    out.sort_by_key(|w| w.utc());
+    out.dedup_by_key(|w| w.utc());
+    out.retain(|w| w.utc() + len >= rs - Duration::seconds(1) && w.utc() < re);
+    out.truncate(max as usize);
+    out
+}
+
+/// Busy time from availability (RFC 7953): each VAVAILABILITY's span (or
+/// all time) is busy (its BUSYTYPE, BUSY-UNAVAILABLE by default) except
+/// when one of its AVAILABLE components' instances says otherwise.
+pub fn availability_busy(cal: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>, String)> {
+    let mut out = vec![];
+    for va in cal.sub("VAVAILABILITY") {
+        let vs = va.prop("DTSTART").and_then(prop_when).map(|w| w.utc()).unwrap_or(rs).max(rs);
+        let ve = va
+            .prop("DTEND")
+            .and_then(prop_when)
+            .map(|w| w.utc())
+            .or_else(|| va.prop("DURATION").and_then(|d| parse_duration(&d.value)).and_then(|d| va.prop("DTSTART").and_then(prop_when).map(|s| s.utc() + d)))
+            .unwrap_or(re)
+            .min(re);
+        if vs >= ve {
+            continue;
+        }
+        let kind = va.prop("BUSYTYPE").map(|b| b.value.to_ascii_uppercase()).unwrap_or_else(|| "BUSY-UNAVAILABLE".into());
+        let mut free: Vec<(DateTime<Utc>, DateTime<Utc>)> = vec![];
+        for av in va.sub("AVAILABLE") {
+            let Some(start) = av.prop("DTSTART").and_then(prop_when) else { continue };
+            let len = av
+                .prop("DTEND")
+                .and_then(prop_when)
+                .map(|e| e.utc() - start.utc())
+                .or_else(|| av.prop("DURATION").and_then(|d| parse_duration(&d.value)))
+                .unwrap_or_else(Duration::zero);
+            for i in instances(av, vs, ve, 5000) {
+                free.push((i.utc(), i.utc() + len));
+            }
+        }
+        free.sort();
+        let mut cur = vs;
+        for (a, b) in free {
+            if b <= cur {
+                continue;
+            }
+            if a > cur {
+                out.push((cur, a.min(ve), kind.clone()));
+            }
+            cur = cur.max(b);
+            if cur >= ve {
+                break;
+            }
+        }
+        if cur < ve {
+            out.push((cur, ve, kind.clone()));
+        }
+    }
+    out
 }
 
 /// Does any instance of the component overlap [rs, re)?
@@ -532,8 +631,18 @@ pub fn validate_calendar(c: &Comp, allowed: &[String]) -> Result<(String, String
                     return Err(("valid-calendar-object-resource", format!("TZID {t} has no VTIMEZONE")));
                 }
             }
-            if matches!(p.name.as_str(), "DTSTART" | "DTEND" | "DUE" | "RECURRENCE-ID") && prop_when(p).is_none() {
-                return Err(("valid-calendar-data", format!("invalid {} value", p.name)));
+            if matches!(p.name.as_str(), "DTSTART" | "DTEND" | "DUE" | "RECURRENCE-ID") {
+                let Some(w) = prop_when(p) else {
+                    return Err(("valid-calendar-data", format!("invalid {} value", p.name)));
+                };
+                // RFC 4791 5.3.2.1: within CALDAV:min-date-time and max-date-time.
+                let t = w.utc();
+                if t < min_date_time() {
+                    return Err(("min-date-time", format!("{} is before {MIN_DATE_TIME}", p.name)));
+                }
+                if t > max_date_time() {
+                    return Err(("max-date-time", format!("{} is after {MAX_DATE_TIME}", p.name)));
+                }
             }
             if matches!(p.name.as_str(), "SUMMARY" | "DESCRIPTION" | "LOCATION" | "COMMENT" | "CONTACT" | "RESOURCES" | "CATEGORIES") && !valid_text(&p.value) {
                 return Err(("valid-calendar-data", format!("bad escaping in {}", p.name)));
@@ -542,11 +651,25 @@ pub fn validate_calendar(c: &Comp, allowed: &[String]) -> Result<(String, String
                 return Err(("valid-calendar-data", "invalid DURATION".into()));
             }
         }
-        if o.prop("RRULE").is_some() {
+        // RFC 7529 3.2: calendar systems the server doesn't know are refused.
+        if o.props_named("RRULE").any(|r| !super::rscale::supported(&r.value)) {
+            return Err(("supported-rscale", "unsupported RSCALE".into()));
+        }
+        if o.props_named("RRULE").any(|r| !super::rscale::needs_expansion(&r.value)) {
             if let Some(start) = o.prop("DTSTART").and_then(prop_when) {
                 if rrule_set(o, start).is_none() {
                     return Err(("valid-calendar-data", "invalid RRULE".into()));
                 }
+            }
+        }
+        // RFC 4791 5.3.2.1 CALDAV:max-instances. Rules without COUNT or
+        // UNTIL never end; those are expanded only as far as asked, so only
+        // bounded sets are counted.
+        let bounded = o.props_named("RRULE").all(|r| r.value.to_ascii_uppercase().split(';').any(|kv| kv.starts_with("COUNT=") || kv.starts_with("UNTIL=")));
+        if bounded && (o.prop("RRULE").is_some() || o.props_named("RDATE").count() > 0) {
+            let n = instances(o, min_date_time(), max_date_time(), (MAX_INSTANCES + 1) as u16).len();
+            if n > MAX_INSTANCES {
+                return Err(("max-instances", format!("more than {MAX_INSTANCES} instances")));
             }
         }
     }
@@ -565,6 +688,19 @@ pub fn validate_calendar(c: &Comp, allowed: &[String]) -> Result<(String, String
 }
 
 pub const MAX_ATTENDEES: usize = 100;
+/// CALDAV:max-instances (RFC 4791 5.2.8) for recurrence sets that end.
+pub const MAX_INSTANCES: usize = 20_000;
+/// CALDAV:min-date-time and max-date-time (RFC 4791 5.2.6, 5.2.7).
+pub const MIN_DATE_TIME: &str = "16010101T000000Z";
+pub const MAX_DATE_TIME: &str = "99991231T235959Z";
+
+pub fn min_date_time() -> DateTime<Utc> {
+    parse_utc(MIN_DATE_TIME).expect("valid constant")
+}
+
+pub fn max_date_time() -> DateTime<Utc> {
+    parse_utc(MAX_DATE_TIME).expect("valid constant")
+}
 
 /// RFC 5545 3.3.11: only \\ \; \, \n \N escapes.
 fn valid_text(v: &str) -> bool {
@@ -984,6 +1120,15 @@ mod tests {
     const EV: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VTIMEZONE\r\nTZID:America/New_York\r\nBEGIN:STANDARD\r\nDTSTART:19701101T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:abc\r\nDTSTART;TZID=America/New_York:20250106T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=10\r\nEXDATE;TZID=America/New_York:20250113T090000\r\nSUMMARY:Standup with a very long summary line that will need to be folded because it is longer than seventy five octets\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     #[test]
+    fn calendar_limits() {
+        let ev = |rule: &str, start: &str| parse(&format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:l\r\nDTSTART:{start}\r\n{rule}END:VEVENT\r\nEND:VCALENDAR\r\n")).unwrap();
+        assert!(validate_calendar(&ev("RRULE:FREQ=DAILY\r\n", "20250101T090000Z"), &[]).is_ok());
+        assert!(validate_calendar(&ev("RRULE:FREQ=DAILY;COUNT=500\r\n", "20250101T090000Z"), &[]).is_ok());
+        assert_eq!(validate_calendar(&ev("RRULE:FREQ=HOURLY;COUNT=30000\r\n", "20250101T090000Z"), &[]).unwrap_err().0, "max-instances");
+        assert_eq!(validate_calendar(&ev("", "15000101T090000Z"), &[]).unwrap_err().0, "min-date-time");
+    }
+
+    #[test]
     fn parse_roundtrip() {
         let c = parse(EV).unwrap();
         assert_eq!(c.name, "VCALENDAR");
@@ -1037,7 +1182,7 @@ pub fn valid_calendar_filter(filter: &Element) -> bool {
         match parent {
             "" => &["VCALENDAR"],
             "VCALENDAR" => &["VEVENT", "VTODO", "VJOURNAL", "VFREEBUSY", "VTIMEZONE", "VAVAILABILITY"],
-            "VEVENT" | "VTODO" => &["VALARM"],
+            "VEVENT" | "VTODO" => &["VALARM", "VLOCATION", "VRESOURCE"],
             "VTIMEZONE" => &["STANDARD", "DAYLIGHT"],
             "VAVAILABILITY" => &["AVAILABLE"],
             _ => &[],

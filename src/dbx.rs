@@ -86,6 +86,8 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         // ---- contact directory: groups per source, contact details from claims
         s("CREATE TABLE IF NOT EXISTS account_groups (account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
             name TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY (account_id, name, source))"),
+        // Aliases single sign-on made from group domains (removed when the group goes).
+        s("CREATE TABLE IF NOT EXISTS sso_aliases (source TEXT PRIMARY KEY, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE)"),
         s("CREATE TABLE IF NOT EXISTS account_profiles (account_id {int} PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
             data TEXT NOT NULL DEFAULT '{}', updated_at {int} NOT NULL)"),
         // What each viewer's directory book last held, and the changes since
@@ -97,6 +99,42 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         s("CREATE INDEX IF NOT EXISTS directory_changes_viewer ON directory_changes (viewer_id, id)"),
         // ---- orphaned-object sweep bookmark
         s("CREATE TABLE IF NOT EXISTS gc_seen (key TEXT PRIMARY KEY, first_seen {int} NOT NULL)"),
+        // ---- SCRAM-SHA-256 keys (src/scram.rs): one salt per account
+        s("CREATE TABLE IF NOT EXISTS scram_salts (account_id {int} PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+            salt TEXT NOT NULL, iterations {int} NOT NULL)"),
+        s("CREATE TABLE IF NOT EXISTS scram_credentials (account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            cred TEXT NOT NULL, stored_key TEXT NOT NULL, server_key TEXT NOT NULL, PRIMARY KEY (account_id, cred))"),
+        // ---- message tracking (MTRK, MTQP: src/mtrk.rs)
+        s("CREATE TABLE IF NOT EXISTS mtrk (envid TEXT NOT NULL, certifier TEXT NOT NULL, expires_at {int} NOT NULL,
+            arrived_at {int} NOT NULL, PRIMARY KEY (envid, certifier))"),
+        s("CREATE TABLE IF NOT EXISTS mtrk_rcpts (envid TEXT NOT NULL, certifier TEXT NOT NULL, rcpt TEXT NOT NULL,
+            orcpt TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, status TEXT NOT NULL, remote_mta TEXT NOT NULL DEFAULT '',
+            diag TEXT NOT NULL DEFAULT '', updated_at {int} NOT NULL, PRIMARY KEY (envid, certifier, rcpt))"),
+        // ---- JMAP push subscriptions (src/jmap/push.rs)
+        s("CREATE TABLE IF NOT EXISTS push_subscriptions (id {id}, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            device_client_id TEXT NOT NULL, url TEXT NOT NULL, p256dh TEXT NOT NULL DEFAULT '', auth TEXT NOT NULL DEFAULT '',
+            expires_at {int} NOT NULL, types TEXT NOT NULL DEFAULT '', verification_code TEXT NOT NULL, verified {int} NOT NULL DEFAULT 0,
+            last_state TEXT NOT NULL DEFAULT '', created_at {int} NOT NULL)"),
+        // ---- S/MIME status at delivery (src/smime.rs)
+        s("CREATE TABLE IF NOT EXISTS smime_status (blob TEXT PRIMARY KEY, status TEXT NOT NULL, errors TEXT NOT NULL DEFAULT '[]',
+            checked_at {int} NOT NULL)"),
+        // ---- zero-access folder key records (src/jmap/za_rest.rs)
+        s("CREATE TABLE IF NOT EXISTS za_folders (account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, folder TEXT NOT NULL,
+            version {int} NOT NULL, record TEXT NOT NULL, created_at {int} NOT NULL, PRIMARY KEY (account_id, folder, version))"),
+        // ---- DAV sharing (src/dav/share.rs)
+        s("CREATE TABLE IF NOT EXISTS dav_acl (node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
+            grantee_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, access TEXT NOT NULL, PRIMARY KEY (node_id, grantee_id))"),
+        s("CREATE INDEX IF NOT EXISTS dav_acl_grantee ON dav_acl (grantee_id)"),
+        // ---- JMAP notifications and masked addresses
+        s("CREATE TABLE IF NOT EXISTS jmap_notifications (id {id}, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL, data TEXT NOT NULL, created_at {int} NOT NULL)"),
+        s("CREATE INDEX IF NOT EXISTS jmap_notifications_acc ON jmap_notifications (account_id, kind)"),
+        s("CREATE TABLE IF NOT EXISTS masked_emails (id {id}, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            alias_id {int} NOT NULL UNIQUE, state TEXT NOT NULL, for_domain TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', created_at {int} NOT NULL, last_message_at {int})"),
+        // ---- IMAP ANNOTATE (RFC 5257): owner 0 = shared value
+        s("CREATE TABLE IF NOT EXISTS annotations (message_id {int} NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            owner_id {int} NOT NULL, entry TEXT NOT NULL, value {blob} NOT NULL, PRIMARY KEY (message_id, owner_id, entry))"),
     ]
 }
 

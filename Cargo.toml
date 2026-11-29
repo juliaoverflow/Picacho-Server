@@ -37,6 +37,7 @@ flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls"] }
 rrule = "0.13"
+icu_calendar = "2.4"
 regex = "1"
 chrono-tz = "0.9"
 mail-parser = "1"
@@ -49,6 +50,7 @@ sha2 = "0.10"
 rand = "0.9"
 base64 = "0.22"
 hex = "0.4"
+unicode-normalization = "0.1"
 subtle = "2.6"
 zeroize = "1.8"
 serde = { version = "1", features = ["derive"] }
@@ -58,7 +60,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-x509-parser = "0.16"
+x509-parser = { version = "0.16", features = ["verify"] }
 dashmap = "6"
 parking_lot = "0.12"
 thiserror = "2"

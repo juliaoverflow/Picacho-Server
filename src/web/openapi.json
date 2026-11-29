@@ -172,11 +172,14 @@
       "enum": [
        "local",
        "relay",
-       "webhook"
-      ]
+       "webhook",
+       "odmr"
+      ],
+      "description": "local: mailboxes here; relay/webhook: passed on through `transport`; odmr: held until an account listed in `transport` collects it with ATRN (RFC 2645)."
      },
      "transport": {
-      "type": "string"
+      "type": "string",
+      "description": "The transport for relay and webhook domains; for odmr domains, the addresses (comma- or space-separated) of the accounts that may collect the mail."
      },
      "catch_all": {
       "type": "string"
@@ -202,7 +205,13 @@
       "type": "string"
      },
      "mode": {
-      "type": "string"
+      "type": "string",
+      "enum": [
+       "local",
+       "relay",
+       "webhook",
+       "odmr"
+      ]
      },
      "transport": {
       "type": "string"
@@ -216,7 +225,13 @@
     "type": "object",
     "properties": {
      "mode": {
-      "type": "string"
+      "type": "string",
+      "enum": [
+       "local",
+       "relay",
+       "webhook",
+       "odmr"
+      ]
      },
      "transport": {
       "type": "string"
@@ -317,6 +332,28 @@
         }
        }
       }
+     }
+    }
+   },
+   "Referrals": {
+    "type": "object",
+    "properties": {
+     "imap_referral": {
+      "type": [
+       "string",
+       "null"
+      ],
+      "description": "An imap:// URL: IMAP sign-ins are referred there (LOGIN-REFERRALS, RFC 2221). Null or empty: none."
+     },
+     "mailbox_referrals": {
+      "type": [
+       "object",
+       "null"
+      ],
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "Folder name → imap:// URL (MAILBOX-REFERRALS, RFC 2193). Those folders are listed by RLIST/RLSUB and refused with [REFERRAL] elsewhere. INBOX can't be referred."
      }
     }
    }
@@ -1710,6 +1747,118 @@
         }
        }
       }
+     }
+    }
+   }
+  },
+  "/accounts/{id}/referrals": {
+   "get": {
+    "summary": "IMAP referrals: where the account, or some of its folders, are served instead",
+    "tags": [
+     "Accounts"
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Account id or email"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The account's IMAP referrals",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Referrals"
+        }
+       }
+      }
+     }
+    }
+   },
+   "put": {
+    "summary": "Set the IMAP referrals (both fields are replaced; leave one out or null to clear it)",
+    "tags": [
+     "Accounts"
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Account id or email"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The account's IMAP referrals",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Referrals"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "A referral isn't an imap:// URL with a host, or names INBOX"
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Referrals"
+       }
+      }
+     }
+    }
+   }
+  },
+  "/za/sessions/{account}/revoke": {
+   "post": {
+    "summary": "End a zero-access account's live sessions and forget its keys now (Pinal Accounts calls this when Mail leaves Open mode or an app password is deleted)",
+    "tags": [
+     "Accounts"
+    ],
+    "parameters": [
+     {
+      "name": "account",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Account id or email"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Sessions ended",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "The token lacks the admin scope"
      }
     }
    }

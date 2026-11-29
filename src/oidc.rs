@@ -51,6 +51,8 @@ pub struct Identity {
     pub groups: Vec<String>,
     /// Whether the groups claim was there at all (absent: stored groups are kept).
     pub groups_present: bool,
+    /// Local part for group-domain addresses (`local_part_claim`).
+    pub local_part: Option<String>,
     /// Contact details from mapped claims (see `crate::directory::extract`).
     pub details: std::collections::BTreeMap<String, Option<Vec<String>>>,
 }
@@ -275,12 +277,113 @@ pub async fn finish(code: &str, state_param: &str) -> Result<(Identity, Pending)
         name: claim_str(&all, "name").or_else(|| claim_str(&all, "preferred_username")),
         groups: claim_groups(&all, &cfg.groups_claim),
         groups_present: !cfg.groups_claim.is_empty() && all.get(&cfg.groups_claim).is_some(),
+        local_part: Some(cfg.local_part_claim.trim()).filter(|c| !c.is_empty()).and_then(|c| claim_str(&all, c)),
         details: crate::directory::extract(&all, &cfg.profile_claims),
     };
     Ok((id, p))
 }
 
-/// Find (or create) the account for an identity and sync its role.
+/// The addresses an identity should have: with `group_domains`, one per
+/// group domain it's a member of (in order; the first is the mailbox), else
+/// the email claim.
+pub fn group_addresses(cfg: &OidcSettings, id: &Identity) -> Vec<String> {
+    if cfg.group_domains.is_empty() {
+        return id.email.iter().cloned().collect();
+    }
+    let before_at = |s: &str| s.trim().split('@').next().unwrap_or("").trim().to_string();
+    let Some(local) = id.local_part.as_deref().map(before_at).filter(|l| !l.is_empty()).or_else(|| id.email.as_deref().map(before_at).filter(|l| !l.is_empty())) else {
+        return vec![];
+    };
+    let mut out: Vec<String> = vec![];
+    for m in &cfg.group_domains {
+        if crate::directory::has_group(&id.groups, &m.group) {
+            if let Some(a) = crate::util::normalize_address(&format!("{local}@{}", m.domain.trim())) {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether groups pass `required_groups`.
+pub fn groups_allowed(cfg: &OidcSettings, groups: &[String]) -> bool {
+    cfg.required_groups.iter().all(|g| g.trim().is_empty()) || cfg.required_groups.iter().any(|w| crate::directory::has_group(groups, w))
+}
+
+/// For accounts linked to the provider while single sign-on requires groups:
+/// whether the groups it last reported (at sign-in or in a token) still pass.
+/// Mail apps, app passwords and tokens follow this, so leaving the group at
+/// the provider locks them out from the next time it reports the groups.
+pub async fn account_allowed(state: &State, account: &Account) -> bool {
+    let s = state.settings();
+    let cfg = &s.auth.oidc;
+    if !cfg.enabled || account.oidc_sub.is_empty() || groups_allowed(cfg, &[]) {
+        return true;
+    }
+    match state.db.account_group_sources(account.id).await {
+        Ok(g) => groups_allowed(cfg, &g.into_iter().filter(|(_, src)| src == "oidc").map(|(n, _)| n).collect::<Vec<_>>()),
+        Err(e) => {
+            tracing::warn!("groups of account {}: {e:#}", account.id);
+            false
+        }
+    }
+}
+
+/// Keep the aliases made from group domains in step with `want` (the
+/// addresses from `group_addresses`): add what's missing, remove what this
+/// sign-in no longer gives. Aliases made by hand are never touched.
+pub async fn sync_group_aliases(state: &State, account: &Account, want: &[String]) {
+    let db = &state.db;
+    let me = &account.email;
+    let want: Vec<&String> = want.iter().filter(|a| !a.eq_ignore_ascii_case(me)).collect();
+    let r: anyhow::Result<()> = async {
+        for addr in &want {
+            if let Some(al) = db.alias_by_source(addr).await? {
+                if db.sso_alias_owner(addr).await? != Some(account.id) && !al.destination.trim().eq_ignore_ascii_case(me) {
+                    state.event("warn", "auth", &format!("group address {addr} for {me} is already an alias to {}", al.destination));
+                }
+                continue;
+            }
+            if db.account_by_email(addr).await?.is_some() {
+                state.event("warn", "auth", &format!("group address {addr} for {me} is already a mailbox"));
+                continue;
+            }
+            match db.domain_by_name(crate::util::domain_of(addr)).await? {
+                Some(d) if d.mode == "local" && d.active => {}
+                _ => {
+                    state.event("warn", "auth", &format!("group address {addr} for {me}: its domain isn't a local mail domain here"));
+                    continue;
+                }
+            }
+            db.create_alias(addr, me).await?;
+            db.add_sso_alias(addr, account.id).await?;
+            state.event("info", "auth", &format!("added alias {addr} \u{2192} {me} from single sign-on groups"));
+        }
+        for src in db.sso_aliases(account.id).await? {
+            if want.iter().any(|w| **w == src) {
+                continue;
+            }
+            // Only remove it while it still points at this mailbox alone.
+            if let Some(al) = db.alias_by_source(&src).await? {
+                if al.destination.trim().eq_ignore_ascii_case(me) {
+                    db.delete_alias(al.id).await?;
+                    state.event("info", "auth", &format!("removed alias {src} \u{2192} {me}: no longer in its group"));
+                }
+            }
+            db.remove_sso_alias(&src).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::warn!("group aliases for {me}: {e:#}");
+    }
+}
+
+/// Find (or create) the account for an identity and sync its role, groups
+/// and group-domain aliases.
 pub async fn resolve_account(state: &State, cfg: &OidcSettings, id: &Identity) -> Result<Account, String> {
     let db = &state.db;
     let internal = |e: anyhow::Error| {
@@ -290,45 +393,64 @@ pub async fn resolve_account(state: &State, cfg: &OidcSettings, id: &Identity) -
     if cfg.require_verified_email && id.email_verified == Some(false) {
         return Err("Your email address isn't verified with the identity provider.".into());
     }
-    if let Some(email) = &id.email {
-        let dom = crate::util::domain_of(email);
+    let mapped = !cfg.group_domains.is_empty();
+    let addrs = group_addresses(cfg, id);
+    let mut account = db.account_by_oidc(&id.key).await.map_err(internal)?;
+    if !groups_allowed(cfg, &id.groups) {
+        // Record the groups first, so mail apps and tokens stop working too.
+        if let (Some(a), true) = (&account, id.groups_present) {
+            crate::directory::sync(state, a.id, "oidc", Some(&id.groups), &Default::default()).await;
+        }
+        return Err("You aren't in a group that may use this server.".into());
+    }
+    if let Some(primary) = addrs.first() {
+        let dom = crate::util::domain_of(primary);
         if !cfg.allowed_domains.is_empty() && !cfg.allowed_domains.iter().any(|d| d.eq_ignore_ascii_case(dom)) {
             return Err(format!("Accounts from {dom} can't sign in here."));
         }
     }
-    let mut account = db.account_by_oidc(&id.key).await.map_err(internal)?;
     if account.is_none() {
-        if let Some(email) = &id.email {
+        // An existing mailbox at one of the addresses (or, with group domains,
+        // the provider's email) is linked to this identity.
+        let mut candidates = addrs.clone();
+        if let Some(e) = id.email.as_ref().filter(|e| mapped && !addrs.contains(e)) {
+            candidates.push(e.clone());
+        }
+        for email in &candidates {
             if let Some(a) = db.account_by_email(email).await.map_err(internal)? {
                 if !a.oidc_sub.is_empty() && a.oidc_sub != id.key {
                     return Err("This mailbox is linked to a different single sign-on identity.".into());
                 }
                 db.set_oidc_sub(a.id, &id.key).await.map_err(internal)?;
                 account = Some(a);
-            } else if cfg.auto_create_accounts {
-                let domain = db.domain_by_name(crate::util::domain_of(email)).await.map_err(internal)?;
-                match domain {
-                    Some(d) if d.mode == "local" && d.active => {
-                        let quota = state.settings().limits.default_quota_mb as i64 * 1024 * 1024;
-                        let want_admin = !cfg.admin_groups.is_empty() && id.groups.iter().any(|g| cfg.admin_groups.contains(g));
-                        let role = if want_admin { "admin" } else { "user" };
-                        let new_id = db
-                            .create_account(email, d.id, "!", id.name.as_deref().unwrap_or(""), role, quota)
-                            .await
-                            .map_err(internal)?;
-                        db.set_oidc_sub(new_id, &id.key).await.map_err(internal)?;
-                        state.event("info", "auth", &format!("created {email} on first single sign-on"));
-                        account = db.get_account(new_id).await.map_err(internal)?;
-                    }
-                    _ => return Err(format!("{email} isn't on a mail domain hosted here.")),
+                break;
+            }
+        }
+        if let (None, true, Some(email)) = (&account, cfg.auto_create_accounts, addrs.first()) {
+            let domain = db.domain_by_name(crate::util::domain_of(email)).await.map_err(internal)?;
+            match domain {
+                Some(d) if d.mode == "local" && d.active => {
+                    let quota = state.settings().limits.default_quota_mb as i64 * 1024 * 1024;
+                    let want_admin = !cfg.admin_groups.is_empty() && id.groups.iter().any(|g| cfg.admin_groups.contains(g));
+                    let role = if want_admin { "admin" } else { "user" };
+                    let new_id = db
+                        .create_account(email, d.id, "!", id.name.as_deref().unwrap_or(""), role, quota)
+                        .await
+                        .map_err(internal)?;
+                    db.set_oidc_sub(new_id, &id.key).await.map_err(internal)?;
+                    state.event("info", "auth", &format!("created {email} on first single sign-on"));
+                    account = db.get_account(new_id).await.map_err(internal)?;
                 }
+                _ => return Err(format!("{email} isn't on a mail domain hosted here.")),
             }
         }
     }
     let Some(mut a) = account else {
-        return Err(match &id.email {
-            Some(e) => format!("There's no account for {e}. Ask an administrator to create one."),
-            None => "The identity provider didn't share an email address.".into(),
+        return Err(match (&id.email, mapped) {
+            (_, true) if addrs.is_empty() => "You aren't in a group that has a mail domain here.".into(),
+            (_, true) => format!("There's no account for {}. Ask an administrator to create one.", addrs[0]),
+            (Some(e), false) => format!("There's no account for {e}. Ask an administrator to create one."),
+            (None, false) => "The identity provider didn't share an email address.".into(),
         });
     };
     if !a.active {
@@ -345,5 +467,9 @@ pub async fn resolve_account(state: &State, cfg: &OidcSettings, id: &Identity) -
     }
     let groups = id.groups_present.then_some(id.groups.as_slice());
     crate::directory::sync(state, a.id, "oidc", groups, &id.details).await;
+    // Without a groups claim nothing is known about membership: aliases stay.
+    if mapped && id.groups_present {
+        sync_group_aliases(state, &a, &addrs).await;
+    }
     Ok(a)
 }

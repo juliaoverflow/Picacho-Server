@@ -59,6 +59,12 @@ pub struct Env<'a> {
     /// 0 = not scanned, 1 = clean, 5 = infected.
     pub virustest: u8,
     pub now: chrono::DateTime<chrono::Utc>,
+    /// RFC 5183 `environment` items (`location`, `phase`, and IMAPSIEVE's
+    /// `imap.cause`, `imap.mailbox`, … from RFC 6785).
+    pub environment: HashMap<String, String>,
+    /// The message's flags before the script (IMAPSIEVE): imap4flags
+    /// starts from them.
+    pub initial_flags: Vec<String>,
 }
 
 pub struct Outcome {
@@ -83,6 +89,53 @@ struct Run<'a, 'e> {
     included: BTreeSet<String>,
     depth: usize,
     returned: bool,
+    /// The message's MIME parts in depth-first order, the message itself
+    /// first (RFC 5703; filled when the script requires mime/foreverypart).
+    parts: Vec<MimePart>,
+    /// The part the innermost foreverypart is on.
+    cur: Option<usize>,
+    /// Names of the enclosing foreverypart loops, innermost last.
+    loops: Vec<Option<String>>,
+    /// A `break` on its way out: the loop name it names, if any.
+    breaking: Option<Option<String>>,
+}
+
+/// One MIME part for RFC 5703 tests.
+struct MimePart {
+    /// (lower-case name, decoded unfolded value) in order.
+    headers: Vec<(String, String)>,
+    ctype: String,
+    csub: String,
+    /// One past the last part nested in this one.
+    end: usize,
+}
+
+fn mime_parts(raw: &[u8]) -> Vec<MimePart> {
+    fn walk(raw: &[u8], p: &crate::mime::Part, out: &mut Vec<MimePart>) {
+        let i = out.len();
+        let headers = p
+            .fields
+            .iter()
+            .map(|f| (f.name.to_ascii_lowercase(), crate::mime::decode_rfc2047(&crate::mime::unfold(&raw[f.value_start..f.end])).trim().to_string()))
+            .collect();
+        let (ctype, csub) = if p.explicit_type { (p.ctype.to_ascii_lowercase(), p.csub.to_ascii_lowercase()) } else { ("text".into(), "plain".into()) };
+        out.push(MimePart { headers, ctype, csub, end: 0 });
+        for c in &p.children {
+            walk(raw, c, out);
+        }
+        if let Some(m) = &p.message {
+            walk(raw, m, out);
+        }
+        out[i].end = out.len();
+    }
+    let mut out = vec![];
+    walk(raw, &crate::mime::parse(raw), &mut out);
+    out
+}
+
+/// Parameters of a structured header value (`type/sub; a=b; c="d"`).
+fn header_params(v: &str) -> Vec<(String, String)> {
+    crate::mime::parse_disposition(v.as_bytes()).map(|(_, p)| p).unwrap_or_default()
 }
 
 const MAX_STEPS: usize = 100_000;
@@ -94,7 +147,7 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         requires: script.requires.iter().cloned().collect(),
         vars: HashMap::new(),
         matches: vec![],
-        flags: BTreeSet::new(),
+        flags: env.initial_flags.iter().cloned().collect(),
         actions: vec![],
         cancel_keep: false,
         stopped: false,
@@ -102,6 +155,10 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         included: BTreeSet::new(),
         depth: 0,
         returned: false,
+        parts: if script.requires.iter().any(|r| r == "mime" || r == "foreverypart") { mime_parts(env.raw) } else { vec![] },
+        cur: None,
+        loops: vec![],
+        breaking: None,
     };
     let mut errors = vec![];
     if let Err(e) = r.block(&script.commands) {
@@ -489,6 +546,48 @@ impl Run<'_, '_> {
         self.env.headers.iter().filter(|(n, _)| names.contains(n)).map(|(_, v)| v.clone()).collect()
     }
 
+    /// Header values for header/address/exists, honouring RFC 5703's
+    /// `:mime` (the current part inside foreverypart) and `:anychild`
+    /// (that part and every part in it), and `:type`, `:subtype`,
+    /// `:contenttype` and `:param` on Content-Type-like fields.
+    fn mime_values(&self, o: &Opts, names: &[String]) -> Vec<String> {
+        let has = |t: &str| o.tags.iter().any(|x| x == t);
+        if !has("mime") || self.parts.is_empty() {
+            return self.header_values(names);
+        }
+        let at = self.cur.unwrap_or(0);
+        let range = if has("anychild") { at..self.parts[at].end } else { at..at + 1 };
+        let names: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        let params: Option<Vec<String>> = o.tag_values.get("param").map(|a| self.strs(Some(a)).iter().map(|s| s.to_ascii_lowercase()).collect());
+        let mut out = vec![];
+        for p in &self.parts[range] {
+            for n in &names {
+                let mut vals: Vec<&String> = p.headers.iter().filter(|(h, _)| h == n).map(|(_, v)| v).collect();
+                // RFC 5703 4.1: a missing Content-Type is text/plain.
+                let dflt;
+                if vals.is_empty() && n == "content-type" && (has("type") || has("subtype") || has("contenttype")) {
+                    dflt = format!("{}/{}", p.ctype, p.csub);
+                    vals.push(&dflt);
+                }
+                for v in vals {
+                    let bare = v.split(';').next().unwrap_or("").trim();
+                    if let Some(want) = &params {
+                        out.extend(header_params(v).into_iter().filter(|(k, _)| want.contains(&k.to_ascii_lowercase())).map(|(_, v)| v));
+                    } else if has("type") {
+                        out.push(bare.split('/').next().unwrap_or("").trim().to_string());
+                    } else if has("subtype") {
+                        out.push(bare.split_once('/').map(|(_, s)| s.trim()).unwrap_or("").to_string());
+                    } else if has("contenttype") {
+                        out.push(bare.to_string());
+                    } else {
+                        out.push(v.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn set_matches(&mut self, caps: Vec<String>) {
         if self.has("variables") && !caps.is_empty() {
             self.matches = caps;
@@ -522,8 +621,9 @@ impl Run<'_, '_> {
                 false
             }
             "exists" => {
-                let names = self.strs(t.args.first());
-                names.iter().all(|n| self.env.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(n)))
+                let o = opts(&t.args, &[]);
+                let names = self.strs(o.positional.first());
+                names.iter().all(|n| !self.mime_values(&o, std::slice::from_ref(n)).is_empty())
             }
             "size" => {
                 let o = opts(&t.args, &[]);
@@ -538,15 +638,15 @@ impl Run<'_, '_> {
                 }
             }
             "header" => {
-                let o = opts(&t.args, &["index"]);
+                let o = opts(&t.args, &["index", "param"]);
                 let names = self.strs(o.positional.first());
                 let keys = self.strs(o.positional.get(1));
-                let mut vals = self.header_values(&names);
+                let mut vals = self.mime_values(&o, &names);
                 self.apply_index(&o, &mut vals);
                 match_any(&o, &vals, &keys, &mut caps)
             }
             "address" | "envelope" => {
-                let o = opts(&t.args, &["index"]);
+                let o = opts(&t.args, &["index", "param"]);
                 let names = self.strs(o.positional.first());
                 let keys = self.strs(o.positional.get(1));
                 let addrs: Vec<String> = if t.name == "envelope" {
@@ -559,7 +659,7 @@ impl Run<'_, '_> {
                         })
                         .collect()
                 } else {
-                    let mut vals = self.header_values(&names);
+                    let mut vals = self.mime_values(&o, &names);
                     self.apply_index(&o, &mut vals);
                     vals.iter().flat_map(|v| addresses(v)).collect()
                 };
@@ -624,6 +724,24 @@ impl Run<'_, '_> {
                     self.env.special_uses.iter().any(|(f, a)| a.eq_ignore_ascii_case(u) && folder.as_ref().is_none_or(|n| n == f || (n.eq_ignore_ascii_case("inbox") && f.eq_ignore_ascii_case("inbox"))))
                 };
                 uses.iter().all(has_use)
+            }
+            "environment" => {
+                // RFC 5183: `environment [COMPARATOR] [MATCH-TYPE] <name> <key-list>`.
+                let o = opts(&t.args, &[]);
+                let name = self.str1(o.positional.first()).to_ascii_lowercase();
+                let keys = self.strs(o.positional.get(1));
+                let value = match name.as_str() {
+                    "domain" | "host" => self.env.environment.get(&name).cloned().or_else(|| Some("localhost".into())),
+                    "name" => Some("Picacho Server".into()),
+                    "version" => Some(env!("CARGO_PKG_VERSION").into()),
+                    "location" => self.env.environment.get("location").cloned().or_else(|| Some("MDA".into())),
+                    "phase" => self.env.environment.get("phase").cloned().or_else(|| Some("during".into())),
+                    n => self.env.environment.get(n).cloned(),
+                };
+                match value {
+                    Some(v) => match_any(&o, &[v], &keys, &mut caps),
+                    None => false,
+                }
             }
             "spamtest" | "virustest" => {
                 let o = opts(&t.args, &[]);
@@ -693,7 +811,7 @@ impl Run<'_, '_> {
     fn block(&mut self, cmds: &[Command]) -> Result<(), String> {
         let mut last_if: Option<bool> = None;
         for c in cmds {
-            if self.stopped || self.returned {
+            if self.stopped || self.returned || self.breaking.is_some() {
                 return Ok(());
             }
             self.steps += 1;
@@ -729,6 +847,44 @@ impl Run<'_, '_> {
                 }
                 "stop" => {
                     self.stopped = true;
+                }
+                // RFC 5703 3: each part inside the current one, depth first.
+                "foreverypart" => {
+                    if self.loops.len() >= 8 {
+                        return Err("foreverypart nested too deeply".into());
+                    }
+                    let name = opts(&c.args, &["name"]).tag_values.get("name").map(|a| self.str1(Some(a)));
+                    let at = self.cur.unwrap_or(0);
+                    let (from, to) = (at + 1, self.parts.get(at).map_or(at + 1, |p| p.end));
+                    let saved = self.cur;
+                    self.loops.push(name.clone());
+                    let mut r = Ok(());
+                    for i in from..to {
+                        self.cur = Some(i);
+                        r = self.block(c.block.as_deref().unwrap_or(&[]));
+                        if r.is_err() || self.stopped || self.returned {
+                            break;
+                        }
+                        if let Some(target) = &self.breaking {
+                            if target.is_none() || *target == name {
+                                self.breaking = None;
+                            }
+                            break;
+                        }
+                    }
+                    self.loops.pop();
+                    self.cur = saved;
+                    r?;
+                }
+                "break" => {
+                    let name = opts(&c.args, &["name"]).tag_values.get("name").map(|a| self.str1(Some(a)));
+                    if self.loops.is_empty() {
+                        return Err("break outside foreverypart".into());
+                    }
+                    if name.is_some() && !self.loops.contains(&name) {
+                        return Err(format!("break names no enclosing loop {:?}", name.unwrap_or_default()));
+                    }
+                    self.breaking = Some(name);
                 }
                 "return" => {
                     self.returned = true;
@@ -931,7 +1087,29 @@ mod tests {
             spamtest: 2,
             virustest: 1,
             now: chrono::Utc::now(),
+            environment: HashMap::new(),
+            initial_flags: vec![],
         }
+    }
+
+    #[test]
+    fn mime_and_foreverypart() {
+        let raw = b"From: a@x.example\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf; name=\"r.pdf\"\r\nContent-Disposition: attachment; filename=\"r.pdf\"\r\n\r\nxx\r\n--b--\r\n";
+        let e = env(raw, "hi");
+        // Picacho's "Has attachments" rule.
+        let s = parse("require [\"mime\", \"fileinto\"];\r\nif header :mime :anychild :contains \"content-disposition\" \"attachment\" { fileinto \"A\"; }\r\n").unwrap();
+        assert!(matches!(&run(&s, &e).actions[..], [Action::FileInto { folder, .. }] if folder == "A"));
+        // Without :anychild only the message's own header counts.
+        let s = parse("require [\"mime\", \"fileinto\"];\r\nif header :mime :contains \"content-disposition\" \"attachment\" { fileinto \"A\"; }\r\n").unwrap();
+        assert!(run(&s, &e).actions.is_empty());
+        let s = parse("require [\"mime\", \"fileinto\"];\r\nif allof (header :mime :type \"Content-Type\" \"multipart\", header :mime :anychild :param \"filename\" :matches \"Content-Disposition\" \"*.pdf\", exists :mime :anychild \"content-disposition\") { fileinto \"B\"; }\r\n").unwrap();
+        assert!(matches!(&run(&s, &e).actions[..], [Action::FileInto { folder, .. }] if folder == "B"));
+        let s = parse("require [\"mime\", \"foreverypart\", \"fileinto\"];\r\nforeverypart :name \"o\" { if header :mime :subtype \"content-type\" \"pdf\" { fileinto \"C\"; break :name \"o\"; } }\r\n").unwrap();
+        let out = run(&s, &e);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert!(matches!(&out.actions[..], [Action::FileInto { folder, .. }] if folder == "C"));
+        assert!(parse("if header :mime \"x\" \"y\" { stop; }").is_err());
+        assert!(parse("foreverypart { stop; }").is_err());
     }
 
     #[test]

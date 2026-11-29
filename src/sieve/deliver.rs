@@ -57,7 +57,7 @@ fn default_folder(junk: bool) -> String {
 }
 
 /// Header fields, unfolded and RFC 2047-decoded, lower-case names.
-fn headers(raw: &[u8]) -> Vec<(String, String)> {
+pub(crate) fn headers(raw: &[u8]) -> Vec<(String, String)> {
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
     let head = &raw[..end];
     let mut out: Vec<(String, String)> = vec![];
@@ -82,7 +82,7 @@ fn headers(raw: &[u8]) -> Vec<(String, String)> {
     out
 }
 
-fn body_text(raw: &[u8]) -> String {
+pub(crate) fn body_text(raw: &[u8]) -> String {
     let Some(msg) = mail_parser::MessageParser::default().parse(raw) else { return String::new() };
     let mut t: String = msg.text_bodies().collect::<Vec<_>>().join("\n");
     if t.is_empty() {
@@ -152,6 +152,8 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
             spamtest: spam,
             virustest: virus,
             now: chrono::Utc::now(),
+            environment: [("location".to_string(), "MDA".to_string()), ("phase".to_string(), "during".to_string())].into_iter().collect(),
+            initial_flags: vec![],
         };
         interp::run(&script, &env)
     })
@@ -209,7 +211,13 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
         }
         crate::smtp::store_in(state, account_id, &folder, &stored, &store.flags.join(" ")).await?;
     }
-    for addr in &plan.redirects {
+    // RFC 9228: a message that already came through here for this address
+    // is in a forwarding loop; it's kept but not sent on again.
+    let looping = !plan.rcpt.is_empty() && crate::smtp::delivered_to_count(raw, &plan.rcpt) > 1;
+    if looping && !plan.redirects.is_empty() {
+        state.event("warn", "sieve", &format!("account {account_id}: not forwarding a message that already came through for {} (loop)", plan.rcpt));
+    }
+    for addr in plan.redirects.iter().filter(|_| !looping) {
         let env_from = if sender.is_empty() { String::new() } else { crate::smtp::delivery::srs_forward(state, sender).await };
         crate::queue::enqueue(state, &env_from, std::slice::from_ref(addr), raw, "").await?;
     }

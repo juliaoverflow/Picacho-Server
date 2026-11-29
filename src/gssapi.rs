@@ -1,5 +1,5 @@
-//! Kerberos sign-in (SASL GSSAPI, RFC 4752) for IMAP, SMTP, POP3 and
-//! ManageSieve, through the system's GSS-API library (MIT or Heimdal),
+//! Kerberos sign-in (SASL GSSAPI, RFC 4752, and GS2-KRB5 / GS2-KRB5-PLUS,
+//! RFC 5801) for IMAP, SMTP, POP3 and ManageSieve, through the system's GSS-API library (MIT or Heimdal),
 //! loaded when first used: builds need no Kerberos headers, and servers
 //! without Kerberos run as before (GSSAPI simply isn't offered).
 //!
@@ -8,7 +8,9 @@
 //! `sieve/<host>`). A client's principal `user@REALM` is mapped to the
 //! mailbox `user@<domain>` (or taken as an address when it already is one),
 //! within the configured realm; the security layer is "none" (TLS protects
-//! the connection), as RFC 4752 3.1 allows.
+//! the connection), as RFC 4752 3.1 allows. GS2 has no security layer; its
+//! -PLUS form binds the exchange to the TLS connection
+//! (`tls-server-end-point`, as SCRAM-PLUS: src/scram.rs).
 //!
 //! Loading and the GSS-API bindings follow the Picacho app's
 //! `sync/gss.rs` (same authors, same MIT license).
@@ -31,6 +33,36 @@ impl Buffer {
     fn of(bytes: &[u8]) -> Self {
         Self { length: bytes.len(), value: bytes.as_ptr() as *mut c_void }
     }
+}
+
+/// RFC 2744's gss_channel_bindings_struct.
+#[repr(C)]
+struct ChannelBindings {
+    initiator_addrtype: OmUint32,
+    initiator_address: Buffer,
+    acceptor_addrtype: OmUint32,
+    acceptor_address: Buffer,
+    application_data: Buffer,
+}
+
+/// The Kerberos V5 mechanism's OID (1.2.840.113554.1.2.2), DER-encoded.
+const KRB5_OID: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+
+/// An initial context token with the RFC 2743 3.1 framing GS2 leaves off
+/// (RFC 5801 4): `[APPLICATION 0]` around the mechanism OID and the token.
+fn framed(token: &[u8]) -> Vec<u8> {
+    let len = KRB5_OID.len() + token.len();
+    let mut out = vec![0x60];
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes: Vec<u8> = len.to_be_bytes().into_iter().skip_while(|b| *b == 0).collect();
+        out.push(0x80 | bytes.len() as u8);
+        out.extend(bytes);
+    }
+    out.extend_from_slice(KRB5_OID);
+    out.extend_from_slice(token);
+    out
 }
 
 const COMPLETE: OmUint32 = 0;
@@ -183,7 +215,26 @@ pub fn available(state: &crate::state::State) -> bool {
     state.config.kerberos.as_ref().is_some_and(|k| k.enabled) && library().is_ok()
 }
 
-/// One server-side GSSAPI exchange (RFC 4752 3.1).
+/// The Kerberos mechanisms a connection offers: none without Kerberos;
+/// GS2-KRB5-PLUS only on TLS this server terminates.
+pub fn offered(state: &crate::state::State, tls: bool) -> &'static [&'static str] {
+    if !available(state) {
+        return &[];
+    }
+    Exchange::mechanisms(tls && crate::scram::channel_binding(state).is_some())
+}
+
+/// An exchange for an offered Kerberos mechanism the client named.
+pub fn exchange_for(state: &crate::state::State, name: &str, tls: bool) -> Option<Result<Exchange>> {
+    let name = name.to_ascii_uppercase();
+    if !offered(state, tls).contains(&name.as_str()) {
+        return None;
+    }
+    let binding = if tls { crate::scram::channel_binding(state) } else { None };
+    Exchange::for_mechanism(&name, binding)
+}
+
+/// One server-side GSSAPI exchange (RFC 4752 3.1), or GS2-KRB5 (RFC 5801).
 pub struct Exchange {
     lib: &'static Library,
     context: *mut c_void,
@@ -191,6 +242,22 @@ pub struct Exchange {
     pub client: Option<String>,
     /// Sent the security-layer offer; waiting for the client's choice.
     offered: bool,
+    gs2: Option<Gs2>,
+}
+
+/// GS2's part of an exchange.
+struct Gs2 {
+    /// GS2-KRB5-PLUS was asked for.
+    plus: bool,
+    /// The connection's tls-server-end-point, where -PLUS is offered.
+    binding: Option<Vec<u8>>,
+    /// The channel bindings' application data: the GS2 header, and the
+    /// TLS binding for "p=" (RFC 5801 5.1). Empty before the first message.
+    app_data: Vec<u8>,
+    authzid: String,
+    /// The context is complete and its last token sent: the client's
+    /// empty response ends the exchange.
+    finishing: bool,
 }
 // The context is used from one task at a time.
 unsafe impl Send for Exchange {}
@@ -205,10 +272,42 @@ pub enum Step {
 
 impl Exchange {
     pub fn new() -> Result<Self> {
-        Ok(Self { lib: library()?, context: std::ptr::null_mut(), client: None, offered: false })
+        Ok(Self { lib: library()?, context: std::ptr::null_mut(), client: None, offered: false, gs2: None })
+    }
+
+    /// A GS2-KRB5 exchange (RFC 5801); `plus` for GS2-KRB5-PLUS. `binding`
+    /// is the connection's tls-server-end-point where it is TLS this
+    /// server terminates (so -PLUS was offered).
+    pub fn gs2(plus: bool, binding: Option<Vec<u8>>) -> Result<Self> {
+        let mut x = Self::new()?;
+        x.gs2 = Some(Gs2 { plus, binding, app_data: vec![], authzid: String::new(), finishing: false });
+        Ok(x)
+    }
+
+    /// The mechanism a client named, if offered: GSSAPI, GS2-KRB5, or
+    /// GS2-KRB5-PLUS (with a binding).
+    pub fn for_mechanism(name: &str, binding: Option<Vec<u8>>) -> Option<Result<Self>> {
+        match name.to_ascii_uppercase().as_str() {
+            "GSSAPI" => Some(Self::new()),
+            "GS2-KRB5" => Some(Self::gs2(false, binding)),
+            "GS2-KRB5-PLUS" if binding.is_some() => Some(Self::gs2(true, binding)),
+            _ => None,
+        }
+    }
+
+    /// The Kerberos mechanisms to advertise.
+    pub fn mechanisms(tls_binding: bool) -> &'static [&'static str] {
+        if tls_binding {
+            &["GS2-KRB5-PLUS", "GSSAPI", "GS2-KRB5"]
+        } else {
+            &["GSSAPI", "GS2-KRB5"]
+        }
     }
 
     pub fn step(&mut self, input: &[u8]) -> Result<Step> {
+        if self.gs2.is_some() {
+            return self.gs2_step(input);
+        }
         if self.offered {
             // The client's security-layer choice: 4 octets (layer + max size), then authzid.
             let msg = self.unwrap(input)?;
@@ -221,19 +320,43 @@ impl Exchange {
             // Context done; the client's empty response before our offer.
             return self.offer();
         }
+        let (complete, out) = self.accept(input, None)?;
+        if !complete {
+            return Ok(Step::Continue(out));
+        }
+        if out.is_empty() {
+            // Nothing left of the context exchange: offer the layers now.
+            return self.offer();
+        }
+        Ok(Step::Continue(out))
+    }
+
+    /// One gss_accept_sec_context step: (complete, output token). With the
+    /// context complete, `client` is set.
+    fn accept(&mut self, input: &[u8], app_data: Option<&[u8]>) -> Result<(bool, Vec<u8>)> {
         let mut minor = 0;
         let mut token = Buffer::of(input);
         let mut output = Buffer::empty();
         let mut name: *mut c_void = std::ptr::null_mut();
         let mut flags = 0;
-        // SAFETY: RFC 2744 gss_accept_sec_context with default credentials (the keytab).
+        // RFC 5801 5.1: only application_data is set; the rest is zero.
+        let mut bindings = app_data.map(|d| ChannelBindings {
+            initiator_addrtype: 0,
+            initiator_address: Buffer::empty(),
+            acceptor_addrtype: 0,
+            acceptor_address: Buffer::empty(),
+            application_data: Buffer::of(d),
+        });
+        let cb_ptr = bindings.as_mut().map_or(std::ptr::null_mut(), |b| b as *mut ChannelBindings as *mut c_void);
+        // SAFETY: RFC 2744 gss_accept_sec_context with default credentials
+        // (the keytab); `bindings` and `input` outlive the call.
         let major = unsafe {
             (self.lib.accept)(
                 &mut minor,
                 &mut self.context,
                 std::ptr::null_mut(),
                 &mut token,
-                std::ptr::null_mut(),
+                cb_ptr,
                 &mut name,
                 std::ptr::null_mut(),
                 &mut output,
@@ -245,7 +368,7 @@ impl Exchange {
         let out = unsafe { take(self.lib, &mut output) };
         ensure!(major & ERROR_MASK == 0, "Kerberos: {}", self.lib.describe(major, minor));
         if major != COMPLETE {
-            return Ok(Step::Continue(out));
+            return Ok((false, out));
         }
         let mut text = Buffer::empty();
         let mut minor2 = 0;
@@ -256,10 +379,53 @@ impl Exchange {
         let principal = String::from_utf8_lossy(&unsafe { take(self.lib, &mut text) }).into_owned();
         unsafe { (self.lib.release_name)(&mut minor2, &mut name) };
         self.client = Some(principal);
-        if out.is_empty() {
-            // Nothing left of the context exchange: offer the layers now.
-            return self.offer();
+        Ok((true, out))
+    }
+
+    /// GS2 (RFC 5801): the first message is the GS2 header and the initial
+    /// context token without its RFC 2743 framing; then plain context
+    /// tokens. No security layer follows.
+    fn gs2_step(&mut self, input: &[u8]) -> Result<Step> {
+        let g = self.gs2.as_mut().expect("gs2");
+        if g.finishing {
+            ensure!(input.is_empty(), "GS2: expected an empty response");
+            return Ok(Step::Done { principal: self.client.clone().unwrap_or_default(), authzid: g.authzid.clone() });
         }
+        let token = if g.app_data.is_empty() {
+            let (header, nonstd, rest) = parse_gs2_header(input)?;
+            let (cb, authz) = header.split_once(',').context("GS2: invalid header")?;
+            let authz = authz.strip_suffix(',').context("GS2: invalid header")?;
+            let mut app_data = header.as_bytes().to_vec();
+            match (cb, g.plus) {
+                ("p=tls-server-end-point", true) => app_data.extend_from_slice(g.binding.as_deref().context("GS2: no channel binding on this connection")?),
+                (c, true) => bail!("GS2-KRB5-PLUS needs tls-server-end-point binding, not {c:?}"),
+                (c, false) if c.starts_with("p=") => bail!("GS2: channel binding needs GS2-KRB5-PLUS"),
+                // The client could bind but saw no -PLUS: it was stripped.
+                ("y", false) if g.binding.is_some() => bail!("GS2: channel binding downgrade detected"),
+                ("n" | "y", false) => {}
+                _ => bail!("GS2: invalid channel binding flag"),
+            }
+            g.authzid = match authz.strip_prefix("a=") {
+                Some(a) => a.replace("=2C", ",").replace("=3D", "="),
+                None if authz.is_empty() => String::new(),
+                None => bail!("GS2: invalid authorization id"),
+            };
+            g.app_data = app_data;
+            if nonstd { rest.to_vec() } else { framed(rest) }
+        } else {
+            input.to_vec()
+        };
+        let app_data = g.app_data.clone();
+        let (complete, out) = self.accept(&token, Some(&app_data))?;
+        if !complete {
+            return Ok(Step::Continue(out));
+        }
+        let g = self.gs2.as_mut().expect("gs2");
+        if out.is_empty() {
+            return Ok(Step::Done { principal: self.client.clone().unwrap_or_default(), authzid: g.authzid.clone() });
+        }
+        // Mutual authentication's last token, then the client's empty reply.
+        g.finishing = true;
         Ok(Step::Continue(out))
     }
 
@@ -290,6 +456,20 @@ impl Exchange {
         ensure!(major & ERROR_MASK == 0, "unwrap: {}", self.lib.describe(major, minor));
         Ok(out)
     }
+}
+
+/// RFC 5801 4: `[ "F," ] cb-flag "," [ authzid ] ","` before the token.
+/// Returns the header without the "F," (as the channel bindings take it),
+/// whether "F," was there, and the token.
+fn parse_gs2_header(msg: &[u8]) -> Result<(String, bool, &[u8])> {
+    let (nonstd, body) = match msg.strip_prefix(b"F,") {
+        Some(b) => (true, b),
+        None => (false, msg),
+    };
+    let first = body.iter().position(|b| *b == b',').context("GS2: invalid header")?;
+    let second = body[first + 1..].iter().position(|b| *b == b',').context("GS2: invalid header")? + first + 1;
+    let header = std::str::from_utf8(&body[..=second]).context("GS2: header isn't UTF-8")?.to_string();
+    Ok((header, nonstd, &body[second + 1..]))
 }
 
 impl Drop for Exchange {
@@ -327,4 +507,23 @@ pub async fn account_for(state: &crate::state::State, principal: &str, authzid: 
         return None;
     }
     a.active.then_some(a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gs2_header_and_framing() {
+        let (h, nonstd, rest) = parse_gs2_header(b"p=tls-server-end-point,a=bob@x.test,\x01\x02").unwrap();
+        assert_eq!((h.as_str(), nonstd, rest), ("p=tls-server-end-point,a=bob@x.test,", false, &b"\x01\x02"[..]));
+        let (h, nonstd, rest) = parse_gs2_header(b"F,n,,tok").unwrap();
+        assert_eq!((h.as_str(), nonstd, rest), ("n,,", true, &b"tok"[..]));
+        assert!(parse_gs2_header(b"n").is_err());
+        let f = framed(&[0xaa; 3]);
+        assert_eq!(&f[..2], &[0x60, 14]);
+        assert_eq!(&f[2..13], KRB5_OID);
+        let long = framed(&vec![0; 300]);
+        assert_eq!(&long[..4], &[0x60, 0x82, 0x01, 0x37]);
+    }
 }

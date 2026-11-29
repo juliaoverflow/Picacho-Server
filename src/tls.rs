@@ -26,7 +26,13 @@ impl ResolvesServerCert for Resolver {
 }
 
 pub struct Tls {
+    /// For the console (never asks for a client certificate).
     pub acceptor: TlsAcceptor,
+    /// For mail listeners: asks for a client certificate when `[tls]
+    /// client_ca` is set (SASL EXTERNAL, src/external.rs).
+    pub mail_acceptor: TlsAcceptor,
+    /// Client certificates are asked for and verified.
+    pub client_auth: bool,
     pub self_signed: bool,
     pub cert_path: PathBuf,
     resolver: Arc<Resolver>,
@@ -95,9 +101,27 @@ pub fn load(cfg: &Config, hostname: &str) -> Result<Tls> {
     };
     let mut sc = rustls::ServerConfig::builder_with_protocol_versions(versions).with_no_client_auth().with_cert_resolver(resolver.clone());
     sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"imap".to_vec(), b"smtp".to_vec(), b"managesieve".to_vec()];
+    let sc = Arc::new(sc);
+    let (mail_acceptor, client_auth) = match &cfg.tls.client_ca {
+        Some(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            let pem = std::fs::File::open(ca).with_context(|| format!("open {}", ca.display()))?;
+            for c in rustls_pemfile::certs(&mut std::io::BufReader::new(pem)) {
+                roots.add(c?).with_context(|| format!("CA certificate in {}", ca.display()))?;
+            }
+            anyhow::ensure!(!roots.is_empty(), "no CA certificates in {}", ca.display());
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).allow_unauthenticated().build().map_err(|e| anyhow::anyhow!("client_ca: {e}"))?;
+            let mut mc = rustls::ServerConfig::builder_with_protocol_versions(versions).with_client_cert_verifier(verifier).with_cert_resolver(resolver.clone());
+            mc.alpn_protocols = sc.alpn_protocols.clone();
+            (TlsAcceptor::from(Arc::new(mc)), true)
+        }
+        None => (TlsAcceptor::from(sc.clone()), false),
+    };
     let m = mtime(&cert_path);
     Ok(Tls {
-        acceptor: TlsAcceptor::from(Arc::new(sc)),
+        acceptor: TlsAcceptor::from(sc),
+        mail_acceptor,
+        client_auth,
         self_signed,
         cert_path: cert_path.clone(),
         resolver,

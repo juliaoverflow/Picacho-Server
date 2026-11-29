@@ -9,6 +9,8 @@ pub struct Item {
     pub size: i64,
     pub internal: i64,
     pub meta: Meta,
+    /// ANNOTATION sort keys (RFC 5257 4.6), one per annotation criterion.
+    pub ann: Vec<String>,
 }
 
 impl Item {
@@ -36,6 +38,50 @@ pub enum Crit {
     To,
     DisplayFrom,
     DisplayTo,
+    /// The n-th `ANNOTATION entry attribute` of the criteria.
+    Annotation(usize),
+}
+
+/// Sort criteria, and the (entry, attribute) of each ANNOTATION criterion.
+pub fn parse_criteria_ann(atoms: &[String]) -> Result<(Vec<(Crit, bool)>, Vec<(String, String)>), String> {
+    let mut out = vec![];
+    let mut anns = vec![];
+    let mut reverse = false;
+    let mut i = 0;
+    while i < atoms.len() {
+        let a = &atoms[i];
+        i += 1;
+        let c = match a.to_ascii_uppercase().as_str() {
+            "REVERSE" => {
+                if reverse {
+                    return Err("REVERSE REVERSE".into());
+                }
+                reverse = true;
+                continue;
+            }
+            "ANNOTATION" => {
+                let (Some(e), Some(at)) = (atoms.get(i), atoms.get(i + 1)) else { return Err("ANNOTATION needs an entry and an attribute".into()) };
+                let at = at.to_ascii_lowercase();
+                if !matches!(at.as_str(), "value.priv" | "value.shared") || !e.starts_with('/') {
+                    return Err("Invalid ANNOTATION sort key".into());
+                }
+                i += 2;
+                anns.push((e.clone(), at));
+                Crit::Annotation(anns.len() - 1)
+            }
+            _ => parse_criteria_ann_one(a)?.0,
+        };
+        out.push((c, reverse));
+        reverse = false;
+    }
+    if reverse || out.is_empty() {
+        return Err("Invalid sort criteria".into());
+    }
+    Ok((out, anns))
+}
+
+fn parse_criteria_ann_one(a: &str) -> Result<(Crit, ()), String> {
+    parse_criteria(std::slice::from_ref(&a.to_string())).map(|v| (v[0].0, ()))
 }
 
 pub fn parse_criteria(atoms: &[String]) -> Result<Vec<(Crit, bool)>, String> {
@@ -87,8 +133,26 @@ fn display(key: &str, a: &[EmailAddr]) -> String {
         .to_lowercase()
 }
 
-fn key_cmp(a: &Item, b: &Item, c: Crit) -> Ordering {
+fn key_cmp(a: &Item, b: &Item, c: Crit, cmp: Option<super::search::Comparator>) -> Ordering {
+    if let Some(k) = cmp {
+        let s = |x: &Item| -> Option<String> {
+            Some(match c {
+                Crit::Subject => x.meta.base_subject.clone(),
+                Crit::From => mailbox_part(&x.meta.sort_from, &x.meta.from),
+                Crit::To => mailbox_part(&x.meta.sort_to, &x.meta.to),
+                Crit::Cc => mailbox_part(&x.meta.sort_cc, &x.meta.cc),
+                Crit::DisplayFrom => display(&x.meta.display_from, &x.meta.from),
+                Crit::DisplayTo => display(&x.meta.display_to, &x.meta.to),
+                Crit::Annotation(n) => x.ann.get(n).cloned().unwrap_or_default(),
+                _ => return None,
+            })
+        };
+        if let (Some(x), Some(y)) = (s(a), s(b)) {
+            return k.key(&x).cmp(&k.key(&y));
+        }
+    }
     match c {
+        Crit::Annotation(n) => a.ann.get(n).map(|s| s.to_uppercase()).cmp(&b.ann.get(n).map(|s| s.to_uppercase())),
         Crit::Arrival => a.internal.cmp(&b.internal),
         Crit::Date => a.date().cmp(&b.date()),
         Crit::Size => a.size.cmp(&b.size),
@@ -102,9 +166,14 @@ fn key_cmp(a: &Item, b: &Item, c: Crit) -> Ordering {
 }
 
 pub fn sort(items: &mut [Item], crits: &[(Crit, bool)]) {
+    sort_with(items, crits, None)
+}
+
+/// SORT with the session's comparator (RFC 5255 4).
+pub fn sort_with(items: &mut [Item], crits: &[(Crit, bool)], cmp: Option<super::search::Comparator>) {
     items.sort_by(|a, b| {
         for &(c, rev) in crits {
-            let o = key_cmp(a, b, c);
+            let o = key_cmp(a, b, c, cmp);
             let o = if rev { o.reverse() } else { o };
             if o != Ordering::Equal {
                 return o;
@@ -436,7 +505,7 @@ mod tests {
             sent: Some(date),
             ..Default::default()
         };
-        Item { msn, uid: msn, size: 0, internal: date, meta }
+        Item { msn, uid: msn, size: 0, internal: date, meta, ann: vec![] }
     }
     #[test]
     fn references_chain() {

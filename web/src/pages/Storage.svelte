@@ -46,6 +46,7 @@
       <div class="grid2">
         <label class="field"><span>Largest message (MB)</span><input class="input" type="number" min="1" value={mb(lim.max_message_bytes)} onchange={(e) => (lim.max_message_bytes = Math.max(1, Number(e.target.value)) * 1048576)} /></label>
         <label class="field"><span>Default quota for new accounts (MB)</span><input class="input" type="number" min="0" bind:value={lim.default_quota_mb} /><span class="hint">0 means unlimited.</span></label>
+        <label class="field"><span>Messages each account may keep</span><input class="input" type="number" min="0" bind:value={lim.max_messages_per_account} /><span class="hint">0 means unlimited. Accounts can have their own limit.</span></label>
         <label class="field"><span>Recipients per message</span><input class="input" type="number" min="1" bind:value={lim.max_recipients} /></label>
         <label class="field"><span>Messages each user may send per hour</span><input class="input" type="number" min="0" bind:value={lim.send_rate_per_hour} /><span class="hint">0 means unlimited.</span></label>
         <label class="field"><span>IMAP sessions per user</span><input class="input" type="number" min="1" bind:value={lim.max_imap_sessions_per_user} /></label>

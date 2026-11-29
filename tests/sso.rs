@@ -218,3 +218,66 @@ async fn first_run_setup_with_oidc() {
     // The key is spent.
     assert!(s.state.setup_key.check(&key).is_err());
 }
+
+#[tokio::test]
+async fn group_domains_and_required_groups() {
+    use picacho_server::settings::GroupDomain;
+    let idp = start_idp().await;
+    let s = start(true).await;
+    for d in ["second.test", "third.test"] {
+        s.state.db.create_domain(d, "local", "").await.unwrap();
+    }
+    let gd = |g: &str, d: &str| GroupDomain { group: g.into(), domain: d.into() };
+    let mut set = (*s.state.settings()).clone();
+    set.auth.oidc = oidc_cfg(&idp.lock().base.clone());
+    set.auth.oidc.auto_create_accounts = true;
+    set.auth.oidc.required_groups = vec!["mail".into()];
+    set.auth.oidc.group_domains = vec![gd("staff", "example.test"), gd("beta", "second.test"), gd("gamma", "third.test")];
+    s.state.save_settings(set.clone()).await.unwrap();
+    let c = client();
+    let db = &s.state.db;
+    let start_url = format!("{}/api/auth/oidc/start", s.base);
+    let sign_in = |groups: &[&str]| {
+        idp.lock().user = ("sub-dana".into(), "dana@personal.test".into(), groups.iter().map(|g| g.to_string()).collect());
+        sso(&c, &start_url)
+    };
+
+    // Not in the required group: refused, nothing created.
+    let (loc, cookie) = sign_in(&["beta"]).await;
+    assert!(loc.starts_with("/login?error="), "{loc}");
+    assert!(cookie.is_none());
+    assert!(db.account_by_email("dana@second.test").await.unwrap().is_none());
+
+    // First matching group gives the mailbox, the next one an alias.
+    let (_, cookie) = sign_in(&["mail", "beta", "gamma"]).await;
+    assert_eq!(me(&c, &s.base, &cookie.unwrap()).await["email"], "dana@second.test");
+    let al = db.alias_by_source("dana@third.test").await.unwrap().expect("alias from gamma");
+    assert_eq!(al.destination, "dana@second.test");
+
+    // A hand-made alias is left alone; the group one goes with the group.
+    db.create_alias("dana@example.test", "dana@second.test").await.unwrap();
+    let (_, cookie) = sign_in(&["mail", "beta", "staff"]).await;
+    // Still the same mailbox: it never moves domain by itself.
+    assert_eq!(me(&c, &s.base, &cookie.unwrap()).await["email"], "dana@second.test");
+    assert!(db.alias_by_source("dana@third.test").await.unwrap().is_none());
+    let (_, _) = sign_in(&["mail", "beta"]).await;
+    assert!(db.alias_by_source("dana@example.test").await.unwrap().is_some(), "manual alias kept");
+
+    // App passwords work while in the group...
+    let acc = db.account_by_email("dana@second.test").await.unwrap().unwrap();
+    let (secret, hash, prefix) = picacho_server::auth::generate_token();
+    db.create_token(acc.id, "phone", &hash, &prefix, "mail", None).await.unwrap();
+    assert!(picacho_server::auth::bearer_principal(&s.state, &secret).await.is_some());
+    // ...and stop once the provider reports the required group gone.
+    let (loc, _) = sign_in(&["beta"]).await;
+    assert!(loc.starts_with("/login?error="), "{loc}");
+    assert!(picacho_server::auth::bearer_principal(&s.state, &secret).await.is_none());
+    // Back in the group: working again.
+    sign_in(&["mail", "beta"]).await;
+    assert!(picacho_server::auth::bearer_principal(&s.state, &secret).await.is_some());
+
+    // In no group with a domain: nothing to create.
+    idp.lock().user = ("sub-eve".into(), "eve@personal.test".into(), vec!["mail".into()]);
+    let (loc, _) = sso(&c, &format!("{}/api/auth/oidc/start", s.base)).await;
+    assert!(loc.starts_with("/login?error="), "{loc}");
+}

@@ -25,6 +25,7 @@ pub async fn report(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Result
         (DAV, "principal-property-search") => principal_search(ctx, &doc, true).await,
         (DAV, "principal-search-property-set") => Ok(search_property_set()),
         (DAV, "principal-match") => principal_search(ctx, &doc, false).await,
+        (DAV, "acl-principal-prop-set") => super::share::acl_principal_prop_set(ctx, t, &doc).await,
         _ => Ok(precondition(StatusCode::FORBIDDEN, DAV, "supported-report")),
     }
 }
@@ -55,9 +56,11 @@ async fn members(ctx: &Ctx, t: &Target, depth: &str) -> Result<Option<(Node, Vec
     } else if super::directory::is_virtual(&n) {
         super::directory::book(ctx).await?.map(|b| b.1).unwrap_or_default()
     } else if n.is_home() {
-        // A query on a home covers the objects in all its collections.
+        // A query on a home covers the objects in all its collections (a
+        // sharee's, those shared with them).
+        let shared = if ctx.me.is_some() { Some(super::share::visible_in_home(&ctx.state, ctx.principal.id, ctx.me().id, n.section()).await) } else { None };
         let mut v = vec![];
-        for c in ctx.state.db.dav_children(ctx.principal.id, &n.path).await?.into_iter().filter(|c| c.collection) {
+        for c in ctx.state.db.dav_children(ctx.principal.id, &n.path).await?.into_iter().filter(|c| c.collection && shared.as_ref().is_none_or(|s| s.contains(&c.id))) {
             v.extend(ctx.state.db.dav_children(ctx.principal.id, &c.path).await?.into_iter().filter(|x| !x.collection));
         }
         if n.kind == "addressbook-home" {
@@ -333,7 +336,8 @@ async fn expand_property(ctx: &Ctx, t: &Target, doc: &Element) -> Result<Respons
 }
 
 async fn principal_search(ctx: &Ctx, doc: &Element, directory: bool) -> Result<Response> {
-    let me = ctx.principal.clone();
+    let me = ctx.me().clone();
+    let me_id = me.id;
     let needles: Vec<String> = doc.children_named(DAV, "property-search").map(|s| s.child(DAV, "match").map(|m| m.text().to_lowercase()).unwrap_or_default()).collect();
     let hay = format!("{} {} {}", me.username, me.display_name, me.email).to_lowercase();
     let hit = needles.is_empty() || needles.iter().any(|n| hay.contains(n.trim_start_matches("mailto:")));
@@ -345,8 +349,31 @@ async fn principal_search(ctx: &Ctx, doc: &Element, directory: bool) -> Result<R
     // People the contact directory lets this user see (not for principal-match,
     // which is about the current user).
     if directory {
+        let mut shown: Vec<i64> = vec![me_id];
         for p in super::directory::search(ctx, &needles).await? {
+            shown.push(p.id);
             response(ctx, &Res::Principal(p), &want, &mut w).await;
+        }
+        // With lookups between people on, anyone here can be found (to
+        // share with, or to invite); also those already sharing.
+        // Where the contact directory is on, its rules decide who's visible.
+        let directory_on = ctx.state.settings().directory.enabled;
+        let all_visible = ctx.state.settings().dav.free_busy_lookup && !directory_on;
+        let wanted = |p: &Principal| {
+            let hay = format!("{} {} {}", p.username, p.display_name, p.email).to_lowercase();
+            !needles.iter().all(|n| n.trim().is_empty()) && needles.iter().any(|n| !n.trim().is_empty() && hay.contains(n.trim().trim_start_matches("mailto:")))
+        };
+        let mut n = 0;
+        for p in ctx.state.db.dav_principals().await? {
+            if n >= 50 || shown.contains(&p.id) || !p.active || !wanted(&p) {
+                continue;
+            }
+            let related = if directory_on { super::share::shares_with(&ctx.state, ctx.me(), &p).await } else { super::share::may_see(&ctx.state, ctx.me(), &p).await };
+            if all_visible || related {
+                shown.push(p.id);
+                n += 1;
+                response(ctx, &Res::Principal(p), &want, &mut w).await;
+            }
         }
     }
     w.close(DAV, "multistatus");
@@ -374,14 +401,15 @@ fn check_data_types(doc: &Element) -> Option<Response> {
     if let Some(cd) = prop.child(CALDAV, "calendar-data") {
         let ct = cd.attr("content-type").unwrap_or("text/calendar");
         let v = cd.attr("version").unwrap_or("2.0");
-        if ct != "text/calendar" || v != "2.0" {
+        if !matches!(ct, "text/calendar" | jcal::CAL_JSON | jcal::CAL_XML) || v != "2.0" {
             return Some(precondition(StatusCode::FORBIDDEN, CALDAV, "supported-calendar-data"));
         }
     }
     if let Some(ad) = prop.child(CARDDAV, "address-data") {
         let ct = ad.attr("content-type").unwrap_or("text/vcard");
-        let v = ad.attr("version").unwrap_or("3.0");
-        if ct != "text/vcard" || !(v == "3.0" || v == "4.0") {
+        let v = ad.attr("version").unwrap_or(if ct == "text/vcard" { "3.0" } else { "4.0" });
+        let ok = (ct == "text/vcard" && (v == "3.0" || v == "4.0")) || (matches!(ct, jcal::CARD_JSON | jcal::CARD_XML) && v == "4.0");
+        if !ok {
             return Some(precondition(StatusCode::FORBIDDEN, CARDDAV, "supported-address-data"));
         }
     }

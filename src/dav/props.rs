@@ -65,6 +65,8 @@ const LIVE: &[(&str, &str)] = &[
 
 fn writable(ns: &str, name: &str) -> Option<&'static str> {
     match (ns, name) {
+        (CALDAV, "calendar-availability") => Some("availability"),
+        (CALDAV, "calendar-timezone-id") => Some("timezone_id"),
         (DAV, "displayname") => Some("displayname"),
         (CALDAV, "calendar-description") => Some("description"),
         (CARDDAV, "addressbook-description") => Some("description"),
@@ -78,7 +80,7 @@ fn writable(ns: &str, name: &str) -> Option<&'static str> {
 
 fn protected(ns: &str, name: &str) -> bool {
     LIVE.iter().any(|(n, x)| *n == ns && *x == name && name != "displayname")
-        || matches!((ns, name), (CALDAV, "supported-calendar-component-set") | (CALDAV, "supported-calendar-data") | (CALDAV, "max-resource-size") | (CARDDAV, "supported-address-data") | (CARDDAV, "max-resource-size") | (CALDAV, "calendar-home-set") | (CARDDAV, "addressbook-home-set") | (DAV, "principal-URL") | (CALDAV, "schedule-outbox-URL") | (CALDAV, "schedule-inbox-URL") | (CALDAV, "max-attachment-size") | (CALDAV, "max-attachments-per-resource"))
+        || matches!((ns, name), (CALDAV, "supported-calendar-component-set") | (CALDAV, "supported-calendar-data") | (CALDAV, "max-resource-size") | (CARDDAV, "supported-address-data") | (CARDDAV, "max-resource-size") | (CALDAV, "calendar-home-set") | (CARDDAV, "addressbook-home-set") | (DAV, "principal-URL") | (CALDAV, "schedule-outbox-URL") | (CALDAV, "schedule-inbox-URL") | (CALDAV, "max-attachment-size") | (CALDAV, "max-attachments-per-resource") | (CALDAV, "min-date-time") | (CALDAV, "max-date-time") | (CALDAV, "max-instances") | (CALDAV, "max-attendees-per-instance"))
 }
 
 fn dead_key(ns: &str, name: &str) -> String {
@@ -105,6 +107,35 @@ pub fn apply_set(kind: &str, props: &mut Map<String, Value>, set: &[Element]) ->
                 failed.push((e.ns.clone(), e.name.clone()));
                 continue;
             }
+            match ical::timezone_of(&t) {
+                Some(id) => props.insert("timezone_id".into(), json!(id)),
+                None => props.remove("timezone_id"),
+            };
+        }
+        // RFC 7953 7.2.4: VAVAILABILITY components, on the scheduling inbox.
+        if e.is(CALDAV, "calendar-availability") {
+            let t = e.text();
+            let ok = kind == "schedule-inbox" && ical::parse(&t).is_ok_and(|c| c.name == "VCALENDAR" && c.comps.iter().any(|x| x.name == "VAVAILABILITY") && c.comps.iter().all(|x| matches!(x.name.as_str(), "VAVAILABILITY" | "VTIMEZONE")));
+            if ok || t.trim().is_empty() {
+                props.insert("availability".into(), json!(t));
+            } else {
+                failed.push((e.ns.clone(), e.name.clone()));
+            }
+            continue;
+        }
+        // RFC 7809 5.2: set by name; the VTIMEZONE comes from the zone database.
+        if e.is(CALDAV, "calendar-timezone-id") {
+            let id = e.text().trim().to_string();
+            let year = chrono::Datelike::year(&chrono::Utc::now());
+            match tzdist::vtimezone_range(&id, year - 1, year + 5) {
+                Some(z) if kind == "calendar" => {
+                    let cal = ical::Comp { name: "VCALENDAR".into(), props: vec![ical::Prop { name: "VERSION".into(), params: vec![], value: "2.0".into() }, ical::Prop { name: "PRODID".into(), params: vec![], value: "-//Picacho Server//DAV//EN".into() }], comps: vec![z] };
+                    props.insert("timezone".into(), json!(ical::serialize(&cal)));
+                    props.insert("timezone_id".into(), json!(id));
+                }
+                _ => failed.push((e.ns.clone(), e.name.clone())),
+            }
+            continue;
         }
         if let Some(k) = writable(&e.ns, &e.name) {
             props.insert(k.into(), json!(e.text()));
@@ -212,7 +243,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         }
         (DAV, "current-user-principal") => {
             w.open(DAV, "current-user-principal");
-            w.text_el(DAV, "href", &href_principal(&user));
+            w.text_el(DAV, "href", &href_principal(&ctx.me().username));
             w.close(DAV, "current-user-principal");
         }
         (DAV, "principal-URL") => match res {
@@ -233,6 +264,23 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             w.text_el(DAV, "href", "/dav/principals/");
             w.close(DAV, "principal-collection-set");
         }
+        (DAV, "current-user-privilege-set") if ctx.share.is_some() && !matches!(res, Res::Principal(_)) => {
+            // A sharee: what the grant allows (RFC 3744 5.4). Listing a
+            // home, each collection reports its own grant, not the home's.
+            let mut access = ctx.share.unwrap();
+            if let (Some(n), Some(me)) = (node, ctx.me.as_ref()) {
+                if let Ok(Some(a)) = share::access(&ctx.state, &ctx.principal, me, &n.path).await {
+                    access = a;
+                }
+            }
+            w.open(DAV, "current-user-privilege-set");
+            for (pns, p) in access.privileges() {
+                w.open(DAV, "privilege");
+                w.empty(pns, p);
+                w.close(DAV, "privilege");
+            }
+            w.close(DAV, "current-user-privilege-set");
+        }
         (DAV, "current-user-privilege-set") => {
             w.open(DAV, "current-user-privilege-set");
             let privs: &[&str] = if ctx.read_only || node.is_some_and(directory::is_virtual) {
@@ -251,6 +299,55 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 w.close(DAV, "privilege");
             }
             w.close(DAV, "current-user-privilege-set");
+        }
+        // Only the owner reads a collection's ACL; sharing shows there.
+        (DAV, "acl") if ctx.me.is_some() => return false,
+        (DAV, "acl") if node.is_some_and(|n| n.is_calendar() || n.is_addressbook()) => share::write_acl(ctx, node.unwrap(), w).await,
+        (DAV, "acl-restrictions") => {
+            w.open(DAV, "acl-restrictions");
+            w.empty(DAV, "grant-only");
+            w.empty(DAV, "no-invert");
+            w.close(DAV, "acl-restrictions");
+        }
+        (DAV, "inherited-acl-set") => w.empty(DAV, "inherited-acl-set"),
+        (DAV, "supported-privilege-set") => {
+            // all > read (> read-free-busy), write (> write-content, write-properties, bind, unbind).
+            let leaf = |w: &mut Writer, ns: &str, n: &str, d: &str| {
+                w.open(DAV, "supported-privilege");
+                w.open(DAV, "privilege");
+                w.empty(ns, n);
+                w.close(DAV, "privilege");
+                w.text_el(DAV, "description", d);
+                w.close(DAV, "supported-privilege");
+            };
+            w.open(DAV, "supported-privilege-set");
+            w.open(DAV, "supported-privilege");
+            w.open(DAV, "privilege");
+            w.empty(DAV, "all");
+            w.close(DAV, "privilege");
+            w.empty(DAV, "abstract");
+            w.text_el(DAV, "description", "Everything");
+            w.open(DAV, "supported-privilege");
+            w.open(DAV, "privilege");
+            w.empty(DAV, "read");
+            w.close(DAV, "privilege");
+            w.text_el(DAV, "description", "Read");
+            if node.is_some_and(|n| n.is_calendar()) {
+                leaf(w, CALDAV, "read-free-busy", "Read free/busy time");
+            }
+            w.close(DAV, "supported-privilege");
+            w.open(DAV, "supported-privilege");
+            w.open(DAV, "privilege");
+            w.empty(DAV, "write");
+            w.close(DAV, "privilege");
+            w.text_el(DAV, "description", "Write");
+            leaf(w, DAV, "write-content", "Write content");
+            leaf(w, DAV, "write-properties", "Write properties");
+            leaf(w, DAV, "bind", "Add members");
+            leaf(w, DAV, "unbind", "Remove members");
+            w.close(DAV, "supported-privilege");
+            w.close(DAV, "supported-privilege");
+            w.close(DAV, "supported-privilege-set");
         }
         (DAV, "acl") => {
             w.open(DAV, "acl");
@@ -326,6 +423,12 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 w.open(ns, name);
                 let sec = if ns == CALDAV { "calendars" } else { "addressbooks" };
                 w.text_el(DAV, "href", &format!("/dav/{sec}/{}/", pct_encode(&p.username)));
+                // RFC 4791 6.2.1: several homes; others' homes hold what they share.
+                if p.id == ctx.me().id {
+                    for owner in share::shared_homes(st, p, sec).await {
+                        w.text_el(DAV, "href", &format!("/dav/{sec}/{}/", pct_encode(&owner)));
+                    }
+                }
                 w.close(ns, name);
             }
             _ => return false,
@@ -355,7 +458,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         },
         // RFC 6638 2.2: where the server delivers scheduling messages.
         (CALDAV, "schedule-inbox-URL") => match res {
-            Res::Principal(p) if itip::on(st) => {
+            Res::Principal(p) => {
                 w.open(ns, name);
                 w.text_el(DAV, "href", &format!("/dav/calendars/{}/inbox/", pct_encode(&p.username)));
                 w.close(ns, name);
@@ -372,6 +475,28 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             }
             _ => return false,
         },
+        // RFC 7953 7.2.4: the account's availability, on its scheduling inbox.
+        (CALDAV, "calendar-availability") => match node {
+            Some(n) if n.kind == "schedule-inbox" => match n.prop_str("availability") {
+                Some(a) if !a.is_empty() => w.text_el(CALDAV, name, &a),
+                _ => return false,
+            },
+            _ => return false,
+        },
+        // RFC 5995 3.2: where to POST new members.
+        (DAV, "add-member") => match node {
+            Some(n) if n.collection && !n.is_home() && n.kind != "schedule-inbox" && !directory::is_virtual(n) => {
+                w.open(DAV, "add-member");
+                w.text_el(DAV, "href", &format!("{};add-member", href_node(&user, &n.path, true)));
+                w.close(DAV, "add-member");
+            }
+            _ => return false,
+        },
+        // RFC 6638 3.2.10.
+        (CALDAV, "schedule-tag") => match node.and_then(|n| n.prop_str("schedule_tag")) {
+            Some(t) => w.text_el(CALDAV, name, &t),
+            None => return false,
+        },
         (CALDAV, "calendar-user-type") => match res {
             Res::Principal(_) => w.text_el(CALDAV, name, "INDIVIDUAL"),
             _ => return false,
@@ -386,6 +511,31 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         },
         (CALDAV, "calendar-timezone") => match node.and_then(|n| n.prop_str("timezone")) {
             Some(t) if !t.is_empty() => w.text_el(CALDAV, name, &t),
+            _ => return false,
+        },
+        // RFC 7809 5.2: the calendar's time zone by name.
+        (CALDAV, "calendar-timezone-id") => match node.filter(|n| n.is_calendar()).and_then(|n| n.prop_str("timezone_id").or_else(|| n.prop_str("timezone").and_then(|t| ical::timezone_of(&t)))) {
+            Some(t) if !t.is_empty() => w.text_el(CALDAV, name, &t),
+            _ => return false,
+        },
+        // RFC 7809 5.1: where standard time zones are described.
+        (CALDAV, "timezone-service-set") => match node {
+            Some(n) if n.kind == "calendar-home" || n.is_calendar() => {
+                w.open(CALDAV, name);
+                w.text_el(DAV, "href", &format!("{}/.well-known/timezone", ctx.base));
+                w.close(CALDAV, name);
+            }
+            _ => return false,
+        },
+        // RFC 7529 10.1: the calendar systems RSCALE rules may use.
+        (CALDAV, "supported-rscale-set") => match node {
+            Some(n) if n.is_calendar() || n.kind == "calendar-home" => {
+                w.open(CALDAV, name);
+                for r in super::rscale::SUPPORTED {
+                    w.text_el(CALDAV, "supported-rscale", r);
+                }
+                w.close(CALDAV, name);
+            }
             _ => return false,
         },
         (APPLE, "calendar-color") | (APPLE, "calendar-order") => match node.and_then(|n| n.prop_str(if name == "calendar-color" { "color" } else { "order" })) {
@@ -412,10 +562,13 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             _ => return false,
         },
         (CALDAV, "supported-calendar-data") => match node {
-            Some(n) if n.is_calendar() => {
+            Some(n) if n.is_calendar() || n.kind == "schedule-inbox" || n.kind == "calendar-home" => {
                 w.open(CALDAV, name);
-                w.open_attrs(CALDAV, "calendar-data", &[("content-type", "text/calendar"), ("version", "2.0")]);
-                w.close(CALDAV, "calendar-data");
+                // iCalendar, jCal (RFC 7265) and xCal (RFC 6321).
+                for t in ["text/calendar", jcal::CAL_JSON, jcal::CAL_XML] {
+                    w.open_attrs(CALDAV, "calendar-data", &[("content-type", t), ("version", "2.0")]);
+                    w.close(CALDAV, "calendar-data");
+                }
                 w.close(CALDAV, name);
             }
             _ => return false,
@@ -423,8 +576,8 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         (CARDDAV, "supported-address-data") => match node {
             Some(n) if n.is_addressbook() => {
                 w.open(CARDDAV, name);
-                for v in ["3.0", "4.0"] {
-                    w.open_attrs(CARDDAV, "address-data-type", &[("content-type", "text/vcard"), ("version", v)]);
+                for (t, v) in [("text/vcard", "3.0"), ("text/vcard", "4.0"), (jcal::CARD_JSON, "4.0"), (jcal::CARD_XML, "4.0")] {
+                    w.open_attrs(CARDDAV, "address-data-type", &[("content-type", t), ("version", v)]);
                     w.close(CARDDAV, "address-data-type");
                 }
                 w.close(CARDDAV, name);
@@ -443,6 +596,18 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             Some(n) if n.is_calendar() => w.text_el(CALDAV, name, &ical::MAX_ATTENDEES.to_string()),
             _ => return false,
         },
+        // RFC 4791 5.2.6-5.2.8: what validate_calendar holds objects to.
+        (CALDAV, "min-date-time") | (CALDAV, "max-date-time") | (CALDAV, "max-instances") => match node {
+            Some(n) if n.is_calendar() => {
+                let v = match name {
+                    "min-date-time" => ical::MIN_DATE_TIME.to_string(),
+                    "max-date-time" => ical::MAX_DATE_TIME.to_string(),
+                    _ => ical::MAX_INSTANCES.to_string(),
+                };
+                w.text_el(CALDAV, name, &v);
+            }
+            _ => return false,
+        },
         (CALDAV, "max-resource-size") | (CARDDAV, "max-resource-size") => match node {
             Some(n) if n.is_calendar() || n.is_addressbook() => w.text_el(ns, name, &st.settings().dav.max_resource_bytes.to_string()),
             _ => return false,
@@ -458,7 +623,17 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                     },
                     None => text,
                 };
-                w.text_el(ns, name, &out);
+                // RFC 7809: standard time zones by reference.
+                let out = if ctx.no_tz && ns == CALDAV { tzdist::strip_standard_zones(&out) } else { out };
+                // The form the REPORT asked for (RFC 7265 / 7095 / 6321 / 6351).
+                let ct = req.and_then(|r| r.attr("content-type")).unwrap_or("");
+                let out = jcal::from_native(ct, &out).unwrap_or(out);
+                match req.and_then(|r| r.attr("content-type")) {
+                    Some(t) if !t.starts_with("text/") => w.open_attrs(ns, name, &[("content-type", t)]),
+                    _ => w.open(ns, name),
+                }
+                w.text(&out);
+                w.close(ns, name);
             }
             _ => return false,
         },
@@ -551,7 +726,7 @@ pub async fn response(ctx: &Ctx, res: &Res, want: &Want, w: &mut Writer) {
             w.close(DAV, "propstat");
         }
     }
-    if !missing.is_empty() {
+    if !missing.is_empty() && !ctx.minimal {
         w.open(DAV, "propstat");
         w.open(DAV, "prop");
         for (ns, n) in &missing {
@@ -561,7 +736,7 @@ pub async fn response(ctx: &Ctx, res: &Res, want: &Want, w: &mut Writer) {
         w.text_el(DAV, "status", &status_line(StatusCode::NOT_FOUND));
         w.close(DAV, "propstat");
     }
-    if !any && missing.is_empty() {
+    if !any && (missing.is_empty() || ctx.minimal) {
         w.open(DAV, "propstat");
         w.empty(DAV, "prop");
         w.text_el(DAV, "status", &status_line(StatusCode::OK));
@@ -628,6 +803,11 @@ async fn children(ctx: &Ctx, res: &Res, infinite: bool) -> Result<Vec<Res>> {
         Res::Principals => vec![Res::Principal(me)],
         Res::SectionRoot(s) => st.db.dav_node(me.id, s).await?.map(Res::Node).into_iter().collect(),
         Res::Node(n) if directory::is_virtual(n) => directory::book(ctx).await?.map(|b| b.1).unwrap_or_default().into_iter().map(Res::Node).collect(),
+        // A sharee listing an owner's home sees only what's shared with them.
+        Res::Node(n) if n.is_home() && ctx.me.is_some() => {
+            let ids = share::visible_in_home(st, me.id, ctx.me().id, n.section()).await;
+            st.db.dav_children(me.id, &n.path).await?.into_iter().filter(|c| ids.contains(&c.id)).map(Res::Node).collect()
+        }
         Res::Node(n) if n.collection => {
             if infinite {
                 st.db.dav_subtree(me.id, &n.path).await?.into_iter().filter(|x| x.path != n.path).take(20_000).map(Res::Node).collect()
@@ -661,7 +841,11 @@ pub async fn propfind(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Resu
     }
     let Some(res) = resolve(ctx, t).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
     let mut w = multistatus();
-    response(ctx, &res, &want, &mut w).await;
+    // RFC 8144 4: depth-noroot leaves out the collection itself.
+    let noroot = depth != "0" && h.get_all("prefer").iter().filter_map(|v| v.to_str().ok()).any(|v| v.to_ascii_lowercase().contains("depth-noroot"));
+    if !noroot {
+        response(ctx, &res, &want, &mut w).await;
+    }
     if depth != "0" {
         for c in children(ctx, &res, depth == "infinity").await? {
             response(ctx, &c, &want, &mut w).await;
@@ -728,6 +912,16 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
         }
     }
     let failed = results.iter().any(|r| r.2 != StatusCode::OK);
+    if !failed && ctx.minimal {
+        // RFC 8144 3.1: success needs no details.
+        ctx.state.db.dav_set_props(n.id, &props).await?;
+        if n.collection {
+            let _ = ctx.state.db.dav_change(n.id, "", false).await;
+        } else {
+            record_change(&ctx.state, ctx.principal.id, path, false).await;
+        }
+        return Ok(empty(StatusCode::OK));
+    }
     if !failed {
         ctx.state.db.dav_set_props(n.id, &props).await?;
         if n.collection {

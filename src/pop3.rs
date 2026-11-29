@@ -36,6 +36,11 @@ struct Session {
     pending_tls: bool,
     quit: bool,
     failures: u32,
+    /// The SCRAM hashes offered (src/scram.rs).
+    scram: crate::scram::Offer,
+    /// Zero-access: keeps an Open-mode account's keys open while signed in.
+    za: Option<crate::za::SessionGuard>,
+    login_at: std::time::Instant,
 }
 
 pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
@@ -52,7 +57,11 @@ pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
         pending_tls: false,
         quit: false,
         failures: 0,
+        scram: Default::default(),
+        za: None,
+        login_at: std::time::Instant::now(),
     };
+    s.scram = crate::scram::offered(&s.state).await;
     if s.state.limiter.is_banned(s.peer) && !crate::util::ip_in_list(s.peer, &s.state.settings().security.allowlist) {
         s.conn.push("-ERR [SYS/TEMP] Too many failed logins. Try again later.\r\n");
         let _ = s.conn.flush().await;
@@ -89,17 +98,29 @@ impl Session {
             if self.quit {
                 return Ok(());
             }
+            // Zero-access: the account left Open mode (or its sessions were
+            // revoked) after this one signed in.
+            if self.account.as_ref().is_some_and(|a| crate::za::kicked_since(&self.state, a.id, self.login_at)) {
+                self.err("[SYS/PERM] This mailbox left Open mode; sign in again.");
+                self.conn.flush().await?;
+                return Ok(());
+            }
             if self.pending_tls {
                 self.pending_tls = false;
                 let old = std::mem::replace(&mut self.conn, Conn::new(Stream::Duplex(tokio::io::duplex(1).0)));
-                let tls = tokio::time::timeout(Duration::from_secs(30), old.reader.into_inner().upgrade(&self.state.tls.acceptor)).await??;
+                let tls = tokio::time::timeout(Duration::from_secs(30), old.reader.into_inner().upgrade(&self.state.tls.mail_acceptor)).await??;
                 self.conn = Conn::new(tls);
                 continue;
             }
             // RFC 1939: at least ten minutes of inactivity before closing.
             let timeout = if self.account.is_some() { 600 } else { self.state.config.limits.auth_timeout_secs.max(30) };
             let shutdown = self.state.shutdown.clone();
+            let kicked = crate::za::kicked(self.state.clone(), self.account.as_ref().map(|a| (a.id, self.login_at)));
             let line = tokio::select! {
+                _ = kicked => {
+                    self.err("[SYS/PERM] This mailbox left Open mode; sign in again.");
+                    return Ok(());
+                }
                 r = tokio::time::timeout(Duration::from_secs(timeout), self.conn.read_line(512)) => r,
                 _ = shutdown.cancelled() => {
                     self.err("[SYS/TEMP] Server shutting down.");
@@ -131,7 +152,21 @@ impl Session {
         let mut c = String::from("+OK Capability list follows\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nAUTH-RESP-CODE\r\nPIPELINING\r\nEXPIRE NEVER\r\nUTF8\r\nLANG\r\n");
         if self.account.is_none() {
             if self.auth_ok() {
-                c.push_str(if crate::gssapi::available(&self.state) { "USER\r\nSASL PLAIN XOAUTH2 OAUTHBEARER GSSAPI\r\n" } else { "USER\r\nSASL PLAIN XOAUTH2 OAUTHBEARER\r\n" });
+                let mut sasl = String::from("USER\r\nSASL PLAIN XOAUTH2 OAUTHBEARER");
+                let tls = self.tls();
+                for m in crate::gssapi::offered(&self.state, tls) {
+                    sasl.push(' ');
+                    sasl.push_str(m);
+                }
+                if crate::external::offered(&self.state, self.conn.stream()) {
+                    sasl.push_str(" EXTERNAL");
+                }
+                for m in self.scram.names(&self.state, tls) {
+                    sasl.push(' ');
+                    sasl.push_str(&m);
+                }
+                sasl.push_str("\r\n");
+                c.push_str(&sasl);
             }
             if !self.tls() {
                 c.push_str("STLS\r\n");
@@ -334,8 +369,23 @@ impl Session {
             }
             "AUTH" => {
                 if arg.is_empty() {
-                    // Some clients list the mechanisms this way.
-                    self.conn.push("+OK\r\nPLAIN\r\nXOAUTH2\r\nOAUTHBEARER\r\n.\r\n");
+                    // Some clients list the mechanisms this way; the same
+                    // ones CAPA's SASL line names.
+                    let mut list = String::from("+OK\r\nPLAIN\r\nXOAUTH2\r\nOAUTHBEARER\r\n");
+                    let tls = self.tls();
+                    for m in crate::gssapi::offered(&self.state, tls) {
+                        list.push_str(m);
+                        list.push_str("\r\n");
+                    }
+                    if crate::external::offered(&self.state, self.conn.stream()) {
+                        list.push_str("EXTERNAL\r\n");
+                    }
+                    for m in self.scram.names(&self.state, tls) {
+                        list.push_str(&m);
+                        list.push_str("\r\n");
+                    }
+                    list.push_str(".\r\n");
+                    self.conn.push(&list);
                     return Ok(());
                 }
                 if !self.auth_ok() {
@@ -344,8 +394,16 @@ impl Session {
                 }
                 let mut it = arg.split_whitespace();
                 let mech = it.next().unwrap_or("").to_ascii_uppercase();
-                if mech == "GSSAPI" && crate::gssapi::available(&self.state) {
-                    return self.auth_gssapi(it.next().map(String::from)).await;
+                let tls = self.tls();
+                if let Some(ex) = crate::gssapi::exchange_for(&self.state, &mech, tls) {
+                    return self.auth_gssapi(ex, it.next().map(String::from)).await;
+                }
+                if mech == "EXTERNAL" && crate::external::offered(&self.state, self.conn.stream()) {
+                    return self.auth_external(it.next().map(String::from)).await;
+                }
+                let tls = self.tls();
+                if let Some(m) = self.scram.mech(&self.state, &mech, tls) {
+                    return self.auth_scram(m, it.next().map(String::from)).await;
                 }
                 if !matches!(mech.as_str(), "PLAIN" | "XOAUTH2" | "OAUTHBEARER") {
                     self.err("Unsupported mechanism.");
@@ -399,6 +457,36 @@ impl Session {
     }
 
     /// One SASL continuation: `+ <data>`, the client's line back (None: cancelled).
+    /// SASL EXTERNAL: the verified client certificate (src/external.rs).
+    async fn auth_external(&mut self, initial: Option<String>) -> anyhow::Result<()> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let data = match initial {
+            Some(d) if d == "=" => String::new(),
+            Some(d) => d,
+            None => match self.sasl_step("").await? {
+                Some(d) => d,
+                None => {
+                    self.err("Authentication cancelled.");
+                    return Ok(());
+                }
+            },
+        };
+        let Some(authz) = b64.decode(data.trim()).ok().and_then(|r| crate::external::authzid(&r)) else {
+            self.err("Invalid authorization identity.");
+            return Ok(());
+        };
+        let der = self.conn.stream().peer_cert().unwrap_or_default();
+        match crate::external::login(&self.state, &der, &authz, Service::Imap).await {
+            Ok(a) => self.open_mailbox(a, Access::Write).await?,
+            Err(crate::auth::AuthError::ZeroAccess) => self.err("[AUTH] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app."),
+            Err(_) => {
+                crate::metrics::AUTH_FAILURES.inc();
+                self.err("[AUTH] This certificate doesn't name a mailbox here.");
+            }
+        }
+        Ok(())
+    }
+
     async fn sasl_step(&mut self, data: &str) -> anyhow::Result<Option<String>> {
         self.conn.push(&format!("+ {data}\r\n"));
         self.conn.flush().await?;
@@ -409,10 +497,69 @@ impl Session {
         Ok((l != "*").then_some(l))
     }
 
-    /// SASL GSSAPI (RFC 4752): Kerberos sign-in.
-    async fn auth_gssapi(&mut self, initial: Option<String>) -> anyhow::Result<()> {
+    /// SASL SCRAM (RFC 5802, RFC 7677, RFC 5034 framing).
+    async fn auth_scram(&mut self, mech: crate::scram::Mech, initial: Option<String>) -> anyhow::Result<()> {
+        let binding = if self.tls() { crate::scram::channel_binding(&self.state) } else { None };
         let b64 = base64::engine::general_purpose::STANDARD;
-        let Ok(mut ex) = crate::gssapi::Exchange::new() else {
+        let first = match initial {
+            Some(d) if d == "=" => String::new(),
+            Some(d) => d,
+            None => match self.sasl_step("").await? {
+                Some(d) => d,
+                None => {
+                    self.err("Authentication cancelled.");
+                    return Ok(());
+                }
+            },
+        };
+        let Ok(raw) = b64.decode(first.trim()) else {
+            self.err("Invalid base64.");
+            return Ok(());
+        };
+        let (ex, sf) = match crate::scram::Exchange::start(&self.state, mech, binding, &raw, Service::Imap, self.peer).await {
+            Ok(x) => x,
+            Err(e) => {
+                self.err(&format!("[AUTH] {e}."));
+                return Ok(());
+            }
+        };
+        let Some(fin) = self.sasl_step(&b64.encode(sf)).await? else {
+            self.err("Authentication cancelled.");
+            return Ok(());
+        };
+        let Ok(fin) = b64.decode(fin.trim()) else {
+            self.err("Invalid base64.");
+            return Ok(());
+        };
+        match ex.finish(&self.state, &fin).await {
+            Ok(done) => {
+                let Some(empty) = self.sasl_step(&b64.encode(done.server_final.as_bytes())).await? else {
+                    self.err("Authentication cancelled.");
+                    return Ok(());
+                };
+                if !empty.is_empty() {
+                    self.err("Expected an empty response.");
+                    return Ok(());
+                }
+                self.open_mailbox(done.account, done.access).await?;
+            }
+            Err(crate::auth::AuthError::Banned) => {
+                self.err("[SYS/TEMP] Too many failed logins.");
+                self.quit = true;
+            }
+            Err(crate::auth::AuthError::ZeroAccess) => self.err("[AUTH] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app."),
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                self.err("[AUTH] Authentication failed.");
+            }
+        }
+        Ok(())
+    }
+
+    /// SASL GSSAPI (RFC 4752) or GS2-KRB5 (RFC 5801): Kerberos sign-in.
+    async fn auth_gssapi(&mut self, ex: anyhow::Result<crate::gssapi::Exchange>, initial: Option<String>) -> anyhow::Result<()> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let Ok(mut ex) = ex else {
             self.err("[SYS/TEMP] Kerberos isn't available.");
             return Ok(());
         };
@@ -489,6 +636,10 @@ impl Session {
             self.err("[SYS/PERM] This account has no inbox.");
             return Ok(());
         };
+        // Like IMAP (src/imap/mod.rs): hold the zero-access keys open for
+        // as long as this session is signed in.
+        self.za = crate::za::session(a.id);
+        self.login_at = std::time::Instant::now();
         let rows = self.state.db.messages_by_uids(mb.id, 1, i64::MAX).await?;
         self.msgs = rows
             .into_iter()

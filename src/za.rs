@@ -424,6 +424,9 @@ pub async fn mail_key(state: &State, account: &crate::db::Account) -> Result<Opt
                 if let Err(e) = migrate(&st, &acc).await {
                     tracing::error!(account = acc.id, error = %e, "zero-access migration stopped");
                 }
+                if let Err(e) = migrate_dav(&st, &acc).await {
+                    tracing::error!(account = acc.id, error = %e, "zero-access calendar and contacts migration stopped");
+                }
             });
         }
     }
@@ -593,6 +596,138 @@ pub async fn migrate(state: &State, account: &crate::db::Account) -> Result<()> 
         state.event("info", "zero-access", &format!("sealed {done} existing messages of {}", account.email));
     }
     Ok(())
+}
+
+// ── Calendars and contacts (DAV) ─────────────────────────────────────────────
+
+/// Header magic of a sealed DAV object (calendar event, card, file).
+const DAV_MAGIC: &[u8; 4] = b"PZD1";
+
+/// Seal a calendar object, vCard or file of a zero-access account:
+/// "PZD1" | version u32 | id(16) | ek len u16 | ek | PZA1 file. The content
+/// key is sealed to the account's key, bound to the object's random id (so
+/// it survives moves and renames).
+pub fn seal_dav(key: &MailKey, plaintext: &[u8]) -> Result<Vec<u8>> {
+    let id = random::<16>();
+    let content_key = Zeroizing::new(random::<32>());
+    let ek = seal(&key.public, content_key.as_ref(), "pinal-za/v1 content-key", &format!("item:dav:{}", hex::encode(id)))?;
+    let mut out = Vec::with_capacity(plaintext.len() + 160);
+    out.extend_from_slice(DAV_MAGIC);
+    out.extend_from_slice(&(key.version as u32).to_be_bytes());
+    out.extend_from_slice(&id);
+    out.extend_from_slice(&(ek.len() as u16).to_be_bytes());
+    out.extend_from_slice(&ek);
+    out.extend(encrypt_file(&content_key, "dav", plaintext));
+    Ok(out)
+}
+
+pub fn is_sealed_dav(data: &[u8]) -> bool {
+    data.len() > 26 && &data[..4] == DAV_MAGIC
+}
+
+/// Open a sealed DAV object with the account's keys in memory.
+pub fn open_dav(account_id: i64, data: &[u8]) -> Result<Vec<u8>> {
+    ensure!(is_sealed_dav(data), "not a sealed object");
+    let version = u32::from_be_bytes(data[4..8].try_into()?) as u64;
+    let id = &data[8..24];
+    let ek_len = u16::from_be_bytes(data[24..26].try_into()?) as usize;
+    ensure!(data.len() > 26 + ek_len, "truncated sealed object");
+    let k = keys_for(account_id, version).ok_or_else(|| anyhow!("these calendars and contacts are zero-access and locked"))?;
+    let content_key = Zeroizing::new(array32(&open(&k, &data[26..26 + ek_len], "pinal-za/v1 content-key", &format!("item:dav:{}", hex::encode(id)))?)?);
+    decrypt_file(&content_key, "dav", &data[26 + ek_len..])
+}
+
+/// A calendar object's or card's UID as kept in the index of a zero-access
+/// account: a keyed hash (UIDs stay unique per collection without being readable).
+pub fn hash_uid(account_id: i64, uid: &str) -> String {
+    if uid.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    h.update(format!("pinal-za/v1 dav-uid:{account_id}:{uid}"));
+    format!("z:{}", &hex::encode(h.finalize())[..40])
+}
+
+/// The mail key of the account a DAV principal belongs to, if zero-access.
+pub async fn dav_key(state: &State, principal_account: Option<i64>) -> Option<(i64, MailKey)> {
+    let id = principal_account?;
+    let acc = state.db.get_account(id).await.ok()??;
+    mail_key(state, &acc).await.ok().flatten().map(|k| (id, k))
+}
+
+/// Seals the calendars, contacts and files stored before the account became
+/// zero-access (as `migrate` does for mail).
+pub async fn migrate_dav(state: &State, account: &crate::db::Account) -> Result<()> {
+    let Some(key) = stored_key(state, account.id).await? else { return Ok(()) };
+    let Some(p) = state.db.dav_principal_for_account(account.id).await? else { return Ok(()) };
+    let n = crate::dav::seal_existing(state, &p, &key).await?;
+    if n > 0 {
+        state.event("info", "zero-access", &format!("sealed {n} calendar, contact and file objects of {}", account.email));
+    }
+    Ok(())
+}
+
+// ── Ending sessions (Open → Private) ─────────────────────────────────────────
+
+/// End an account's live sessions and drop its keys now: Pinal Accounts
+/// calls this when Mail leaves Open mode, or an app password is deleted.
+pub fn revoke(state: &State, account_id: i64) {
+    state.za_kicked.insert(account_id, Instant::now());
+    lock(state, account_id);
+    KEYS.lock().remove(&account_id);
+    state.event("info", "zero-access", &format!("ended the sessions of account {account_id}"));
+}
+
+/// Resolves once the account's sessions are ended after `since` (never
+/// for `None`): for a connection waiting on its client to notice at once.
+pub async fn kicked(state: State, who: Option<(i64, Instant)>) {
+    let Some((id, since)) = who else { return std::future::pending().await };
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if kicked_since(&state, id, since) {
+            return;
+        }
+    }
+}
+
+/// Whether the account's sessions were ended after `since` (a session's start).
+pub fn kicked_since(state: &State, account_id: i64, since: Instant) -> bool {
+    state.za_kicked.get(&account_id).is_some_and(|t| *t > since)
+}
+
+// ── Ciphertext for Pinal's apps (Private mode, the REST API) ────────────────
+
+/// (version, ek, sealed index) of a sealed row.
+pub fn row_parts(envelope: &str) -> Option<(u64, String, String)> {
+    let (_, v, ek, idx) = parse_row(envelope)?;
+    Some((v, ek.to_string(), idx.to_string()))
+}
+
+/// The `envelope` column for a message an app sealed itself.
+pub fn row_for(account_id: i64, version: u64, ek: &str, idx: &str) -> String {
+    format!("{ROW}{account_id}:{version}:{ek}:{idx}")
+}
+
+/// The stored blob (PZM1) for an app-sealed message: header with the
+/// sealed content key, then the app's PZA1 file.
+pub fn blob_for(version: u64, ek: &[u8], file: &[u8]) -> Result<Vec<u8>> {
+    ensure!(file.len() >= HEADER + TAG && &file[..4] == b"PZA1", "the message must be a Pinal encrypted file (PZA1)");
+    ensure!(ek.len() <= u16::MAX as usize, "sealed key too long");
+    let mut blob = Vec::with_capacity(file.len() + ek.len() + 10);
+    blob.extend_from_slice(BLOB_MAGIC);
+    blob.extend_from_slice(&(version as u32).to_be_bytes());
+    blob.extend_from_slice(&(ek.len() as u16).to_be_bytes());
+    blob.extend_from_slice(ek);
+    blob.extend_from_slice(file);
+    Ok(blob)
+}
+
+/// A sealed blob with a new sealed content key (reseal: rotation, moves).
+pub fn rekey_blob(data: &[u8], version: u64, ek: &[u8]) -> Result<Vec<u8>> {
+    ensure!(data.len() > 10 && &data[..4] == BLOB_MAGIC, "not a sealed message");
+    let old_len = u16::from_be_bytes(data[8..10].try_into()?) as usize;
+    ensure!(data.len() > 10 + old_len, "truncated sealed message");
+    blob_for(version, ek, &data[10 + old_len..])
 }
 
 /// Clears a zeroized key ring on shutdown.

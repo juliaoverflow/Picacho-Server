@@ -45,6 +45,7 @@
       display_name: a.display_name,
       role: a.role,
       quota_mb: Math.round(a.quota_bytes / 1048576),
+      quota_messages: a.quota_messages ?? '',
       forward_to: a.forward_to,
       keep_copy: a.keep_copy,
       can_send_external: a.can_send_external,
@@ -96,7 +97,7 @@
   async function save() {
     saving = true;
     try {
-      const a = await patch(`/admin/accounts/${detail.id}`, { ...form, quota_mb: Number(form.quota_mb) || 0 });
+      const a = await patch(`/admin/accounts/${detail.id}`, { ...form, quota_mb: Number(form.quota_mb) || 0, quota_messages: form.quota_messages === '' || form.quota_messages === null ? -1 : Math.max(0, Number(form.quota_messages) || 0) });
       detail = { ...detail, ...a };
       toast.ok('Account saved.');
       load();
@@ -220,6 +221,7 @@
           <p class="sub">{bytes(detail.used_bytes)} used{detail.quota_bytes ? ` of ${bytes(detail.quota_bytes)}` : ''}</p>
           {#if detail.quota_bytes}<div class="meter" class:warn={usage(detail) > 80} class:full={usage(detail) > 95}><div style="width:{usage(detail)}%"></div></div>{/if}
           <label class="field" style="margin-top:14px;max-width:260px"><span>Quota (MB)</span><input class="input" type="number" min="0" bind:value={form.quota_mb} /><span class="hint">0 means unlimited.</span></label>
+          <label class="field" style="margin-top:14px;max-width:260px"><span>Message limit</span><input class="input" type="number" min="0" bind:value={form.quota_messages} placeholder="Default" /><span class="hint">{detail.message_count ?? 0} messages{detail.message_limit ? ` of ${detail.message_limit}` : ''}. Empty for the server's default, 0 for unlimited.</span></label>
           {#if detail.mailboxes?.length}
             <table class="table" style="margin-top:14px">
               <thead><tr><th>Folder</th><th>Messages</th><th>Unread</th><th>Size</th></tr></thead>

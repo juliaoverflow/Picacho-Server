@@ -164,6 +164,35 @@ pub fn is_loopback(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether an address is on the public internet (not loopback, private,
+/// link-local, shared, documentation or multicast), for URLs a user gives
+/// the server to call (push subscriptions).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || o[0] >= 240)
+        }
+        std::net::IpAddr::V6(v) => {
+            if let Some(m) = v.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(m));
+            }
+            let s = v.segments();
+            !(v.is_loopback() || v.is_unspecified() || v.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || s[0] == 0x2001 && s[1] == 0xdb8)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

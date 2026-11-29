@@ -61,6 +61,14 @@
       <p class="sub">Applies to IMAP, SMTP and this console. Repeated failures ban the address on every protocol.</p>
       <Toggle bind:checked={sec.require_tls_for_auth} label="Require TLS for passwords" hint="Refuse sign-in over unencrypted connections." />
       <Toggle bind:checked={sec.allow_plaintext_localhost} label="Allow plaintext from this machine" hint="For local tools and tests on 127.0.0.1." />
+      <label class="field" style="margin-top:10px"><span>SCRAM-SHA-256 for mail apps</span>
+        <select class="input" bind:value={sec.scram}>
+          <option value="auto">Automatic</option>
+          <option value="on">Always offer</option>
+          <option value="off">Never offer</option>
+        </select>
+        <span class="hint">Mail apps prove they know the password without sending it. Automatic offers it once every password and app password is ready for it (a password becomes ready when it's next set or used to sign in), no directory checks mail passwords and no mailbox is zero-access. The Picacho app always picks SCRAM when it's offered, so "Always offer" stops it signing in to accounts that aren't ready.</span>
+      </label>
       <div class="grid2" style="margin-top:10px">
         <label class="field"><span>Failures before ban</span><input class="input" type="number" min="1" bind:value={sec.max_auth_failures} /></label>
         <label class="field"><span>Counting window (seconds)</span><input class="input" type="number" min="10" bind:value={sec.auth_failure_window_secs} /></label>

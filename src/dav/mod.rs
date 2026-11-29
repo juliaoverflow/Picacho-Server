@@ -14,13 +14,17 @@
 //! (`[storage.dav]`), defaulting to the message store's backend.
 pub mod attach;
 pub mod ical;
+pub mod rscale;
 pub mod itip;
+pub mod jcal;
 pub mod jscal;
 mod directory;
 mod locks;
 mod props;
 mod report;
 mod schedule;
+pub mod share;
+pub mod tzdist;
 
 use crate::blob::Backend;
 use crate::config::Config;
@@ -338,11 +342,40 @@ impl crate::db::Db {
         rows.iter().map(node_from).filter(|n| n.as_ref().map(|n| n.path == path || n.path.starts_with(&format!("{path}/"))).unwrap_or(true)).collect()
     }
     pub async fn dav_by_uid(&self, principal: i64, parent: &str, uid: &str) -> Result<Option<Node>> {
+        let uid = self.dav_uid_key(principal, uid).await?;
         let r = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 AND uid = $3")).bind(principal).bind(parent).bind(uid).fetch_optional(&self.pool).await?;
         r.as_ref().map(node_from).transpose()
     }
+    /// The zero-access account a principal belongs to, if it is one.
+    pub async fn dav_za_account(&self, principal: i64) -> Result<Option<i64>> {
+        Ok(sqlx::query("SELECT p.account_id FROM dav_principals p JOIN za_accounts z ON z.account_id = p.account_id WHERE p.id = $1")
+            .bind(principal)
+            .fetch_optional(&self.pool)
+            .await?
+            .and_then(|r| r.try_get::<Option<i64>, _>(0).ok().flatten()))
+    }
+    /// A UID as the index keeps it: hashed for zero-access accounts.
+    pub async fn dav_uid_key(&self, principal: i64, uid: &str) -> Result<String> {
+        if uid.is_empty() || uid.starts_with("z:") {
+            return Ok(uid.to_string());
+        }
+        Ok(match self.dav_za_account(principal).await? {
+            Some(acc) => crate::za::hash_uid(acc, uid),
+            None => uid.to_string(),
+        })
+    }
     /// Insert or replace a node; returns its id.
     pub async fn dav_put(&self, principal: i64, n: &NewNode<'_>) -> Result<i64> {
+        // Zero-access accounts: no readable UIDs or times in the index.
+        let za = if n.collection { None } else { self.dav_za_account(principal).await? };
+        let hashed;
+        let n = match za {
+            Some(acc) => {
+                hashed = if n.uid.starts_with("z:") { n.uid.to_string() } else { crate::za::hash_uid(acc, n.uid) };
+                &NewNode { uid: &hashed, dtstart: None, dtend: None, ..*n }
+            }
+            None => n,
+        };
         let _g = self.wl().await;
         let t = now();
         sqlx::query(
@@ -454,9 +487,9 @@ pub async fn ensure_homes(state: &State, p: &Principal) -> Result<()> {
             state.db.dav_put(p.id, &NewNode { path, collection: true, kind, blob: "", size: 0, etag: "", ctype: "", props: &empty, uid: "", comp: "", dtstart: None, dtend: None }).await?;
         }
     }
-    if itip::on(state) {
-        itip::ensure_inbox(state, p.id).await?;
-    }
+    // The scheduling inbox also keeps the account's availability (RFC 7953
+    // 7.2.4), so it's there whether or not the server schedules.
+    itip::ensure_inbox(state, p.id).await?;
     if state.settings().dav.create_defaults {
         let mut cal = Map::new();
         cal.insert("displayname".into(), json!("Calendar"));
@@ -617,9 +650,26 @@ fn unauthorized(state: &State) -> Response {
 
 pub struct Ctx {
     pub state: State,
+    /// Whose data is reached: the signed-in principal, or the owner of
+    /// something shared with them.
     pub principal: Principal,
     pub read_only: bool,
     pub base: String,
+    /// The signed-in principal when it isn't `principal` (a sharee).
+    pub me: Option<Principal>,
+    /// What a sharee may do (None: the owner).
+    pub share: Option<share::Access>,
+    /// `Prefer: return=minimal` (RFC 8144 3): leave out properties not found.
+    pub minimal: bool,
+    /// `CalDAV-Timezones: F` (RFC 7809): leave out standard VTIMEZONEs.
+    pub no_tz: bool,
+}
+
+impl Ctx {
+    /// The signed-in principal.
+    pub fn me(&self) -> &Principal {
+        self.me.as_ref().unwrap_or(&self.principal)
+    }
 }
 
 fn secure(state: &State, headers: &HeaderMap, peer: SocketAddr) -> bool {
@@ -662,7 +712,12 @@ async fn authenticate(state: &State, headers: &HeaderMap, peer: SocketAddr) -> R
     }
     // A principal's own DAV password (standalone or linked).
     if let Ok(Some(p)) = state.db.dav_principal(user).await {
-        if !p.password_hash.is_empty() && p.active {
+        // A zero-access account's calendars open only with a Pinal app password.
+        let za = match p.account_id {
+            Some(a) => crate::za::is_zero_access(state, a).await,
+            None => false,
+        };
+        if !p.password_hash.is_empty() && p.active && !za {
             let (h, pw) = (p.password_hash.clone(), pass.to_string());
             let ok = tokio::task::spawn_blocking(move || crate::auth::verify_password(&pw, &h)).await.unwrap_or(false);
             if ok {
@@ -707,6 +762,7 @@ pub fn routes(state: State) -> Router {
         .route("/dav/", axum::routing::any(handle))
         .route("/dav/{*rest}", axum::routing::any(handle))
         .layer(axum::extract::DefaultBodyLimit::max(max))
+        .merge(tzdist::routes())
         .with_state(state)
 }
 
@@ -714,7 +770,7 @@ async fn well_known() -> Response {
     (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, "/dav/")]).into_response()
 }
 
-pub const ALLOW: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MKCALENDAR, COPY, MOVE, LOCK, UNLOCK, REPORT, POST";
+pub const ALLOW: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MKCALENDAR, COPY, MOVE, LOCK, UNLOCK, REPORT, POST, ACL, BIND, UNBIND, REBIND";
 
 fn options(state: &State) -> Response {
     let mut r = empty(StatusCode::OK);
@@ -722,9 +778,9 @@ fn options(state: &State) -> Response {
     // calendar-auto-schedule only when the server sends invitations itself:
     // clients then stop emailing them.
     let classes = if itip::on(state) {
-        "1, 2, 3, access-control, calendar-access, calendar-auto-schedule, addressbook, extended-mkcol, calendar-managed-attachments"
+        "1, 2, 3, access-control, calendar-access, calendar-auto-schedule, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone"
     } else {
-        "1, 2, 3, access-control, calendar-access, addressbook, extended-mkcol, calendar-managed-attachments"
+        "1, 2, 3, access-control, calendar-access, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone"
     };
     h.insert("DAV", HeaderValue::from_static(classes));
     h.insert(header::ALLOW, HeaderValue::from_static(ALLOW));
@@ -783,7 +839,9 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
         }
         read_only = read_only || lvl == Access::Read;
     }
-    let ctx = Ctx { state, principal, read_only, base };
+    let prefer = prefer_of(&headers);
+    let no_tz = header_str(&headers, "caldav-timezones").is_some_and(|v| v.trim().eq_ignore_ascii_case("F"));
+    let mut ctx = Ctx { state, principal, read_only, base, me: None, share: None, minimal: prefer.iter().any(|p| p == "return=minimal"), no_tz };
     let writes = !matches!(method.as_str(), "GET" | "HEAD" | "PROPFIND" | "REPORT" | "OPTIONS");
     if writes && ctx.read_only {
         return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
@@ -796,7 +854,7 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     if let Target::Node(u, p) = &t {
         if u != &ctx.principal.username && matches!(method.as_str(), "GET" | "HEAD") && attach::touches(p) && p != attach::COLLECTION {
             let Ok(Some(owner)) = ctx.state.db.dav_principal(u).await else { return empty(StatusCode::NOT_FOUND) };
-            let octx = Ctx { state: ctx.state.clone(), principal: owner, read_only: true, base: ctx.base.clone() };
+            let octx = Ctx { state: ctx.state.clone(), principal: owner, read_only: true, base: ctx.base.clone(), me: Some(ctx.principal.clone()), share: Some(share::Access::Read), minimal: false, no_tz: false };
             return match get(&octx, &t, &headers, method == Method::HEAD).await {
                 Ok(r) => r,
                 Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -817,10 +875,37 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
             return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
         }
     }
-    // Only one's own data is reachable.
-    if let Target::Node(u, _) | Target::Principal(u) = &t {
+    // Others' data is reachable only where they shared it (RFC 3744), and
+    // their principals only to people they share with (or with lookups on).
+    if let Target::Principal(u) = &t {
         if u != &ctx.principal.username {
-            return empty(if ctx.state.db.dav_principal(u).await.ok().flatten().is_some() { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND });
+            let Ok(Some(other)) = ctx.state.db.dav_principal(u).await else { return empty(StatusCode::NOT_FOUND) };
+            if method.as_str() != "PROPFIND" || !share::may_see(&ctx.state, &ctx.principal, &other).await {
+                return empty(StatusCode::FORBIDDEN);
+            }
+        }
+    }
+    if let Target::Node(u, p) = &t {
+        if u != &ctx.principal.username {
+            let Ok(Some(owner)) = ctx.state.db.dav_principal(u).await else { return empty(StatusCode::NOT_FOUND) };
+            let access = match share::access(&ctx.state, &owner, &ctx.principal, p).await {
+                Ok(Some(a)) => a,
+                Ok(None) => return empty(StatusCode::FORBIDDEN),
+                Err(e) => {
+                    tracing::warn!("dav sharing: {e:#}");
+                    return empty(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            };
+            if !share::allowed(method.as_str(), p, access, &body) {
+                return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
+            }
+            if matches!(method.as_str(), "COPY" | "MOVE") {
+                return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
+            }
+            let me = std::mem::replace(&mut ctx.principal, owner);
+            ctx.me = Some(me);
+            ctx.share = Some(access);
+            ctx.read_only = ctx.read_only || access != share::Access::ReadWrite;
         }
     }
     // The contact directory is read-only, whatever the grant.
@@ -838,6 +923,9 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
         "DELETE" => delete(&ctx, &t, &headers).await,
         "MKCOL" => mkcol(&ctx, &t, &headers, &body, false).await,
         "MKCALENDAR" => mkcol(&ctx, &t, &headers, &body, true).await,
+        "ACL" => share::acl_method(&ctx, &t, &body).await,
+        "REBIND" | "UNBIND" | "BIND" => binding(&ctx, &t, &headers, &body, method.as_str()).await,
+        "POST" if matches!(&t, Target::Node(_, p) if p.ends_with("/;add-member")) => add_member(&ctx, &t, &headers, body.clone()).await,
         "COPY" | "MOVE" => copy_move(&ctx, &t, &headers, method.as_str() == "MOVE").await,
         "POST" if matches!(&t, Target::Node(_, p) if p == schedule::OUTBOX) => schedule::outbox_post(&ctx, &headers, &body).await,
         "POST" if query.contains("action=attachment-") => match &t {
@@ -848,12 +936,50 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
         _ => Ok(empty(StatusCode::METHOD_NOT_ALLOWED)),
     };
     match r {
-        Ok(r) => r,
+        Ok(mut r) => {
+            // RFC 7240 3: which preferences were honoured.
+            let applied: Vec<&str> = prefer
+                .iter()
+                .map(|p| p.as_str())
+                .filter(|p| match *p {
+                    "return=minimal" => matches!(method.as_str(), "PROPFIND" | "PROPPATCH" | "REPORT") && r.status().is_success(),
+                    "return=representation" => method == Method::PUT && r.headers().contains_key(header::CONTENT_LOCATION),
+                    "depth-noroot" => method.as_str() == "PROPFIND",
+                    _ => false,
+                })
+                .collect();
+            if !applied.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&applied.join(", ")) {
+                    r.headers_mut().insert("preference-applied", v);
+                }
+            }
+            if matches!(method.as_str(), "PROPFIND" | "PROPPATCH" | "REPORT" | "PUT") {
+                r.headers_mut().append(header::VARY, HeaderValue::from_static("Prefer"));
+            }
+            r
+        }
         Err(e) => {
             tracing::warn!("dav {method} {path}: {e:#}");
             empty(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
+}
+
+/// The preferences a request states (RFC 7240), lowercase, as `name` or
+/// `name=value`; Brief (RFC 8144 3.3's old form) is return=minimal.
+fn prefer_of(h: &HeaderMap) -> Vec<String> {
+    let mut out: Vec<String> = h
+        .get_all("prefer")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|p| p.split(';').next().unwrap_or("").trim().to_ascii_lowercase().replace(' ', ""))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if header_str(h, "brief").is_some_and(|b| b.trim().eq_ignore_ascii_case("t")) {
+        out.push("return=minimal".into());
+    }
+    out
 }
 
 // ------------------------------------------------------------------ store API (JMAP)
@@ -876,7 +1002,7 @@ pub mod store {
     /// Store (create or replace) a calendar or vCard resource. Err(reason)
     /// when it isn't valid there, or doesn't fit the quota.
     pub async fn put(state: &State, p: &Principal, path: &str, body: &[u8]) -> Result<std::result::Result<Node, String>> {
-        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new() };
+        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
         let parent_path = parent_of(path);
         let Some(parent) = state.db.dav_node(p.id, &parent_path).await? else { return Ok(Err("No such collection".into())) };
         if !(parent.is_calendar() || parent.is_addressbook()) {
@@ -894,7 +1020,7 @@ pub mod store {
             return Ok(Err("overQuota".into()));
         }
         let section = path.split('/').next().unwrap_or("calendars").to_string();
-        let key = write_blob(state, &section, body).await?;
+        let key = write_blob(state, p.id, &section, body).await?;
         let etag = etag_of(body);
         let props = existing.as_ref().map(|n| n.props.clone()).unwrap_or_default();
         let ContentMeta { uid, comp, dtstart, dtend, ctype } = meta;
@@ -913,7 +1039,7 @@ pub mod store {
         if n.is_home() {
             return Ok(false);
         }
-        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new() };
+        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
         remove_tree(&ctx, path).await?;
         if n.section() == "calendars" {
             attach::sweep(&ctx).await?;
@@ -947,13 +1073,55 @@ pub async fn read_blob(state: &State, n: &Node) -> Result<Vec<u8>> {
         return Ok(vec![]);
     }
     let raw = state.dav.for_section(n.section()).get_raw(&n.blob).await?;
-    state.blobs.open_bytes(raw)
+    let data = state.blobs.open_bytes(raw)?;
+    // Zero-access accounts' objects open only with their keys in memory.
+    if crate::za::is_sealed_dav(&data) {
+        let acc = state.db.dav_za_account(n.principal_id).await?.ok_or_else(|| anyhow::anyhow!("sealed object of an account that isn't zero-access"))?;
+        return crate::za::open_dav(acc, &data);
+    }
+    Ok(data)
 }
 
-async fn write_blob(state: &State, section: &str, data: &[u8]) -> Result<String> {
+/// Store an object's content for principal `pid` (sealed to the account's
+/// key when it's zero-access, src/za.rs).
+async fn write_blob(state: &State, pid: i64, section: &str, data: &[u8]) -> Result<String> {
     let key = format!("dav-{}", uuid::Uuid::new_v4().simple());
+    let account = state.db.dav_principal_by_id(pid).await?.and_then(|p| p.account_id);
+    let sealed;
+    let data = match crate::za::dav_key(state, account).await {
+        Some((_, k)) => {
+            sealed = crate::za::seal_dav(&k, data)?;
+            &sealed[..]
+        }
+        None => data,
+    };
     state.dav.for_section(section).put_raw(&key, state.blobs.seal_bytes(data)).await?;
     Ok(key)
+}
+
+/// Seal a principal's existing objects to a zero-access key (migration).
+pub async fn seal_existing(state: &State, p: &Principal, key: &crate::za::MailKey) -> Result<usize> {
+    let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND collection = 0 AND blob <> ''")).bind(p.id).fetch_all(&state.db.pool).await?;
+    let mut n = 0;
+    for r in rows {
+        let node = node_from(&r)?;
+        let raw = state.dav.for_section(node.section()).get_raw(&node.blob).await?;
+        let data = state.blobs.open_bytes(raw)?;
+        if crate::za::is_sealed_dav(&data) {
+            continue;
+        }
+        let sealed = crate::za::seal_dav(key, &data)?;
+        let new_key = format!("dav-{}", uuid::Uuid::new_v4().simple());
+        state.dav.for_section(node.section()).put_raw(&new_key, state.blobs.seal_bytes(&sealed)).await?;
+        let uid = if node.uid.starts_with("z:") || node.uid.is_empty() { node.uid.clone() } else { crate::za::hash_uid(p.account_id.unwrap_or(0), &node.uid) };
+        {
+            let _g = state.db.wl().await;
+            sqlx::query("UPDATE dav_nodes SET blob = $1, uid = $2, dtstart = NULL, dtend = NULL WHERE id = $3").bind(&new_key).bind(&uid).bind(node.id).execute(&state.db.pool).await?;
+        }
+        delete_blob(state, node.section(), &node.blob).await;
+        n += 1;
+    }
+    Ok(n)
 }
 
 async fn delete_blob(state: &State, section: &str, key: &str) {
@@ -1007,6 +1175,15 @@ pub async fn jmap_change(state: &State, principal: i64, n: &Node, op: &str) {
     let Some(acc) = p.account_id else { return };
     let op = if op == "u" && n.created_at == n.updated_at { "c" } else { op };
     let _ = state.db.log_jmap_change(acc, kind, n.id, op).await;
+    // JMAP for Tasks sees the same calendars as task lists and VTODOs as tasks.
+    let also = match kind {
+        "Calendar" => Some("TaskList"),
+        "CalendarEvent" if n.comp.eq_ignore_ascii_case("VTODO") => Some("Task"),
+        _ => None,
+    };
+    if let Some(k) = also {
+        let _ = state.db.log_jmap_change(acc, k, n.id, op).await;
+    }
 }
 
 fn header_str<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
@@ -1062,12 +1239,41 @@ async fn get(ctx: &Ctx, t: &Target, h: &HeaderMap, head: bool) -> Result<Respons
             return Ok(r);
         }
     }
-    let data = if head { vec![] } else { read_blob(&ctx.state, &n).await? };
+    // jCal/xCal, jCard/xCard where the client's Accept prefers them.
+    let offered: &[&str] = match n.comp.as_str() {
+        "VCARD" => &["text/vcard", jcal::CARD_JSON, jcal::CARD_XML],
+        "" => &[],
+        _ => &["text/calendar", jcal::CAL_JSON, jcal::CAL_XML],
+    };
+    let wanted = jcal::negotiate(header_str(h, "accept"), offered).filter(|t| !t.starts_with("text/"));
+    let (data, len, ctype) = match wanted {
+        Some(t) => {
+            let mut text = String::from_utf8_lossy(&read_blob(&ctx.state, &n).await?).into_owned();
+            if ctx.no_tz && n.comp != "VCARD" {
+                text = tzdist::strip_standard_zones(&text);
+            }
+            let out = jcal::from_native(t, &text).unwrap_or(text);
+            let len = out.len();
+            (if head { vec![] } else { out.into_bytes() }, len as u64, format!("{t}; charset=utf-8"))
+        }
+        None if ctx.no_tz && !offered.is_empty() && n.comp != "VCARD" => {
+            let text = tzdist::strip_standard_zones(&String::from_utf8_lossy(&read_blob(&ctx.state, &n).await?));
+            let len = text.len() as u64;
+            (if head { vec![] } else { text.into_bytes() }, len, n.ctype.clone())
+        }
+        None => (if head { vec![] } else { read_blob(&ctx.state, &n).await? }, n.size as u64, if n.ctype.is_empty() { "application/octet-stream".into() } else { n.ctype.clone() }),
+    };
     let mut r = Response::new(Body::from(data));
     let hd = r.headers_mut();
-    hd.insert(header::CONTENT_TYPE, HeaderValue::from_str(if n.ctype.is_empty() { "application/octet-stream" } else { &n.ctype }).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+    if !offered.is_empty() {
+        hd.insert(header::VARY, HeaderValue::from_static("Accept"));
+    }
+    hd.insert(header::CONTENT_TYPE, HeaderValue::from_str(&ctype).unwrap_or(HeaderValue::from_static("application/octet-stream")));
     hd.insert(header::ETAG, HeaderValue::from_str(&n.etag)?);
-    hd.insert(header::CONTENT_LENGTH, HeaderValue::from(n.size as u64));
+    if let Some(t) = n.prop_str("schedule_tag").and_then(|t| HeaderValue::from_str(&t).ok()) {
+        hd.insert("schedule-tag", t);
+    }
+    hd.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     if let Some(d) = chrono::DateTime::from_timestamp(n.updated_at, 0) {
         hd.insert(header::LAST_MODIFIED, HeaderValue::from_str(&d.format("%a, %d %b %Y %H:%M:%S GMT").to_string())?);
     }
@@ -1197,6 +1403,9 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
     if let Some(code) = check_conditional(h, existing.as_ref().map(|n| n.etag.as_str())) {
         return Ok(empty(code));
     }
+    if let Some(code) = check_schedule_tag(h, existing.as_ref()) {
+        return Ok(empty(code));
+    }
     let parent_path = parent_of(path);
     let Some(parent) = st.db.dav_node(pid, &parent_path).await? else { return Ok(empty(StatusCode::CONFLICT)) };
     if !parent.collection {
@@ -1206,7 +1415,23 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
     if body.len() as u64 > max {
         return Ok(precondition(StatusCode::FORBIDDEN, if parent.is_calendar() { CALDAV } else { CARDDAV }, "max-resource-size"));
     }
-    let ctype_in = header_str(h, "content-type").unwrap_or("application/octet-stream").to_string();
+    let mut ctype_in = header_str(h, "content-type").unwrap_or("application/octet-stream").to_string();
+    let sent_type = ctype_in.clone();
+    // jCal/xCal and jCard/xCard are kept as iCalendar and vCard.
+    let body = match jcal::to_native(&ctype_in, &body) {
+        Some(Ok(text)) if parent.is_calendar() || parent.is_addressbook() => {
+            ctype_in = if parent.is_calendar() { "text/calendar".into() } else { "text/vcard".into() };
+            Bytes::from(text)
+        }
+        Some(_) if parent.is_calendar() => return Ok(precondition(StatusCode::FORBIDDEN, CALDAV, "valid-calendar-data")),
+        Some(_) if parent.is_addressbook() => return Ok(precondition(StatusCode::FORBIDDEN, CARDDAV, "valid-address-data")),
+        _ => body,
+    };
+    // Standard zones may be left out (calendar-no-timezone, RFC 7809).
+    let body = match std::str::from_utf8(&body) {
+        Ok(text) if parent.is_calendar() && ctype_in.starts_with("text/calendar") => Bytes::from(tzdist::add_standard_zones(text)),
+        _ => body,
+    };
     let meta = match validate_content(ctx, user, &parent, path, &ctype_in, &body, existing.as_ref()).await? {
         Ok(m) => m,
         Err(r) => return Ok(r),
@@ -1238,9 +1463,18 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
         return Ok(precondition(StatusCode::INSUFFICIENT_STORAGE, DAV, "quota-not-exceeded"));
     }
     let section = path.split('/').next().unwrap_or("files").to_string();
-    let key = write_blob(st, &section, &body).await?;
+    let key = write_blob(st, pid, &section, &body).await?;
     let etag = etag_of(&body);
-    let props = existing.as_ref().map(|n| n.props.clone()).unwrap_or_default();
+    let mut props = existing.as_ref().map(|n| n.props.clone()).unwrap_or_default();
+    // RFC 6638 3.2.10: a client's write gives the object a new Schedule-Tag;
+    // the server's own updates (answers merged in) keep it.
+    let schedule_tag = if parent.is_calendar() {
+        let t = format!("\"s-{}\"", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        props.insert("schedule_tag".into(), json!(t));
+        Some(t)
+    } else {
+        None
+    };
     st.db.dav_put(pid, &NewNode { path, collection: false, kind: "", blob: &key, size: body.len() as i64, etag: &etag, ctype: &ctype, props: &props, uid: &uid, comp: &comp, dtstart, dtend }).await?;
     if let Some(old) = &existing {
         delete_blob(st, &section, &old.blob).await;
@@ -1250,9 +1484,108 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
     if existing.is_some() && parent.is_calendar() {
         attach::sweep(ctx).await?;
     }
-    let mut r = empty(if existing.is_some() { StatusCode::NO_CONTENT } else { StatusCode::CREATED });
+    if ctx.me.is_some() {
+        share::announce_change(ctx, path, if existing.is_some() { "updated" } else { "created" }, &String::from_utf8_lossy(&body)).await;
+    }
+    // RFC 8144 3.2: the resource as stored, where the client asks for it.
+    let mut r = if prefer_of(h).iter().any(|p| p == "return=representation") {
+        // In the form it was sent in.
+        let (out, out_type) = match jcal::from_native(&sent_type, &String::from_utf8_lossy(&body)) {
+            Some(x) => (Bytes::from(x), sent_type.clone()),
+            None => (body.clone(), ctype.clone()),
+        };
+        let mut r = Response::new(Body::from(out));
+        *r.status_mut() = if existing.is_some() { StatusCode::OK } else { StatusCode::CREATED };
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_str(&out_type).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+        r.headers_mut().insert(header::CONTENT_LOCATION, HeaderValue::from_str(&href_node(user, path, false))?);
+        r
+    } else {
+        empty(if existing.is_some() { StatusCode::NO_CONTENT } else { StatusCode::CREATED })
+    };
     r.headers_mut().insert(header::ETAG, HeaderValue::from_str(&etag)?);
+    if let Some(t) = &schedule_tag {
+        r.headers_mut().insert("schedule-tag", HeaderValue::from_str(t)?);
+    }
     Ok(r)
+}
+
+/// POST to a collection's add-member URL (RFC 5995): the server names the
+/// new member and says where it is (Location).
+async fn add_member(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Response> {
+    let Target::Node(user, path) = t else { return Ok(empty(StatusCode::NOT_FOUND)) };
+    let coll = path.trim_end_matches("/;add-member").to_string();
+    let Some(c) = ctx.state.db.dav_node(ctx.principal.id, &coll).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
+    if !c.collection || c.is_home() || c.kind == "schedule-inbox" {
+        return Ok(empty(StatusCode::METHOD_NOT_ALLOWED));
+    }
+    let ext = if c.is_calendar() {
+        "ics".to_string()
+    } else if c.is_addressbook() {
+        "vcf".to_string()
+    } else {
+        header_str(h, "content-type").and_then(|ct| mime_guess::get_mime_extensions_str(base_type(ct))).and_then(|e| e.first()).map(|e| e.to_string()).unwrap_or_else(|| "bin".into())
+    };
+    let new_path = format!("{coll}/{}.{ext}", uuid::Uuid::new_v4());
+    let new_t = Target::Node(user.clone(), new_path.clone());
+    let mut h2 = h.clone();
+    h2.insert("if-none-match", HeaderValue::from_static("*"));
+    let mut r = put(ctx, &new_t, &h2, body).await?;
+    if r.status() == StatusCode::CREATED || r.status() == StatusCode::OK {
+        *r.status_mut() = StatusCode::CREATED;
+        r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&href_node(user, &new_path, false))?);
+    }
+    Ok(r)
+}
+
+/// BIND, UNBIND and REBIND (RFC 5842) on a collection. REBIND moves a
+/// resource into it under a new name and UNBIND removes one; BIND (a
+/// second name for the same resource) isn't allowed for anything here.
+async fn binding(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8], method: &str) -> Result<Response> {
+    let Target::Node(user, coll) = t else { return Ok(empty(StatusCode::METHOD_NOT_ALLOWED)) };
+    let Some(c) = ctx.state.db.dav_node(ctx.principal.id, coll).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
+    if !c.collection {
+        return Ok(empty(StatusCode::METHOD_NOT_ALLOWED));
+    }
+    let doc = match crate::xml::parse(body) {
+        Ok(d) if d.is(DAV, &method.to_ascii_lowercase()) => d,
+        _ => return Ok(empty(StatusCode::BAD_REQUEST)),
+    };
+    let Some(segment) = doc.child(DAV, "segment").map(|s| s.text().trim().to_string()) else { return Ok(empty(StatusCode::BAD_REQUEST)) };
+    if segment.is_empty() || segment.contains('/') || segment == "." || segment == ".." {
+        return Ok(precondition(StatusCode::FORBIDDEN, DAV, "name-allowed"));
+    }
+    let member = format!("{coll}/{segment}");
+    match method {
+        "UNBIND" => {
+            let r = delete(ctx, &Target::Node(user.clone(), member), h).await?;
+            Ok(if r.status() == StatusCode::NO_CONTENT { empty(StatusCode::OK) } else { r })
+        }
+        "BIND" => Ok(precondition(StatusCode::FORBIDDEN, DAV, "binding-allowed")),
+        _ => {
+            let Some(href) = doc.child(DAV, "href").map(|x| x.text().trim().to_string()) else { return Ok(empty(StatusCode::BAD_REQUEST)) };
+            let Some(Target::Node(su, src)) = target(&href) else { return Ok(precondition(StatusCode::FORBIDDEN, DAV, "cross-server-binding")) };
+            if su != *user {
+                return Ok(precondition(StatusCode::FORBIDDEN, DAV, "cross-server-binding"));
+            }
+            let mut h2 = h.clone();
+            h2.insert("destination", HeaderValue::from_str(&href_node(user, &member, false))?);
+            let r = copy_move(ctx, &Target::Node(su, src), &h2, true).await?;
+            Ok(match r.status() {
+                StatusCode::NO_CONTENT => empty(StatusCode::OK),
+                _ => r,
+            })
+        }
+    }
+}
+
+/// If-Schedule-Tag-Match (RFC 6638 8.3): the object's scheduling version.
+fn check_schedule_tag(h: &HeaderMap, existing: Option<&Node>) -> Option<StatusCode> {
+    let want = header_str(h, "if-schedule-tag-match")?.trim();
+    let have = existing.and_then(|n| n.prop_str("schedule_tag"));
+    match have {
+        Some(t) if t == want => None,
+        _ => Some(StatusCode::PRECONDITION_FAILED),
+    }
 }
 
 pub struct ContentMeta {
@@ -1316,7 +1649,7 @@ pub async fn validate_content(ctx: &Ctx, user: &str, parent: &Node, path: &str, 
         }
         // Changing the UID of an existing resource isn't allowed.
         if let Some(e) = existing {
-            if !e.uid.is_empty() && e.uid != uid {
+            if !e.uid.is_empty() && e.uid != st.db.dav_uid_key(pid, &uid).await? {
                 let ns = if parent.is_calendar() { CALDAV } else { CARDDAV };
                 return Ok(Err(precondition(StatusCode::FORBIDDEN, ns, "no-uid-conflict")));
             }
@@ -1352,6 +1685,9 @@ async fn delete(ctx: &Ctx, t: &Target, h: &HeaderMap) -> Result<Response> {
     if let Some(code) = check_conditional(h, Some(&n.etag)) {
         return Ok(empty(code));
     }
+    if let Some(code) = check_schedule_tag(h, Some(&n)) {
+        return Ok(empty(code));
+    }
     if let Some(r) = locks::check_write(ctx, user, path, h, n.collection).await? {
         return Ok(r);
     }
@@ -1360,7 +1696,11 @@ async fn delete(ctx: &Ctx, t: &Target, h: &HeaderMap) -> Result<Response> {
     } else {
         None
     };
+    let before = if ctx.me.is_some() && !n.collection { Some(String::from_utf8_lossy(&read_blob(st, &n).await?).into_owned()) } else { None };
     remove_tree(ctx, path).await?;
+    if let Some(text) = &before {
+        share::announce_change(ctx, path, "destroyed", text).await;
+    }
     if let Some(old) = &old {
         let no_reply = header_str(h, "schedule-reply").is_some_and(|v| v.trim().eq_ignore_ascii_case("F"));
         if let Err(e) = itip::on_change(st, &ctx.principal, itip::Change { old: Some(old), new: None, no_reply }).await {
@@ -1542,7 +1882,7 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
         } else {
             let data = read_blob(st, n).await?;
             added += n.size;
-            write_blob(st, n.section(), &data).await?
+            write_blob(st, pid, n.section(), &data).await?
         };
         let props = n.props.clone();
         st.db
@@ -1642,7 +1982,7 @@ pub async fn import_entry(state: &State, account_id: i64, name: &str, data: &[u8
     } else if let Some(g) = mime_guess::from_path(rel).first() {
         ctype = g.to_string();
     }
-    let key = write_blob(state, section, data).await?;
+    let key = write_blob(state, p.id, section, data).await?;
     let e = Map::new();
     let old = state.db.dav_node(p.id, rel).await?;
     state.db.dav_put(p.id, &NewNode { path: rel, collection: false, kind: "", blob: &key, size: data.len() as i64, etag: &etag_of(data), ctype: &ctype, props: &e, uid: &uid, comp: &comp, dtstart: ds, dtend: de }).await?;

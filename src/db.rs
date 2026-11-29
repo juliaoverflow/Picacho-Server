@@ -770,6 +770,8 @@ impl Db {
             .execute(&self.pool)
             .await?;
         sqlx::query("DELETE FROM web_sessions WHERE account_id=$1").bind(id).execute(&self.pool).await?;
+        // The old password's SCRAM keys go with it (src/scram.rs).
+        sqlx::query("DELETE FROM scram_credentials WHERE account_id=$1 AND (cred = 'password' OR cred LIKE 'password@%')").bind(id).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -804,6 +806,28 @@ impl Db {
         let dropped = Self::release_blobs(&mut tx, &blobs).await?;
         tx.commit().await?;
         Ok(dropped)
+    }
+
+    /// An account's preferences (JSON object; `{}` when none).
+    pub async fn account_prefs(&self, id: i64) -> Result<serde_json::Value> {
+        let r = sqlx::query("SELECT prefs FROM accounts WHERE id = $1").bind(id).fetch_optional(&self.pool).await?;
+        let text: String = r.map(|r| r.get(0)).unwrap_or_default();
+        Ok(serde_json::from_str(&text).ok().filter(|v: &serde_json::Value| v.is_object()).unwrap_or_else(|| serde_json::json!({})))
+    }
+
+    /// Set (or with null remove) one preference.
+    pub async fn set_account_pref(&self, id: i64, key: &str, value: serde_json::Value) -> Result<()> {
+        let mut prefs = self.account_prefs(id).await?;
+        if let Some(o) = prefs.as_object_mut() {
+            if value.is_null() {
+                o.remove(key);
+            } else {
+                o.insert(key.to_string(), value);
+            }
+        }
+        let _g = self.wl().await;
+        sqlx::query("UPDATE accounts SET prefs = $1 WHERE id = $2").bind(prefs.to_string()).bind(id).execute(&self.pool).await?;
+        Ok(())
     }
 
     pub async fn add_usage(&self, account_id: i64, delta: i64) -> Result<()> {
@@ -1089,6 +1113,31 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok((r.get(0), r.get(1), r.get(2)))
+    }
+
+    /// A mailbox's messages flagged \Deleted: (count, bytes) for STATUS
+    /// DELETED (RFC 9051) and DELETED-STORAGE (RFC 9208).
+    pub async fn mailbox_deleted(&self, mailbox_id: i64) -> Result<(i64, i64)> {
+        let r = sqlx::query(
+            "SELECT COUNT(*), CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM messages WHERE mailbox_id = $1 AND flags LIKE '%\\Deleted%'",
+        )
+        .bind(mailbox_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((r.get(0), r.get(1)))
+    }
+
+    /// An account's message count and the bytes of its messages flagged
+    /// \Deleted (RFC 9208 MESSAGE and DELETED-STORAGE, in bytes).
+    pub async fn quota_usage(&self, account_id: i64) -> Result<(i64, i64)> {
+        let r = sqlx::query(
+            "SELECT COUNT(*), CAST(COALESCE(SUM(CASE WHEN m.flags LIKE '%\\Deleted%' THEN m.size ELSE 0 END), 0) AS BIGINT)
+             FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id WHERE b.account_id = $1",
+        )
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((r.get(0), r.get(1)))
     }
 
     /// Insert a message, allocating its UID atomically. Returns (uid, modseq, id).
@@ -2241,6 +2290,9 @@ impl Db {
             Some(a) => sqlx::query("DELETE FROM api_tokens WHERE id = $1 AND account_id = $2").bind(id).bind(a).execute(&self.pool).await?,
             None => sqlx::query("DELETE FROM api_tokens WHERE id = $1").bind(id).execute(&self.pool).await?,
         };
+        if r.rows_affected() > 0 {
+            sqlx::query("DELETE FROM scram_credentials WHERE cred = $1 OR cred LIKE $2").bind(format!("token:{id}")).bind(format!("token:{id}@%")).execute(&self.pool).await?;
+        }
         Ok(r.rows_affected() > 0)
     }
 

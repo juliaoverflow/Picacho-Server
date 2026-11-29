@@ -25,6 +25,10 @@ enum Kind {
     Event,
     Book,
     Card,
+    /// JMAP for Tasks: calendars that take VTODOs (`l<node>`), and their
+    /// VTODOs (`x<node>`).
+    TaskList,
+    Task,
 }
 
 impl Kind {
@@ -34,6 +38,8 @@ impl Kind {
             "CalendarEvent" => Kind::Event,
             "AddressBook" => Kind::Book,
             "ContactCard" => Kind::Card,
+            "TaskList" => Kind::TaskList,
+            "Task" => Kind::Task,
             _ => return None,
         })
     }
@@ -43,6 +49,8 @@ impl Kind {
             Kind::Event => 'v',
             Kind::Book => 'b',
             Kind::Card => 'k',
+            Kind::TaskList => 'l',
+            Kind::Task => 'x',
         }
     }
     fn type_name(self) -> &'static str {
@@ -51,16 +59,26 @@ impl Kind {
             Kind::Event => "CalendarEvent",
             Kind::Book => "AddressBook",
             Kind::Card => "ContactCard",
+            Kind::TaskList => "TaskList",
+            Kind::Task => "Task",
         }
     }
     fn home(self) -> &'static str {
         match self {
-            Kind::Calendar | Kind::Event => "calendars",
+            Kind::Calendar | Kind::Event | Kind::TaskList | Kind::Task => "calendars",
             Kind::Book | Kind::Card => "addressbooks",
         }
     }
     fn collection(self) -> bool {
-        matches!(self, Kind::Calendar | Kind::Book)
+        matches!(self, Kind::Calendar | Kind::Book | Kind::TaskList)
+    }
+    /// The property naming an object's collection, and the collections' prefix.
+    fn membership(self) -> (&'static str, char) {
+        match self {
+            Kind::Event | Kind::Calendar => ("calendarIds", 'c'),
+            Kind::Task | Kind::TaskList => ("taskListIds", 'l'),
+            _ => ("addressBookIds", 'b'),
+        }
     }
 }
 
@@ -69,15 +87,33 @@ async fn principal(ctx: &Ctx) -> Result<Principal, MethodError> {
 }
 
 async fn collections(ctx: &Ctx, p: &Principal, kind: Kind) -> Result<Vec<Node>, MethodError> {
-    let want = if matches!(kind, Kind::Calendar | Kind::Event) { "calendar" } else { "addressbook" };
-    Ok(ctx.state.db.dav_children(p.id, kind.home()).await?.into_iter().filter(|n| n.collection && n.kind == want).collect())
+    let want = if kind.home() == "calendars" { "calendar" } else { "addressbook" };
+    let tasks = matches!(kind, Kind::TaskList | Kind::Task);
+    Ok(ctx
+        .state
+        .db
+        .dav_children(p.id, kind.home())
+        .await?
+        .into_iter()
+        .filter(|n| n.collection && n.kind == want)
+        // Task lists are the calendars that take VTODOs.
+        .filter(|n| !tasks || n.prop_str("components").is_none_or(|c| c.split(',').any(|x| x.eq_ignore_ascii_case("VTODO"))))
+        .collect())
 }
 
-/// All objects of a kind: (collection id, node).
+/// All objects of a kind: (collection id, node). Tasks are the VTODOs; with
+/// JMAP for Tasks in use, calendar events leave them out.
 async fn objects(ctx: &Ctx, p: &Principal, kind: Kind) -> Result<Vec<(i64, Node)>, MethodError> {
     let mut out = vec![];
+    let tasks_apart = ctx.using.iter().any(|u| u == super::TASKS);
     for c in collections(ctx, p, kind).await? {
         for n in ctx.state.db.dav_children(p.id, &c.path).await?.into_iter().filter(|n| !n.collection) {
+            let todo = n.comp.eq_ignore_ascii_case("VTODO");
+            match kind {
+                Kind::Task if !todo => continue,
+                Kind::Event if todo && tasks_apart => continue,
+                _ => {}
+            }
             out.push((c.id, n));
         }
     }
@@ -144,7 +180,7 @@ fn split_state(s: &str) -> Option<(i64, i64)> {
 
 fn rights_calendar() -> Value {
     json!({"mayReadFreeBusy": true, "mayReadItems": true, "mayWriteAll": true, "mayWriteOwn": true, "mayUpdatePrivate": true,
-        "mayRSVP": true, "mayShare": false, "mayDelete": true})
+        "mayRSVP": true, "mayShare": true, "mayDelete": true})
 }
 
 fn collection_json(kind: Kind, n: &Node, default: bool) -> Map<String, Value> {
@@ -156,14 +192,23 @@ fn collection_json(kind: Kind, n: &Node, default: bool) -> Map<String, Value> {
     o.insert("isSubscribed".into(), json!(true));
     o.insert("isDefault".into(), json!(default));
     o.insert("shareWith".into(), Value::Null);
-    if kind == Kind::Calendar {
+    if kind == Kind::TaskList {
+        o.insert("color".into(), n.prop_str("color").map(Value::from).unwrap_or(Value::Null));
+        o.insert("isVisible".into(), json!(true));
+        o.insert("role".into(), Value::Null);
+        o.insert("timeZone".into(), n.prop_str("timezone").and_then(|t| ical::timezone_of(&t)).map(Value::from).unwrap_or(Value::Null));
+        o.insert("workflowStatuses".into(), json!(["completed", "failed", "in-process", "needs-action", "cancelled", "pending"]));
+        o.insert("defaultAlertsWithTime".into(), Value::Null);
+        o.insert("defaultAlertsWithoutTime".into(), Value::Null);
+        o.insert("myRights".into(), json!({"mayReadItems": true, "mayRead": true, "mayWrite": true, "mayWriteAll": true, "mayWriteOwn": true, "mayUpdatePrivate": true, "mayAdmin": true, "mayDelete": true, "mayShare": false}));
+    } else if kind == Kind::Calendar {
         o.insert("color".into(), n.prop_str("color").map(Value::from).unwrap_or(Value::Null));
         o.insert("isVisible".into(), json!(true));
         o.insert("includeInAvailability".into(), json!(if n.prop_str("transp").is_some_and(|t| t.contains("transparent")) { "none" } else { "all" }));
         o.insert("timeZone".into(), n.prop_str("timezone").and_then(|t| ical::timezone_of(&t)).map(Value::from).unwrap_or(Value::Null));
         o.insert("myRights".into(), rights_calendar());
     } else {
-        o.insert("myRights".into(), json!({"mayRead": true, "mayWrite": true, "mayShare": false, "mayDelete": true}));
+        o.insert("myRights".into(), json!({"mayRead": true, "mayWrite": true, "mayShare": true, "mayDelete": true}));
     }
     o
 }
@@ -171,9 +216,17 @@ fn collection_json(kind: Kind, n: &Node, default: bool) -> Map<String, Value> {
 async fn object_json(ctx: &Ctx, kind: Kind, coll: i64, n: &Node) -> Option<Map<String, Value>> {
     let text = store::read(&ctx.state, n).await.ok()?;
     let comp = ical::parse(&text).ok()?;
-    let mut o = if kind == Kind::Event { jscal::to_jscalendar(&comp)? } else { jscal::to_jscontact(&comp) };
+    let mut o = match kind {
+        Kind::Event => jscal::to_jscalendar(&comp)?,
+        Kind::Task => super::tasks::to_jstask(&comp)?,
+        _ => jscal::to_jscontact(&comp),
+    };
     o.insert("id".into(), json!(format!("{}{}", kind.prefix(), n.id)));
-    if kind == Kind::Event {
+    if kind == Kind::Task {
+        o.insert("taskListIds".into(), json!({format!("l{coll}"): true}));
+        o.insert("created".into(), json!(utc(n.created_at)));
+        o.insert("updated".into(), json!(utc(n.updated_at)));
+    } else if kind == Kind::Event {
         o.insert("calendarIds".into(), json!({format!("c{coll}"): true}));
         o.insert("created".into(), json!(utc(n.created_at)));
         o.insert("updated".into(), json!(utc(n.updated_at)));
@@ -195,7 +248,9 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         "Principal/get" => one(principal_get(ctx, args).await?),
         "Principal/query" => one(principal_query(ctx, args).await?),
         "Principal/set" => one(principal_set(ctx, args).await?),
-        "Principal/changes" | "ShareNotification/changes" | "CalendarEventNotification/changes" => one(no_changes(ctx, args).await?),
+        "Principal/changes" => one(no_changes(ctx, args).await?),
+        "ShareNotification/changes" | "CalendarEventNotification/changes" | "TaskNotification/changes" => one(super::notify::changes(ctx, name, args).await?),
+        "ShareNotification/query" | "CalendarEventNotification/query" | "TaskNotification/query" => one(super::notify::query(ctx, name, args).await?),
         "Principal/getAvailability" => one(availability(ctx, args).await?),
         "ParticipantIdentity/get" => {
             let st = state_str(ctx).await?;
@@ -207,19 +262,8 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
             }
             one(json!({"accountId": account_id(&ctx.account), "state": st, "list": list, "notFound": []}))
         }
-        "ShareNotification/get" | "CalendarEventNotification/get" => {
-            let st = state_str(ctx).await?;
-            let nf: Vec<Value> = args.get("ids").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            one(json!({"accountId": account_id(&ctx.account), "state": st, "list": [], "notFound": nf}))
-        }
-        "ShareNotification/set" | "CalendarEventNotification/set" => {
-            let st = state_str(ctx).await?;
-            let mut nd = Map::new();
-            for id in args.get("destroy").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
-                nd.insert(id.into(), set_error("notFound", "No such notification"));
-            }
-            one(json!({"accountId": account_id(&ctx.account), "oldState": st, "newState": st, "destroyed": [], "notDestroyed": nd}))
-        }
+        "ShareNotification/get" | "CalendarEventNotification/get" | "TaskNotification/get" => one(super::notify::get(ctx, name, args).await?),
+        "ShareNotification/set" | "CalendarEventNotification/set" | "TaskNotification/set" => one(super::notify::set(ctx, name, args).await?),
         "CalendarEvent/parse" => one(event_parse(ctx, args).await?),
         _ => {
             let kind = Kind::of(name).ok_or_else(|| MethodError("unknownMethod", format!("Unknown method {name}")))?;
@@ -261,7 +305,14 @@ async fn get(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodErr
     if kind.collection() {
         let colls = collections(ctx, &p, kind).await?;
         let first = colls.first().map(|c| c.id);
-        let mut all: Vec<Value> = colls.iter().map(|c| filter(collection_json(kind, c, Some(c.id) == first))).collect();
+        let mut all: Vec<Value> = vec![];
+        for c in &colls {
+            let mut o = collection_json(kind, c, Some(c.id) == first);
+            if kind != Kind::TaskList {
+                o.insert("shareWith".into(), crate::dav::share::share_with_json(&ctx.state, c).await);
+            }
+            all.push(filter(o));
+        }
         if dir.is_some() {
             all.push(filter(dir_book_json()));
         }
@@ -411,6 +462,16 @@ fn matches(o: &Map<String, Value>, f: &Value, ctx: &Ctx) -> Result<bool, MethodE
             "inCalendar" => o.get("calendarIds").and_then(|c| c.get(ctx.id(s))).is_some(),
             "inCalendars" => want.as_array().into_iter().flatten().filter_map(|x| x.as_str()).any(|c| o.get("calendarIds").and_then(|ids| ids.get(ctx.id(c))).is_some()),
             "inAddressBook" => o.get("addressBookIds").and_then(|c| c.get(ctx.id(s))).is_some(),
+            "inTaskList" => o.get("taskListIds").and_then(|c| c.get(ctx.id(s))).is_some(),
+            "progress" => {
+                let p = o.get("progress").and_then(|x| x.as_str()).unwrap_or("needs-action");
+                match want {
+                    Value::Array(a) => a.iter().any(|x| x.as_str() == Some(p)),
+                    _ => s == p,
+                }
+            }
+            "keyword" => o.get("keywords").and_then(|k| k.get(s)).is_some(),
+            "hasKeyword" => o.get("keywords").and_then(|k| k.get(s)).is_some(),
             "uid" => o.get("uid").and_then(|u| u.as_str()) == Some(s),
             "text" => text_has(&v, s),
             "title" => o.get("title").is_some_and(|t| text_has(t, s)),
@@ -467,7 +528,21 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
         if !filter.is_null() && !matches(&o, &filter, ctx)? {
             continue;
         }
-        let key = if kind == Kind::Event {
+        if kind == Kind::Task && (after.is_some() || before.is_some()) {
+            let when = o.get("due").or(o.get("start")).and_then(|d| d.as_str()).and_then(|d| jscal::to_utc(d, o.get("timeZone").and_then(|z| z.as_str())));
+            let Some(w) = when else { continue };
+            if after.is_some_and(|a| w < a) || before.is_some_and(|b| w >= b) {
+                continue;
+            }
+        }
+        let key = if kind == Kind::Task {
+            match args.get("sort").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|s| s.get("property")).and_then(|v| v.as_str()) {
+                Some("title") => o.get("title").and_then(|s| s.as_str()).unwrap_or("").to_lowercase(),
+                Some("priority") => format!("{:02}", o.get("priority").and_then(|p| p.as_u64()).filter(|p| *p > 0).unwrap_or(10)),
+                Some("start") => o.get("start").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                _ => o.get("due").and_then(|s| s.as_str()).map(String::from).unwrap_or_else(|| "~".into()),
+            }
+        } else if kind == Kind::Event {
             o.get("start").and_then(|s| s.as_str()).unwrap_or("").to_string()
         } else {
             o.get("name").and_then(|x| x["full"].as_str()).unwrap_or("").to_lowercase()
@@ -487,7 +562,7 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
     let sort = args.get("sort").and_then(|v| v.as_array()).and_then(|a| a.first()).cloned();
     let asc = sort.as_ref().and_then(|s| s.get("isAscending")).and_then(|v| v.as_bool()).unwrap_or(true);
     match sort.as_ref().and_then(|s| s.get("property")).and_then(|v| v.as_str()) {
-        None | Some("start" | "name" | "uid") => hits.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0))),
+        None | Some("start" | "name" | "uid" | "due" | "title" | "priority") => hits.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0))),
         Some("updated" | "created") => hits.sort_by_key(|h| h.2),
         Some(other) => return Err(MethodError("unsupportedSort", format!("Can't sort by {other}"))),
     }
@@ -584,8 +659,7 @@ fn apply_patch(base: &mut Map<String, Value>, patch: &Map<String, Value>) -> Res
 
 /// The collection named by calendarIds/addressBookIds (exactly one).
 fn target_collection(kind: Kind, o: &Map<String, Value>, colls: &[Node], ctx: &Ctx) -> Option<Node> {
-    let key = if kind == Kind::Event { "calendarIds" } else { "addressBookIds" };
-    let prefix = if kind == Kind::Event { 'c' } else { 'b' };
+    let (key, prefix) = kind.membership();
     match o.get(key).and_then(|v| v.as_object()) {
         Some(m) => {
             let on: Vec<&String> = m.iter().filter(|(_, v)| v.as_bool().unwrap_or(false)).map(|(k, _)| k).collect();
@@ -604,7 +678,11 @@ async fn write_object(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node, existin
         Some(n) => ical::parse(&store::read(&ctx.state, n).await?).ok(),
         None => None,
     };
-    let comp = if kind == Kind::Event { jscal::apply_jscalendar(current.as_ref(), o) } else { jscal::apply_jscontact(current.as_ref(), o) };
+    let comp = match kind {
+        Kind::Event => jscal::apply_jscalendar(current.as_ref(), o),
+        Kind::Task => super::tasks::apply_jstask(current.as_ref(), o),
+        _ => jscal::apply_jscontact(current.as_ref(), o),
+    };
     let comp = match comp {
         Ok(c) => c,
         Err(e) => return Ok(Err(set_error("invalidProperties", e))),
@@ -627,7 +705,7 @@ async fn write_object(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node, existin
     let name = existing.filter(|e| e.parent == coll.path).map(|e| e.name().to_string()).unwrap_or_else(|| {
         let uid = comp.comps.iter().find_map(|c| c.prop("UID")).or(comp.prop("UID")).map(|u| u.value.clone()).unwrap_or_default();
         let safe: String = uid.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')).take(100).collect();
-        format!("{}.{}", if safe.is_empty() { uuid::Uuid::new_v4().to_string() } else { safe }, if kind == Kind::Event { "ics" } else { "vcf" })
+        format!("{}.{}", if safe.is_empty() { uuid::Uuid::new_v4().to_string() } else { safe }, if kind.home() == "calendars" { "ics" } else { "vcf" })
     });
     let path = format!("{}/{name}", coll.path);
     match store::put(&ctx.state, p, &path, text.as_bytes()).await? {
@@ -682,8 +760,11 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 if kind == Kind::Calendar {
                     props.insert("components".into(), json!("VEVENT,VTODO"));
                 }
+                if kind == Kind::TaskList {
+                    props.insert("components".into(), json!("VTODO"));
+                }
                 let path = format!("{}/{}", kind.home(), uuid::Uuid::new_v4().simple());
-                store::make_collection(&ctx.state, &p, &path, if kind == Kind::Calendar { "calendar" } else { "addressbook" }, &props).await?;
+                store::make_collection(&ctx.state, &p, &path, if kind.home() == "calendars" { "calendar" } else { "addressbook" }, &props).await?;
                 let n = ctx.state.db.dav_node(p.id, &path).await?.ok_or_else(|| anyhow::anyhow!("collection vanished"))?;
                 crate::dav::jmap_change(&ctx.state, p.id, &n, "c").await;
                 let id = format!("{}{}", kind.prefix(), n.id);
@@ -693,7 +774,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
             }
             // Resolve "#creationId" references to collections made above.
             let mut o = o.clone();
-            for key in ["calendarIds", "addressBookIds"] {
+            for key in ["calendarIds", "addressBookIds", "taskListIds"] {
                 if let Some(m) = o.get(key).and_then(|v| v.as_object()).cloned() {
                     o.insert(key.into(), Value::Object(m.into_iter().map(|(k, v)| (ctx.id(&k), v)).collect()));
                 }
@@ -741,6 +822,16 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                     continue;
                 };
                 let mut props = c.props.clone();
+                // RFC 9670 / JMAP Calendars: shareWith maps to the collection's ACL.
+                if let Some(sw) = patch.get("shareWith") {
+                    match crate::dav::share::set_share_with(&ctx.state, &p, c, sw).await? {
+                        Ok(()) => {}
+                        Err(e) => {
+                            not_updated.insert(id, set_error("invalidProperties", e));
+                            continue;
+                        }
+                    }
+                }
                 for (k, v) in patch {
                     let key = match k.as_str() {
                         "name" => "displayname",
@@ -776,7 +867,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 continue;
             };
             let mut patch = patch.clone();
-            for key in ["calendarIds", "addressBookIds"] {
+            for key in ["calendarIds", "addressBookIds", "taskListIds"] {
                 if let Some(m) = patch.get(key).and_then(|v| v.as_object()).cloned() {
                     patch.insert(key.into(), Value::Object(m.into_iter().map(|(k, v)| (ctx.id(&k), v)).collect()));
                 }
@@ -805,7 +896,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
         }
     }
     if let Some(d) = args.get("destroy").and_then(|v| v.as_array()) {
-        let remove_contents = args.get("onDestroyRemoveEvents").or(args.get("onDestroyRemoveContents")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let remove_contents = args.get("onDestroyRemoveEvents").or(args.get("onDestroyRemoveContents")).or(args.get("onDestroyRemoveTasks")).and_then(|v| v.as_bool()).unwrap_or(false);
         for id in d.iter().filter_map(|v| v.as_str()).map(|s| ctx.id(s)) {
             if is_dir_id(&id) {
                 not_destroyed.insert(id, set_error("forbidden", "The directory is read-only"));
@@ -822,7 +913,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 continue;
             };
             if kind.collection() && !remove_contents && !ctx.state.db.dav_children(p.id, &node.path).await?.is_empty() {
-                not_destroyed.insert(id, set_error(if kind == Kind::Calendar { "calendarHasEvent" } else { "addressBookHasContents" }, "It isn't empty"));
+                not_destroyed.insert(id, set_error(match kind { Kind::Calendar => "calendarHasEvent", Kind::TaskList => "taskListHasTask", _ => "addressBookHasContents" }, "It isn't empty"));
                 continue;
             }
             let before = if schedule && kind == Kind::Event && crate::dav::itip::on(&ctx.state) { ical::parse(&store::read(&ctx.state, &node).await?).ok() } else { None };
@@ -1060,6 +1151,14 @@ async fn availability(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError>
                     _ => "confirmed",
                 };
                 list.push(json!({"utcStart": s.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "utcEnd": e.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "busyStatus": busy, "event": Value::Null}));
+            }
+        }
+    }
+    // RFC 7953: hours outside the account's availability are busy.
+    if let Some(a) = ctx.state.db.dav_node(p.id, crate::dav::itip::INBOX).await?.and_then(|n| n.prop_str("availability")) {
+        if let Ok(cal) = ical::parse(&a) {
+            for (s, e, _) in ical::availability_busy(&cal, rs, re) {
+                list.push(json!({"utcStart": s.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "utcEnd": e.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "busyStatus": "unavailable", "event": Value::Null}));
             }
         }
     }

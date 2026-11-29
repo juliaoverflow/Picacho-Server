@@ -19,6 +19,6 @@ COPY --from=build /src/target/release/picacho-server /usr/local/bin/picacho-serv
 USER picacho
 WORKDIR /var/lib/picacho
 ENV PICACHO_CONFIG=/etc/picacho/config.toml
-EXPOSE 25 80 143 465 587 993 4190 8080
+EXPOSE 25 80 143 465 587 993 1038 4190 8080
 VOLUME ["/var/lib/picacho"]
 ENTRYPOINT ["picacho-server"]

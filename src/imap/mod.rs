@@ -4,8 +4,14 @@
 //! THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, BINARY, MULTIAPPEND, CATENATE,
 //! LIST-EXTENDED, LIST-STATUS, QUOTA, WITHIN, STATUS=SIZE, OBJECTID,
 //! SAVEDATE, PREVIEW, APPENDLIMIT, REPLACE, SEARCHRES, UTF8=ACCEPT, UIDONLY,
-//! PARTIAL, NOTIFY, URLAUTH, and IMAP4rev2 (RFC 9051) once ENABLEd.
+//! PARTIAL, NOTIFY, URLAUTH, and IMAP4rev2 (RFC 9051) once ENABLEd; also
+//! MESSAGELIMIT/SAVELIMIT, UNAUTHENTICATE, LANGUAGE and I18NLEVEL=2,
+//! LIST-METADATA, FILTERS, ANNOTATE-EXPERIMENT-1, URLAUTH=BINARY,
+//! LOGIN-REFERRALS, MAILBOX-REFERRALS, IMAPSIEVE and SCRAM (SHA-1/256/512, -PLUS).
 pub mod acl;
+pub mod annotate;
+pub mod imapsieve;
+pub mod lang;
 pub mod fetch;
 pub mod proto;
 pub mod search;
@@ -182,6 +188,16 @@ struct Session {
     notify_rx: Option<broadcast::Receiver<i64>>,
     /// Keeps a zero-access account's keys open while connected (src/za.rs).
     za: Option<crate::za::SessionGuard>,
+    /// COMPARATOR (RFC 5255 4.7); None until one is chosen.
+    comparator: Option<search::Comparator>,
+    /// LANGUAGE (RFC 5255 3): the language of reply texts.
+    language: &'static str,
+    /// RLIST/RLSUB or LIST (REMOTE): list mailboxes on other servers too.
+    remote_list: bool,
+    /// The SCRAM hashes offered (src/scram.rs).
+    scram: crate::scram::Offer,
+    /// When the sign-in happened (zero-access revocation ends older sessions).
+    login_at: std::time::Instant,
 }
 
 pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
@@ -207,7 +223,13 @@ pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
         notify: None,
         notify_rx: None,
         za: None,
+        comparator: None,
+        language: "en",
+        remote_list: false,
+        scram: Default::default(),
+        login_at: std::time::Instant::now(),
     };
+    s.scram = crate::scram::offered(&s.state).await;
     if s.state.limiter.is_banned(s.peer) && !crate::util::ip_in_list(s.peer, &s.state.settings().security.allowlist) {
         s.conn.push("* BYE Too many failed logins. Try again later.\r\n");
         let _ = s.conn.flush().await;
@@ -231,6 +253,11 @@ impl Session {
         self.conn.stream().is_tls()
     }
 
+    /// SASL EXTERNAL: a verified client certificate (src/external.rs).
+    fn external_ok(&mut self) -> bool {
+        crate::external::offered(&self.state, self.conn.stream())
+    }
+
     fn plaintext_ok(&mut self) -> bool {
         let sec = self.state.settings().security.clone();
         self.tls()
@@ -242,11 +269,22 @@ impl Session {
         let mut c = String::from(
             "IMAP4rev1 IMAP4rev2 SASL-IR LITERAL+ ID ENABLE IDLE NAMESPACE UNSELECT CHILDREN UIDPLUS MOVE SPECIAL-USE CREATE-SPECIAL-USE \
              CONDSTORE QRESYNC ESEARCH ESORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES BINARY MULTIAPPEND \
-             CATENATE LIST-EXTENDED LIST-STATUS QUOTA QUOTA=RES-STORAGE WITHIN STATUS=SIZE ACL RIGHTS=texk METADATA \
+             CATENATE LIST-EXTENDED LIST-STATUS QUOTA QUOTA=RES-STORAGE QUOTA=RES-DELETED-STORAGE QUOTA=RES-MESSAGE WITHIN STATUS=SIZE ACL RIGHTS=texk METADATA \
              OBJECTID SAVEDATE PREVIEW REPLACE SEARCHRES UTF8=ACCEPT UIDONLY PARTIAL NOTIFY URLAUTH LIST-MYRIGHTS \
-             METADATA-SERVER MULTISEARCH SEARCH=FUZZY JMAPACCESS INPROGRESS",
+             METADATA-SERVER MULTISEARCH SEARCH=FUZZY JMAPACCESS INPROGRESS UNAUTHENTICATE LANGUAGE I18NLEVEL=2 \
+             LIST-METADATA FILTERS ANNOTATE-EXPERIMENT-1 URLAUTH=BINARY LOGIN-REFERRALS MAILBOX-REFERRALS",
         );
         c.push_str(&format!(" APPENDLIMIT={}", self.state.settings().limits.max_message_bytes));
+        let limits = &self.state.config.limits;
+        if limits.imap_message_limit > 0 {
+            c.push_str(&format!(" MESSAGELIMIT={}", limits.imap_message_limit));
+        }
+        if limits.imap_save_limit > 0 {
+            c.push_str(&format!(" SAVELIMIT={}", limits.imap_save_limit));
+        }
+        if let Some(url) = imapsieve::server_url(&self.state) {
+            c.push_str(&format!(" IMAPSIEVE={url}"));
+        }
         if !self.compressed {
             c.push_str(" COMPRESS=DEFLATE");
         }
@@ -256,8 +294,15 @@ impl Session {
             }
             if self.plaintext_ok() {
                 c.push_str(" AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER");
-                if crate::gssapi::available(&self.state) {
-                    c.push_str(" AUTH=GSSAPI");
+                let tls = self.tls();
+                for m in self.scram.names(&self.state, tls) {
+                    c.push_str(&format!(" AUTH={m}"));
+                }
+                for m in crate::gssapi::offered(&self.state, tls) {
+                    c.push_str(&format!(" AUTH={m}"));
+                }
+                if self.external_ok() {
+                    c.push_str(" AUTH=EXTERNAL");
                 }
             } else {
                 c.push_str(" LOGINDISABLED");
@@ -273,9 +318,16 @@ impl Session {
             if self.logout {
                 return Ok(());
             }
+            if self.revoked() {
+                self.conn.push("* BYE [UNAVAILABLE] This mailbox left Open mode; sign in again.\r\n");
+                return Ok(());
+            }
             let timeout = if self.account.is_some() { limits.idle_timeout_secs } else { limits.auth_timeout_secs };
             let big = self.state.settings().limits.max_message_bytes as usize;
             let shutdown = self.state.shutdown.clone();
+            // Zero-access revocation (POST /api/v1/za/sessions/:account/revoke)
+            // ends a session waiting for its next command too.
+            let kicked = crate::za::kicked(self.state.clone(), self.account.as_ref().map(|a| (a.id, self.login_at)));
             let read = tokio::select! {
                 r = tokio::time::timeout(
                     Duration::from_secs(timeout),
@@ -283,6 +335,10 @@ impl Session {
                 ) => r,
                 _ = shutdown.cancelled() => {
                     self.conn.push("* BYE [UNAVAILABLE] Server shutting down, please reconnect shortly.\r\n");
+                    return Ok(());
+                }
+                _ = kicked => {
+                    self.conn.push("* BYE [UNAVAILABLE] This mailbox left Open mode; sign in again.\r\n");
                     return Ok(());
                 }
             };
@@ -336,10 +392,11 @@ impl Session {
                     Resp::No("[SERVERBUG] Internal error occurred. Refer to server log for more information.".into())
                 }
             };
+            let lang = self.language;
             match resp {
-                Resp::Ok(t) => self.conn.push(&format!("{tag} OK {t}\r\n")),
-                Resp::No(t) => self.conn.push(&format!("{tag} NO {t}\r\n")),
-                Resp::Bad(t) => self.conn.push(&format!("{tag} BAD {t}\r\n")),
+                Resp::Ok(t) => self.conn.push(&format!("{tag} OK {}\r\n", lang::tr(lang, &t))),
+                Resp::No(t) => self.conn.push(&format!("{tag} NO {}\r\n", lang::tr(lang, &t))),
+                Resp::Bad(t) => self.conn.push(&format!("{tag} BAD {}\r\n", lang::tr(lang, &t))),
             }
             if self.pending_tls {
                 self.pending_tls = false;
@@ -405,7 +462,19 @@ impl Session {
             }
             "LOGIN" if !authed => self.login(&args).await?,
             "LOGIN" => Resp::Bad("Already logged in.".into()),
+            "LANGUAGE" => self.language_cmd(&args),
             _ if !authed => Resp::Bad("Please log in first.".into()),
+            "UNAUTHENTICATE" => {
+                self.unauthenticate();
+                return Ok(Resp::Ok("Unauthenticate completed.".into()));
+            }
+            "COMPARATOR" => self.comparator_cmd(&args),
+            "RLIST" | "RLSUB" => {
+                self.remote_list = true;
+                let r = self.list(&args, name == "RLSUB").await;
+                self.remote_list = false;
+                r?
+            }
             "ENABLE" => {
                 let mut en = vec![];
                 for a in &args {
@@ -476,7 +545,11 @@ impl Session {
             "DELETE" => self.delete(&args).await?,
             "RENAME" => self.rename(&args).await?,
             "SUBSCRIBE" | "UNSUBSCRIBE" => self.subscribe(&args, name == "SUBSCRIBE").await?,
-            "LIST" => self.list(&args, false).await?,
+            "LIST" => {
+                let r = self.list(&args, false).await;
+                self.remote_list = false;
+                r?
+            }
             "LSUB" => self.list(&args, true).await?,
             "STATUS" => self.status(&args).await?,
             "APPEND" => self.append(&args).await?,
@@ -555,6 +628,10 @@ impl Session {
     // ---------------------------------------------------------------- auth
 
     async fn finish_login(&mut self, account: Account) -> anyhow::Result<Resp> {
+        // LOGIN-REFERRALS (RFC 2221): an account served elsewhere.
+        if let Some(url) = self.state.db.account_prefs(account.id).await?.get("imap_referral").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) {
+            return Ok(Resp::No(format!("[REFERRAL {url}] This account is on another server.")));
+        }
         let max = self.state.settings().limits.max_imap_sessions_per_user;
         {
             let mut c = self.state.imap_sessions.entry(account.id).or_insert(0);
@@ -565,6 +642,7 @@ impl Session {
         }
         self.counted = Some(account.id);
         self.za = crate::za::session(account.id);
+        self.login_at = std::time::Instant::now();
         let _ = self.state.db.touch_login(account.id).await;
         self.account = Some(account);
         let caps = self.capabilities();
@@ -624,10 +702,11 @@ impl Session {
         }
         let b64 = base64::engine::general_purpose::STANDARD;
         match mech.as_str() {
-            "GSSAPI" if crate::gssapi::available(&self.state) => {
-                let mut ex = match crate::gssapi::Exchange::new() {
-                    Ok(x) => x,
-                    Err(_) => return Ok(Resp::No("[UNAVAILABLE] Kerberos isn't available.".into())),
+            m if matches!(m, "GSSAPI" | "GS2-KRB5" | "GS2-KRB5-PLUS") && { let tls = self.tls(); crate::gssapi::exchange_for(&self.state, m, tls).is_some() } => {
+                let tls = self.tls();
+                let mut ex = match crate::gssapi::exchange_for(&self.state, m, tls) {
+                    Some(Ok(x)) => x,
+                    _ => return Ok(Resp::No("[UNAVAILABLE] Kerberos isn't available.".into())),
                 };
                 let mut input = match initial {
                     Some(i) if i == "=" => String::new(),
@@ -662,6 +741,75 @@ impl Session {
                             crate::metrics::AUTH_FAILURES.inc();
                             return Ok(Resp::No("[AUTHENTICATIONFAILED] Kerberos authentication failed.".into()));
                         }
+                    }
+                }
+            }
+            m if m.starts_with("SCRAM-") && { let tls = self.tls(); self.scram.mech(&self.state, m, tls).is_some() } => {
+                let tls = self.tls();
+                let mech = self.scram.mech(&self.state, m, tls).expect("checked");
+                let binding = if tls { crate::scram::channel_binding(&self.state) } else { None };
+                let data = match initial {
+                    Some(i) if i == "=" => String::new(),
+                    Some(i) => i,
+                    None => match self.continuation("").await? {
+                        Some(l) => l,
+                        None => return Ok(Resp::Bad("Authentication aborted.".into())),
+                    },
+                };
+                let Ok(raw) = b64.decode(data.trim()) else { return Ok(Resp::Bad("Invalid base64.".into())) };
+                let (ex, first) = match crate::scram::Exchange::start(&self.state, mech, binding, &raw, crate::auth::Service::Imap, self.peer).await {
+                    Ok(x) => x,
+                    Err(e) => return Ok(Resp::No(format!("[AUTHENTICATIONFAILED] {e}."))),
+                };
+                let Some(fin) = self.continuation(&b64.encode(first)).await? else { return Ok(Resp::Bad("Authentication aborted.".into())) };
+                let Ok(fin) = b64.decode(fin.trim()) else { return Ok(Resp::Bad("Invalid base64.".into())) };
+                match ex.finish(&self.state, &fin).await {
+                    Ok(done) => {
+                        // RFC 9051 6.2.2: the server's proof as a last challenge.
+                        let Some(empty) = self.continuation(&b64.encode(done.server_final.as_bytes())).await? else {
+                            return Ok(Resp::Bad("Authentication aborted.".into()));
+                        };
+                        if !empty.trim().is_empty() {
+                            return Ok(Resp::Bad("Expected an empty response.".into()));
+                        }
+                        self.access = done.access;
+                        self.finish_login(done.account).await
+                    }
+                    Err(crate::auth::AuthError::ZeroAccess) => Ok(Resp::No("[AUTHORIZATIONFAILED] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app.".into())),
+                    Err(crate::auth::AuthError::Banned) => {
+                        self.conn.push("* BYE Too many failed logins.\r\n");
+                        self.logout = true;
+                        Ok(Resp::No("[UNAVAILABLE] Try again later.".into()))
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Ok(Resp::No("[AUTHENTICATIONFAILED] Authentication failed.".into()))
+                    }
+                }
+            }
+            "EXTERNAL" if self.external_ok() => {
+                let data = match initial {
+                    Some(i) if i == "=" => String::new(),
+                    Some(i) => i,
+                    None => match self.continuation("").await? {
+                        Some(l) => l,
+                        None => return Ok(Resp::Bad("Authentication aborted.".into())),
+                    },
+                };
+                let Some(authz) = b64.decode(data.trim()).ok().and_then(|r| crate::external::authzid(&r)) else {
+                    return Ok(Resp::Bad("Invalid authorization identity.".into()));
+                };
+                let der = self.conn.stream().peer_cert().unwrap_or_default();
+                match crate::external::login(&self.state, &der, &authz, crate::auth::Service::Imap).await {
+                    Ok(a) => {
+                        self.state.event("info", "auth", &format!("imap certificate login {} from {}", a.email, self.peer));
+                        self.access = crate::auth::Access::Write;
+                        self.finish_login(a).await
+                    }
+                    Err(crate::auth::AuthError::ZeroAccess) => Ok(Resp::No("[AUTHORIZATIONFAILED] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app.".into())),
+                    Err(_) => {
+                        crate::metrics::AUTH_FAILURES.inc();
+                        Ok(Resp::No("[AUTHENTICATIONFAILED] This certificate doesn't name a mailbox here.".into()))
                     }
                 }
             }
@@ -769,9 +917,188 @@ impl Session {
         self.conn.flush().await?;
         let old = std::mem::replace(&mut self.conn, Conn::new(Stream::Duplex(tokio::io::duplex(1).0)));
         let stream = old.reader.into_inner();
-        let tls = tokio::time::timeout(Duration::from_secs(30), stream.upgrade(&self.state.tls.acceptor)).await??;
+        let tls = tokio::time::timeout(Duration::from_secs(30), stream.upgrade(&self.state.tls.mail_acceptor)).await??;
         self.conn = Conn::new(tls);
         Ok(())
+    }
+
+    // ------------------------------------------------------------- session
+
+    /// Zero-access: the account's sessions were ended after this one began.
+    fn revoked(&self) -> bool {
+        self.account.as_ref().is_some_and(|a| crate::za::kicked_since(&self.state, a.id, self.login_at))
+    }
+
+    /// LANGUAGE (RFC 5255 3.2): list the languages, or pick one.
+    fn language_cmd(&mut self, args: &[Arg]) -> Resp {
+        if args.is_empty() {
+            self.conn.push(&format!("* LANGUAGE ({})\r\n", lang::LANGUAGES.join(" ")));
+            return Resp::Ok("Supported languages.".into());
+        }
+        for a in args {
+            let Some(tag) = a.string() else { return Resp::Bad("Invalid language tag.".into()) };
+            if let Some(l) = lang::pick(&tag) {
+                self.language = l;
+                self.conn.push(&format!("* LANGUAGE ({l})\r\n"));
+                return Resp::Ok("Language changed.".into());
+            }
+        }
+        Resp::No("Unsupported language.".into())
+    }
+
+    /// COMPARATOR (RFC 5255 4.7): show the active comparator, or pick the
+    /// first supported one of those named.
+    fn comparator_cmd(&mut self, args: &[Arg]) -> Resp {
+        if args.is_empty() {
+            let c = self.comparator.unwrap_or(search::Comparator::UnicodeCasemap);
+            self.conn.push(&format!("* COMPARATOR \"{}\"\r\n", c.name()));
+            return Resp::Ok("Comparator completed.".into());
+        }
+        for a in args {
+            let Some(name) = a.string() else { return Resp::Bad("Invalid comparator name.".into()) };
+            if name.eq_ignore_ascii_case("default") {
+                self.comparator = None;
+                self.conn.push("* COMPARATOR \"i;unicode-casemap\"\r\n");
+                return Resp::Ok("Comparator changed.".into());
+            }
+            if let Some(c) = search::Comparator::find(&name) {
+                self.comparator = Some(c);
+                // Patterns matching several comparators list them all.
+                let all: Vec<String> = search::Comparator::ALL.iter().filter(|x| list_match(name.to_ascii_lowercase().as_bytes(), x.name().as_bytes())).map(|x| format!("\"{}\"", x.name())).collect();
+                let extra = if all.len() > 1 { format!(" ({})", all.join(" ")) } else { String::new() };
+                self.conn.push(&format!("* COMPARATOR \"{}\"{extra}\r\n", c.name()));
+                return Resp::Ok("Comparator changed.".into());
+            }
+        }
+        Resp::No("[BADCOMPARATOR] None of these comparators is supported.".into())
+    }
+
+    /// UNAUTHENTICATE (RFC 8437): back to the not-authenticated state on
+    /// the same connection, forgetting everything the sign-in set up.
+    fn unauthenticate(&mut self) {
+        self.sel = None;
+        self.saved.clear();
+        if let Some(id) = self.counted.take() {
+            if let Some(mut c) = self.state.imap_sessions.get_mut(&id) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        self.account = None;
+        self.za = None;
+        self.access = crate::auth::Access::Write;
+        self.condstore = false;
+        self.qresync = false;
+        self.rev2 = false;
+        self.utf8 = false;
+        self.uidonly = false;
+        self.notify = None;
+        self.notify_rx = None;
+        self.comparator = None;
+    }
+
+    /// MAILBOX-REFERRALS (RFC 2193): (stored name, IMAP URL) of the
+    /// account's mailboxes kept on other servers.
+    async fn mailbox_referrals(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let prefs = self.state.db.account_prefs(self.account_id()).await?;
+        let mut out: Vec<(String, String)> = prefs
+            .get("mailbox_referrals")
+            .and_then(|v| v.as_object())
+            .map(|o| o.iter().filter_map(|(k, v)| Some((normalize_mailbox(k), v.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        out.sort();
+        Ok(out)
+    }
+
+    /// The referral for a mailbox (or one of its parents) on another server.
+    async fn referral_for(&self, name: &str) -> anyhow::Result<Option<String>> {
+        for (n, url) in self.mailbox_referrals().await? {
+            if n == name {
+                return Ok(Some(url));
+            }
+            if let Some(rest) = name.strip_prefix(&format!("{n}{DELIM}")) {
+                return Ok(Some(format!("{}/{}", url.trim_end_matches('/'), rest)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// MESSAGELIMIT/SAVELIMIT (RFC 9738): at most so many messages per
+    /// command. UID commands do the highest UIDs and say the lowest they
+    /// reached (the client asks again below it); others are refused.
+    fn apply_limit(&self, idx: &mut Vec<usize>, uid: bool, saving: bool) -> Result<String, Resp> {
+        let l = &self.state.config.limits;
+        let lim = match (l.imap_message_limit, if saving { l.imap_save_limit } else { 0 }) {
+            (0, 0) => return Ok(String::new()),
+            (0, s) => s,
+            (m, 0) => m,
+            (m, s) => m.min(s),
+        };
+        if idx.len() <= lim {
+            return Ok(String::new());
+        }
+        if !uid {
+            return Err(Resp::No(format!("[MESSAGELIMIT {lim}] Too many messages in one command; ask for fewer.")));
+        }
+        let cut = idx.len() - lim;
+        idx.drain(..cut);
+        let sel = self.sel.as_ref().unwrap();
+        Ok(format!("[MESSAGELIMIT {lim} {}] ", sel.view[idx[0]].uid))
+    }
+
+    /// FILTERS (RFC 5466): replace `FILTER <name>` in search criteria by
+    /// the criteria kept in `/private/filters/values/<name>` (or the shared
+    /// one), parsed as search keys.
+    async fn expand_filters(&self, args: &[Arg], depth: usize) -> Result<Vec<Arg>, Resp> {
+        let mut out = Vec::with_capacity(args.len());
+        let mut i = 0;
+        while i < args.len() {
+            match &args[i] {
+                Arg::Atom(a) if a.eq_ignore_ascii_case("FILTER") => {
+                    let Some(name) = args.get(i + 1).and_then(|a| a.string()) else { return Err(Resp::Bad("FILTER needs a name.".into())) };
+                    if depth > 4 {
+                        return Err(Resp::No("[UNDEFINED-FILTER] Filters nest too deep.".into()));
+                    }
+                    let me = self.account_id();
+                    let rel = format!("/filters/values/{name}");
+                    let found = self
+                        .state
+                        .db
+                        .metadata(0, &[me, 0])
+                        .await
+                        .map_err(|_| Resp::No("[SERVERBUG] Filters unavailable.".into()))?
+                        .into_iter()
+                        .filter(|(_, n, _)| n.eq_ignore_ascii_case(&rel))
+                        .min_by_key(|(o, _, _)| if *o == me { 0 } else { 1 })
+                        .map(|x| x.2);
+                    let Some(value) = found else {
+                        let mut q = String::new();
+                        crate::mime::imap_string(&mut q, name.as_bytes());
+                        return Err(Resp::No(format!("[UNDEFINED-FILTER {q}] No such filter.")));
+                    };
+                    let mut p = Parser::new(&value);
+                    let mut inner = vec![];
+                    while !p.at_end() {
+                        p.opt_sp();
+                        if p.at_end() {
+                            break;
+                        }
+                        inner.push(p.arg().map_err(|e| Resp::Bad(format!("Filter {name} is invalid: {}", e.0)))?);
+                    }
+                    let inner = Box::pin(self.expand_filters(&inner, depth + 1)).await?;
+                    out.push(Arg::List(inner));
+                    i += 2;
+                }
+                Arg::List(l) => {
+                    out.push(Arg::List(Box::pin(self.expand_filters(l, depth)).await?));
+                    i += 1;
+                }
+                a => {
+                    out.push(a.clone());
+                    i += 1;
+                }
+            }
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------- mailbox
@@ -872,6 +1199,9 @@ impl Session {
             Some(_) => return Ok(Resp::Bad("Invalid SELECT parameters.".into())),
         }
         let Some((mb, rights)) = self.resolve_mb(&name).await? else {
+            if let Some(url) = self.referral_for(&name).await? {
+                return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+            }
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
         };
         if !rights.contains('r') {
@@ -1108,7 +1438,7 @@ impl Session {
                             sel_special = true;
                             any_sel = true;
                         }
-                        Some("REMOTE") => {}
+                        Some("REMOTE") => self.remote_list = true,
                         Some("RECURSIVEMATCH") => recursive = true,
                         _ => return Ok(Resp::Bad("Unknown LIST selection option.".into())),
                     }
@@ -1127,6 +1457,9 @@ impl Session {
         };
         i += 2;
         let (mut ret_subscribed, mut ret_children, mut ret_status) = (false, false, None::<Vec<String>>);
+        // RFC 8440 MYRIGHTS and RFC 9590 METADATA (entries, MAXSIZE).
+        let mut ret_myrights = false;
+        let mut ret_metadata: Option<(Vec<String>, Option<usize>)> = None;
         if let Some(a) = args.get(i) {
             if lsub || !a.as_atom().is_some_and(|x| x.eq_ignore_ascii_case("RETURN")) {
                 return Ok(Resp::Bad("Unexpected LIST arguments.".into()));
@@ -1146,6 +1479,35 @@ impl Session {
                         };
                         ret_status = Some(items.iter().filter_map(|x| x.as_atom().map(|s| s.to_ascii_uppercase())).collect());
                         j += 1;
+                    }
+                    Some("MYRIGHTS") => ret_myrights = true,
+                    Some("METADATA") => {
+                        let entries: Vec<String> = match opts.get(j + 1) {
+                            Some(Arg::List(l)) => l.iter().filter_map(|a| a.string()).collect(),
+                            Some(a) if a.string().is_some() => a.string().into_iter().collect(),
+                            _ => return Ok(Resp::Bad("METADATA needs entries.".into())),
+                        };
+                        if entries.is_empty() || !entries.iter().all(|e| acl::valid_entry(e)) {
+                            return Ok(Resp::Bad("Invalid METADATA entry.".into()));
+                        }
+                        j += 1;
+                        let mut maxsize = None;
+                        // `MAXSIZE n` after the entries, or as an option list.
+                        match opts.get(j + 1) {
+                            Some(Arg::Atom(a)) if a.eq_ignore_ascii_case("MAXSIZE") => {
+                                maxsize = opts.get(j + 2).and_then(|x| x.as_atom()).and_then(|x| x.parse().ok());
+                                if maxsize.is_none() {
+                                    return Ok(Resp::Bad("MAXSIZE needs a number.".into()));
+                                }
+                                j += 2;
+                            }
+                            Some(Arg::List(o)) if o.first().and_then(|x| x.as_atom()).is_some_and(|x| x.eq_ignore_ascii_case("MAXSIZE")) => {
+                                maxsize = o.get(1).and_then(|x| x.as_atom()).and_then(|x| x.parse().ok());
+                                j += 1;
+                            }
+                            _ => {}
+                        }
+                        ret_metadata = Some((entries, maxsize));
                     }
                     _ => return Ok(Resp::Bad("Unknown LIST return option.".into())),
                 }
@@ -1188,9 +1550,22 @@ impl Session {
         let acc = self.account_id();
         let mut mailboxes = self.state.db.list_mailboxes(acc).await?;
         let me = self.account.as_ref().map(|a| a.email.clone()).unwrap_or_default();
-        for (owner, mut mb, _) in self.state.db.shared_with(&me, acc).await? {
+        let mut shared_rights: HashMap<i64, String> = HashMap::new();
+        for (owner, mut mb, rights) in self.state.db.shared_with(&me, acc).await? {
             mb.name = format!("{}/{owner}/{}", acl::SHARED, mb.name);
+            shared_rights.insert(mb.id, rights);
             mailboxes.push(mb);
+        }
+        // RFC 2193: mailboxes kept on other servers, listed by RLIST/RLSUB.
+        let remote: Vec<(String, String)> = if self.remote_list { self.mailbox_referrals().await? } else { vec![] };
+        if !remote.is_empty() {
+            let mut idx = -1;
+            for (name, _) in &remote {
+                if !mailboxes.iter().any(|m| &m.name == name) {
+                    mailboxes.push(Mailbox { id: idx, account_id: acc, name: name.clone(), uidvalidity: 0, uidnext: 0, modseq: 0, recent_uid: 0, special_use: String::new(), keywords: String::new() });
+                    idx -= 1;
+                }
+            }
         }
         let names: HashSet<&str> = mailboxes.iter().map(|m| m.name.as_str()).collect();
         let subs: HashSet<String> = self.state.db.subscriptions(acc).await?.into_iter().collect();
@@ -1272,10 +1647,52 @@ impl Session {
                 line.push_str(" (\"CHILDINFO\" (\"SUBSCRIBED\"))");
             }
             line.push_str("\r\n");
-            lines.push((line, mb.map(|m| (m.id, m.name.clone()))));
+            lines.push((line, mb.filter(|m| m.id > 0).map(|m| (m.id, m.name.clone())), mb.filter(|m| m.id > 0).map(|m| m.account_id)));
         }
-        for (line, id) in lines {
+        let mut longest = 0usize;
+        for (line, id, owner) in lines {
             self.conn.push(&line);
+            if let (Some((mbid, shown)), Some(owner)) = (&id, owner) {
+                if ret_myrights {
+                    let rights = shared_rights.get(mbid).cloned().unwrap_or_else(|| acl::ALL_RIGHTS.to_string());
+                    let mut l = String::from("* MYRIGHTS ");
+                    self.name_out(&mut l, shown);
+                    l.push_str(&format!(" {rights}\r\n"));
+                    self.conn.push(&l);
+                }
+                if let Some((entries, maxsize)) = &ret_metadata {
+                    let all = self.state.db.metadata(*mbid, &[acc, -owner.max(1)]).await?;
+                    let mut l = String::from("* METADATA ");
+                    self.name_out(&mut l, shown);
+                    l.push_str(" (");
+                    let mut parts: Vec<(String, Option<Vec<u8>>)> = vec![];
+                    for e in entries {
+                        let lower = e.to_ascii_lowercase();
+                        let (scope, rel) = match lower.strip_prefix("/private") {
+                            Some(r) => (acc, r.to_string()),
+                            None => (-owner.max(1), lower.strip_prefix("/shared").unwrap_or(&lower).to_string()),
+                        };
+                        let v = all.iter().find(|(o, n, _)| *o == scope && n.to_ascii_lowercase() == rel).map(|x| x.2.clone());
+                        match v {
+                            Some(v) if maxsize.is_some_and(|m| v.len() > m) => longest = longest.max(v.len()),
+                            v => parts.push((e.clone(), v)),
+                        }
+                    }
+                    for (k, (e, v)) in parts.iter().enumerate() {
+                        if k > 0 {
+                            l.push(' ');
+                        }
+                        crate::mime::imap_string(&mut l, e.as_bytes());
+                        l.push(' ');
+                        match v {
+                            None => l.push_str("NIL"),
+                            Some(v) => crate::mime::imap_string(&mut l, v),
+                        }
+                    }
+                    l.push_str(")\r\n");
+                    self.conn.push(&l);
+                }
+            }
             if let (Some(items), Some((id, shown))) = (&ret_status, id) {
                 if let Some(mut mb) = self.state.db.mailbox_by_id(id).await? {
                     mb.name = shown;
@@ -1286,6 +1703,9 @@ impl Session {
                     }
                 }
             }
+        }
+        if longest > 0 {
+            return Ok(Resp::Ok(format!("[METADATA LONGENTRIES {longest}] List completed.")));
         }
         Ok(Resp::Ok(format!("{} completed.", if lsub { "Lsub" } else { "List" })))
     }
@@ -1298,6 +1718,9 @@ impl Session {
             return Ok(Resp::Bad("STATUS expects a list of items.".into()));
         };
         let Some((mb, _)) = self.resolve_mb(&name).await? else {
+            if let Some(url) = self.referral_for(&name).await? {
+                return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+            }
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
         };
         let items: Vec<String> = items.iter().map(|i| i.as_atom().unwrap_or("").to_ascii_uppercase()).collect();
@@ -1336,6 +1759,8 @@ impl Session {
                     continue;
                 }
                 "APPENDLIMIT" => self.state.settings().limits.max_message_bytes as i64,
+                "DELETED" => self.state.db.mailbox_deleted(mb.id).await?.0,
+                "DELETED-STORAGE" => (self.state.db.mailbox_deleted(mb.id).await?.1 + 1023) / 1024,
                 _ => return Ok(Err(format!("Unknown STATUS item {it}."))),
             };
             out.push(format!("{it} {v}"));
@@ -1350,11 +1775,17 @@ impl Session {
         let Some(acc) = self.state.db.get_account(self.account_id()).await? else {
             return Ok(Resp::No("Account not found.".into()));
         };
-        let line = if acc.quota_bytes > 0 {
-            format!("* QUOTA \"\" (STORAGE {} {})\r\n", acc.used_bytes / 1024, acc.quota_bytes / 1024)
-        } else {
-            "* QUOTA \"\" ()\r\n".to_string()
-        };
+        let (count, deleted) = self.state.db.quota_usage(acc.id).await?;
+        let mut res = vec![];
+        if acc.quota_bytes > 0 {
+            // RFC 9208 5.4: DELETED-STORAGE counts against the STORAGE limit.
+            res.push(format!("STORAGE {} {}", acc.used_bytes / 1024, acc.quota_bytes / 1024));
+            res.push(format!("DELETED-STORAGE {} {}", (deleted + 1023) / 1024, acc.quota_bytes / 1024));
+        }
+        if let Some(limit) = crate::server::message_limit(&self.state, acc.id).await? {
+            res.push(format!("MESSAGE {count} {limit}"));
+        }
+        let line = format!("* QUOTA \"\" ({})\r\n", res.join(" "));
         match cmd {
             "GETQUOTAROOT" => {
                 let Some(name) = self.mailbox_arg(args.first()) else {
@@ -1389,6 +1820,9 @@ impl Session {
             return Ok(Resp::Bad("Invalid mailbox name.".into()));
         };
         let Some((mb, rights)) = self.resolve_mb(&name).await? else {
+            if let Some(url) = self.referral_for(&name).await? {
+                return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+            }
             return Ok(Resp::No("[TRYCREATE] Mailbox doesn't exist.".into()));
         };
         if !rights.contains('i') {
@@ -1398,6 +1832,7 @@ impl Session {
         let max = self.state.settings().limits.max_message_bytes as usize;
         // Parse every message first: MULTIAPPEND is all or nothing.
         let mut msgs: Vec<(Vec<String>, Option<i64>, Vec<u8>)> = vec![];
+        let mut notes: Vec<Vec<(String, String, Option<Vec<u8>>)>> = vec![];
         let mut i = 1;
         while i < args.len() {
             let mut flags: Vec<String> = vec![];
@@ -1422,6 +1857,17 @@ impl Session {
                     None => return Ok(Resp::Bad("Invalid date-time.".into())),
                 }
                 i += 1;
+            }
+            // RFC 5257 4.5: `ANNOTATION (entry (attr value))` before the message.
+            let mut ann = vec![];
+            if args.get(i).and_then(|a| a.as_atom()).is_some_and(|a| a.eq_ignore_ascii_case("ANNOTATION")) {
+                let Some(list) = args.get(i + 1) else { return Ok(Resp::Bad("ANNOTATION needs a list.".into())) };
+                ann = match annotate::parse_store(list) {
+                    Ok(a) => a,
+                    Err(e) if e.starts_with('[') => return Ok(Resp::No(e)),
+                    Err(e) => return Ok(Resp::Bad(e)),
+                };
+                i += 2;
             }
             let data = match args.get(i) {
                 Some(Arg::Lit(m)) => crate::util::normalize_crlf(m),
@@ -1481,17 +1927,35 @@ impl Session {
                 return Ok(Resp::No("[TOOBIG] Message too large.".into()));
             }
             msgs.push((flags, date, data));
+            notes.push(ann);
         }
+        // SAVELIMIT (RFC 9738): how many messages one MULTIAPPEND may add.
+        let save = self.state.config.limits.imap_save_limit;
+        if save > 0 && msgs.len() > save {
+            return Ok(Resp::No(format!("[MESSAGELIMIT {save}] Too many messages in one APPEND.")));
+        }
+        let me = self.account_id();
         let mut uids = vec![];
-        for (flags, date, raw) in msgs {
+        for ((flags, date, raw), ann) in msgs.into_iter().zip(notes) {
             match crate::server::store_message(&self.state, acc, &mb, &raw, &flags.join(" "), date).await {
                 Ok(uid) => {
                     self.add_keywords(mb.id, &flags).await?;
+                    if !ann.is_empty() {
+                        if let Some(row) = self.state.db.messages_by_uids(mb.id, uid, uid).await?.first() {
+                            for (entry, attr, value) in &ann {
+                                let o = if attr == "value.shared" { 0 } else { me };
+                                self.state.db.set_annotation(row.id, o, entry, value.as_deref()).await?;
+                            }
+                        }
+                    }
                     uids.push(uid);
                 }
                 Err(crate::server::StoreError::OverQuota) => return Ok(Resp::No("[OVERQUOTA] Quota exceeded.".into())),
                 Err(crate::server::StoreError::Other(e)) => return Err(e),
             }
+        }
+        if let Some(me) = self.account.clone() {
+            imapsieve::run(&self.state, &me, &mb, &uids, "APPEND", &[]).await;
         }
         Ok(Resp::Ok(format!("[APPENDUID {} {}] Append completed.", mb.uidvalidity, seq::compress(&uids))))
     }
@@ -1552,7 +2016,11 @@ impl Session {
         if opts.iter().any(|o| o == "SAVE") {
             return Ok(Resp::Bad("[CANNOT] SAVE isn't allowed with multiple mailboxes.".into()));
         }
-        let key = match Self::parse_criteria(rest, false) {
+        let rest = match self.expand_filters(rest, 0).await {
+            Ok(a) => a,
+            Err(r) => return Ok(r),
+        };
+        let key = match Self::parse_criteria(&rest, false) {
             Ok(k) => k,
             Err(r) => return Ok(r),
         };
@@ -1567,6 +2035,7 @@ impl Session {
             let max_uid = rows.last().map(|r| r.uid).unwrap_or(0);
             let max_msn = rows.len() as i64;
             let candidates = crate::dbx::fts_candidates(&self.state.db, mb.id, &key).await;
+            let notes = if key.needs_annotations() { self.state.db.annotations(&rows.iter().map(|r| r.id).collect::<Vec<_>>(), acc).await? } else { HashMap::new() };
             let mut ids: Vec<(i64, i64)> = vec![];
             for (n, row) in rows.iter().enumerate() {
                 if ticker.due() {
@@ -1592,6 +2061,8 @@ impl Session {
                     thread_id: row.thread_id,
                     saved_at: if row.saved_at > 0 { row.saved_at } else { row.internal_date },
                     content: content.as_ref(),
+                    cmp: self.comparator,
+                    annotations: notes.get(&row.id).map(|v| v.as_slice()).unwrap_or(&[]),
                 };
                 if search::eval(&key, &ctx) {
                     ids.push((row.uid, row.modseq));
@@ -1651,6 +2122,50 @@ impl Session {
             _ => {
                 let mut out: Vec<u8> = b"* URLFETCH".to_vec();
                 for a in args {
+                    // RFC 5524: `(url [BODY | BINARY] [BODYPARTSTRUCTURE])`.
+                    if let Arg::List(items) = a {
+                        let Some(url) = items.first().and_then(|u| u.string()) else { return Ok(Resp::Bad("Invalid URL.".into())) };
+                        let (mut body, mut binary, mut structure) = (false, false, false);
+                        for p in &items[1..] {
+                            match p.as_atom().map(|s| s.to_ascii_uppercase()).as_deref() {
+                                Some("BODY") => body = true,
+                                Some("BINARY") => binary = true,
+                                Some("BODYPARTSTRUCTURE") => structure = true,
+                                _ => return Ok(Resp::Bad("Unknown URLFETCH parameter.".into())),
+                            }
+                        }
+                        if body && binary {
+                            return Ok(Resp::Bad("BODY and BINARY can't both be asked for.".into()));
+                        }
+                        let mut q = String::from(" ");
+                        crate::mime::imap_string(&mut q, url.as_bytes());
+                        out.extend_from_slice(q.as_bytes());
+                        let Some(f) = urlauth::fetch_ext(&self.state, &url, Some(&me), false, binary, structure).await? else {
+                            out.extend_from_slice(b" NIL");
+                            continue;
+                        };
+                        let mut parts: Vec<Vec<u8>> = Vec::new();
+                        if body || binary {
+                            let mut p = if binary { b"BINARY ".to_vec() } else { b"BODY ".to_vec() };
+                            match &f.data {
+                                Some(d) => {
+                                    let tilde = if binary && d.contains(&0) { "~" } else { "" };
+                                    p.extend_from_slice(format!("{tilde}{{{}}}\r\n", d.len()).as_bytes());
+                                    p.extend_from_slice(d);
+                                }
+                                None => p.extend_from_slice(b"NIL"),
+                            }
+                            parts.push(p);
+                        }
+                        if structure {
+                            let s = f.structure.as_deref().unwrap_or("NIL");
+                            parts.push(format!("BODYPARTSTRUCTURE {s}").into_bytes());
+                        }
+                        out.extend_from_slice(b" (");
+                        out.extend_from_slice(&parts.join(&b' '));
+                        out.push(b')');
+                        continue;
+                    }
                     let Some(url) = a.string() else { return Ok(Resp::Bad("Invalid URL.".into())) };
                     let mut q = String::from(" ");
                     crate::mime::imap_string(&mut q, url.as_bytes());
@@ -2119,6 +2634,13 @@ impl Session {
         let max_uid = sel.view.last().map(|e| e.uid).unwrap_or(0);
         let max_msn = sel.view.len() as i64;
         let candidates = crate::dbx::fts_candidates(&self.state.db, sel.mb.id, key).await;
+        let notes = if key.needs_annotations() {
+            let me = self.account.as_ref().map(|a| a.id).unwrap_or(0);
+            self.state.db.annotations(&rows.values().map(|r| r.id).collect::<Vec<_>>(), me).await?
+        } else {
+            HashMap::new()
+        };
+        let cmp = self.comparator;
         let mut hits = vec![];
         let mut ticker = progress::Ticker::new(self.progress_every());
         let total = sel.view.len();
@@ -2155,6 +2677,8 @@ impl Session {
                 thread_id: row.thread_id,
                 saved_at: if row.saved_at > 0 { row.saved_at } else { row.internal_date },
                 content: content.as_ref(),
+                cmp,
+                annotations: notes.get(&row.id).map(|v| v.as_slice()).unwrap_or(&[]),
             };
             if search::eval(key, &ctx) {
                 hits.push(i);
@@ -2236,7 +2760,11 @@ impl Session {
             Ok(x) => x,
             Err(r) => return Ok(r),
         };
-        let key = match Self::parse_criteria(args, false) {
+        let args = match self.expand_filters(args, 0).await {
+            Ok(a) => a,
+            Err(r) => return Ok(r),
+        };
+        let key = match Self::parse_criteria(&args, false) {
             Ok(k) => k,
             Err(r) => return Ok(r),
         };
@@ -2273,7 +2801,9 @@ impl Session {
     }
 
     /// Sort/thread items for view indices (decoded headers, computed if missing).
-    async fn items_for(&mut self, idx: &[usize], rows: &HashMap<i64, crate::db::MessageRow>) -> Vec<sort::Item> {
+    async fn items_for(&mut self, idx: &[usize], rows: &HashMap<i64, crate::db::MessageRow>, anns: &[(String, String)]) -> anyhow::Result<Vec<sort::Item>> {
+        let me = self.account_id();
+        let notes = if anns.is_empty() { HashMap::new() } else { self.state.db.annotations(&rows.values().map(|r| r.id).collect::<Vec<_>>(), me).await? };
         let sel = self.sel.as_ref().unwrap();
         let mut out = Vec::with_capacity(idx.len());
         let mut ticker = progress::Ticker::new(self.progress_every());
@@ -2291,9 +2821,17 @@ impl Session {
                     Err(_) => Default::default(),
                 },
             };
-            out.push(sort::Item { msn: i as i64 + 1, uid: e.uid, size: row.size, internal: row.internal_date, meta });
+            let ann = anns
+                .iter()
+                .map(|(entry, attr)| {
+                    let found = notes.get(&row.id).and_then(|l| l.iter().find(|(e, _, _)| e.eq_ignore_ascii_case(entry)));
+                    let v = found.and_then(|(_, p, sh)| if attr == "value.priv" { p.clone() } else { sh.clone() });
+                    v.map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()
+                })
+                .collect();
+            out.push(sort::Item { msn: i as i64 + 1, uid: e.uid, size: row.size, internal: row.internal_date, meta, ann });
         }
-        out
+        Ok(out)
     }
 
     async fn sort(&mut self, args: &[Arg], uid: bool) -> anyhow::Result<Resp> {
@@ -2304,12 +2842,16 @@ impl Session {
         let Some(Arg::List(crit)) = args.first() else {
             return Ok(Resp::Bad("SORT expects sort criteria.".into()));
         };
-        let atoms: Vec<String> = crit.iter().filter_map(|a| a.as_atom().map(String::from)).collect();
-        let crits = match sort::parse_criteria(&atoms) {
+        let atoms: Vec<String> = crit.iter().filter_map(|a| a.string()).collect();
+        let (crits, anns) = match sort::parse_criteria_ann(&atoms) {
             Ok(c) => c,
             Err(e) => return Ok(Resp::Bad(format!("{e}."))),
         };
-        let key = match Self::parse_criteria(&args[1..], true) {
+        let rest = match self.expand_filters(&args[1..], 0).await {
+            Ok(a) => a,
+            Err(r) => return Ok(r),
+        };
+        let key = match Self::parse_criteria(&rest, true) {
             Ok(k) => k,
             Err(r) => return Ok(r),
         };
@@ -2318,8 +2860,8 @@ impl Session {
             self.enable_condstore();
         }
         let (hits, rows) = self.matching(&key).await?;
-        let mut items = self.items_for(&hits, &rows).await;
-        sort::sort(&mut items, &crits);
+        let mut items = self.items_for(&hits, &rows, &anns).await?;
+        sort::sort_with(&mut items, &crits, self.comparator);
         let sel = self.sel.as_ref().unwrap();
         let ids: Vec<(i64, i64)> = items
             .iter()
@@ -2346,12 +2888,16 @@ impl Session {
         if alg != "REFERENCES" && alg != "ORDEREDSUBJECT" {
             return Ok(Resp::Bad("Unsupported threading algorithm.".into()));
         }
-        let key = match Self::parse_criteria(args.get(1..).unwrap_or(&[]), true) {
+        let rest = match self.expand_filters(args.get(1..).unwrap_or(&[]), 0).await {
+            Ok(a) => a,
+            Err(r) => return Ok(r),
+        };
+        let key = match Self::parse_criteria(&rest, true) {
             Ok(k) => k,
             Err(r) => return Ok(r),
         };
         let (hits, rows) = self.matching(&key).await?;
-        let items = self.items_for(&hits, &rows).await;
+        let items = self.items_for(&hits, &rows, &[]).await?;
         let t = if alg == "REFERENCES" { sort::thread_references(&items, uid) } else { sort::thread_orderedsubject(&items, uid) };
         if t.is_empty() {
             self.conn.push("* THREAD\r\n");
@@ -2425,6 +2971,10 @@ impl Session {
         if idx.is_empty() {
             return Ok(Resp::Ok("Fetch completed.".into()));
         }
+        let limit_code = match self.apply_limit(&mut idx, uid, false) {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
         let needs_content = atts.iter().any(|a| a.needs_content());
         let needs_parse = atts.iter().any(|a| a.needs_parse());
         let sets_seen = atts.iter().any(|a| a.sets_seen());
@@ -2438,6 +2988,12 @@ impl Session {
         };
         let rows: HashMap<i64, crate::db::MessageRow> =
             self.state.db.messages_by_uids(mb_id, lo, hi).await?.into_iter().map(|r| (r.uid, r)).collect();
+        let notes = if atts.iter().any(|a| matches!(a, Att::Annotation(_))) {
+            let me = self.account_id();
+            self.state.db.annotations(&rows.values().map(|r| r.id).collect::<Vec<_>>(), me).await?
+        } else {
+            HashMap::new()
+        };
         let mut missing = false;
         let mut seen_updates = vec![];
         for i in idx {
@@ -2528,6 +3084,7 @@ impl Session {
                         crate::mime::imap_string(&mut s, preview.as_bytes());
                         push(&mut buf, s)
                     }
+                    Att::Annotation(req) => push(&mut buf, annotate::format(req, notes.get(&row.id).unwrap_or(&vec![]))),
                     Att::Rfc822 => literal(&mut buf, "RFC822", raw.as_ref().unwrap(), false),
                     Att::Rfc822Header | Att::Rfc822Text => {
                         let r = raw.as_ref().unwrap();
@@ -2588,7 +3145,7 @@ impl Session {
         if missing {
             return Ok(Resp::No("[EXPUNGEISSUED] Some of the requested messages no longer exist.".into()));
         }
-        Ok(Resp::Ok("Fetch completed.".into()))
+        Ok(Resp::Ok(format!("{limit_code}Fetch completed.")))
     }
 
 
@@ -2610,11 +3167,18 @@ impl Session {
         if args.len() < a + 2 {
             return Ok(Resp::Bad("STORE expects a message set, an item and flags.".into()));
         }
-        let idx = match self.targets(args.first(), uid) {
+        let mut idx = match self.targets(args.first(), uid) {
             Ok(v) => v,
             Err(r) => return Ok(r),
         };
+        let limit_code = match self.apply_limit(&mut idx, uid, false) {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
         let item = args[a].as_atom().unwrap_or("").to_ascii_uppercase();
+        if item == "ANNOTATION" || item == "ANNOTATION.SILENT" {
+            return self.store_annotation(&idx, &args[a + 1], uid, item.ends_with(".SILENT"), &limit_code).await;
+        }
         let (mode, silent) = match item.as_str() {
             "FLAGS" => ('=', false),
             "FLAGS.SILENT" => ('=', true),
@@ -2659,9 +3223,13 @@ impl Session {
         self.sync_keywords().await?;
         let (condstore, uidonly) = (self.condstore, self.uidonly);
         let sel = self.sel.as_mut().unwrap();
+        let mut flagged: Vec<i64> = vec![];
         for &(i, uid_) in &targets {
             let Some((f, m)) = result.get(&uid_) else { continue };
             let changed = sel.view[i].modseq != *m;
+            if changed {
+                flagged.push(uid_);
+            }
             sel.view[i].flags = f.clone();
             sel.view[i].modseq = *m;
             let uid_part = if uid { format!("UID {uid_} ") } else { String::new() };
@@ -2673,6 +3241,12 @@ impl Session {
                 self.conn.push(&if uidonly { format!("* {uid_} UIDFETCH (MODSEQ ({m}))\r\n") } else { format!("* {} FETCH ({uid_part}MODSEQ ({m}))\r\n", i + 1) });
             }
         }
+        if !flagged.is_empty() {
+            if let (Some(me), Some(mb)) = (self.account.clone(), self.sel.as_ref().map(|s| s.mb.clone())) {
+                imapsieve::run(&self.state, &me, &mb, &flagged, "FLAG", &flags).await;
+            }
+        }
+        let sel = self.sel.as_mut().unwrap();
         if !res.modified.is_empty() {
             let ids: Vec<i64> = if uid {
                 res.modified.clone()
@@ -2687,7 +3261,74 @@ impl Session {
             };
             return Ok(Resp::Ok(format!("[MODIFIED {}] Conditional STORE failed.", seq::compress(&ids))));
         }
-        Ok(Resp::Ok("Store completed.".into()))
+        Ok(Resp::Ok(format!("{limit_code}Store completed.")))
+    }
+
+    /// STORE ... ANNOTATION (RFC 5257 4.4): set or remove annotation values.
+    async fn store_annotation(&mut self, idx: &[usize], arg: &Arg, uid: bool, silent: bool, limit_code: &str) -> anyhow::Result<Resp> {
+        let changes = match annotate::parse_store(arg) {
+            Ok(c) => c,
+            Err(e) if e.starts_with('[') => return Ok(Resp::No(e)),
+            Err(e) => return Ok(Resp::Bad(e)),
+        };
+        let me = self.account_id();
+        let (mb_id, owner, rights, read_only) = {
+            let sel = self.sel.as_ref().unwrap();
+            (sel.mb.id, sel.mb.account_id, sel.rights.clone(), sel.read_only)
+        };
+        // value.priv needs read access; value.shared needs write access.
+        if read_only && changes.iter().any(|c| c.1 == "value.shared") {
+            return Ok(Resp::No("[READ-ONLY] Mailbox is read-only.".into()));
+        }
+        if changes.iter().any(|c| c.1 == "value.shared") && owner != me && !rights.contains('w') {
+            return Ok(Resp::No("[NOPERM] You may not set shared annotations here.".into()));
+        }
+        let targets: Vec<(usize, i64)> = {
+            let sel = self.sel.as_ref().unwrap();
+            idx.iter().filter(|&&i| !sel.view[i].expunged).map(|&i| (i, sel.view[i].uid)).collect()
+        };
+        if targets.is_empty() {
+            return Ok(Resp::Ok("Store completed.".into()));
+        }
+        let lo = targets.iter().map(|t| t.1).min().unwrap_or(0);
+        let hi = targets.iter().map(|t| t.1).max().unwrap_or(0);
+        let rows: HashMap<i64, i64> = self.state.db.messages_by_uids(mb_id, lo, hi).await?.into_iter().map(|r| (r.uid, r.id)).collect();
+        for (_, u) in &targets {
+            let Some(id) = rows.get(u) else { continue };
+            if changes.iter().any(|c| c.2.is_some()) && self.state.db.annotation_count(*id).await? >= annotate::MAX_ENTRIES {
+                return Ok(Resp::No("[ANNOTATE TOOMANY] Too many annotations on this message.".into()));
+            }
+            for (entry, attr, value) in &changes {
+                let o = if attr == "value.shared" { 0 } else { me };
+                self.state.db.set_annotation(*id, o, entry, value.as_deref()).await?;
+            }
+        }
+        let uids: Vec<i64> = targets.iter().map(|t| t.1).collect();
+        let modseq = self.state.db.touch_messages(mb_id, &uids).await?;
+        self.state.hub.notify(mb_id);
+        let (condstore, uidonly) = (self.condstore, self.uidonly);
+        let notes = self.state.db.annotations(&rows.values().copied().collect::<Vec<_>>(), me).await?;
+        let req = annotate::Request { entries: changes.iter().map(|c| c.0.clone()).collect(), attrs: changes.iter().map(|c| c.1.clone()).collect() };
+        let sel = self.sel.as_mut().unwrap();
+        for (i, u) in &targets {
+            sel.view[*i].modseq = modseq;
+            let mut items = vec![];
+            if uid && !uidonly {
+                items.push(format!("UID {u}"));
+            }
+            if !silent {
+                let empty = vec![];
+                items.push(annotate::format(&req, rows.get(u).and_then(|id| notes.get(id)).unwrap_or(&empty)));
+            }
+            if condstore {
+                items.push(format!("MODSEQ ({modseq})"));
+            }
+            if silent && !condstore {
+                continue;
+            }
+            self.conn.push(&if uidonly { format!("* {u} UIDFETCH ({})\r\n", items.join(" ")) } else { format!("* {} FETCH ({})\r\n", i + 1, items.join(" ")) });
+        }
+        Ok(Resp::Ok(format!("{limit_code}Store completed.")))
     }
 
     async fn sync_keywords(&mut self) -> anyhow::Result<()> {
@@ -2713,13 +3354,20 @@ impl Session {
         if args.len() != 2 {
             return Ok(Resp::Bad("Expected a message set and a mailbox.".into()));
         }
-        let idx = match self.targets(args.first(), uid) {
+        let mut idx = match self.targets(args.first(), uid) {
             Ok(v) => v,
+            Err(r) => return Ok(r),
+        };
+        let limit_code = match self.apply_limit(&mut idx, uid, true) {
+            Ok(c) => c,
             Err(r) => return Ok(r),
         };
         let Some(name) = self.mailbox_arg(args.get(1)) else {
             return Ok(Resp::Bad("Invalid mailbox name.".into()));
         };
+        if let Some(url) = self.referral_for(&name).await? {
+            return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+        }
         let Some((dst, dst_rights)) = self.resolve_mb(&name).await? else {
             return Ok(Resp::No("[TRYCREATE] Mailbox doesn't exist.".into()));
         };
@@ -2737,6 +3385,10 @@ impl Session {
         let uids: Vec<i64> = idx.iter().filter(|&&i| !sel.view[i].expunged).map(|&i| sel.view[i].uid).collect();
         if uids.is_empty() {
             return Ok(Resp::Ok(if mv { "No messages moved." } else { "No messages copied." }.into()));
+        }
+        // Message limit: copies, and moves into another person's mailbox.
+        if (!mv || src_owner != acc) && !crate::server::message_room(&self.state, acc, uids.len() as i64).await? {
+            return Ok(Resp::No("[OVERQUOTA] Too many messages.".into()));
         }
         // Quota: copies count against the account.
         if let Some(a) = self.state.db.get_account(acc).await? {
@@ -2769,10 +3421,18 @@ impl Session {
             self.state.db.add_usage(acc, added).await?;
             pairs
         };
+        if !in_place {
+            self.state.db.copy_annotations(src_id, dst.id, &pairs).await?;
+        }
         self.state.hub.notify(dst.id);
         let dst = self.state.db.mailbox_by_id(dst.id).await?.unwrap_or(dst);
         let src_uids: Vec<i64> = pairs.iter().map(|p| p.0).collect();
         let dst_uids: Vec<i64> = pairs.iter().map(|p| p.1).collect();
+        // IMAPSIEVE (RFC 6785): the destination's script runs on what came in.
+        let me = self.account.clone();
+        if let Some(me) = &me {
+            imapsieve::run(&self.state, me, &dst, &dst_uids, "COPY", &[]).await;
+        }
         let code = if pairs.is_empty() {
             String::new()
         } else {
@@ -2786,7 +3446,11 @@ impl Session {
                 self.state.blobs.delete_all(&blobs).await;
             }
             self.state.hub.notify(src_id);
-            return Ok(Resp::Ok("Move completed.".into()));
+            return Ok(Resp::Ok(format!("{limit_code}Move completed.")));
+        }
+        if !limit_code.is_empty() {
+            self.conn.push(&format!("* OK {code}Copied.\r\n"));
+            return Ok(Resp::Ok(format!("{limit_code}Copy completed.")));
         }
         Ok(Resp::Ok(format!("{code}Copy completed.")))
     }
@@ -3095,6 +3759,11 @@ impl Session {
                 Ev::Others(first) => {
                     self.notify_others_from(Some(first)).await?;
                     self.conn.flush().await?;
+                }
+                Ev::Change | Ev::Poll if self.revoked() => {
+                    self.conn.push("* BYE [UNAVAILABLE] This mailbox left Open mode; sign in again.\r\n");
+                    self.logout = true;
+                    return Ok(Resp::Ok("Idle ended.".into()));
                 }
                 Ev::Change | Ev::Poll => {
                     self.sync(true).await?;

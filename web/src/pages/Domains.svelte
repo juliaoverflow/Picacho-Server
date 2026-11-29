@@ -137,7 +137,14 @@
     ['local', 'Local mailboxes', 'Store mail in accounts on this server.'],
     ['relay', 'Forward to a server', 'Accept mail and pass it to another SMTP server (backup MX, gateway).'],
     ['webhook', 'Send to a webhook', 'POST each message to your application.'],
+    ['odmr', 'Hold for collection', 'Keep mail until a server that connects now and then collects it (ODMR, ATRN).'],
   ];
+  const LINE2 = { relay: 'Forwarded to a server', webhook: 'Delivered to a webhook', odmr: 'Held for collection' };
+  // Switching to or from ODMR: the transport field means something else there.
+  function pickMode(f, id) {
+    if ((f.mode === 'odmr') !== (id === 'odmr')) f.transport = id === 'odmr' || id === 'local' ? '' : (transports[0]?.id ?? '');
+    f.mode = id;
+  }
 </script>
 
 <div class="panes" class:has-detail={!!selectedId}>
@@ -156,7 +163,7 @@
           <Avatar text={d.name.replace(/\..*/, '')} />
           <div class="main">
             <div class="top"><span class="name">{d.name}</span><span class="meta">{date(d.created_at)}</span></div>
-            <div class="line2">{d.mode === 'local' ? `${d.accounts} account${d.accounts === 1 ? '' : 's'}` : d.mode === 'relay' ? 'Forwarded to a server' : 'Delivered to a webhook'}</div>
+            <div class="line2">{d.mode === 'local' ? `${d.accounts} account${d.accounts === 1 ? '' : 's'}` : LINE2[d.mode] ?? d.mode}</div>
             <div class="line3">{d.has_dkim ? `DKIM · ${d.dkim_selector}` : 'No DKIM key'}{d.catch_all ? ' · catch-all' : ''}</div>
           </div>
         </button>
@@ -191,10 +198,16 @@
           <p class="sub">What happens to mail sent to addresses at {detail.name}.</p>
           <div class="modes">
             {#each MODES as [id, title, sub]}
-              <button class="mode" class:on={form.mode === id} onclick={() => (form.mode = id)}><strong>{title}</strong><span>{sub}</span></button>
+              <button class="mode" class:on={form.mode === id} onclick={() => pickMode(form, id)}><strong>{title}</strong><span>{sub}</span></button>
             {/each}
           </div>
-          {#if form.mode !== 'local'}
+          {#if form.mode === 'odmr'}
+            <label class="field" style="margin-top:14px">
+              <span>Who may collect it</span>
+              <input class="input mono" bind:value={form.transport} placeholder="relay@example.com" />
+              <span class="hint">Addresses of accounts here, separated by commas. Their server signs in on port 366 and turns the connection around with ATRN to receive the waiting mail (needs <code>listen.odmr</code> in config.toml).</span>
+            </label>
+          {:else if form.mode !== 'local'}
             <label class="field" style="margin-top:14px">
               <span>Transport</span>
               <select class="input" bind:value={form.transport}>
@@ -247,9 +260,14 @@
   <form id="new-domain" onsubmit={create} style="display:grid;gap:14px">
     <label class="field"><span>Domain name</span><input class="input" bind:value={draft.name} placeholder="example.org" autofocus required /></label>
     <label class="field"><span>Handling</span>
-      <select class="input" bind:value={draft.mode}>{#each MODES as [id, t]}<option value={id}>{t}</option>{/each}</select>
+      <select class="input" value={draft.mode} onchange={(e) => pickMode(draft, e.target.value)}>{#each MODES as [id, t]}<option value={id}>{t}</option>{/each}</select>
     </label>
-    {#if draft.mode !== 'local'}
+    {#if draft.mode === 'odmr'}
+      <label class="field"><span>Who may collect it</span>
+        <input class="input mono" bind:value={draft.transport} placeholder="relay@example.com" />
+        <span class="hint">Addresses of accounts here, separated by commas.</span>
+      </label>
+    {:else if draft.mode !== 'local'}
       <label class="field"><span>Transport</span>
         <select class="input" bind:value={draft.transport}>{#each transports as t}<option value={t.id}>{t.name || t.id}</option>{/each}</select>
         {#if !transports.length}<span class="error-text">Create an SMTP or webhook transport under Delivery first.</span>{/if}

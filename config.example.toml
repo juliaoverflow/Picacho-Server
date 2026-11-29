@@ -17,6 +17,8 @@
 # managesieve = ["0.0.0.0:4190"]  # mail filters (RFC 5804)
 # pop3        = ["0.0.0.0:110"]   # POP3 with STLS; off unless listed
 # pop3s       = ["0.0.0.0:995"]   # POP3, implicit TLS; off unless listed
+# mtqp        = ["0.0.0.0:1038"]  # message tracking queries (RFC 3887); SMTP offers MTRK only while this listens
+# odmr        = ["0.0.0.0:366"]   # On-Demand Mail Relay (RFC 2645, ATRN) for domains in "odmr" mode; off unless listed
 # proxy_protocol_from = []
 
 [tls]
@@ -26,6 +28,7 @@
 # key  = "/etc/letsencrypt/live/mail.example.com/privkey.pem"
 # min_version = "1.2"             # or "1.3"
 # watch_files = false             # reload cert/key when they change on disk
+# client_ca = "/etc/picacho/client-ca.pem"   # client certificates from these CAs sign in (SASL EXTERNAL)
 
 # [tls.acme]
 # Automatic certificates (Let's Encrypt by default). HTTP-01 challenges are
@@ -116,6 +119,8 @@
 # auth_timeout_secs = 60
 # shutdown_grace_secs = 30        # on SIGTERM, wait this long for sessions and deliveries
 # imap_progress_ms = 2000         # IMAP INPROGRESS reports on long commands, this often
+# imap_message_limit = 100000     # most messages one IMAP command may name (MESSAGELIMIT, RFC 9738); 0: no limit
+# imap_save_limit = 10000         # most messages one COPY, MOVE or APPEND may add (SAVELIMIT)
 
 # [kerberos]
 # Kerberos sign-in (SASL GSSAPI) for IMAP, SMTP, POP3 and ManageSieve.
@@ -126,6 +131,12 @@
 
 [dns]
 # resolver = "system"             # "cloudflare", "google", "quad9"
+
+[smime]
+# S/MIME signature checks for JMAP (smimeStatus, RFC 9219). Signers are
+# trusted when they chain to the system's certificate bundle or to one of
+# these PEM or DER files.
+# trust_anchors = ["/etc/picacho/smime-ca.pem"]
 
 [zero_access]
 # Pinal's zero-access mail (src/za.rs). With these set, accounts linked to

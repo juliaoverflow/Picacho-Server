@@ -49,6 +49,15 @@ impl Stream {
         }
     }
 
+    /// The client's verified TLS certificate (DER), if it sent one.
+    pub fn peer_cert(&self) -> Option<Vec<u8>> {
+        match self {
+            Stream::Deflate(d) => d.inner.peer_cert(),
+            Stream::Tls(t) => t.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec()),
+            _ => None,
+        }
+    }
+
     pub fn tls_info(&self) -> Option<String> {
         if let Stream::Deflate(d) = self {
             return d.inner.tls_info();

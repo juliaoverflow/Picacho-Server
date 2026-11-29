@@ -2,11 +2,17 @@
 //! for JMAP for Calendars and Contacts over the same resources CalDAV and
 //! CardDAV serve.
 //!
-//! Converted both ways: title, description, start/duration/time zone,
-//! all-day, status, sequence, free/busy, location, recurrence rules,
-//! exclusions and changed occurrences, participants and alerts; for cards,
-//! name, emails, phones, addresses, organization, note, birthday, photo and
-//! group members. A JMAP change updates the stored iCalendar/vCard property
+//! Converted both ways: title, description (and STYLED-DESCRIPTION as
+//! descriptionContentType), start/duration/time zone, all-day, status,
+//! sequence, free/busy, priority, keywords (CATEGORIES), categories
+//! (CONCEPT), relatedTo, links (ATTACH, IMAGE, LINK, URL), locations
+//! (LOCATION, GEO, VLOCATION), virtualLocations (CONFERENCE), recurrence
+//! rules (with RSCALE/SKIP), exclusions and changed occurrences,
+//! participants and alerts; for cards, name, emails, phones, structured
+//! addresses (RFC 9554 components, LABEL, CC, GEO, TZ), organization, note,
+//! birth and death dates and places, speakToAs (GRAMGENDER, PRONOUNS),
+//! onlineServices (SOCIALPROFILE, IMPP), preferredLanguages (LANG), links
+//! (URL, CONTACT-URI), created, photo and group members. A JMAP change updates the stored iCalendar/vCard property
 //! by property, so what JSCalendar/JSContact doesn't describe is kept.
 use super::ical::{self, Comp, Prop, When};
 use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Utc};
@@ -147,6 +153,13 @@ fn rule_of(rrule: &str, zone: Option<&str>) -> Option<Value> {
             "WKST" => {
                 r.insert("firstDayOfWeek".into(), json!(v.to_ascii_lowercase()));
             }
+            // RFC 7529 / RFC 8984 4.3.3: the calendar system and leap-day handling.
+            "RSCALE" => {
+                r.insert("rscale".into(), json!(v.to_ascii_lowercase()));
+            }
+            "SKIP" => {
+                r.insert("skip".into(), json!(v.to_ascii_lowercase()));
+            }
             "BYDAY" => {
                 let days: Vec<Value> = v
                     .split(',')
@@ -181,7 +194,16 @@ fn rule_of(rrule: &str, zone: Option<&str>) -> Option<Value> {
 }
 
 fn rrule_of(rule: &Value, zone: Option<&str>) -> Option<String> {
-    let mut parts = vec![format!("FREQ={}", rule["frequency"].as_str()?.to_ascii_uppercase())];
+    let mut parts = vec![];
+    // RFC 7529 3.1: RSCALE first; SKIP only with it, and "omit" is the default.
+    let rscale = rule["rscale"].as_str().filter(|r| !r.eq_ignore_ascii_case("gregorian") && valid_token(r));
+    if let Some(r) = rscale {
+        parts.push(format!("RSCALE={}", r.to_ascii_uppercase()));
+    }
+    parts.push(format!("FREQ={}", rule["frequency"].as_str().filter(|f| valid_token(f))?.to_ascii_uppercase()));
+    if let Some(sk) = rule["skip"].as_str().filter(|s| rscale.is_some() && matches!(*s, "backward" | "forward")) {
+        parts.push(format!("SKIP={}", sk.to_ascii_uppercase()));
+    }
     if let Some(n) = rule["interval"].as_u64().filter(|n| *n > 1) {
         parts.push(format!("INTERVAL={n}"));
     }
@@ -191,7 +213,7 @@ fn rrule_of(rule: &Value, zone: Option<&str>) -> Option<String> {
     if let Some(u) = rule["until"].as_str() {
         parts.push(format!("UNTIL={}", ical::fmt_utc(to_utc(u, zone)?)));
     }
-    if let Some(d) = rule["firstDayOfWeek"].as_str() {
+    if let Some(d) = rule["firstDayOfWeek"].as_str().filter(|d| DAYS.contains(d)) {
         parts.push(format!("WKST={}", d.to_ascii_uppercase()));
     }
     if let Some(days) = rule["byDay"].as_array() {
@@ -210,7 +232,8 @@ fn rrule_of(rule: &Value, zone: Option<&str>) -> Option<String> {
         }
     }
     if let Some(m) = rule["byMonth"].as_array() {
-        let list: Vec<String> = m.iter().filter_map(|x| x.as_str().map(String::from).or_else(|| x.as_i64().map(|n| n.to_string()))).collect();
+        // Strings, as "5L" is a leap month (RFC 7529 4.2).
+        let list: Vec<String> = m.iter().filter_map(|x| x.as_str().filter(|v| valid_token(v)).map(String::from).or_else(|| x.as_i64().map(|n| n.to_string()))).collect();
         if !list.is_empty() {
             parts.push(format!("BYMONTH={}", list.join(",")));
         }
@@ -225,6 +248,108 @@ fn rrule_of(rule: &Value, zone: Option<&str>) -> Option<String> {
     }
     Some(parts.join(";"))
 }
+
+/// A bare iCalendar token (rule values): letters, digits and '-'.
+fn valid_token(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A property or parameter value from JSON: no line breaks.
+fn clean(v: &str) -> Option<String> {
+    let v = v.trim();
+    (!v.is_empty() && !v.contains(['\r', '\n'])).then(|| v.to_string())
+}
+
+/// The values of a list property (CATEGORIES, LOCATION-TYPE), split at
+/// unescaped commas.
+fn list_values(v: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut esc = false;
+    for c in v.chars() {
+        if esc {
+            cur.push('\\');
+            cur.push(c);
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else if c == ',' {
+            out.push(unescape(&cur).trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(unescape(&cur).trim().to_string());
+    out.retain(|x| !x.is_empty());
+    out
+}
+
+/// The keys of a JSON `{key: true}` set.
+fn true_keys(v: &Value) -> Vec<String> {
+    v.as_object().into_iter().flatten().filter(|(_, on)| on.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect()
+}
+
+/// iCalendar GEO (`lat;lon`) as a geo: URI, and back.
+fn geo_uri(v: &str) -> Option<String> {
+    let (lat, lon) = v.split_once(';')?;
+    let (lat, lon) = (lat.trim().parse::<f64>().ok()?, lon.trim().parse::<f64>().ok()?);
+    Some(format!("geo:{lat},{lon}"))
+}
+fn geo_value(uri: &str) -> Option<String> {
+    let rest = uri.trim().strip_prefix("geo:")?;
+    let coords = rest.split(';').next()?;
+    let mut it = coords.split(',');
+    let (lat, lon) = (it.next()?.trim().parse::<f64>().ok()?, it.next()?.trim().parse::<f64>().ok()?);
+    Some(format!("{lat};{lon}"))
+}
+
+/// HTML as plain text, for the DESCRIPTION beside a STYLED-DESCRIPTION.
+fn html_text(h: &str) -> String {
+    let t = h.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n").replace("</p>", "\n");
+    let t = crate::filter::bayes::strip_html(&t);
+    let t = t.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    t.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
+/// A JSCalendar Link for an ATTACH, IMAGE, LINK (RFC 9253) or URL.
+fn link_of(pr: &Prop) -> Option<Value> {
+    if pr.param("ENCODING").is_some() || pr.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("BINARY")) {
+        return None;
+    }
+    let href = pr.value.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let mut l = json!({"@type": "Link", "href": href});
+    match pr.name.to_ascii_uppercase().as_str() {
+        "ATTACH" => l["rel"] = json!("enclosure"),
+        "IMAGE" => {
+            l["rel"] = json!("icon");
+            if let Some(d) = pr.param("DISPLAY") {
+                l["display"] = json!(d.to_ascii_lowercase());
+            }
+        }
+        "URL" => l["rel"] = json!("describedby"),
+        _ => {
+            if let Some(r) = pr.param("LINKREL") {
+                l["rel"] = json!(r.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(t) = pr.param("FMTTYPE") {
+        l["contentType"] = json!(t);
+    }
+    if let Some(n) = pr.param("SIZE").and_then(|n| n.parse::<u64>().ok()) {
+        l["size"] = json!(n);
+    }
+    if let Some(t) = pr.param("FILENAME").or(pr.param("LABEL")) {
+        l["title"] = json!(t);
+    }
+    Some(l)
+}
+
+const FEATURES: [&str; 7] = ["audio", "chat", "feed", "moderator", "phone", "screen", "video"];
 
 // ------------------------------------------------------------------ events
 
@@ -307,14 +432,109 @@ fn event_props(c: &Comp) -> Map<String, Value> {
     if let Some(s) = c.prop("SEQUENCE").and_then(|x| x.value.parse::<u64>().ok()) {
         o.insert("sequence".into(), json!(s));
     }
-    if let Some(l) = c.prop("LOCATION").filter(|l| !l.value.is_empty()) {
-        o.insert("locations".into(), json!({"l1": {"@type": "Location", "name": unescape(&l.value)}}));
-    }
     if let Some(t) = c.prop("TRANSP") {
         o.insert("freeBusyStatus".into(), json!(if t.value.eq_ignore_ascii_case("TRANSPARENT") { "free" } else { "busy" }));
     }
     if let Some(pc) = c.prop("PERCENT-COMPLETE").and_then(|x| x.value.parse::<u64>().ok()) {
         o.insert("percentComplete".into(), json!(pc));
+    }
+    if let Some(n) = c.prop("PRIORITY").and_then(|x| x.value.trim().parse::<u8>().ok()).filter(|n| *n > 0) {
+        o.insert("priority".into(), json!(n.min(9)));
+    }
+    // RFC 8984 4.2.9 / 4.2.10: CATEGORIES as keywords; RFC 9253 CONCEPT
+    // (URIs) as categories.
+    let kw: Map<String, Value> = c.props_named("CATEGORIES").flat_map(|x| list_values(&x.value)).map(|k| (k, json!(true))).collect();
+    if !kw.is_empty() {
+        o.insert("keywords".into(), Value::Object(kw));
+    }
+    let cats: Map<String, Value> = c.props_named("CONCEPT").filter_map(|x| clean(&x.value)).map(|k| (k, json!(true))).collect();
+    if !cats.is_empty() {
+        o.insert("categories".into(), Value::Object(cats));
+    }
+    let mut rel = Map::new();
+    for r in c.props_named("RELATED-TO") {
+        let kind = r.param("RELTYPE").unwrap_or("PARENT").to_ascii_lowercase();
+        let e = rel.entry(r.value.trim().to_string()).or_insert_with(|| json!({"@type": "Relation", "relation": {}}));
+        e["relation"][kind] = json!(true);
+    }
+    if !rel.is_empty() {
+        o.insert("relatedTo".into(), Value::Object(rel));
+    }
+    let mut links = Map::new();
+    for (prefix, name) in [("k", "ATTACH"), ("i", "IMAGE"), ("l", "LINK"), ("u", "URL")] {
+        for (i, l) in c.props_named(name).filter_map(link_of).enumerate() {
+            links.insert(format!("{prefix}{}", i + 1), l);
+        }
+    }
+    if !links.is_empty() {
+        o.insert("links".into(), Value::Object(links));
+    }
+    // Locations: LOCATION and GEO, and RFC 9073 VLOCATIONs.
+    let mut locs = Map::new();
+    let geo = c.prop("GEO").and_then(|g| geo_uri(&g.value));
+    if c.prop("LOCATION").is_some_and(|l| !l.value.is_empty()) || geo.is_some() {
+        let mut x = json!({"@type": "Location"});
+        if let Some(l) = c.prop("LOCATION").filter(|l| !l.value.is_empty()) {
+            x["name"] = json!(unescape(&l.value));
+        }
+        if let Some(g) = geo {
+            x["coordinates"] = json!(g);
+        }
+        locs.insert("l1".into(), x);
+    }
+    for (i, v) in c.sub("VLOCATION").enumerate() {
+        let key = v.prop("UID").map(|u| u.value.trim().to_string()).filter(|u| !u.is_empty() && u != "l1").unwrap_or_else(|| format!("v{}", i + 1));
+        let mut x = json!({"@type": "Location"});
+        if let Some(n) = v.prop("NAME") {
+            x["name"] = json!(unescape(&n.value));
+        }
+        if let Some(d) = v.prop("DESCRIPTION") {
+            x["description"] = json!(unescape(&d.value));
+        }
+        let types: Map<String, Value> = v.props_named("LOCATION-TYPE").flat_map(|t| list_values(&t.value)).map(|t| (t.to_ascii_lowercase(), json!(true))).collect();
+        if !types.is_empty() {
+            x["locationTypes"] = Value::Object(types);
+        }
+        if let Some(g) = v.prop("GEO").and_then(|g| geo_uri(&g.value)) {
+            x["coordinates"] = json!(g);
+        }
+        if let Some(u) = v.prop("URL") {
+            x["links"] = json!({"u1": {"@type": "Link", "href": u.value.trim()}});
+        }
+        locs.insert(key, x);
+    }
+    if !locs.is_empty() {
+        o.insert("locations".into(), Value::Object(locs));
+    }
+    // RFC 7986 CONFERENCE as virtual locations.
+    let virt: Map<String, Value> = c
+        .props_named("CONFERENCE")
+        .filter(|cf| !cf.value.trim().is_empty())
+        .enumerate()
+        .map(|(i, cf)| {
+            let mut x = json!({"@type": "VirtualLocation", "uri": cf.value.trim()});
+            if let Some(l) = cf.param("LABEL") {
+                x["name"] = json!(l);
+            }
+            let f: Map<String, Value> = cf.param("FEATURE").unwrap_or("").split(',').map(|f| f.trim().to_ascii_lowercase()).filter(|f| !f.is_empty()).map(|f| (f, json!(true))).collect();
+            if !f.is_empty() {
+                x["features"] = Value::Object(f);
+            }
+            (format!("c{}", i + 1), x)
+        })
+        .collect();
+    if !virt.is_empty() {
+        o.insert("virtualLocations".into(), Value::Object(virt));
+    }
+    // RFC 9073 STYLED-DESCRIPTION (or Outlook's X-ALT-DESC): the richer text.
+    let styled = c
+        .props
+        .iter()
+        .find(|x| x.name.eq_ignore_ascii_case("STYLED-DESCRIPTION") && !x.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("URI")))
+        .or_else(|| c.props.iter().find(|x| x.name.eq_ignore_ascii_case("X-ALT-DESC") && x.param("FMTTYPE").is_some()));
+    if let Some(sd) = styled {
+        o.insert("description".into(), json!(unescape(&sd.value)));
+        o.insert("descriptionContentType".into(), json!(sd.param("FMTTYPE").unwrap_or("text/html")));
     }
     let zone = o.get("timeZone").and_then(|z| z.as_str()).map(String::from);
     let rules: Vec<Value> = c.props_named("RRULE").filter_map(|r| rule_of(&r.value, zone.as_deref())).collect();
@@ -409,9 +629,22 @@ fn apply_props(c: &mut Comp, o: &Map<String, Value>) -> Result<(), String> {
         let t = t.as_str().unwrap_or("");
         set_prop(c, "SUMMARY", (!t.is_empty()).then(|| p("SUMMARY", escape(t))));
     }
-    if let Some(t) = o.get("description") {
-        let t = t.as_str().unwrap_or("");
-        set_prop(c, "DESCRIPTION", (!t.is_empty()).then(|| p("DESCRIPTION", escape(t))));
+    if o.contains_key("description") || o.contains_key("descriptionContentType") {
+        let current = event_props(c);
+        let pick = |k: &str| o.get(k).or(current.get(k)).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let (t, ct) = (pick("description"), pick("descriptionContentType"));
+        c.props.retain(|x| !x.name.eq_ignore_ascii_case("STYLED-DESCRIPTION") && !x.name.eq_ignore_ascii_case("X-ALT-DESC"));
+        let plain = ct.is_empty() || ct.to_ascii_lowercase().starts_with("text/plain");
+        if !plain && !t.is_empty() {
+            let ct = clean(&ct).ok_or("Invalid descriptionContentType")?;
+            // RFC 9073 6.5: the styled text, and a plain DESCRIPTION for
+            // clients that don't know it.
+            c.props.push(Prop { name: "STYLED-DESCRIPTION".into(), params: vec![("VALUE".into(), "TEXT".into()), ("FMTTYPE".into(), ct.clone())], value: escape(&t) });
+            let text = if ct.to_ascii_lowercase().starts_with("text/html") { html_text(&t) } else { t.clone() };
+            set_prop(c, "DESCRIPTION", (!text.is_empty()).then(|| p("DESCRIPTION", escape(&text))));
+        } else {
+            set_prop(c, "DESCRIPTION", (!t.is_empty()).then(|| p("DESCRIPTION", escape(&t))));
+        }
     }
     if ["start", "due", "timeZone", "showWithoutTime", "duration"].iter().any(|k| o.contains_key(*k)) {
         let current = event_props(c);
@@ -448,9 +681,130 @@ fn apply_props(c: &mut Comp, o: &Map<String, Value>) -> Result<(), String> {
     if let Some(pc) = o.get("percentComplete") {
         set_prop(c, "PERCENT-COMPLETE", pc.as_u64().map(|n| p("PERCENT-COMPLETE", n.min(100).to_string())));
     }
+    if let Some(v) = o.get("priority") {
+        set_prop(c, "PRIORITY", v.as_u64().filter(|n| *n > 0).map(|n| p("PRIORITY", n.min(9).to_string())));
+    }
+    if let Some(v) = o.get("keywords") {
+        let list: Vec<String> = true_keys(v).iter().filter_map(|k| clean(k)).map(|k| escape(&k)).collect();
+        set_prop(c, "CATEGORIES", (!list.is_empty()).then(|| p("CATEGORIES", list.join(","))));
+    }
+    if let Some(v) = o.get("categories") {
+        c.props.retain(|x| !x.name.eq_ignore_ascii_case("CONCEPT"));
+        for k in true_keys(v).iter().filter_map(|k| clean(k)) {
+            c.props.push(Prop { name: "CONCEPT".into(), params: vec![("VALUE".into(), "URI".into())], value: k });
+        }
+    }
+    if let Some(v) = o.get("relatedTo") {
+        c.props.retain(|x| !x.name.eq_ignore_ascii_case("RELATED-TO"));
+        for (uid, r) in v.as_object().into_iter().flatten() {
+            let uid = clean(uid).ok_or("Invalid relatedTo")?;
+            let kinds = true_keys(&r["relation"]);
+            if kinds.is_empty() {
+                c.props.push(p("RELATED-TO", uid.clone()));
+            }
+            for k in kinds.iter().filter(|k| valid_token(k)) {
+                c.props.push(Prop { name: "RELATED-TO".into(), params: vec![("RELTYPE".into(), k.to_ascii_uppercase())], value: uid.clone() });
+            }
+        }
+    }
+    if let Some(v) = o.get("links") {
+        let old: Vec<Prop> = c.props_named("ATTACH").cloned().collect();
+        let binary = |x: &Prop| x.param("ENCODING").is_some() || x.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("BINARY"));
+        c.props.retain(|x| {
+            let n = x.name.to_ascii_uppercase();
+            !(matches!(n.as_str(), "IMAGE" | "LINK" | "URL") || n == "ATTACH" && !binary(x))
+        });
+        let mut url = false;
+        for (_, l) in v.as_object().into_iter().flatten() {
+            let href = l["href"].as_str().and_then(clean).ok_or("A link needs an href")?;
+            let rel = l["rel"].as_str().unwrap_or("").to_ascii_lowercase();
+            let mut params: Vec<(String, String)> = vec![];
+            if let Some(t) = l["contentType"].as_str().and_then(clean) {
+                params.push(("FMTTYPE".into(), t));
+            }
+            match rel.as_str() {
+                "enclosure" => {
+                    // Keep what the stored ATTACH had (MANAGED-ID, RFC 8607).
+                    if let Some(prev) = old.iter().find(|x| x.value.trim() == href) {
+                        c.props.push(prev.clone());
+                        continue;
+                    }
+                    if let Some(n) = l["size"].as_u64() {
+                        params.push(("SIZE".into(), n.to_string()));
+                    }
+                    if let Some(t) = l["title"].as_str().and_then(clean) {
+                        params.push(("FILENAME".into(), t));
+                    }
+                    c.props.push(Prop { name: "ATTACH".into(), params, value: href });
+                }
+                "icon" => {
+                    params.insert(0, ("VALUE".into(), "URI".into()));
+                    if let Some(d) = l["display"].as_str().filter(|d| valid_token(d)) {
+                        params.push(("DISPLAY".into(), d.to_ascii_uppercase()));
+                    }
+                    c.props.push(Prop { name: "IMAGE".into(), params, value: href });
+                }
+                "describedby" if !url => {
+                    url = true;
+                    c.props.push(Prop { name: "URL".into(), params: vec![("VALUE".into(), "URI".into())], value: href });
+                }
+                _ => {
+                    params.insert(0, ("VALUE".into(), "URI".into()));
+                    if let Some(r) = clean(&rel) {
+                        params.push(("LINKREL".into(), r));
+                    }
+                    if let Some(t) = l["title"].as_str().and_then(clean) {
+                        params.push(("LABEL".into(), t));
+                    }
+                    c.props.push(Prop { name: "LINK".into(), params, value: href });
+                }
+            }
+        }
+    }
     if let Some(l) = o.get("locations") {
-        let name = l.as_object().and_then(|m| m.values().find_map(|x| x["name"].as_str().map(String::from)));
-        set_prop(c, "LOCATION", name.filter(|n| !n.is_empty()).map(|n| p("LOCATION", escape(&n))));
+        let m = l.as_object().cloned().unwrap_or_default();
+        // The first (or "l1") is LOCATION and GEO; the rest are VLOCATIONs.
+        let primary = m.get("l1").map(|_| "l1".to_string()).or_else(|| m.keys().next().cloned());
+        let main = primary.as_ref().and_then(|k| m.get(k));
+        let name = main.and_then(|x| x["name"].as_str()).filter(|n| !n.is_empty());
+        set_prop(c, "LOCATION", name.map(|n| p("LOCATION", escape(n))));
+        set_prop(c, "GEO", main.and_then(|x| x["coordinates"].as_str()).and_then(geo_value).map(|g| p("GEO", g)));
+        c.comps.retain(|x| x.name != "VLOCATION");
+        for (k, x) in m.iter().filter(|(k, _)| Some(*k) != primary.as_ref()) {
+            let mut props = vec![p("UID", clean(k).ok_or("Invalid location id")?)];
+            if let Some(n) = x["name"].as_str() {
+                props.push(p("NAME", escape(n)));
+            }
+            if let Some(d) = x["description"].as_str() {
+                props.push(p("DESCRIPTION", escape(d)));
+            }
+            let types: Vec<String> = true_keys(&x["locationTypes"]).iter().filter_map(|t| clean(t)).map(|t| escape(&t)).collect();
+            if !types.is_empty() {
+                props.push(p("LOCATION-TYPE", types.join(",")));
+            }
+            if let Some(g) = x["coordinates"].as_str().and_then(geo_value) {
+                props.push(p("GEO", g));
+            }
+            if let Some(u) = x["links"].as_object().and_then(|m| m.values().find_map(|l| l["href"].as_str().and_then(clean))) {
+                props.push(Prop { name: "URL".into(), params: vec![("VALUE".into(), "URI".into())], value: u });
+            }
+            c.comps.push(Comp { name: "VLOCATION".into(), props, comps: vec![] });
+        }
+    }
+    if let Some(v) = o.get("virtualLocations") {
+        c.props.retain(|x| !x.name.eq_ignore_ascii_case("CONFERENCE"));
+        for (_, x) in v.as_object().into_iter().flatten() {
+            let uri = x["uri"].as_str().and_then(clean).ok_or("A virtual location needs a uri")?;
+            let mut params = vec![("VALUE".to_string(), "URI".to_string())];
+            let feats: Vec<String> = true_keys(&x["features"]).into_iter().filter(|f| FEATURES.contains(&f.as_str())).map(|f| f.to_ascii_uppercase()).collect();
+            if !feats.is_empty() {
+                params.push(("FEATURE".into(), feats.join(",")));
+            }
+            if let Some(n) = x["name"].as_str().and_then(clean) {
+                params.push(("LABEL".into(), n));
+            }
+            c.props.push(Prop { name: "CONFERENCE".into(), params, value: uri });
+        }
     }
     if let Some(r) = o.get("recurrenceRules") {
         let zone = o.get("timeZone").and_then(|z| z.as_str()).map(String::from).or_else(|| event_props(c).get("timeZone").and_then(|z| z.as_str()).map(String::from));
@@ -621,6 +975,110 @@ pub fn apply_jscalendar(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
 
 // ------------------------------------------------------------------ cards
 
+/// A parameter value with RFC 6868 caret encoding (^n, ^', ^^).
+fn param_text(v: &str) -> String {
+    v.replace('\r', "").replace('^', "^^").replace('\n', "^n").replace('"', "^'")
+}
+fn param_untext(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut it = v.chars();
+    while let Some(c) = it.next() {
+        match (c, c == '^') {
+            (_, true) => match it.next() {
+                Some('n') => out.push('\n'),
+                Some('\'') => out.push('"'),
+                Some('^') => out.push('^'),
+                Some(x) => {
+                    out.push('^');
+                    out.push(x);
+                }
+                None => out.push('^'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// ADR components by position (RFC 6350 6.3.1, then RFC 9554 2.2) and
+/// their JSContact kinds (RFC 9553 2.5.1.1, RFC 9555 2.3.1).
+const ADR_KINDS: [&str; 18] = [
+    "postOfficeBox", "apartment", "name", "locality", "region", "postcode", "country",
+    "room", "apartment", "floor", "number", "name", "building", "block", "subdistrict", "district", "landmark", "direction",
+];
+/// The order components are listed in for a JSContact Address.
+const ADR_ORDER: [usize; 18] = [7, 8, 1, 9, 12, 10, 11, 2, 13, 14, 15, 16, 17, 0, 3, 4, 5, 6];
+
+/// vCard TYPE=work/home as JSContact contexts, and back.
+fn contexts_of(pr: &Prop) -> Option<Value> {
+    let m: Map<String, Value> = pr
+        .params
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("TYPE"))
+        .flat_map(|(_, v)| v.split(',').map(|t| t.trim().to_ascii_lowercase()).collect::<Vec<_>>())
+        .filter_map(|t| match t.as_str() {
+            "work" => Some("work".to_string()),
+            "home" => Some("private".to_string()),
+            _ => None,
+        })
+        .map(|t| (t, json!(true)))
+        .collect();
+    (!m.is_empty()).then_some(Value::Object(m))
+}
+fn type_param(x: &Value) -> Option<(String, String)> {
+    let t: Vec<&str> = true_keys(&x["contexts"]).iter().filter_map(|c| match c.as_str() {
+        "work" => Some("WORK"),
+        "private" => Some("HOME"),
+        _ => None,
+    }).collect();
+    (!t.is_empty()).then(|| ("TYPE".into(), t.join(",")))
+}
+fn pref_param(x: &Value) -> Option<(String, String)> {
+    x["pref"].as_u64().filter(|n| (1..=100).contains(n)).map(|n| ("PREF".into(), n.to_string()))
+}
+
+/// A JSContact PartialDate or Timestamp for a vCard date (BDAY, DEATHDATE).
+fn partial_date(v: &str) -> Value {
+    match v.strip_prefix("--") {
+        Some(md) => {
+            let md = md.replace('-', "");
+            json!({"@type": "PartialDate", "month": md.get(0..2).and_then(|m| m.parse::<u64>().ok()), "day": md.get(2..4).and_then(|d| d.parse::<u64>().ok())})
+        }
+        None => {
+            let v = v.split('T').next().unwrap_or(v).replace('-', "");
+            json!({"@type": "PartialDate", "year": v.get(0..4).and_then(|y| y.parse::<u64>().ok()), "month": v.get(4..6).and_then(|m| m.parse::<u64>().ok()), "day": v.get(6..8).and_then(|d| d.parse::<u64>().ok())})
+        }
+    }
+}
+fn vcard_date(d: &Value) -> Option<String> {
+    if let Some(s) = d.as_str() {
+        return Some(s.split('T').next().unwrap_or(s).replace('-', ""));
+    }
+    if let Some(t) = d["utc"].as_str() {
+        return Some(t.split('T').next().unwrap_or(t).replace('-', ""));
+    }
+    let (m, day) = (d["month"].as_u64()?, d["day"].as_u64()?);
+    Some(match d["year"].as_u64() {
+        Some(y) => format!("{y:04}{m:02}{day:02}"),
+        None => format!("--{m:02}{day:02}"),
+    })
+}
+/// A BIRTHPLACE/DEATHPLACE (text, or a geo: URI) as a JSContact Address.
+fn place_of(pr: &Prop) -> Value {
+    if pr.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("uri")) && pr.value.trim().starts_with("geo:") {
+        json!({"@type": "Address", "coordinates": pr.value.trim()})
+    } else {
+        json!({"@type": "Address", "full": unescape(&pr.value)})
+    }
+}
+fn place_prop(name: &str, place: &Value) -> Option<Prop> {
+    if let Some(full) = place["full"].as_str().filter(|f| !f.trim().is_empty()) {
+        return Some(p(name, escape(full)));
+    }
+    let geo = place["coordinates"].as_str().and_then(clean).filter(|g| g.starts_with("geo:"))?;
+    Some(Prop { name: name.into(), params: vec![("VALUE".into(), "uri".into())], value: geo })
+}
+
 fn vcard_values(c: &Comp, name: &str) -> Vec<(String, Option<i64>)> {
     c.props_named(name)
         .map(|x| (unescape(&x.value).trim().trim_start_matches("tel:").to_string(), x.param("PREF").and_then(|p| p.parse().ok())))
@@ -670,8 +1128,42 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
         .props_named("ADR")
         .enumerate()
         .filter_map(|(i, a)| {
-            let parts: Vec<String> = a.value.split(';').map(unescape).filter(|s| !s.trim().is_empty()).collect();
-            (!parts.is_empty()).then(|| (format!("a{}", i + 1), json!({"@type": "Address", "full": parts.join(", ")})))
+            let fields: Vec<String> = a.value.split(';').map(unescape).map(|f| f.trim().to_string()).collect();
+            let get = |n: usize| fields.get(n).map(String::as_str).unwrap_or("");
+            // RFC 9554's street number and name stand in for the street.
+            let split_street = !get(10).is_empty() || !get(11).is_empty();
+            let mut components = vec![];
+            for &n in ADR_ORDER.iter() {
+                if (n == 2 && split_street) || get(n).is_empty() {
+                    continue;
+                }
+                components.push(json!({"kind": ADR_KINDS[n], "value": get(n)}));
+            }
+            let label = a.param("LABEL").map(param_untext).filter(|l| !l.trim().is_empty());
+            if components.is_empty() && label.is_none() {
+                return None;
+            }
+            let full = label.unwrap_or_else(|| components.iter().filter_map(|c| c["value"].as_str()).collect::<Vec<_>>().join(", "));
+            let mut x = json!({"@type": "Address", "full": full});
+            if !components.is_empty() {
+                x["components"] = Value::Array(components);
+            }
+            if let Some(cc) = a.param("CC") {
+                x["countryCode"] = json!(cc.to_ascii_uppercase());
+            }
+            if let Some(g) = a.param("GEO") {
+                x["coordinates"] = json!(g);
+            }
+            if let Some(tz) = a.param("TZ") {
+                x["timeZone"] = json!(tz);
+            }
+            if let Some(ctx) = contexts_of(a) {
+                x["contexts"] = ctx;
+            }
+            if let Some(pr) = a.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
+                x["pref"] = json!(pr);
+            }
+            Some((format!("a{}", i + 1), x))
         })
         .collect();
     if !adrs.is_empty() {
@@ -689,18 +1181,124 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
     if let Some(n) = c.prop("NOTE") {
         o.insert("notes".into(), json!({"n1": {"@type": "Note", "note": unescape(&n.value)}}));
     }
+    let mut ann = Map::new();
     if let Some(b) = c.prop("BDAY") {
-        let date = match b.value.strip_prefix("--") {
-            Some(md) => {
-                let md = md.replace('-', "");
-                json!({"@type": "PartialDate", "month": md.get(0..2).and_then(|m| m.parse::<u64>().ok()), "day": md.get(2..4).and_then(|d| d.parse::<u64>().ok())})
+        let mut x = json!({"@type": "Anniversary", "kind": "birth", "date": partial_date(&b.value)});
+        if let Some(pl) = c.prop("BIRTHPLACE") {
+            x["place"] = place_of(pl);
+        }
+        ann.insert("b".into(), x);
+    }
+    // RFC 6474 DEATHDATE and DEATHPLACE.
+    if let Some(d) = c.prop("DEATHDATE") {
+        let mut x = json!({"@type": "Anniversary", "kind": "death", "date": partial_date(&d.value)});
+        if let Some(pl) = c.prop("DEATHPLACE") {
+            x["place"] = place_of(pl);
+        }
+        ann.insert("d".into(), x);
+    }
+    if !ann.is_empty() {
+        o.insert("anniversaries".into(), Value::Object(ann));
+    }
+    // RFC 9554 GRAMGENDER and PRONOUNS.
+    let mut speak = Map::new();
+    if let Some(g) = c.prop("GRAMGENDER") {
+        speak.insert("grammaticalGender".into(), json!(g.value.trim().to_ascii_lowercase()));
+    }
+    let pronouns: Map<String, Value> = c
+        .props_named("PRONOUNS")
+        .enumerate()
+        .map(|(i, pr)| {
+            let mut x = json!({"@type": "Pronouns", "pronouns": unescape(&pr.value)});
+            if let Some(n) = pr.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
+                x["pref"] = json!(n);
             }
-            None => {
-                let v = b.value.replace('-', "");
-                json!({"@type": "PartialDate", "year": v.get(0..4).and_then(|y| y.parse::<u64>().ok()), "month": v.get(4..6).and_then(|m| m.parse::<u64>().ok()), "day": v.get(6..8).and_then(|d| d.parse::<u64>().ok())})
+            if let Some(ctx) = contexts_of(pr) {
+                x["contexts"] = ctx;
             }
-        };
-        o.insert("anniversaries".into(), json!({"b": {"@type": "Anniversary", "kind": "birth", "date": date}}));
+            (format!("k{}", i + 1), x)
+        })
+        .collect();
+    if !pronouns.is_empty() {
+        speak.insert("pronouns".into(), Value::Object(pronouns));
+    }
+    if !speak.is_empty() {
+        speak.insert("@type".into(), json!("SpeakToAs"));
+        o.insert("speakToAs".into(), Value::Object(speak));
+    }
+    // RFC 9554 SOCIALPROFILE and IMPP as online services.
+    let mut online = Map::new();
+    for (i, pr) in c.props_named("SOCIALPROFILE").chain(c.props_named("IMPP")).enumerate() {
+        let impp = pr.name.eq_ignore_ascii_case("IMPP");
+        let v = unescape(&pr.value).trim().to_string();
+        if v.is_empty() {
+            continue;
+        }
+        let mut x = json!({"@type": "OnlineService"});
+        if !impp && pr.param("VALUE").is_some_and(|t| t.eq_ignore_ascii_case("text")) {
+            x["user"] = json!(v);
+        } else {
+            x["uri"] = json!(v);
+        }
+        if let Some(st) = pr.param("SERVICE-TYPE") {
+            x["service"] = json!(st);
+        }
+        if let Some(u) = pr.param("USERNAME") {
+            x["user"] = json!(u);
+        }
+        if impp {
+            x["vCardName"] = json!("impp");
+        }
+        if let Some(ctx) = contexts_of(pr) {
+            x["contexts"] = ctx;
+        }
+        if let Some(n) = pr.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
+            x["pref"] = json!(n);
+        }
+        online.insert(format!("s{}", i + 1), x);
+    }
+    if !online.is_empty() {
+        o.insert("onlineServices".into(), Value::Object(online));
+    }
+    let langs: Map<String, Value> = c
+        .props_named("LANG")
+        .filter(|l| !l.value.trim().is_empty())
+        .enumerate()
+        .map(|(i, l)| {
+            let mut x = json!({"@type": "LanguagePref", "language": l.value.trim()});
+            if let Some(n) = l.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
+                x["pref"] = json!(n);
+            }
+            if let Some(ctx) = contexts_of(l) {
+                x["contexts"] = ctx;
+            }
+            (format!("l{}", i + 1), x)
+        })
+        .collect();
+    if !langs.is_empty() {
+        o.insert("preferredLanguages".into(), Value::Object(langs));
+    }
+    // URL and RFC 8605 CONTACT-URI as links.
+    let mut links = Map::new();
+    for (i, pr) in c.props_named("URL").chain(c.props_named("CONTACT-URI")).enumerate() {
+        let Some(uri) = clean(&unescape(&pr.value)) else { continue };
+        let mut x = json!({"@type": "Link", "uri": uri});
+        if pr.name.eq_ignore_ascii_case("CONTACT-URI") {
+            x["kind"] = json!("contact");
+        }
+        if let Some(ctx) = contexts_of(pr) {
+            x["contexts"] = ctx;
+        }
+        if let Some(n) = pr.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
+            x["pref"] = json!(n);
+        }
+        links.insert(format!("k{}", i + 1), x);
+    }
+    if !links.is_empty() {
+        o.insert("links".into(), Value::Object(links));
+    }
+    if let Some(t) = c.prop("CREATED").and_then(|r| ical::parse_utc(&r.value.replace(['-', ':'], ""))) {
+        o.insert("created".into(), json!(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()));
     }
     if let Some(ph) = c.prop("PHOTO") {
         let uri = if ph.value.starts_with("data:") || ph.value.contains("://") {
@@ -768,18 +1366,75 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
         set_all(&mut c, name, props);
     }
     if let Some(a) = o.get("addresses") {
-        let props = a
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(_, x)| {
-                let full = x["full"].as_str().map(String::from).or_else(|| {
-                    let parts: Vec<&str> = x["components"].as_array()?.iter().filter(|c| c["kind"].as_str() != Some("separator")).filter_map(|c| c["value"].as_str()).collect();
-                    (!parts.is_empty()).then(|| parts.join(", "))
-                })?;
-                Some(p("ADR", format!(";;{};;;;", escape(&full))))
-            })
-            .collect();
+        let v4 = c.prop("VERSION").is_some_and(|v| v.value.trim().starts_with('4'));
+        let mut props = vec![];
+        for (_, x) in a.as_object().into_iter().flatten() {
+            let mut fields: Vec<String> = vec![String::new(); 18];
+            let comps = x["components"].as_array().cloned().unwrap_or_default();
+            for comp in comps.iter().filter(|c| c["kind"].as_str() != Some("separator")) {
+                let (Some(kind), Some(val)) = (comp["kind"].as_str(), comp["value"].as_str()) else { continue };
+                // Street parts go to RFC 9554's fields; a 3.0 card folds
+                // them into the street below.
+                let n = match kind {
+                    "postOfficeBox" => 0,
+                    "locality" => 3,
+                    "region" => 4,
+                    "postcode" => 5,
+                    "country" => 6,
+                    "room" => 7,
+                    "apartment" => 8,
+                    "floor" => 9,
+                    "number" => 10,
+                    "name" => 11,
+                    "building" => 12,
+                    "block" => 13,
+                    "subdistrict" => 14,
+                    "district" => 15,
+                    "landmark" => 16,
+                    "direction" => 17,
+                    _ => continue,
+                };
+                let f = &mut fields[n];
+                if !f.is_empty() {
+                    f.push(' ');
+                }
+                f.push_str(val.trim());
+            }
+            let full = x["full"].as_str().map(str::trim).filter(|f| !f.is_empty()).map(String::from);
+            let has_parts = fields.iter().any(|f| !f.is_empty());
+            if !has_parts {
+                let Some(f) = &full else { continue };
+                fields[2] = f.clone();
+            } else {
+                // The street, for apps that read only the first seven.
+                let street: Vec<&str> = [10, 11, 12, 13, 7, 8, 9, 16, 17].iter().map(|&n| fields[n].as_str()).filter(|s| !s.is_empty()).collect();
+                fields[2] = street.join(" ");
+                if !fields[14].is_empty() || !fields[15].is_empty() {
+                    let d: Vec<&str> = [14, 15].iter().map(|&n| fields[n].as_str()).filter(|s| !s.is_empty()).collect();
+                    if fields[3].is_empty() {
+                        fields[3] = d.join(", ");
+                    }
+                }
+            }
+            let n = if v4 && fields[7..].iter().any(|f| !f.is_empty()) { 18 } else { 7 };
+            let value = fields[..n].iter().map(|f| escape(f)).collect::<Vec<_>>().join(";");
+            let mut params: Vec<(String, String)> = vec![];
+            if let Some(f) = full.as_ref().filter(|_| v4 && has_parts) {
+                params.push(("LABEL".into(), param_text(f)));
+            }
+            params.extend(type_param(x));
+            params.extend(pref_param(x));
+            if let Some(cc) = x["countryCode"].as_str().filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic())) {
+                params.push(("CC".into(), cc.to_ascii_uppercase()));
+            }
+            if let Some(g) = x["coordinates"].as_str().and_then(clean).filter(|g| g.starts_with("geo:")) {
+                params.push(("GEO".into(), param_text(&g)));
+            }
+            if let Some(tz) = x["timeZone"].as_str().and_then(clean) {
+                params.push(("TZ".into(), param_text(&tz)));
+            }
+            props.push(Prop { name: "ADR".into(), params, value });
+        }
         set_all(&mut c, "ADR", props);
     }
     if let Some(org) = o.get("organizations") {
@@ -801,22 +1456,90 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
         set_all(&mut c, "NOTE", note.map(|t| vec![p("NOTE", escape(&t))]).unwrap_or_default());
     }
     if let Some(a) = o.get("anniversaries") {
-        let birth = a.as_object().and_then(|m| m.values().find(|x| x["kind"].as_str() == Some("birth"))).cloned();
-        let props = birth
-            .and_then(|b| {
-                let d = &b["date"];
-                if let Some(s) = d.as_str() {
-                    return Some(p("BDAY", s.split('T').next().unwrap_or(s).replace('-', "")));
-                }
-                let (m, day) = (d["month"].as_u64()?, d["day"].as_u64()?);
-                Some(p("BDAY", match d["year"].as_u64() {
-                    Some(y) => format!("{y:04}{m:02}{day:02}"),
-                    None => format!("--{m:02}{day:02}"),
-                }))
+        let find = |kind: &str| a.as_object().and_then(|m| m.values().find(|x| x["kind"].as_str() == Some(kind))).cloned();
+        for (kind, date, place) in [("birth", "BDAY", "BIRTHPLACE"), ("death", "DEATHDATE", "DEATHPLACE")] {
+            let x = find(kind);
+            set_all(&mut c, date, x.as_ref().and_then(|b| vcard_date(&b["date"])).map(|d| vec![p(date, d)]).unwrap_or_default());
+            set_all(&mut c, place, x.as_ref().and_then(|b| place_prop(place, &b["place"])).map(|pr| vec![pr]).unwrap_or_default());
+        }
+    }
+    if let Some(s) = o.get("speakToAs") {
+        let g = s["grammaticalGender"].as_str().filter(|g| matches!(*g, "animate" | "common" | "feminine" | "inanimate" | "masculine" | "neuter"));
+        set_all(&mut c, "GRAMGENDER", g.map(|g| vec![p("GRAMGENDER", g.to_ascii_uppercase())]).unwrap_or_default());
+        let props = s["pronouns"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, x)| {
+                let v = x["pronouns"].as_str().filter(|v| !v.trim().is_empty())?;
+                Some(Prop { name: "PRONOUNS".into(), params: type_param(x).into_iter().chain(pref_param(x)).collect(), value: escape(v) })
             })
-            .map(|x| vec![x])
-            .unwrap_or_default();
-        set_all(&mut c, "BDAY", props);
+            .collect();
+        set_all(&mut c, "PRONOUNS", props);
+    }
+    if let Some(v) = o.get("onlineServices") {
+        let (mut social, mut impp) = (vec![], vec![]);
+        for (_, x) in v.as_object().into_iter().flatten() {
+            let mut params: Vec<(String, String)> = vec![];
+            params.extend(type_param(x));
+            params.extend(pref_param(x));
+            if let Some(st) = x["service"].as_str().and_then(clean) {
+                params.push(("SERVICE-TYPE".into(), param_text(&st)));
+            }
+            let uri = x["uri"].as_str().and_then(clean);
+            let user = x["user"].as_str().and_then(clean);
+            if x["vCardName"].as_str() == Some("impp") {
+                if let Some(u) = uri {
+                    impp.push(Prop { name: "IMPP".into(), params, value: u });
+                }
+                continue;
+            }
+            match (uri, user) {
+                (Some(u), user) => {
+                    if let Some(n) = user {
+                        params.push(("USERNAME".into(), param_text(&n)));
+                    }
+                    social.push(Prop { name: "SOCIALPROFILE".into(), params, value: u });
+                }
+                (None, Some(n)) => {
+                    params.insert(0, ("VALUE".into(), "text".into()));
+                    social.push(Prop { name: "SOCIALPROFILE".into(), params, value: escape(&n) });
+                }
+                _ => {}
+            }
+        }
+        set_all(&mut c, "SOCIALPROFILE", social);
+        set_all(&mut c, "IMPP", impp);
+    }
+    if let Some(v) = o.get("preferredLanguages") {
+        let props = v
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, x)| {
+                let l = x["language"].as_str().filter(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))?;
+                Some(Prop { name: "LANG".into(), params: type_param(x).into_iter().chain(pref_param(x)).collect(), value: l.into() })
+            })
+            .collect();
+        set_all(&mut c, "LANG", props);
+    }
+    if let Some(v) = o.get("links") {
+        let (mut urls, mut contact) = (vec![], vec![]);
+        for (_, x) in v.as_object().into_iter().flatten() {
+            let Some(uri) = x["uri"].as_str().and_then(clean) else { continue };
+            let params: Vec<(String, String)> = type_param(x).into_iter().chain(pref_param(x)).collect();
+            if x["kind"].as_str() == Some("contact") {
+                contact.push(Prop { name: "CONTACT-URI".into(), params, value: uri });
+            } else {
+                urls.push(Prop { name: "URL".into(), params, value: uri });
+            }
+        }
+        set_all(&mut c, "URL", urls);
+        set_all(&mut c, "CONTACT-URI", contact);
+    }
+    if c.prop("CREATED").is_none() && card.is_none() {
+        let when = o.get("created").and_then(|v| v.as_str()).and_then(|v| DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&Utc)).unwrap_or_else(Utc::now);
+        c.props.push(p("CREATED", ical::fmt_utc(when)));
     }
     if let Some(m) = o.get("media") {
         let photo = m.as_object().and_then(|m| m.values().find(|x| x["kind"].as_str() == Some("photo")).and_then(|x| x["uri"].as_str().map(String::from)));
@@ -881,6 +1604,67 @@ mod tests {
         let s = ical::serialize(&made);
         assert!(s.contains("DTSTART:20261203T120000Z") && s.contains("EXDATE:20261210T120000Z") && s.contains("RECURRENCE-ID:20261217T120000Z"), "{s}");
         assert!(ical::validate_calendar(&made, &[]).is_ok(), "{s}");
+    }
+
+    #[test]
+    fn event_extra_fields() {
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:e2\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20261201T090000Z\r\nDURATION:PT1H\r\nSUMMARY:Review\r\nDESCRIPTION:Plain\r\nSTYLED-DESCRIPTION;VALUE=TEXT;FMTTYPE=text/html:<p>Rich</p>\r\nPRIORITY:2\r\nCATEGORIES:work,a\\,b\r\nRELATED-TO;RELTYPE=PARENT:p-uid\r\nATTACH;MANAGED-ID=m1;FMTTYPE=application/pdf:https://x.test/a.pdf\r\nURL:https://x.test/e\r\nLOCATION:Room 1\r\nGEO:37.5;-122.25\r\nCONFERENCE;VALUE=URI;FEATURE=AUDIO,VIDEO;LABEL=Call:https://meet.test/x\r\nRRULE:RSCALE=CHINESE;FREQ=YEARLY;SKIP=FORWARD;BYMONTH=5L\r\nBEGIN:VLOCATION\r\nUID:park\r\nNAME:Parking\r\nLOCATION-TYPE:parking\r\nEND:VLOCATION\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let cal = ical::parse(text).unwrap();
+        let o = to_jscalendar(&cal).unwrap();
+        assert_eq!(o["description"], "<p>Rich</p>");
+        assert_eq!(o["descriptionContentType"], "text/html");
+        assert_eq!(o["priority"], 2);
+        assert_eq!(o["keywords"]["a,b"], true);
+        assert_eq!(o["relatedTo"]["p-uid"]["relation"]["parent"], true);
+        assert_eq!(o["links"]["k1"]["rel"], "enclosure");
+        assert_eq!(o["links"]["u1"]["href"], "https://x.test/e");
+        assert_eq!(o["locations"]["l1"]["coordinates"], "geo:37.5,-122.25");
+        assert_eq!(o["locations"]["park"]["locationTypes"]["parking"], true);
+        assert_eq!(o["virtualLocations"]["c1"]["features"]["video"], true);
+        assert_eq!(o["recurrenceRules"][0]["rscale"], "chinese");
+        assert_eq!(o["recurrenceRules"][0]["skip"], "forward");
+        // Back, unchanged except the title.
+        let mut patch = o.clone();
+        patch.insert("title".into(), json!("Review 2"));
+        let out = ical::serialize(&apply_jscalendar(Some(&cal), &patch).unwrap());
+        for want in ["STYLED-DESCRIPTION;VALUE=TEXT;FMTTYPE=text/html:<p>Rich</p>", "DESCRIPTION:Rich", "PRIORITY:2", "RELATED-TO;RELTYPE=PARENT:p-uid", "MANAGED-ID=m1", "URL;VALUE=URI:https://x.test/e", "GEO:37.5;-122.25", "FEATURE=\"AUDIO,VIDEO\"", "RRULE:RSCALE=CHINESE;FREQ=YEARLY;SKIP=FORWARD;BYMONTH=5L", "BEGIN:VLOCATION", "NAME:Parking"] {
+            assert!(out.contains(want), "{want} missing: {out}");
+        }
+        assert!(out.contains("CATEGORIES:") && out.contains("a\\,b"), "{out}");
+        let back = to_jscalendar(&ical::parse(&out).unwrap()).unwrap();
+        for k in ["keywords", "relatedTo", "locations", "virtualLocations", "recurrenceRules", "priority", "description", "descriptionContentType"] {
+            assert_eq!(back[k], o[k], "{k}");
+        }
+    }
+
+    #[test]
+    fn card_extra_fields() {
+        let c = ical::parse("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c2\r\nFN:Sam Roe\r\nGRAMGENDER:NEUTER\r\nPRONOUNS;PREF=1:they/them\r\nSOCIALPROFILE;SERVICE-TYPE=Mastodon:https://social.test/@sam\r\nLANG;PREF=1:en\r\nLANG:de\r\nCREATED:20200102T030405Z\r\nBDAY:19900405\r\nBIRTHPLACE:Springfield\r\nDEATHDATE:20700101\r\nCONTACT-URI:mailto:contact@x.test\r\nURL:https://sam.test\r\nADR;TYPE=work;LABEL=\"1 Main St^nSpringfield\";CC=US:;;1 Main St;Springfield;IL;62701;USA;;;;1;Main St;;;;;;\r\nEND:VCARD\r\n").unwrap();
+        let o = to_jscontact(&c);
+        assert_eq!(o["speakToAs"]["grammaticalGender"], "neuter");
+        assert_eq!(o["speakToAs"]["pronouns"]["k1"]["pronouns"], "they/them");
+        assert_eq!(o["onlineServices"]["s1"]["service"], "Mastodon");
+        assert_eq!(o["preferredLanguages"]["l2"]["language"], "de");
+        assert_eq!(o["created"], "2020-01-02T03:04:05Z");
+        assert_eq!(o["anniversaries"]["b"]["place"]["full"], "Springfield");
+        assert_eq!(o["anniversaries"]["d"]["date"]["year"], 2070);
+        assert_eq!(o["links"]["k2"]["kind"], "contact");
+        let a = &o["addresses"]["a1"];
+        assert_eq!(a["full"], "1 Main St\nSpringfield");
+        assert_eq!(a["countryCode"], "US");
+        assert_eq!(a["contexts"]["work"], true);
+        assert!(a["components"].as_array().unwrap().iter().any(|c| c["kind"] == "number" && c["value"] == "1"));
+        let n = ical::serialize(&apply_jscontact(Some(&c), &o).unwrap());
+        for want in ["GRAMGENDER:NEUTER", "PRONOUNS;PREF=1:they/them", "SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://social.test/@sam", "LANG;PREF=1:en", "BIRTHPLACE:Springfield", "DEATHDATE:20700101", "CONTACT-URI:mailto:contact@x.test", "URL:https://sam.test", "CC=US", "LABEL=1 Main St^nSpringfield"] {
+            assert!(n.contains(want), "{want} missing: {n}");
+        }
+        let back = to_jscontact(&ical::parse(&n).unwrap());
+        let adr = ical::parse(&n).unwrap().prop("ADR").unwrap().value.clone();
+        assert!(adr.starts_with(";;1 Main St;Springfield;IL;62701;USA;"), "{adr}");
+        for k in ["speakToAs", "onlineServices", "preferredLanguages", "links", "anniversaries"] {
+            assert_eq!(back[k], o[k], "{k}");
+        }
+        assert_eq!(back["addresses"]["a1"]["full"], a["full"]);
     }
 
     #[test]

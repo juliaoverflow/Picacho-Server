@@ -148,10 +148,20 @@ impl Backend {
     }
 
     async fn put(&self, key: &str, data: Vec<u8>) -> Result<()> {
+        self.write(key, data, false).await
+    }
+
+    /// Store `data` under `key`, replacing what's there (the local store
+    /// otherwise keeps an existing file: content-addressed keys).
+    async fn overwrite(&self, key: &str, data: Vec<u8>) -> Result<()> {
+        self.write(key, data, true).await
+    }
+
+    async fn write(&self, key: &str, data: Vec<u8>, replace: bool) -> Result<()> {
         match self {
             Backend::Local(dir) => {
                 let path = Self::local_path(dir, key);
-                if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                if !replace && tokio::fs::try_exists(&path).await.unwrap_or(false) {
                     return Ok(());
                 }
                 let parent = path.parent().unwrap().to_path_buf();
@@ -481,6 +491,19 @@ impl BlobStore {
     }
 
     /// Drop cached plaintext of one account's sealed messages (keys locked).
+    /// A zero-access message as stored (ciphertext, for Pinal's apps).
+    pub async fn get_sealed(&self, key: &str) -> Result<Vec<u8>> {
+        self.messages.get(key).await
+    }
+
+    /// Replace a zero-access message's stored bytes (a resealed content key).
+    pub async fn replace_sealed(&self, key: &str, data: Vec<u8>) -> Result<()> {
+        let _g = Self::lock_for(&self.msg_locks, key).lock().await;
+        self.messages.overwrite(key, data).await?;
+        self.cache.lock().remove(key);
+        Ok(())
+    }
+
     pub fn forget_prefix(&self, prefix: &str) {
         self.cache.lock().retain_prefix_not(prefix);
     }

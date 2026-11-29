@@ -51,6 +51,8 @@ pub enum Att {
     SaveDate,
     /// RFC 8970: a short plain-text preview.
     Preview,
+    /// RFC 5257: message annotations.
+    Annotation(super::annotate::Request),
 }
 
 impl Att {
@@ -78,8 +80,16 @@ pub fn parse_atts(arg: &Arg) -> Result<Vec<Att>, String> {
         },
         Arg::List(items) => {
             let mut out = vec![];
-            for i in items {
+            let mut k = 0;
+            while k < items.len() {
+                let i = &items[k];
+                k += 1;
                 match i {
+                    Arg::Atom(a) if a.eq_ignore_ascii_case("ANNOTATION") => {
+                        let req = items.get(k).ok_or("ANNOTATION needs (entries attributes)")?;
+                        k += 1;
+                        out.push(Att::Annotation(super::annotate::parse_request(req)?));
+                    }
                     Arg::Atom(a) => out.push(parse_att(a)?),
                     // RFC 8970 preview modifiers: `PREVIEW (LAZY)`. Previews are
                     // always available here, so LAZY changes nothing.

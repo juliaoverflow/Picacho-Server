@@ -233,7 +233,7 @@ async fn deliver_local(state: &State, p: &Principal, to: &str, msg: &Comp) -> Re
     ensure_inbox(state, p.id).await?;
     let text = ical::serialize(msg);
     let name = format!("{INBOX}/{}.ics", uuid::Uuid::new_v4().simple());
-    let key = write_blob(state, "calendars", text.as_bytes()).await?;
+    let key = write_blob(state, p.id, "calendars", text.as_bytes()).await?;
     let uid = events(msg).find_map(|c| c.prop("UID")).map(|u| u.value.clone()).unwrap_or_default();
     let comp = events(msg).next().map(|c| c.name.clone()).unwrap_or_default();
     let (ds, de) = ical::bounds(msg);

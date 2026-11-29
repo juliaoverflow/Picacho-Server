@@ -28,11 +28,21 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     if name.starts_with("VacationResponse/") || name.starts_with("SieveScript/") {
         return super::extra::call(ctx, name, args).await;
     }
+    // RFC 8620 7.2: per sign-in, without an accountId.
+    if name.starts_with("PushSubscription/") {
+        return super::push::call(ctx, name, args).await;
+    }
+    if name.starts_with("MaskedEmail/") {
+        need(super::MASKED_EMAIL)?;
+        ctx.check_account(args)?;
+        return super::masked::call(ctx, name, args).await;
+    }
     // JMAP for Calendars and Contacts, and Principals (RFC 9670).
     let dav_cap = match name.split('/').next().unwrap_or("") {
         "Calendar" | "CalendarEvent" | "ParticipantIdentity" | "CalendarEventNotification" => Some(super::CALENDARS),
         "AddressBook" | "ContactCard" => Some(super::CONTACTS),
         "Principal" | "ShareNotification" => Some(super::PRINCIPALS),
+        "TaskList" | "Task" | "TaskNotification" => Some(super::TASKS),
         _ => None,
     };
     if let Some(cap) = dav_cap {
@@ -829,6 +839,14 @@ async fn email_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
         o.insert("sentAt".into(), m.sent.map(|t| json!(utc(t))).unwrap_or(Value::Null));
         o.insert("hasAttachment".into(), json!(m.has_attachment));
         o.insert("preview".into(), json!(m.preview));
+        // RFC 9219: S/MIME signature status, worked out now and at delivery.
+        if props.iter().any(|p| p.starts_with("smime")) {
+            let (now, at) = smime_of(ctx, row).await;
+            o.insert("smimeStatus".into(), now.as_ref().map(|s| json!(s.status)).unwrap_or(Value::Null));
+            o.insert("smimeErrors".into(), now.as_ref().filter(|s| !s.errors.is_empty()).map(|s| json!(s.errors)).unwrap_or(Value::Null));
+            o.insert("smimeVerifiedAt".into(), if now.as_ref().is_some_and(|s| s.status.ends_with("/verified")) { json!(utc(crate::util::now())) } else { Value::Null });
+            o.insert("smimeStatusAtDelivery".into(), at.as_ref().map(|s| json!(s.status)).unwrap_or(Value::Null));
+        }
         if needs_body {
             let raw = ctx.state.blobs.get(&row.blob).await?;
             let email = row.id;
@@ -953,12 +971,39 @@ pub(super) fn body_into(o: &mut Map<String, Value>, data: &[u8], props: &[String
     }
 
 /// Evaluate an Email/query filter against a message.
-fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, thread_flags: &HashMap<i64, Vec<String>>) -> Result<bool, MethodError> {
+/// (status now, status at delivery) of a message's S/MIME signature.
+type SmimeInfo = (Option<crate::smime::Status>, Option<crate::smime::Status>);
+
+/// A message's S/MIME status now and as found at delivery (RFC 9219).
+async fn smime_of(ctx: &Ctx, row: &MessageRow) -> SmimeInfo {
+    if !row.bodystructure.is_empty() && !row.bodystructure.to_ascii_lowercase().contains("pkcs7") {
+        return (None, None);
+    }
+    let Ok(raw) = ctx.state.blobs.get(&row.blob).await else { return (None, None) };
+    if !crate::smime::looks_signed(&raw) {
+        return (None, None);
+    }
+    let owned = raw.to_vec();
+    let now = tokio::task::spawn_blocking(move || crate::smime::check(&owned)).await.ok().flatten();
+    let at = match ctx.state.db.smime_at_delivery(&row.blob).await.ok().flatten() {
+        Some((s, _)) => Some(s),
+        None => {
+            // Mail from before this was kept: what it is now stands for then.
+            if let Some(n) = &now {
+                let _ = ctx.state.db.set_smime_at_delivery(&row.blob, n).await;
+            }
+            now.clone()
+        }
+    };
+    (now, at)
+}
+
+fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, thread_flags: &HashMap<i64, Vec<String>>, smime: &HashMap<i64, SmimeInfo>) -> Result<bool, MethodError> {
     if let Some(op) = f.get("operator").and_then(|v| v.as_str()) {
     let conds = f.get("conditions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let mut results = vec![];
     for c in &conds {
-        results.push(email_matches(ctx, c, row, m, thread_flags)?);
+        results.push(email_matches(ctx, c, row, m, thread_flags, smime)?);
     }
     return match op {
         "AND" => Ok(results.iter().all(|x| *x)),
@@ -991,6 +1036,15 @@ fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, thread_flags:
             }
         }
         "hasAttachment" => v.as_bool().map(|b| m.has_attachment == b).unwrap_or(false),
+        "hasSmime" | "hasVerifiedSmime" | "hasVerifiedSmimeAtDelivery" => {
+            let (now, at) = smime.get(&row.id).cloned().unwrap_or((None, None));
+            let found = match k.as_str() {
+                "hasSmime" => now.is_some(),
+                "hasVerifiedSmime" => now.is_some_and(|s| s.status.ends_with("/verified")),
+                _ => at.is_some_and(|s| s.status.ends_with("/verified")),
+            };
+            v.as_bool().map(|b| found == b).unwrap_or(false)
+        }
         "from" => v.as_str().map(|s| text_in(&addr_text(&m.from), s)).unwrap_or(false),
         "to" => v.as_str().map(|s| text_in(&addr_text(&m.to), s)).unwrap_or(false),
         "cc" => v.as_str().map(|s| text_in(&addr_text(&m.cc), s)).unwrap_or(false),
@@ -1042,9 +1096,18 @@ async fn email_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
         thread_flags.entry(r.thread_id).or_default().push(r.flags.clone());
     }
     let filter = args.get("filter").cloned().unwrap_or(Value::Null);
+    let mut smime: HashMap<i64, SmimeInfo> = HashMap::new();
+    if filter.to_string().contains("Smime") {
+        for r in &rows {
+            let info = smime_of(ctx, r).await;
+            if info.0.is_some() || info.1.is_some() {
+                smime.insert(r.id, info);
+            }
+        }
+    }
     let mut hits: Vec<&MessageRow> = vec![];
     for r in &rows {
-        if filter.is_null() || email_matches(ctx, &filter, r, &metas[&r.id], &thread_flags)? {
+        if filter.is_null() || email_matches(ctx, &filter, r, &metas[&r.id], &thread_flags, &smime)? {
             hits.push(r);
         }
     }
@@ -1679,17 +1742,23 @@ async fn quota_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let a = ctx.state.db.get_account(ctx.account.id).await?.unwrap_or(ctx.account.clone());
     let q = json!({"id": "q0", "resourceType": "octets", "used": a.used_bytes, "hardLimit": if a.quota_bytes > 0 { json!(a.quota_bytes) } else { Value::Null },
         "scope": "account", "name": "Mail storage", "types": ["Email"], "warnLimit": Value::Null, "softLimit": Value::Null});
+    // RFC 9425: the message-count limit as a "count" quota.
+    let mut all = vec![q];
+    if let Some(limit) = crate::server::message_limit(&ctx.state, a.id).await? {
+        let (count, _) = ctx.state.db.quota_usage(a.id).await?;
+        all.push(json!({"id": "q1", "resourceType": "count", "used": count, "hardLimit": limit,
+            "scope": "account", "name": "Mail messages", "types": ["Email"], "warnLimit": Value::Null, "softLimit": Value::Null}));
+    }
     let ids = ids_arg(ctx, args)?;
     let (list, not_found): (Vec<Value>, Vec<String>) = match ids {
-        None => (vec![q], vec![]),
+        None => (all, vec![]),
         Some(ids) => {
             let mut l = vec![];
             let mut nf = vec![];
             for i in ids {
-                if i == "q0" {
-                    l.push(q.clone());
-                } else {
-                    nf.push(i);
+                match all.iter().find(|x| x["id"] == i.as_str()) {
+                    Some(x) => l.push(x.clone()),
+                    None => nf.push(i),
                 }
             }
             (l, nf)

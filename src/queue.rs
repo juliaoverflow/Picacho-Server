@@ -47,6 +47,32 @@ impl From<RcptOutcome> for Outcome {
     }
 }
 
+impl crate::db::Db {
+    /// ETRN (RFC 1985): queued mail for `domain` (and its subdomains with
+    /// `subs`) is due now. Returns how many messages.
+    pub async fn queue_run_for(&self, domain: &str, subs: bool) -> anyhow::Result<usize> {
+        use sqlx::Row;
+        let rows = sqlx::query("SELECT id, recipients FROM queue WHERE status IN ('queued','deferred')").fetch_all(&self.pool).await?;
+        let mut ids = vec![];
+        for r in rows {
+            let id: i64 = r.get(0);
+            let rcpts: Vec<String> = serde_json::from_str(&r.get::<String, _>(1)).unwrap_or_default();
+            let hit = rcpts.iter().any(|a| {
+                let d = domain_of(a).to_ascii_lowercase();
+                d == domain || (subs && d.ends_with(&format!(".{domain}")))
+            });
+            if hit {
+                ids.push(id);
+            }
+        }
+        let _g = self.wl().await;
+        for id in &ids {
+            sqlx::query("UPDATE queue SET next_attempt = $1 WHERE id = $2 AND status IN ('queued','deferred')").bind(now()).bind(id).execute(&self.pool).await?;
+        }
+        Ok(ids.len())
+    }
+}
+
 pub fn spawn_worker(state: State) {
     tokio::spawn(async move {
         let sem = Arc::new(Semaphore::new(state.settings().delivery.concurrency.max(1)));
@@ -164,8 +190,9 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
             }
         };
         for (r, o) in results {
+            crate::mtrk::update(state, &dsn, &r, &o).await;
             match o {
-                RcptOutcome::Sent { relayed } => {
+                RcptOutcome::Sent { relayed, .. } => {
                     crate::metrics::DELIVERED.inc();
                     state.event("info", "delivery", &format!("queue {}: delivered to {r}", item.id));
                     crate::submit::queue_outcome(state, item.submission_id, &r, true, if relayed { "250 2.0.0 Relayed" } else { "" }).await;
@@ -263,7 +290,7 @@ fn each(rcpts: &[String], o: RcptOutcome) -> Vec<(String, RcptOutcome)> {
 impl Outcome {
     fn into_rcpt(self) -> RcptOutcome {
         match self {
-            Outcome::Sent => RcptOutcome::Sent { relayed: true },
+            Outcome::Sent => RcptOutcome::Sent { relayed: true, tracked: None },
             Outcome::Temporary(e) => RcptOutcome::Temporary(e),
             Outcome::Permanent(e) => RcptOutcome::Permanent(e),
         }

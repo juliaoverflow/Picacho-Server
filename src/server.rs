@@ -27,6 +27,21 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+/// An account's message-count limit (RFC 9208 MESSAGE): its own
+/// (`quota_messages` pref; 0 for none), else the server's default.
+pub async fn message_limit(state: &State, account_id: i64) -> anyhow::Result<Option<i64>> {
+    let own = state.db.account_prefs(account_id).await?.get("quota_messages").and_then(|v| v.as_i64());
+    let n = own.unwrap_or(state.settings().limits.max_messages_per_account as i64);
+    Ok((n > 0).then_some(n))
+}
+
+/// Whether `adding` more messages fit the account's message limit.
+pub async fn message_room(state: &State, account_id: i64, adding: i64) -> anyhow::Result<bool> {
+    let Some(limit) = message_limit(state, account_id).await? else { return Ok(true) };
+    let (count, _) = state.db.quota_usage(account_id).await?;
+    Ok(count + adding <= limit)
+}
+
 /// Store a raw (CRLF-normalized) message in a mailbox. Returns its UID.
 pub async fn store_message(
     state: &State,
@@ -40,6 +55,9 @@ pub async fn store_message(
     let account = state.db.get_account(account_id).await?;
     if let Some(a) = &account {
         if a.quota_bytes > 0 && a.used_bytes + size > a.quota_bytes {
+            return Err(StoreError::OverQuota);
+        }
+        if !message_room(state, a.id, 1).await? {
             return Err(StoreError::OverQuota);
         }
     }
@@ -111,6 +129,11 @@ pub async fn store_message(
     };
     state.db.add_usage(account_id, size).await?;
     state.hub.notify(mb.id);
+    // RFC 9219: an S/MIME signature's status as the message arrived.
+    if crate::smime::looks_signed(raw) {
+        let (st, k, r) = (state.clone(), key.clone(), raw.to_vec());
+        tokio::spawn(async move { crate::smime::record_at_delivery(&st, &k, &r).await });
+    }
     Ok(uid)
 }
 
@@ -124,6 +147,10 @@ pub enum Proto {
     ManageSieve,
     Pop3,
     Pop3s,
+    /// Message tracking queries (RFC 3887).
+    Mtqp,
+    /// On-Demand Mail Relay (RFC 2645).
+    Odmr,
 }
 
 impl Proto {
@@ -137,6 +164,8 @@ impl Proto {
             Proto::ManageSieve => "ManageSieve",
             Proto::Pop3 => "POP3",
             Proto::Pop3s => "POP3S",
+            Proto::Mtqp => "MTQP",
+            Proto::Odmr => "ODMR",
         }
     }
     fn implicit_tls(self) -> bool {
@@ -177,7 +206,7 @@ pub async fn spawn_listener(state: State, addr: SocketAddr, proto: Proto) -> Res
             tracker.spawn(async move {
                 let _guard = guard;
                 let stream = if proto.implicit_tls() {
-                    match tokio::time::timeout(Duration::from_secs(30), state.tls.acceptor.accept(tcp)).await {
+                    match tokio::time::timeout(Duration::from_secs(30), state.tls.mail_acceptor.accept(tcp)).await {
                         Ok(Ok(s)) => Stream::Tls(Box::new(s)),
                         _ => return,
                     }
@@ -192,6 +221,8 @@ pub async fn spawn_listener(state: State, addr: SocketAddr, proto: Proto) -> Res
                     }
                     Proto::ManageSieve => crate::sieve::managesieve::handle(state, stream, peer).await,
                     Proto::Pop3 | Proto::Pop3s => crate::pop3::handle(state, stream, peer).await,
+                    Proto::Mtqp => crate::mtrk::handle(state, stream, peer).await,
+                    Proto::Odmr => crate::smtp::handle(state, stream, peer, crate::smtp::Mode::Odmr).await,
                 }
             });
         }

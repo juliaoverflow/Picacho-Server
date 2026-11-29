@@ -37,7 +37,7 @@ pub fn routes(state: State) -> Router {
 }
 
 /// Bearer-only, so any origin may call it.
-async fn cors(req: Request<Body>, next: Next) -> Response {
+pub(super) async fn cors(req: Request<Body>, next: Next) -> Response {
     let preflight = req.method() == Method::OPTIONS;
     let mut r = if preflight {
         StatusCode::NO_CONTENT.into_response()
@@ -70,7 +70,7 @@ async fn cors(req: Request<Body>, next: Next) -> Response {
     r
 }
 
-fn err(status: StatusCode, code: &str, desc: impl Into<String>) -> Response {
+pub(super) fn err(status: StatusCode, code: &str, desc: impl Into<String>) -> Response {
     (
         status,
         Json(json!({"error": code, "error_description": desc.into()})),
@@ -78,22 +78,22 @@ fn err(status: StatusCode, code: &str, desc: impl Into<String>) -> Response {
         .into_response()
 }
 
-fn bad(desc: impl Into<String>) -> Response {
+pub(super) fn bad(desc: impl Into<String>) -> Response {
     err(StatusCode::BAD_REQUEST, "invalid_request", desc)
 }
 
 type Res = Result<Response, Response>;
 
 /// The caller: a JMAP context for their account and what they may do.
-struct Caller {
-    ctx: Ctx,
+pub(super) struct Caller {
+    pub(super) ctx: Ctx,
     scopes: String,
     external: bool,
 }
 
 impl Caller {
     /// Whether the credential carries a Pinal capability scope.
-    fn grants(&self, scope: &str) -> bool {
+    pub(super) fn grants(&self, scope: &str) -> bool {
         let has = |x: &str| self.scopes.split([',', ' ']).any(|s| s == x);
         if self.external {
             return has(scope);
@@ -106,7 +106,7 @@ impl Caller {
     }
 }
 
-async fn caller(state: &State, headers: &HeaderMap, any_of: &[&str]) -> Result<Caller, Response> {
+pub(super) async fn caller(state: &State, headers: &HeaderMap, any_of: &[&str]) -> Result<Caller, Response> {
     let base = super::base_url(state, headers);
     let token = headers
         .get(header::AUTHORIZATION)

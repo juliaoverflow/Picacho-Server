@@ -191,6 +191,33 @@ impl Db {
         Ok(v)
     }
 
+    /// Aliases single sign-on made for an account from group domains.
+    pub async fn sso_aliases(&self, account_id: i64) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT source FROM sso_aliases WHERE account_id = $1 ORDER BY source").bind(account_id).fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(|r| r.get::<String, _>(0)).collect())
+    }
+
+    pub async fn sso_alias_owner(&self, source: &str) -> Result<Option<i64>> {
+        let r = sqlx::query("SELECT account_id FROM sso_aliases WHERE source = $1").bind(source).fetch_optional(&self.pool).await?;
+        Ok(r.map(|r| r.get::<i64, _>(0)))
+    }
+
+    pub async fn add_sso_alias(&self, source: &str, account_id: i64) -> Result<()> {
+        let _g = self.wl().await;
+        sqlx::query("INSERT INTO sso_aliases (source, account_id) VALUES ($1, $2) ON CONFLICT (source) DO UPDATE SET account_id = excluded.account_id")
+            .bind(source)
+            .bind(account_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_sso_alias(&self, source: &str) -> Result<()> {
+        let _g = self.wl().await;
+        sqlx::query("DELETE FROM sso_aliases WHERE source = $1").bind(source).execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn account_profile(&self, account_id: i64) -> Result<Profile> {
         let r = sqlx::query("SELECT data FROM account_profiles WHERE account_id = $1").bind(account_id).fetch_optional(&self.pool).await?;
         Ok(r.and_then(|r| serde_json::from_str(&r.get::<String, _>(0)).ok()).unwrap_or_default())
@@ -253,7 +280,7 @@ pub struct Entry {
 }
 
 /// Group names match case-insensitively; a DN also matches its first RDN value.
-fn has_group(groups: &[String], wanted: &str) -> bool {
+pub(crate) fn has_group(groups: &[String], wanted: &str) -> bool {
     let w = wanted.trim();
     !w.is_empty() && groups.iter().any(|g| g.eq_ignore_ascii_case(w) || crate::ldap::rdn_value(g).eq_ignore_ascii_case(w))
 }

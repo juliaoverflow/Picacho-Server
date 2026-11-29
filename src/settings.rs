@@ -53,6 +53,14 @@ pub struct ProfileClaim {
     pub claim: String,
 }
 
+/// Members of `group` get an address on `domain` (single sign-on).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct GroupDomain {
+    pub group: String,
+    pub domain: String,
+}
+
 fn default_profile_claims() -> Vec<ProfileClaim> {
     [("phone", "phone_number"), ("given_name", "given_name"), ("family_name", "family_name"), ("nickname", "nickname"), ("photo", "picture"), ("address", "address"), ("website", "website"), ("birthday", "birthdate")]
         .iter()
@@ -308,11 +316,14 @@ pub struct DavSettings {
     /// save events (RFC 6638 implicit scheduling): to mailboxes here
     /// directly, to everyone else by email from the organizer's address.
     pub server_scheduling: bool,
+    /// Let people share their calendars and address books with each other
+    /// (WebDAV ACL, RFC 3744; JMAP shareWith).
+    pub sharing: bool,
 }
 
 impl Default for DavSettings {
     fn default() -> Self {
-        Self { enabled: true, mail_accounts: true, default_quota_mb: 10 * 1024, max_resource_bytes: 1024 * 1024 * 1024, create_defaults: true, free_busy_lookup: true, server_scheduling: false }
+        Self { enabled: true, mail_accounts: true, default_quota_mb: 10 * 1024, max_resource_bytes: 1024 * 1024 * 1024, create_defaults: true, free_busy_lookup: true, server_scheduling: false, sharing: true }
     }
 }
 
@@ -516,6 +527,18 @@ pub struct OidcSettings {
     pub token_groups_clients: Vec<String>,
     /// Only these email domains may sign in (empty: any).
     pub allowed_domains: Vec<String>,
+    /// Only members of one of these groups may sign in (empty: anyone). Mail
+    /// apps and tokens of accounts linked to the provider follow the groups
+    /// it last reported.
+    pub required_groups: Vec<String>,
+    /// Addresses from groups, in order: the first group someone is in gives
+    /// their mailbox's domain, each further one an alias on its domain (kept
+    /// in step with the groups at every sign-in). Empty: the email claim is
+    /// the mailbox address.
+    pub group_domains: Vec<GroupDomain>,
+    /// Claim with the local part for `group_domains` addresses (falls back
+    /// to the part of the email before the @).
+    pub local_part_claim: String,
     /// Create an account on first sign-in when the email is on a local domain.
     pub auto_create_accounts: bool,
     /// Refuse identities whose email_verified claim is false.
@@ -544,6 +567,9 @@ impl Default for OidcSettings {
             profile_claims: default_profile_claims(),
             token_groups_clients: vec![],
             allowed_domains: vec![],
+            required_groups: vec![],
+            group_domains: vec![],
+            local_part_claim: "preferred_username".into(),
             auto_create_accounts: false,
             require_verified_email: true,
             access_tokens: false,
@@ -647,6 +673,10 @@ pub struct SecuritySettings {
     pub require_rdns: bool,
     /// Addresses never banned (CIDR or exact IP).
     pub allowlist: Vec<String>,
+    /// SASL SCRAM (SHA-1/256/512, with -PLUS on TLS) for mail apps
+    /// (src/scram.rs): "auto" (each hash offered once every password and
+    /// app password has its keys), "on" (SHA-256 always), "off".
+    pub scram: String,
 }
 
 impl Default for SecuritySettings {
@@ -665,6 +695,7 @@ impl Default for SecuritySettings {
             dnsbl: vec![],
             require_rdns: false,
             allowlist: vec![],
+            scram: "auto".into(),
         }
     }
 }
@@ -676,6 +707,10 @@ pub struct LimitSettings {
     pub max_recipients: usize,
     /// Default mailbox quota for new accounts in MiB (0 = unlimited).
     pub default_quota_mb: u64,
+    /// Most messages an account may keep (0 = unlimited), unless the
+    /// account has its own limit (account pref `quota_messages`). IMAP
+    /// QUOTA's MESSAGE resource and JMAP Quota report it.
+    pub max_messages_per_account: u64,
     /// Messages a user may submit per hour (0 = unlimited).
     pub send_rate_per_hour: u32,
     pub max_imap_sessions_per_user: usize,
@@ -690,6 +725,7 @@ impl Default for LimitSettings {
             max_message_bytes: 50 * 1024 * 1024,
             max_recipients: 100,
             default_quota_mb: 5 * 1024,
+            max_messages_per_account: 0,
             send_rate_per_hour: 500,
             max_imap_sessions_per_user: 50,
             max_hold_days: 31,
@@ -912,6 +948,11 @@ impl LiveSettings {
         for r in &self.delivery.routes {
             if !ids.contains(&r.transport) {
                 return Err(format!("route '{}' uses unknown transport '{}'", r.pattern, r.transport));
+            }
+        }
+        for m in &self.auth.oidc.group_domains {
+            if m.group.trim().is_empty() || !crate::util::valid_domain(m.domain.trim()) {
+                return Err(format!("group domain '{}' → '{}' needs a group and a valid domain", m.group, m.domain));
             }
         }
         let cf = &self.relay.cloudflare_inbound;

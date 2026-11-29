@@ -43,6 +43,8 @@ pub enum Key {
     SavedSince(NaiveDate),
     /// SEARCH=FUZZY (RFC 6203): text keys inside match loosely.
     Fuzzy(Box<Key>),
+    /// ANNOTATE (RFC 5257): `ANNOTATION entry attribute value`.
+    Annotation(String, String, Vec<u8>),
 }
 
 impl Key {
@@ -66,6 +68,61 @@ impl Key {
             Key::And(v) => v.iter().any(|k| k.needs_content()),
             _ => false,
         }
+    }
+
+    /// Whether evaluating needs the messages' annotations (RFC 5257).
+    pub fn needs_annotations(&self) -> bool {
+        match self {
+            Key::Annotation(..) => true,
+            Key::Not(k) | Key::Fuzzy(k) => k.needs_annotations(),
+            Key::Or(a, b) => a.needs_annotations() || b.needs_annotations(),
+            Key::And(v) => v.iter().any(|k| k.needs_annotations()),
+            _ => false,
+        }
+    }
+}
+
+/// Comparators (RFC 4790) for SEARCH and SORT, chosen with COMPARATOR
+/// (RFC 5255 I18NLEVEL=2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Comparator {
+    Octet,
+    AsciiCasemap,
+    /// RFC 5051: titlecase, then compatibility decomposition (NFKD).
+    UnicodeCasemap,
+}
+
+impl Comparator {
+    pub fn name(self) -> &'static str {
+        match self {
+            Comparator::Octet => "i;octet",
+            Comparator::AsciiCasemap => "i;ascii-casemap",
+            Comparator::UnicodeCasemap => "i;unicode-casemap",
+        }
+    }
+
+    pub const ALL: [Comparator; 3] = [Comparator::UnicodeCasemap, Comparator::AsciiCasemap, Comparator::Octet];
+
+    /// A comparator name or pattern (`*` wildcards, RFC 4790 3.1).
+    pub fn find(pattern: &str) -> Option<Comparator> {
+        let p = pattern.to_ascii_lowercase();
+        Self::ALL.into_iter().find(|c| super::list_match(p.as_bytes(), c.name().as_bytes()))
+    }
+
+    /// The form strings are compared in.
+    pub fn key(self, s: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        match self {
+            Comparator::Octet => s.to_string(),
+            Comparator::AsciiCasemap => s.to_ascii_uppercase(),
+            // Titlecase is uppercase for all but a few digraphs; NFKD after.
+            Comparator::UnicodeCasemap => s.chars().flat_map(|c| c.to_uppercase()).collect::<String>().nfkd().collect(),
+        }
+    }
+
+    pub fn contains(self, hay: &str, needle: &[u8]) -> bool {
+        let n = String::from_utf8_lossy(needle);
+        n.is_empty() || self.key(hay).contains(&self.key(&n))
     }
 }
 
@@ -173,6 +230,14 @@ impl<'a> KeyParser<'a> {
             "SAVEDSINCE" => Key::SavedSince(self.date()?),
             "SAVEDATESUPPORTED" => Key::All,
             "FUZZY" => Key::Fuzzy(Box::new(self.key()?)),
+            "ANNOTATION" => {
+                let entry = self.next()?.string().ok_or("Expected an annotation entry")?;
+                let attr = self.next()?.string().ok_or("Expected an annotation attribute")?.to_ascii_lowercase();
+                if !matches!(attr.as_str(), "value" | "value.priv" | "value.shared") {
+                    return Err("Invalid annotation attribute".into());
+                }
+                Key::Annotation(entry, attr, self.astring()?)
+            }
             "NOT" => Key::Not(Box::new(self.key()?)),
             "MODSEQ" => {
                 // Optional entry name and type (e.g. "/flags/\\seen" all) are accepted and ignored.
@@ -219,6 +284,10 @@ pub struct Ctx<'a> {
     pub saved_at: i64,
     /// Loaded lazily by the caller when `needs_content`.
     pub content: Option<&'a Content>,
+    /// COMPARATOR (RFC 5255): how strings match; None is the default.
+    pub cmp: Option<Comparator>,
+    /// ANNOTATE: (entry, private value, shared value) of this message.
+    pub annotations: &'a [(String, Option<Vec<u8>>, Option<Vec<u8>>)],
 }
 
 pub struct Content {
@@ -227,6 +296,8 @@ pub struct Content {
     pub sent: Option<NaiveDate>,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// The body as written (for the i;octet comparator).
+    pub body_cased: String,
 }
 
 impl Content {
@@ -271,13 +342,20 @@ impl Content {
         if body.len() > 4 << 20 {
             body.truncate(body.floor_char_boundary(4 << 20));
         }
-        Content { raw, sent, headers, body: body.to_lowercase() }
+        Content { raw, sent, headers, body: body.to_lowercase(), body_cased: body }
     }
 }
 
 fn contains_ci(hay: &str, needle: &[u8]) -> bool {
     let n = String::from_utf8_lossy(needle).to_lowercase();
     n.is_empty() || hay.to_lowercase().contains(&n)
+}
+
+fn cmp_contains(cmp: Option<Comparator>, hay: &str, needle: &[u8]) -> bool {
+    match cmp {
+        Some(c) => c.contains(hay, needle),
+        None => contains_ci(hay, needle),
+    }
 }
 
 fn day_of(ts: i64) -> NaiveDate {
@@ -369,19 +447,38 @@ pub fn eval(k: &Key, c: &Ctx) -> bool {
                 _ => sent >= *d,
             }
         }
+        Key::Annotation(entry, attr, value) => {
+            let pat = entry.to_ascii_lowercase();
+            c.annotations.iter().filter(|(e, _, _)| super::list_match(pat.as_bytes(), e.to_ascii_lowercase().as_bytes())).any(|(_, p, sh)| {
+                let vals: Vec<&Option<Vec<u8>>> = match attr.as_str() {
+                    "value.priv" => vec![p],
+                    "value.shared" => vec![sh],
+                    _ => vec![p, sh],
+                };
+                vals.into_iter().flatten().any(|v| match c.cmp {
+                    Some(cmp) => cmp.contains(&String::from_utf8_lossy(v), value),
+                    None => contains_ci(&String::from_utf8_lossy(v), value),
+                })
+            })
+        }
         Key::Header(name, value) => {
             let Some(content) = c.content else { return false };
-            content.headers.iter().any(|(n, v)| n == name && contains_ci(v, value))
+            content.headers.iter().any(|(n, v)| n == name && cmp_contains(c.cmp, v, value))
         }
         Key::Body(v) => {
             let Some(content) = c.content else { return false };
-            contains_ci(&content.body, v)
+            match c.cmp {
+                Some(cmp) => cmp.contains(&content.body_cased, v),
+                None => contains_ci(&content.body, v),
+            }
         }
         Key::Text(v) => {
             let Some(content) = c.content else { return false };
-            contains_ci(&content.body, v)
-                || content.headers.iter().any(|(_, h)| contains_ci(h, v))
-                || contains_ci(&String::from_utf8_lossy(&content.raw), v)
+            let body = match c.cmp {
+                Some(cmp) => cmp.contains(&content.body_cased, v),
+                None => contains_ci(&content.body, v),
+            };
+            body || content.headers.iter().any(|(_, h)| cmp_contains(c.cmp, h, v)) || cmp_contains(c.cmp, &String::from_utf8_lossy(&content.raw), v)
         }
     }
 }

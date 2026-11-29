@@ -10,6 +10,11 @@ mod blob;
 mod dav;
 mod extra;
 mod mail;
+mod masked;
+pub mod notify;
+pub mod push;
+mod tasks;
+mod za_rest;
 mod submission;
 mod ws;
 mod rest;
@@ -41,9 +46,17 @@ pub const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 pub const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 /// RFC 9670 section 2.2: Principal/getAvailability.
 pub const PRINCIPALS_AVAILABILITY: &str = "urn:ietf:params:jmap:principals:availability";
+/// RFC 9219: S/MIME signatures checked by the server.
+pub const SMIME_VERIFY: &str = "urn:ietf:params:jmap:smimeverify";
+/// JMAP for Tasks (draft-ietf-jmap-tasks): task lists and tasks.
+pub const TASKS: &str = "urn:ietf:params:jmap:tasks";
+/// Fastmail's masked email addresses (aliases made on demand).
+pub const MASKED_EMAIL: &str = "https://www.fastmail.com/dev/maskedemail";
 /// Capabilities a request may name in `using`.
-const KNOWN: [&str; 13] =
-    [CORE, MAIL, SUBMISSION, QUOTA, VACATION, SIEVE, BLOB, MDN, WEBSOCKET, CALENDARS, CONTACTS, PRINCIPALS, PRINCIPALS_AVAILABILITY];
+const KNOWN: [&str; 17] = [
+    CORE, MAIL, SUBMISSION, QUOTA, VACATION, SIEVE, BLOB, MDN, WEBSOCKET, CALENDARS, CONTACTS, PRINCIPALS, PRINCIPALS_AVAILABILITY, SMIME_VERIFY, TASKS, MASKED_EMAIL,
+    push::VAPID_CAP,
+];
 const MAX_CALLS: usize = 64;
 const MAX_REQUEST: usize = 10 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 1000;
@@ -60,8 +73,9 @@ pub fn routes(state: State) -> Router {
         .route("/jmap/eventsource", get(eventsource))
         .route("/jmap/ws", get(ws::upgrade))
         .with_state(state.clone());
-    // The Pinal Mail REST API sits on the same engine.
-    jmap.merge(rest::routes(state))
+    // The Pinal Mail REST API sits on the same engine, with its ciphertext
+    // routes for zero-access accounts.
+    jmap.merge(rest::routes(state.clone())).merge(za_rest::routes(state))
 }
 
 fn problem(status: StatusCode, kind: &str, detail: &str) -> Response {
@@ -173,8 +187,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
     let id = account_id(&a);
     let max_upload = state.settings().limits.max_message_bytes;
     let jstate = state.db.jmap_state(a.id).await.unwrap_or(0);
-    Json(json!({
-        "capabilities": {
+    let mut caps = json!({
             CORE: {
                 "maxSizeUpload": max_upload,
                 "maxConcurrentUpload": 4,
@@ -197,7 +210,15 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
             CONTACTS: {},
             PRINCIPALS: {},
             PRINCIPALS_AVAILABILITY: {},
-        },
+            SMIME_VERIFY: {},
+            TASKS: {},
+            MASKED_EMAIL: {},
+    });
+    if let Some(k) = push::application_server_key(&state).await {
+        caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
+    }
+    Json(json!({
+        "capabilities": caps,
         "accounts": {
             id.clone(): {
                 "name": a.email,
@@ -228,6 +249,9 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                     PRINCIPALS: {"currentUserPrincipalId": format!("P{}", a.id)},
                     // Principal/getAvailability takes at most 370 days.
                     PRINCIPALS_AVAILABILITY: {"maxAvailabilityDuration": "P370D"},
+                    SMIME_VERIFY: {},
+                    TASKS: {"minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00", "mayCreateTaskList": true},
+                    MASKED_EMAIL: {},
                     SIEVE: {
                         "maxSizeScriptName": 128,
                         "maxSizeScript": crate::sieve::MAX_SCRIPT_BYTES,
@@ -240,7 +264,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                 },
             },
         },
-        "primaryAccounts": {MAIL: id, SUBMISSION: id, QUOTA: id, CORE: id, VACATION: id, SIEVE: id, BLOB: id, MDN: id, CALENDARS: id, CONTACTS: id, PRINCIPALS: id, PRINCIPALS_AVAILABILITY: id},
+        "primaryAccounts": {MAIL: id, SUBMISSION: id, QUOTA: id, CORE: id, VACATION: id, SIEVE: id, BLOB: id, MDN: id, CALENDARS: id, CONTACTS: id, PRINCIPALS: id, PRINCIPALS_AVAILABILITY: id, SMIME_VERIFY: id, TASKS: id, MASKED_EMAIL: id},
         "username": a.email,
         "apiUrl": format!("{base}/jmap/api"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
@@ -535,7 +559,10 @@ struct EventQuery {
 }
 
 /// Every type a StateChange can name.
-const PUSH_TYPES: &[&str] = &["Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission", "Identity", "Calendar", "CalendarEvent", "AddressBook", "ContactCard"];
+const PUSH_TYPES: &[&str] = &[
+    "Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission", "Identity", "Calendar", "CalendarEvent", "AddressBook", "ContactCard", "TaskList", "Task",
+    "CalendarEventNotification", "TaskNotification", "ShareNotification", "MaskedEmail",
+];
 
 /// The StateChange `changed` map for one account. Contacts states carry the
 /// directory's (see jmap/dav.rs); `wanted` limits the types (None: all).
@@ -582,8 +609,9 @@ async fn eventsource(
         done: bool,
         close_after_state: bool,
         first: bool,
+        started: std::time::Instant,
     }
-    let init = S { state, account: a, last: start, dir: dir_start, wanted, wants_contacts, ticks: 0, ping, done: false, close_after_state, first: true };
+    let init = S { state, account: a, last: start, dir: dir_start, wanted, wants_contacts, ticks: 0, ping, done: false, close_after_state, first: true, started: std::time::Instant::now() };
     let stream = futures::stream::unfold(init, |mut s| async move {
         if s.done {
             return None;
@@ -595,6 +623,10 @@ async fn eventsource(
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             s.ticks += 1;
+            // Zero-access revocation ends the stream.
+            if crate::za::kicked_since(&s.state, s.account.id, s.started) {
+                return None;
+            }
             let now = s.state.db.jmap_state(s.account.id).await.unwrap_or(s.last);
             // The directory changes when other people do; look every few seconds.
             let mut dir = s.dir;

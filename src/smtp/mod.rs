@@ -18,6 +18,9 @@ pub enum Mode {
     Mx,
     /// Requires AUTH before MAIL.
     Submission,
+    /// On-Demand Mail Relay (RFC 2645): AUTH, then ATRN turns the
+    /// connection around; no mail is taken in.
+    Odmr,
 }
 
 struct Session {
@@ -46,6 +49,10 @@ struct Session {
     dnsbl_hit: Option<String>,
     /// FUTURERELEASE (RFC 4865): hold the message until then.
     hold: Option<i64>,
+    /// The SCRAM hashes offered (src/scram.rs).
+    scram: crate::scram::Offer,
+    /// Accounts reached through a disabled masked address: their copy goes to Junk.
+    masked_junk: BTreeSet<i64>,
 }
 
 pub async fn handle(state: State, stream: Stream, peer: SocketAddr, mode: Mode) {
@@ -71,7 +78,10 @@ pub async fn handle(state: State, stream: Stream, peer: SocketAddr, mode: Mode) 
         bdat_too_big: false,
         dnsbl_hit: None,
         hold: None,
+        scram: Default::default(),
+        masked_junk: BTreeSet::new(),
     };
+    s.scram = crate::scram::offered(&s.state).await;
     if let Err(e) = s.run().await {
         tracing::debug!("smtp session {}: {e:#}", s.peer);
     }
@@ -137,7 +147,7 @@ impl Session {
                 let old = std::mem::replace(&mut self.conn, Conn::new(Stream::Duplex(tokio::io::duplex(1).0)));
                 let tls = tokio::time::timeout(
                     Duration::from_secs(30),
-                    old.reader.into_inner().upgrade(&self.state.tls.acceptor),
+                    old.reader.into_inner().upgrade(&self.state.tls.mail_acceptor),
                 )
                 .await??;
                 self.conn = Conn::new(tls);
@@ -194,6 +204,13 @@ impl Session {
                     }
                 }
                 "AUTH" => self.auth(&arg).await?,
+                "ETRN" => self.etrn(&arg).await,
+                "ATRN" => {
+                    if self.atrn(&arg).await? {
+                        return Ok(());
+                    }
+                }
+                "MAIL" | "RCPT" | "DATA" | "BDAT" | "BURL" if self.mode == Mode::Odmr => self.reply(502, "5.5.1 This port takes no mail; use ATRN"),
                 "MAIL" => self.mail(&arg).await,
                 "RCPT" => self.rcpt(&arg).await,
                 "DATA" => self.data().await?,
@@ -239,6 +256,24 @@ impl Session {
             return;
         }
         let max = self.state.settings().limits.max_message_bytes;
+        if self.mode == Mode::Odmr {
+            // RFC 2645 4.1: sign in, then ATRN.
+            let mut lines = vec![format!("{} Hello {}", self.hostname, arg), "8BITMIME".into(), "ENHANCEDSTATUSCODES".into(), "ATRN".into()];
+            if !self.tls() {
+                lines.push("STARTTLS".into());
+            }
+            if self.account.is_none() && self.auth_allowed() {
+                let tls = self.tls();
+                let mut auth = String::from("AUTH PLAIN LOGIN XOAUTH2 OAUTHBEARER");
+                for m in self.scram.names(&self.state, tls) {
+                    auth.push(' ');
+                    auth.push_str(&m);
+                }
+                lines.push(auth);
+            }
+            self.reply(250, &lines.join("\n"));
+            return;
+        }
         let mut lines = vec![
             format!("{} Hello {}", self.hostname, arg),
             "PIPELINING".into(),
@@ -251,7 +286,19 @@ impl Session {
             "BINARYMIME".into(),
             "DELIVERBY 60".into(),
             "MT-PRIORITY MIXER".into(),
+            "SUBMITTER".into(),
+            "CONPERM".into(),
+            "RRVS".into(),
+            "ETRN".into(),
         ];
+        // RFC 3885: where tracking queries are answered (MTQP).
+        if crate::mtrk::offered(&self.state) {
+            lines.push("MTRK".into());
+        }
+        // RFC 2645: mail for on-demand domains waits here for ATRN (port 366).
+        if self.mode == Mode::Submission && !self.state.config.listen.odmr.is_empty() {
+            lines.push("ATRN".into());
+        }
         if !self.tls() {
             lines.push("STARTTLS".into());
         } else {
@@ -271,7 +318,20 @@ impl Session {
             lines.push(format!("FUTURERELEASE {hold} {}", until.format("%Y-%m-%dT%H:%M:%SZ")));
         }
         if self.account.is_none() && self.auth_allowed() {
-            lines.push(if crate::gssapi::available(&self.state) { "AUTH PLAIN LOGIN XOAUTH2 OAUTHBEARER GSSAPI" } else { "AUTH PLAIN LOGIN XOAUTH2 OAUTHBEARER" }.into());
+            let mut auth = String::from("AUTH PLAIN LOGIN XOAUTH2 OAUTHBEARER");
+            let tls = self.tls();
+            for m in crate::gssapi::offered(&self.state, tls) {
+                auth.push(' ');
+                auth.push_str(m);
+            }
+            if crate::external::offered(&self.state, self.conn.stream()) {
+                auth.push_str(" EXTERNAL");
+            }
+            for m in self.scram.names(&self.state, tls) {
+                auth.push(' ');
+                auth.push_str(&m);
+            }
+            lines.push(auth);
         }
         self.reply(250, &lines.join("\n"));
     }
@@ -297,8 +357,16 @@ impl Session {
         let mut it = arg.split_whitespace();
         let mech = it.next().unwrap_or("").to_ascii_uppercase();
         let initial = it.next().map(|s| s.to_string());
-        if mech == "GSSAPI" && crate::gssapi::available(&self.state) {
-            return self.auth_gssapi(initial).await;
+        let tls = self.tls();
+        if let Some(ex) = crate::gssapi::exchange_for(&self.state, &mech, tls) {
+            return self.auth_gssapi(ex, initial).await;
+        }
+        if mech == "EXTERNAL" && crate::external::offered(&self.state, self.conn.stream()) {
+            return self.auth_external(initial).await;
+        }
+        let tls = self.tls();
+        if let Some(m) = self.scram.mech(&self.state, &mech, tls) {
+            return self.auth_scram(m, initial).await;
         }
         let (user, pass) = match mech.as_str() {
             "PLAIN" => {
@@ -386,10 +454,64 @@ impl Session {
         Ok(())
     }
 
-    /// SASL GSSAPI (RFC 4752): Kerberos sign-in.
-    async fn auth_gssapi(&mut self, initial: Option<String>) -> anyhow::Result<()> {
+    /// SASL SCRAM (RFC 5802, RFC 7677).
+    async fn auth_scram(&mut self, mech: crate::scram::Mech, initial: Option<String>) -> anyhow::Result<()> {
+        let binding = if self.tls() { crate::scram::channel_binding(&self.state) } else { None };
         let b64 = base64::engine::general_purpose::STANDARD;
-        let Ok(mut ex) = crate::gssapi::Exchange::new() else {
+        let data = match initial {
+            Some(d) if d == "=" => String::new(),
+            Some(d) => d,
+            None => match self.challenge("").await? {
+                Some(d) => d,
+                None => return Ok(()),
+            },
+        };
+        let Ok(raw) = b64.decode(data.trim()) else {
+            self.reply(501, "5.5.2 Invalid base64");
+            return Ok(());
+        };
+        let (ex, first) = match crate::scram::Exchange::start(&self.state, mech, binding, &raw, crate::auth::Service::Smtp, self.peer).await {
+            Ok(x) => x,
+            Err(e) => {
+                self.reply(535, &format!("5.7.8 {e}"));
+                return Ok(());
+            }
+        };
+        let Some(fin) = self.challenge(&b64.encode(first)).await? else { return Ok(()) };
+        let Ok(fin) = b64.decode(fin.trim()) else {
+            self.reply(501, "5.5.2 Invalid base64");
+            return Ok(());
+        };
+        match ex.finish(&self.state, &fin).await {
+            Ok(done) => {
+                let Some(empty) = self.challenge(&b64.encode(done.server_final.as_bytes())).await? else { return Ok(()) };
+                if !empty.trim().is_empty() {
+                    self.reply(501, "5.5.2 Expected an empty response");
+                    return Ok(());
+                }
+                self.state.event("info", "auth", &format!("smtp scram login {} from {}", done.account.email, self.peer));
+                self.account = Some(done.account);
+                self.reply(235, "2.7.0 Authentication successful");
+            }
+            Err(crate::auth::AuthError::ZeroAccess) => {
+                self.reply(535, "5.7.8 Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app");
+            }
+            Err(crate::auth::AuthError::Banned) => {
+                self.reply(421, "4.7.0 Too many failed attempts");
+                self.quit = true;
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                self.reply(535, "5.7.8 Authentication credentials invalid");
+            }
+        }
+        Ok(())
+    }
+
+    /// SASL GSSAPI (RFC 4752) or GS2-KRB5 (RFC 5801): Kerberos sign-in.
+    async fn auth_gssapi(&mut self, ex: anyhow::Result<crate::gssapi::Exchange>, initial: Option<String>) -> anyhow::Result<()> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let Ok(mut ex) = ex else {
             self.reply(454, "4.7.0 Kerberos isn't available");
             return Ok(());
         };
@@ -435,6 +557,39 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// SASL EXTERNAL: the verified client certificate (src/external.rs).
+    async fn auth_external(&mut self, initial: Option<String>) -> anyhow::Result<()> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let data = match initial {
+            Some(d) if d == "=" => String::new(),
+            Some(d) => d,
+            None => match self.challenge("").await? {
+                Some(d) => d,
+                None => return Ok(()),
+            },
+        };
+        let Some(authz) = b64.decode(data.trim()).ok().and_then(|r| crate::external::authzid(&r)) else {
+            self.reply(501, "5.5.2 Invalid authorization identity");
+            return Ok(());
+        };
+        let der = self.conn.stream().peer_cert().unwrap_or_default();
+        match crate::external::login(&self.state, &der, &authz, crate::auth::Service::Smtp).await {
+            Ok(a) => {
+                self.state.event("info", "auth", &format!("smtp certificate login {} from {}", a.email, self.peer));
+                self.account = Some(a);
+                self.reply(235, "2.7.0 Authentication successful");
+            }
+            Err(crate::auth::AuthError::ZeroAccess) => {
+                self.reply(535, "5.7.8 Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app");
+            }
+            Err(_) => {
+                crate::metrics::AUTH_FAILURES.inc();
+                self.reply(535, "5.7.8 This certificate doesn't name a mailbox here");
+            }
+        }
+        Ok(())
     }
 
     async fn challenge(&mut self, prompt: &str) -> anyhow::Result<Option<String>> {
@@ -555,6 +710,34 @@ impl Session {
                     }
                 }
                 "SMTPUTF8" | "AUTH" => {}
+                // RFC 4405: the purported responsible address (passed on).
+                "SUBMITTER" => {
+                    let a = crate::outbound::xtext_decode(v);
+                    if crate::util::normalize_address(&a).is_none() {
+                        self.reply(501, "5.5.4 Invalid SUBMITTER address");
+                        return;
+                    }
+                    self.dsn.submitter = a;
+                }
+                // RFC 4141: conversions only as the message permits (none are made here).
+                "CONPERM" => self.dsn.conperm = true,
+                // RFC 3885: keep tracking data for MTQP.
+                "MTRK" => {
+                    if !crate::mtrk::offered(&self.state) {
+                        self.reply(555, "5.5.4 MTRK isn't offered here");
+                        return;
+                    }
+                    match crate::mtrk::parse_param(v) {
+                        Some((cert, until)) => {
+                            self.dsn.mtrk = cert;
+                            self.dsn.mtrk_until = Some(until);
+                        }
+                        None => {
+                            self.reply(501, "5.5.4 Invalid MTRK certifier");
+                            return;
+                        }
+                    }
+                }
                 "RET" => {
                     let r = v.to_ascii_uppercase();
                     if r != "FULL" && r != "HDRS" {
@@ -583,6 +766,12 @@ impl Session {
                     return;
                 }
             }
+        }
+        // RFC 3885 4: tracking needs an envelope id to find the message by.
+        if !self.dsn.mtrk.is_empty() && self.dsn.envid.is_empty() {
+            self.reply(501, "5.5.4 MTRK needs ENVID");
+            self.dsn = Default::default();
+            return;
         }
         let sender = if addr.is_empty() {
             String::new()
@@ -620,11 +809,116 @@ impl Session {
     fn reset(&mut self) {
         self.from = None;
         self.rcpts.clear();
+        self.masked_junk.clear();
         self.dsn = Default::default();
         self.requiretls = false;
         self.hold = None;
         self.bdat = None;
         self.bdat_too_big = false;
+    }
+
+    /// RRVS (RFC 7293 3.2): whether the address here (an account or an
+    /// alias) was given to someone after `since`.
+    async fn reassigned_since(&self, addr: &str, since: i64) -> bool {
+        let Some(a) = crate::util::normalize_address(addr) else { return false };
+        let local = self.state.db.domain_by_name(crate::util::domain_of(&a)).await.ok().flatten().is_some_and(|d| d.mode == "local");
+        if !local {
+            return false;
+        }
+        if let Ok(Some(acc)) = self.state.db.account_by_email(&a).await {
+            return acc.created_at > since;
+        }
+        if let Ok(Some(al)) = self.state.db.alias_by_source(&a).await {
+            return al.created_at > since;
+        }
+        false
+    }
+
+    /// ETRN (RFC 1985): start delivering the mail queued here for a domain
+    /// (`@domain` takes its subdomains too) now.
+    async fn etrn(&mut self, arg: &str) {
+        if self.helo.is_none() {
+            self.reply(503, "5.5.1 EHLO first");
+            return;
+        }
+        if self.mode != Mode::Mx && self.account.is_none() {
+            self.reply(530, "5.7.0 Authentication required");
+            return;
+        }
+        let node = arg.trim();
+        if node.starts_with('#') {
+            self.reply(458, &format!("4.5.0 Unable to queue messages for node {node}: named queues aren't kept here"));
+            return;
+        }
+        let (domain, subs) = match node.strip_prefix('@') {
+            Some(d) => (d.to_ascii_lowercase(), true),
+            None => (node.to_ascii_lowercase(), false),
+        };
+        if domain.is_empty() || !domain.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+            self.reply(501, "5.5.4 Syntax: ETRN <domain>");
+            return;
+        }
+        if let Ok(Some(d)) = self.state.db.domain_by_name(&domain).await {
+            if d.mode == "odmr" {
+                self.reply(459, &format!("4.7.1 Node {node} not allowed: its mail is collected with ATRN"));
+                return;
+            }
+            if d.mode == "local" {
+                self.reply(459, &format!("4.7.1 Node {node} not allowed: its mail is delivered here"));
+                return;
+            }
+        }
+        match self.state.db.queue_run_for(&domain, subs).await {
+            Ok(0) => self.reply(251, &format!("2.0.0 OK, no messages waiting for node {node}")),
+            Ok(n) => {
+                self.state.queue_wake.notify_one();
+                self.state.event("info", "smtp", &format!("ETRN {node} from {}: {n} message(s)", self.peer));
+                self.reply(253, &format!("2.0.0 OK, {n} pending messages for node {node} started"));
+            }
+            Err(_) => self.reply(458, &format!("4.3.0 Unable to queue messages for node {node}")),
+        }
+    }
+
+    /// ATRN (RFC 2645): hand the mail waiting for the client's domains back
+    /// over this connection. Returns true when the session is over.
+    async fn atrn(&mut self, arg: &str) -> anyhow::Result<bool> {
+        if self.mode == Mode::Mx {
+            self.reply(502, "5.5.1 ATRN is on the ODMR port");
+            return Ok(false);
+        }
+        let Some(acc) = self.account.clone() else {
+            self.reply(530, "5.7.0 Authentication required");
+            return Ok(false);
+        };
+        let asked: Vec<String> = arg.split([',', ' ']).map(|d| d.trim().to_ascii_lowercase()).filter(|d| !d.is_empty()).collect();
+        let domains = match crate::odmr::authorized(&self.state, &acc, &asked).await {
+            Ok(d) => d,
+            Err(msg) => {
+                self.reply(530, &format!("5.7.1 {msg}"));
+                return Ok(false);
+            }
+        };
+        let Some(lock) = crate::odmr::Turn::take(&domains) else {
+            self.reply(451, "4.3.0 Another ATRN is already collecting this mail");
+            return Ok(false);
+        };
+        if !crate::odmr::waiting(&self.state, &domains).await {
+            self.reply(450, "4.2.0 No messages waiting");
+            return Ok(false);
+        }
+        self.reply(250, "2.0.0 OK now reversing the connection");
+        self.conn.flush().await?;
+        let old = std::mem::replace(&mut self.conn, Conn::new(Stream::Duplex(tokio::io::duplex(1).0)));
+        let stream = old.reader.into_inner();
+        let peer = self.peer;
+        let n = crate::odmr::turn(&self.state, stream, &self.hostname, &domains).await;
+        drop(lock);
+        match n {
+            Ok(n) => self.state.event("info", "smtp", &format!("ATRN by {} from {peer}: {n} message(s) for {}", acc.email, domains.join(", "))),
+            Err(e) => tracing::warn!("atrn from {peer}: {e:#}"),
+        }
+        self.quit = true;
+        Ok(true)
     }
 
     async fn owns_address(&self, acc: &Account, sender: &str) -> bool {
@@ -665,6 +959,23 @@ impl Session {
                     };
                     rdsn.orcpt = format!("{t};{}", crate::outbound::xtext_decode(a));
                 }
+                // RFC 7293: the mailbox must have had the same owner since then.
+                "RRVS" => {
+                    let (t, mode) = v.split_once(';').unwrap_or((v.as_str(), "R"));
+                    let Some(since) = chrono::DateTime::parse_from_rfc3339(t).ok().map(|d| d.timestamp()) else {
+                        self.reply(501, "5.5.4 Invalid RRVS date-time");
+                        return;
+                    };
+                    if !matches!(mode.to_ascii_uppercase().as_str(), "C" | "R") {
+                        self.reply(501, "5.5.4 RRVS takes ;C or ;R");
+                        return;
+                    }
+                    if self.reassigned_since(&addr, since).await {
+                        self.reply(550, "5.7.17 Mailbox owner has changed");
+                        return;
+                    }
+                    rdsn.rrvs = v.clone();
+                }
                 _ => {
                     self.reply(555, &format!("5.5.4 Unsupported parameter {k}"));
                     return;
@@ -683,10 +994,25 @@ impl Session {
                                 self.reply(452, "4.2.2 Mailbox full, try again later");
                                 return;
                             }
+                            if !crate::server::message_room(&self.state, a.id, 1).await.unwrap_or(true) {
+                                self.reply(452, "4.2.2 Mailbox full (too many messages), try again later");
+                                return;
+                            }
                         }
                     }
                 }
                 let norm = crate::util::normalize_address(&addr).unwrap_or(addr);
+                // Masked addresses (JMAP MaskedEmail): in use once written to;
+                // a disabled one's mail is kept, in Junk.
+                if let Ok(Some(al)) = self.state.db.alias_by_source(&norm).await {
+                    match self.state.db.masked_state(al.id).await.ok().flatten().as_deref() {
+                        Some("disabled") => self.masked_junk.extend(targets.iter().filter_map(|t| if let Target::Local(a) = t { Some(*a) } else { None })),
+                        Some(_) => {
+                            let _ = self.state.db.masked_used(al.id).await;
+                        }
+                        None => {}
+                    }
+                }
                 if rdsn != crate::outbound::RcptDsn::default() {
                     self.dsn.rcpts.insert(norm.clone(), rdsn);
                 }
@@ -944,6 +1270,8 @@ impl Session {
                 hold_until: Some(at),
             };
             let s = crate::submit::submit(&self.state, &acc, o).await.map_err(DataError::Internal)?;
+            let tracked: Vec<(String, bool)> = self.rcpts.iter().map(|r| (r.0.clone(), false)).collect();
+            crate::mtrk::start(&self.state, &self.dsn, &tracked).await;
             return Ok(format!("{id}, held until {} as submission s{}", s.send_at, s.id));
         }
 
@@ -1030,7 +1358,7 @@ impl Session {
 
         let mut delivered_local = vec![];
         for acc in local {
-            deliver_local_from(&self.state, acc, &sender, local_rcpt.get(&acc).map(|s| s.as_str()).unwrap_or(""), &message, junk)
+            deliver_local_from(&self.state, acc, &sender, local_rcpt.get(&acc).map(|s| s.as_str()).unwrap_or(""), &message, junk || self.masked_junk.contains(&acc))
                 .await
                 .map_err(DataError::Internal)?;
             delivered_local.push(acc);
@@ -1058,6 +1386,9 @@ impl Session {
         for (p, rcpts) in peers {
             crate::relay::hold_for_peer(&self.state, &p, &sender, &rcpts, &message).await.map_err(DataError::Internal)?;
         }
+        // MTRK: what became of each recipient's copy, for MTQP.
+        let tracked: Vec<(String, bool)> = self.rcpts.iter().map(|(r, t)| (r.clone(), t.iter().all(|x| matches!(x, Target::Local(_))))).collect();
+        crate::mtrk::start(&self.state, &self.dsn, &tracked).await;
         // "delivered" notifications for local recipients that asked for them.
         if !sender.is_empty() {
             let notes: Vec<crate::queue::Notice> = self
@@ -1223,8 +1554,29 @@ pub async fn deliver_local(state: &State, account_id: i64, message: &[u8], junk:
 /// Local delivery with the envelope: runs the account's Sieve script (and
 /// vacation responder), then stores the message where it says.
 pub async fn deliver_local_from(state: &State, account_id: i64, sender: &str, rcpt: &str, message: &[u8], junk: bool) -> anyhow::Result<()> {
+    // RFC 9228: the address the message was delivered to, which also shows
+    // when the same message comes back around (a forwarding loop).
+    let with_header;
+    let message = if rcpt.is_empty() {
+        message
+    } else {
+        let mut m = format!("Delivered-To: {rcpt}\r\n").into_bytes();
+        m.extend_from_slice(message);
+        with_header = m;
+        &with_header[..]
+    };
     let plan = crate::sieve::deliver::plan(state, account_id, sender, rcpt, message, junk).await;
     crate::sieve::deliver::execute(state, account_id, sender, message, plan).await
+}
+
+/// How often a message already says it was delivered to `rcpt` (RFC 9228).
+pub fn delivered_to_count(message: &[u8], rcpt: &str) -> usize {
+    let end = message.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(message.len());
+    String::from_utf8_lossy(&message[..end])
+        .split("\r\n")
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(n, v)| n.trim().eq_ignore_ascii_case("delivered-to") && v.trim().trim_matches(['<', '>']).eq_ignore_ascii_case(rcpt))
+        .count()
 }
 
 /// Store in a named folder (created when missing), falling back to INBOX.

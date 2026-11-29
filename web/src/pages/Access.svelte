@@ -12,7 +12,7 @@
   const auth = $derived(s.data?.auth);
   const redirectUri = ui.status?.auth?.redirect_uri ?? `${location.origin}/api/auth/oidc/callback`;
   const metadataUrl = `${location.origin}/.well-known/oauth-protected-resource`;
-  let lists = $state({ admin_groups: '', allowed_domains: '', ldap_admin_groups: '', ldap_required_groups: '', token_groups_clients: '' });
+  let lists = $state({ admin_groups: '', allowed_domains: '', required_groups: '', ldap_admin_groups: '', ldap_required_groups: '', token_groups_clients: '' });
   let testResult = $state(null);
   let testing = $state(false);
   let ldapMode = $state('search');
@@ -23,6 +23,7 @@
       lists = {
         admin_groups: auth.oidc.admin_groups.join(', '),
         allowed_domains: auth.oidc.allowed_domains.join(', '),
+        required_groups: (auth.oidc.required_groups ?? []).join(', '),
         ldap_admin_groups: auth.ldap.admin_groups.join(', '),
         ldap_required_groups: auth.ldap.required_groups.join(', '),
         token_groups_clients: (auth.oidc.token_groups_clients ?? []).join(', ')
@@ -112,7 +113,25 @@
           <label class="field"><span>Groups claim</span><input class="input mono" bind:value={auth.oidc.groups_claim} /></label>
           <label class="field"><span>Administrator groups</span><input class="input" bind:value={lists.admin_groups} onchange={() => (auth.oidc.admin_groups = split(lists.admin_groups))} placeholder="mail-admins" /><span class="hint">Members become admins, others users. Empty: roles are managed here.</span></label>
           <label class="field"><span>Allowed email domains</span><input class="input" bind:value={lists.allowed_domains} onchange={() => (auth.oidc.allowed_domains = split(lists.allowed_domains))} placeholder="Any" /></label>
+          <label class="field"><span>Required groups</span><input class="input" bind:value={lists.required_groups} onchange={() => (auth.oidc.required_groups = split(lists.required_groups))} placeholder="Anyone" /><span class="hint">Only members sign in. Mail apps and tokens of linked accounts stop once the provider reports the group gone.</span></label>
         </div>
+        <details class="more" open={(auth.oidc.group_domains ?? []).length > 0}>
+          <summary>Addresses from groups</summary>
+          <p class="hint">Members of a group get an address on its domain, made from the local-part claim. The first group someone is in gives their mailbox; each further one an alias, added and removed with the groups at every sign-in. Aliases made by hand are left alone, and a mailbox never moves to another domain by itself. Empty: the email claim is the address.</p>
+          {#each auth.oidc.group_domains ?? [] as m, i}
+            <div class="row" style="gap:8px;margin-bottom:6px">
+              <input class="input" bind:value={m.group} placeholder="Group" aria-label="Group" />
+              <span class="muted">→</span>
+              <input class="input mono" bind:value={m.domain} placeholder="example.com" aria-label="Domain" />
+              <button class="btn small" disabled={i === 0} onclick={() => { const g = auth.oidc.group_domains; [g[i - 1], g[i]] = [g[i], g[i - 1]]; }} aria-label="Move up">↑</button>
+              <button class="btn small" onclick={() => auth.oidc.group_domains.splice(i, 1)} aria-label="Remove"><Icon name="x" size={14} /></button>
+            </div>
+          {/each}
+          <div class="row" style="gap:8px">
+            <button class="btn small" onclick={() => (auth.oidc.group_domains = [...(auth.oidc.group_domains ?? []), { group: '', domain: '' }])}>Add group</button>
+          </div>
+          <label class="field" style="margin-top:8px"><span>Local-part claim</span><input class="input mono" bind:value={auth.oidc.local_part_claim} placeholder="preferred_username" /><span class="hint">Anything after an @ is dropped; without it, the email's local part is used.</span></label>
+        </details>
         <details class="more">
           <summary>Contact details for the directory</summary>
           <p class="hint">Read at every sign-in (from the ID token, or the userinfo endpoint when it's not there) and shown in the contact directory as its rules allow. Dotted names reach into objects, like <code>attributes.title</code>. With Authentik, custom claims need a scope mapping (for example returning <code>{'{"phone": request.user.attributes.get("phone")}'}</code>) added to the provider and its scope listed above. Groups from the groups claim are kept too.</p>

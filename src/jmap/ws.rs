@@ -42,7 +42,14 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
     let mut ticks: u64 = 0;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let shutdown = state.shutdown.clone();
+    let started = std::time::Instant::now();
     loop {
+        // Zero-access revocation ends push connections too (the tick below
+        // comes round every second).
+        if crate::za::kicked_since(&state, account.id, started) {
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
         tokio::select! {
             m = socket.recv() => {
                 let text = match m {

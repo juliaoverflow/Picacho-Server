@@ -118,7 +118,7 @@ impl Db {
         let _ = sqlx::query("UPDATE relay_peers SET last_seen = $1 WHERE id = $2").bind(now()).bind(id).execute(&self.pool).await;
     }
 
-    async fn held_for_peer(&self, peer: &str, limit: i64) -> Result<Vec<QueueItem>> {
+    pub(crate) async fn held_for_peer(&self, peer: &str, limit: i64) -> Result<Vec<QueueItem>> {
         let ids: Vec<i64> = sqlx::query("SELECT id FROM queue WHERE peer = $1 AND status = 'held' ORDER BY id LIMIT $2")
             .bind(peer)
             .bind(limit)
@@ -384,7 +384,7 @@ pub async fn push(state: &State, t: &Transport, item: &QueueItem, rcpts: &[Strin
     };
     let r = client(insecure, Duration::from_secs(120)).post(format!("{url}/api/relay/v1/send")).bearer_auth(&token).json(&body).send().await;
     match r {
-        Ok(r) if r.status().is_success() => all(RcptOutcome::Sent { relayed: true }),
+        Ok(r) if r.status().is_success() => all(RcptOutcome::Sent { relayed: true, tracked: None }),
         Ok(r) => {
             let s = r.status();
             let msg: String = r.text().await.unwrap_or_default().chars().take(300).collect();

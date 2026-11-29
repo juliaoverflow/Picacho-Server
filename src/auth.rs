@@ -149,9 +149,13 @@ pub async fn bearer_principal(state: &State, token: &str) -> Option<Principal> {
             return None;
         }
         let (account, t) = token_auth(state, token).await?;
+        if !crate::oidc::account_allowed(state, &account).await {
+            return None;
+        }
         return Some(Principal { account, scopes: t.scopes, external: false });
     }
-    crate::resource::principal(state, token).await
+    let p = crate::resource::principal(state, token).await?;
+    crate::oidc::account_allowed(state, &p.account).await.then_some(p)
 }
 
 /// Whether a password field holds a token rather than a password.
@@ -162,6 +166,14 @@ pub fn is_token(password: &str) -> bool {
 /// Sign in to a mail service with a password, app password or OAuth token
 /// or provider access token (as the password, or via SASL XOAUTH2/OAUTHBEARER).
 pub async fn login_service(state: &State, email: &str, password: &str, ip: IpAddr, svc: Service) -> Result<(Account, Access), AuthError> {
+    let (account, access) = login_service_inner(state, email, password, ip, svc).await?;
+    if !crate::oidc::account_allowed(state, &account).await {
+        return Err(AuthError::NotPermitted);
+    }
+    Ok((account, access))
+}
+
+async fn login_service_inner(state: &State, email: &str, password: &str, ip: IpAddr, svc: Service) -> Result<(Account, Access), AuthError> {
     let found = state.db.account_by_email(email.trim()).await.map_err(|_| AuthError::Internal)?;
     if let Some(account) = found.filter(|a| a.active) {
         if crate::za::is_zero_access(state, account.id).await {
@@ -201,7 +213,10 @@ pub async fn login_service(state: &State, email: &str, password: &str, ip: IpAdd
 /// in `zero_access_login`; filters keep working. `Invalid`: no mailbox here.
 pub async fn kerberos_login(state: &State, principal: &str, authzid: &str, svc: Service) -> Result<Account, AuthError> {
     let account = crate::gssapi::account_for(state, principal, authzid).await.ok_or(AuthError::Invalid)?;
-    if matches!(svc, Service::Imap | Service::Jmap | Service::Smtp) && crate::za::is_zero_access(state, account.id).await {
+    if !crate::oidc::account_allowed(state, &account).await {
+        return Err(AuthError::NotPermitted);
+    }
+    if matches!(svc, Service::Imap | Service::Jmap | Service::Smtp | Service::Dav) && crate::za::is_zero_access(state, account.id).await {
         return Err(AuthError::ZeroAccess);
     }
     Ok(account)
@@ -236,10 +251,11 @@ async fn zero_access_login(state: &State, account: Account, password: &str, ip: 
         }
         return Err(AuthError::Invalid);
     }
-    if matches!(svc, Service::Imap | Service::Jmap | Service::Smtp) {
+    // Calendars and contacts are sealed too (src/za.rs): only Open mode reads them.
+    if matches!(svc, Service::Imap | Service::Jmap | Service::Smtp | Service::Dav) {
         return Err(AuthError::ZeroAccess);
     }
-    // Filters and DAV: the usual credentials.
+    // Filters: the usual credentials.
     if is_token(password) {
         if let Some(p) = bearer_principal(state, password).await {
             let lvl = access(&p.scopes, svc);
@@ -415,7 +431,11 @@ static DUMMY_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Sign in with a local password only.
 pub async fn login(state: &State, email: &str, password: &str, ip: IpAddr) -> Result<Account, AuthError> {
-    password_login(state, email, password, ip, true, false).await
+    let account = password_login(state, email, password, ip, true, false).await?;
+    if !crate::oidc::account_allowed(state, &account).await {
+        return Err(AuthError::NotPermitted);
+    }
+    Ok(account)
 }
 
 fn record_failure(state: &State, ip: IpAddr, allowlisted: bool, sec: &crate::settings::SecuritySettings) -> AuthError {
@@ -487,6 +507,9 @@ pub async fn password_login(state: &State, user: &str, password: &str, ip: IpAdd
             let ok = tokio::task::spawn_blocking(move || verify_password(&p, &h)).await.unwrap_or(false);
             if ok {
                 state.creds.put(&email, &password, &a.password_hash, a.id);
+                // SCRAM keys for accounts from before they were kept (src/scram.rs).
+                let (st, id, pw) = (state.clone(), a.id, password.to_string());
+                tokio::spawn(async move { crate::scram::remember(&st, id, "password", &pw).await });
             }
             ok
         }

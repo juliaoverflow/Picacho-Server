@@ -39,6 +39,12 @@ async fn busy_of(ctx: &Ctx, principal: i64, rs: DateTime<Utc>, re: DateTime<Utc>
             periods.extend(ical::busy(&obj, rs, re));
         }
     }
+    // RFC 7953 7.2.4: outside the hours the account set, it's busy.
+    if let Some(a) = db.dav_node(principal, super::itip::INBOX).await?.and_then(|n| n.prop_str("availability")) {
+        if let Ok(cal) = ical::parse(&a) {
+            periods.extend(ical::availability_busy(&cal, rs, re));
+        }
+    }
     // Merge across resources, as free-busy-query does.
     let all = Comp {
         name: "VCALENDAR".into(),
@@ -149,6 +155,11 @@ pub async fn outbox_post(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<
         w.close(CALDAV, "recipient");
         let principal = match account_for(ctx, a).await? {
             Some(acc) if lookups || ctx.principal.account_id == Some(acc.id) => super::principal_for_account(&ctx.state, &acc).await?,
+            // RFC 3744 / RFC 4791 6.1.1: someone who shared a calendar with this user.
+            Some(acc) => match super::principal_for_account(&ctx.state, &acc).await? {
+                Some(p) if super::share::may_query_free_busy(&ctx.state, ctx.principal.id, p.id).await => Some(p),
+                _ => None,
+            },
             _ => None,
         };
         match principal.filter(|p| p.active) {

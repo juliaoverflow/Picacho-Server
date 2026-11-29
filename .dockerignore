@@ -1,0 +1,9 @@
+# Keep the build context small: the Dockerfile builds the console and the
+# server itself.
+target/
+web/node_modules/
+web/dist/
+data/
+.git/
+*.db
+*.db-*

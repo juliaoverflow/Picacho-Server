@@ -152,12 +152,15 @@ async fn current(state: &State, headers: &HeaderMap) -> Result<Account, ApiError
         if !tok.has_scope("admin") {
             return Err(ApiError(StatusCode::FORBIDDEN, "This token lacks the admin scope.".into()));
         }
+        if !crate::oidc::account_allowed(state, &acc).await {
+            return Err(ApiError(StatusCode::FORBIDDEN, "This account isn't in a group that may use this server.".into()));
+        }
         return Ok(acc);
     }
     let token = session_token(headers).ok_or_else(unauthorized)?;
     let id = state.db.session_account(&sha256_hex(token.as_bytes())).await?.ok_or_else(unauthorized)?;
     let acc = state.db.get_account(id).await?.ok_or_else(unauthorized)?;
-    if !acc.active {
+    if !acc.active || !crate::oidc::account_allowed(state, &acc).await {
         return Err(unauthorized());
     }
     Ok(acc)
@@ -384,6 +387,9 @@ async fn perform_setup(state: &State, b: &SetupBody, oidc_key: Option<&str>) -> 
         Some(a) => a,
         None => {
             let id = state.db.create_account(&email, domain_id, &hash, b.admin_name.trim(), "admin", quota).await?;
+            if let Some(pw) = b.admin_password.as_deref().filter(|p| !p.is_empty()) {
+                crate::scram::remember(state, id, "password", pw).await;
+            }
             state.db.get_account(id).await?.unwrap()
         }
     };
@@ -614,7 +620,11 @@ async fn login(
     if !local && !ldap {
         return Err(ApiError(StatusCode::FORBIDDEN, "Password sign-in is turned off. Use single sign-on.".into()));
     }
-    match crate::auth::password_login(&state, &b.email, &b.password, ip, local, ldap).await {
+    let r = match crate::auth::password_login(&state, &b.email, &b.password, ip, local, ldap).await {
+        Ok(a) if !crate::oidc::account_allowed(&state, &a).await => Err(crate::auth::AuthError::NotPermitted),
+        r => r,
+    };
+    match r {
         Ok(a) => {
             let _ = state.db.touch_login(a.id).await;
             state.event("info", "auth", &format!("console login {} from {ip}", a.email));
@@ -667,6 +677,7 @@ async fn change_own_password(AxState(state): AxState<State>, headers: HeaderMap,
     let pw = b.new.clone();
     let hash = tokio::task::spawn_blocking(move || hash_password(&pw)).await.map_err(|e| anyhow::anyhow!(e))??;
     state.db.set_password(a.id, &hash).await?;
+    crate::scram::remember(&state, a.id, "password", &b.new).await;
     state.event("info", "auth", &format!("{} changed their password", a.email));
     Ok(Json(json!({"ok": true})))
 }
@@ -767,7 +778,14 @@ fn check_mode(state: &State, mode: &str, transport: &str) -> Result<(), ApiError
             }
             Ok(())
         }
-        _ => Err(bad("Mode must be local, relay or webhook.")),
+        // ODMR (RFC 2645): `transport` lists the accounts that may ATRN.
+        "odmr" => {
+            if transport.split([',', ' ']).filter(|a| !a.trim().is_empty()).any(|a| crate::util::normalize_address(a.trim()).is_none()) {
+                return Err(bad("List the addresses of the accounts that may collect this domain's mail (ATRN)."));
+            }
+            Ok(())
+        }
+        _ => Err(bad("Mode must be local, relay, webhook or odmr.")),
     }
 }
 
@@ -879,8 +897,12 @@ fn chunk_txt(s: &str) -> String {
 fn dns_records(state: &State, d: &Domain) -> Value {
     let host = state.hostname();
     let mut recs = vec![];
-    if d.mode == "local" || d.mode == "relay" || d.mode == "webhook" {
+    if d.mode == "local" || d.mode == "relay" || d.mode == "webhook" || d.mode == "odmr" {
         recs.push(json!({"type": "MX", "name": d.name, "value": format!("10 {host}."), "purpose": "Receive mail for this domain"}));
+    }
+    if !state.config.listen.mtqp.is_empty() {
+        let port = state.config.listen.mtqp[0].port();
+        recs.push(json!({"type": "SRV", "name": format!("_mtqp._tcp.{}", d.name), "value": format!("0 1 {port} {host}."), "purpose": "Message tracking queries (MTQP)"}));
     }
     recs.push(json!({"type": "TXT", "name": d.name, "value": "v=spf1 mx -all", "purpose": "SPF: only your MX may send"}));
     if !d.dkim_public.is_empty() {
@@ -1078,6 +1100,9 @@ async fn create_account(AxState(state): AxState<State>, headers: HeaderMap, Json
         tokio::task::spawn_blocking(move || hash_password(&pw)).await.map_err(|e| anyhow::anyhow!(e))??
     };
     let id = state.db.create_account(&email, dom.id, &hash, b.display_name.trim(), &role, quota).await?;
+    if !b.password.is_empty() {
+        crate::scram::remember(&state, id, "password", &b.password).await;
+    }
     if let Some(k) = &link {
         state.db.set_oidc_sub(id, k).await?;
     }
@@ -1112,6 +1137,9 @@ async fn get_account(AxState(state): AxState<State>, headers: HeaderMap, Path(ke
     v["recent"] = json!(recent);
     v["client"] = client_info(&state, &a.email);
     v["sessions"] = json!(state.imap_sessions.get(&id).map(|c| *c).unwrap_or(0));
+    v["quota_messages"] = state.db.account_prefs(id).await?.get("quota_messages").cloned().filter(|q| !q.is_null()).unwrap_or(Value::Null);
+    v["message_count"] = json!(state.db.quota_usage(id).await?.0);
+    v["message_limit"] = json!(crate::server::message_limit(&state, id).await?);
     Ok(Json(v))
 }
 
@@ -1120,6 +1148,9 @@ struct AccountPatch {
     display_name: Option<String>,
     role: Option<String>,
     quota_mb: Option<i64>,
+    /// The account's own message limit: 0 for none, -1 for the server's
+    /// default (`limits.max_messages_per_account`).
+    quota_messages: Option<i64>,
     active: Option<bool>,
     can_send_external: Option<bool>,
     forward_to: Option<String>,
@@ -1148,6 +1179,12 @@ async fn update_account(AxState(state): AxState<State>, headers: HeaderMap, Path
     }
     if let Some(q) = b.quota_mb {
         a.quota_bytes = q.max(0) * 1024 * 1024;
+    }
+    if let Some(q) = b.quota_messages {
+        if q < -1 {
+            return Err(bad("The message limit is a number of messages, 0 for none, or -1 for the default."));
+        }
+        state.db.set_account_pref(a.id, "quota_messages", if q == -1 { Value::Null } else { json!(q) }).await?;
     }
     if let Some(act) = b.active {
         if !act && a.id == who.id {
@@ -1220,6 +1257,7 @@ async fn set_account_password(AxState(state): AxState<State>, headers: HeaderMap
     let pw = b.password.clone();
     let hash = tokio::task::spawn_blocking(move || hash_password(&pw)).await.map_err(|e| anyhow::anyhow!(e))??;
     state.db.set_password(id, &hash).await?;
+    crate::scram::remember(&state, id, "password", &b.password).await;
     state.event("info", "admin", &format!("{} reset the password for {}", who.email, a.email));
     Ok(Json(json!({"ok": true})))
 }
@@ -1542,6 +1580,7 @@ async fn create_token(AxState(state): AxState<State>, headers: HeaderMap, Json(b
     let expires = b.expires_days.filter(|d| *d > 0).map(|d| now() + d.min(3650) * 86400);
     let (secret, hash, prefix) = crate::auth::generate_token();
     let id = state.db.create_token(owner.id, name, &hash, &prefix, &scopes.join(","), expires).await?;
+    crate::scram::remember(&state, owner.id, &format!("token:{id}"), &secret).await;
     state.event("info", "auth", &format!("{} created API token '{name}' ({}) for {}", me.email, scopes.join(","), owner.email));
     Ok(Json(json!({"id": id, "token": secret, "prefix": prefix, "scopes": scopes, "expires_at": expires})))
 }
@@ -1704,6 +1743,56 @@ fn ext_admin_routes() -> Router<State> {
         .route("/accounts/{id}/groups", get(admin_get_groups).put(admin_put_groups))
         .route("/accounts/{id}/profile", get(admin_get_profile))
         .route("/directory/preview", get(directory_preview))
+        .route("/za/sessions/{account}/revoke", post(za_revoke))
+        .route("/accounts/{id}/referrals", get(admin_get_referrals).put(admin_put_referrals))
+}
+
+/// Zero-access (ZERO-ACCESS.md 4.5): Pinal Accounts calls this when an
+/// account's Mail leaves Open mode or an app password is deleted. Live IMAP
+/// sessions end and the keys held in memory are dropped at once.
+async fn za_revoke(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>) -> R {
+    let who = admin(&state, &headers).await?;
+    let a = resolve_account(&state, &key).await?;
+    crate::za::revoke(&state, a.id);
+    state.event("info", "admin", &format!("{} ended the zero-access sessions of {}", who.email, a.email));
+    Ok(Json(json!({"ok": true})))
+}
+
+/// IMAP referrals (RFC 2221, RFC 2193): where an account (or some of its
+/// mailboxes) is served instead.
+async fn admin_get_referrals(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>) -> R {
+    admin(&state, &headers).await?;
+    let a = resolve_account(&state, &key).await?;
+    let prefs = state.db.account_prefs(a.id).await?;
+    Ok(Json(json!({"imap_referral": prefs.get("imap_referral").cloned().unwrap_or(Value::Null), "mailbox_referrals": prefs.get("mailbox_referrals").cloned().unwrap_or(json!({}))})))
+}
+
+#[derive(Deserialize)]
+struct Referrals {
+    #[serde(default)]
+    imap_referral: Option<String>,
+    #[serde(default)]
+    mailbox_referrals: Option<std::collections::BTreeMap<String, String>>,
+}
+
+async fn admin_put_referrals(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>, Json(b): Json<Referrals>) -> R {
+    let who = admin(&state, &headers).await?;
+    let a = resolve_account(&state, &key).await?;
+    let valid = |u: &str| url::Url::parse(u).is_ok_and(|x| x.scheme().eq_ignore_ascii_case("imap") && x.host_str().is_some());
+    if let Some(u) = b.imap_referral.as_deref().filter(|u| !u.is_empty()) {
+        if !valid(u) {
+            return Err(bad("The referral must be an imap:// URL."));
+        }
+    }
+    for (name, u) in b.mailbox_referrals.iter().flatten() {
+        if name.is_empty() || name.eq_ignore_ascii_case("INBOX") || !valid(u) {
+            return Err(bad("Mailbox referrals map folder names (not INBOX) to imap:// URLs."));
+        }
+    }
+    state.db.set_account_pref(a.id, "imap_referral", b.imap_referral.filter(|u| !u.is_empty()).map(Value::from).unwrap_or(Value::Null)).await?;
+    state.db.set_account_pref(a.id, "mailbox_referrals", b.mailbox_referrals.filter(|m| !m.is_empty()).map(|m| json!(m)).unwrap_or(Value::Null)).await?;
+    state.event("info", "admin", &format!("{} changed the IMAP referrals of {}", who.email, a.email));
+    admin_get_referrals(AxState(state), headers, Path(key)).await
 }
 
 /// Endpoints of this server, for identity providers and provisioning tools.
@@ -2484,6 +2573,7 @@ async fn me_create_token(AxState(state): AxState<State>, headers: HeaderMap, Jso
     let (secret, hash, prefix) = crate::auth::generate_token();
     let exp = b.expires_days.filter(|d| *d > 0).map(|d| now() + d * 86400);
     let id = state.db.create_token(a.id, b.name.trim(), &hash, &prefix, &scopes.join(" "), exp).await?;
+    crate::scram::remember(&state, a.id, &format!("token:{id}"), &secret).await;
     Ok(Json(json!({"id": id, "token": secret, "scopes": scopes, "note": "Shown only once."})))
 }
 

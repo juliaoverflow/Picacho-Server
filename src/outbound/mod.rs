@@ -35,6 +35,10 @@ pub struct RcptDsn {
     /// Original recipient, "rfc822;addr".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub orcpt: String,
+    /// RRVS (RFC 7293): `<date-time>[;C|R]`, passed on where the next
+    /// server checks it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rrvs: String,
 }
 
 impl RcptDsn {
@@ -66,6 +70,18 @@ pub struct Dsn {
     /// MT-PRIORITY (RFC 6710), -9 to 9.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i8>,
+    /// SUBMITTER (RFC 4405): the purported responsible address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub submitter: String,
+    /// CONPERM (RFC 4141): the message's conversion permissions hold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conperm: bool,
+    /// MTRK (RFC 3885): the tracking certifier (base64 of SHA-1 of the
+    /// sender's secret) and until when tracking data is kept.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mtrk: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtrk_until: Option<i64>,
 }
 
 impl Dsn {
@@ -73,7 +89,14 @@ impl Dsn {
         self.rcpts.get(addr).cloned().unwrap_or_default()
     }
     pub fn is_empty(&self) -> bool {
-        self.ret.is_empty() && self.envid.is_empty() && self.rcpts.is_empty() && self.by.is_none() && self.priority.is_none()
+        self.ret.is_empty()
+            && self.envid.is_empty()
+            && self.rcpts.is_empty()
+            && self.by.is_none()
+            && self.priority.is_none()
+            && self.submitter.is_empty()
+            && !self.conperm
+            && self.mtrk.is_empty()
     }
     pub fn to_json(&self) -> String {
         if self.is_empty() {
@@ -94,8 +117,10 @@ impl Dsn {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RcptOutcome {
     /// Accepted. `relayed`: the next hop doesn't do DSN, so a SUCCESS
-    /// notification must say "relayed" instead of "delivered".
-    Sent { relayed: bool },
+    /// notification must say "relayed" instead of "delivered". `tracked`:
+    /// the next hop took the message's MTRK, so tracking follows it there
+    /// (its host name).
+    Sent { relayed: bool, tracked: Option<String> },
     Temporary(String),
     Permanent(String),
 }
@@ -174,6 +199,8 @@ fn tls_failure_type(e: &std::io::Error) -> &'static str {
 enum CStream {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    /// A connection a client opened to us, turned around (ODMR, RFC 2645).
+    Inbound(Box<crate::net::Stream>),
     Gone,
 }
 
@@ -182,6 +209,7 @@ impl AsyncRead for CStream {
         match self.get_mut() {
             CStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             CStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            CStream::Inbound(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
             CStream::Gone => Poll::Ready(Ok(())),
         }
     }
@@ -192,6 +220,7 @@ impl AsyncWrite for CStream {
         match self.get_mut() {
             CStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             CStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            CStream::Inbound(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
             CStream::Gone => Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
         }
     }
@@ -199,6 +228,7 @@ impl AsyncWrite for CStream {
         match self.get_mut() {
             CStream::Plain(s) => Pin::new(s).poll_flush(cx),
             CStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            CStream::Inbound(s) => Pin::new(s.as_mut()).poll_flush(cx),
             CStream::Gone => Poll::Ready(Ok(())),
         }
     }
@@ -206,6 +236,7 @@ impl AsyncWrite for CStream {
         match self.get_mut() {
             CStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             CStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            CStream::Inbound(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
             CStream::Gone => Poll::Ready(Ok(())),
         }
     }
@@ -236,6 +267,8 @@ pub struct Client {
     ext: HashSet<String>,
     size_limit: Option<u64>,
     pub tls: bool,
+    /// The server's host name (for tracking's Remote-MTA).
+    host: String,
 }
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -249,13 +282,20 @@ impl Client {
             match tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(a)).await {
                 Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
-                    return Ok(Self { r: BufReader::new(CStream::Plain(s)), ext: HashSet::new(), size_limit: None, tls: false });
+                    return Ok(Self { r: BufReader::new(CStream::Plain(s)), ext: HashSet::new(), size_limit: None, tls: false, host: host.trim_end_matches('.').to_string() });
                 }
                 Ok(Err(e)) => last = e,
                 Err(_) => last = std::io::Error::new(std::io::ErrorKind::TimedOut, format!("connect to {a} timed out")),
             }
         }
         Err(last)
+    }
+
+    /// A client over a connection someone else opened (ODMR's turn,
+    /// RFC 2645): we speak first as an SMTP client once it greets us.
+    pub fn over(stream: crate::net::Stream, host: &str) -> Self {
+        let tls = stream.is_tls();
+        Self { r: BufReader::new(CStream::Inbound(Box::new(stream))), ext: HashSet::new(), size_limit: None, tls, host: host.to_string() }
     }
 
     pub async fn read_reply(&mut self) -> std::io::Result<Reply> {
@@ -347,7 +387,7 @@ impl Client {
     }
 
     /// MAIL, RCPT (pipelined when possible) and the message.
-    async fn transaction(&mut self, m: &Message<'_>) -> std::io::Result<Vec<(String, RcptOutcome)>> {
+    pub(crate) async fn transaction(&mut self, m: &Message<'_>) -> std::io::Result<Vec<(String, RcptOutcome)>> {
         let dsn_ok = self.has("DSN");
         let eight = m.raw.iter().any(|b| *b >= 0x80);
         let utf8_addr = !m.sender.is_ascii() || m.rcpts.iter().any(|r| !r.is_ascii());
@@ -383,6 +423,21 @@ impl Client {
         if let (Some(p), true) = (m.dsn.priority, self.has("MT-PRIORITY")) {
             mail.push_str(&format!(" MT-PRIORITY={p}"));
         }
+        // RFC 4405, RFC 4141: passed on where the next server takes them.
+        if !m.dsn.submitter.is_empty() && self.has("SUBMITTER") {
+            mail.push_str(&format!(" SUBMITTER={}", xtext(&m.dsn.submitter)));
+        }
+        if m.dsn.conperm && self.has("CONPERM") {
+            mail.push_str(" CONPERM");
+        }
+        // RFC 3885 5: tracking follows the message to a server that keeps it.
+        let tracking = !m.dsn.mtrk.is_empty() && !m.dsn.envid.is_empty() && dsn_ok && self.has("MTRK");
+        if tracking {
+            match m.dsn.mtrk_until {
+                Some(t) => mail.push_str(&format!(" MTRK={}:{}", m.dsn.mtrk, (t - crate::util::now()).max(1))),
+                None => mail.push_str(&format!(" MTRK={}", m.dsn.mtrk)),
+            }
+        }
         if dsn_ok {
             if !m.dsn.ret.is_empty() {
                 mail.push_str(&format!(" RET={}", m.dsn.ret));
@@ -391,11 +446,36 @@ impl Client {
                 mail.push_str(&format!(" ENVID={}", xtext(&m.dsn.envid)));
             }
         }
+        // RRVS (RFC 7293 3.3): a next server that can't check it fails the
+        // recipient, unless the sender said to carry on (`;C`).
+        let rrvs_ok = self.has("RRVS");
+        let mut refused: Vec<(String, RcptOutcome)> = vec![];
+        let rcpts_kept: Vec<String> = m
+            .rcpts
+            .iter()
+            .filter(|r| {
+                let v = m.dsn.rcpt(r).rrvs;
+                if v.is_empty() || rrvs_ok || v.to_ascii_uppercase().ends_with(";C") {
+                    return true;
+                }
+                refused.push(((*r).clone(), RcptOutcome::Permanent("5.7.17 the receiving server can't check that the mailbox kept its owner (RRVS)".into())));
+                false
+            })
+            .cloned()
+            .collect();
+        if rcpts_kept.is_empty() {
+            return Ok(refused);
+        }
+        let m = &Message { rcpts: &rcpts_kept, ..*m };
         let rcpt_lines: Vec<String> = m
             .rcpts
             .iter()
             .map(|r| {
                 let mut l = format!("RCPT TO:<{r}>");
+                let rv = m.dsn.rcpt(r).rrvs;
+                if rrvs_ok && !rv.is_empty() {
+                    l.push_str(&format!(" RRVS={rv}"));
+                }
                 if dsn_ok {
                     let d = m.dsn.rcpt(r);
                     if !d.notify.is_empty() {
@@ -441,7 +521,7 @@ impl Client {
             let _ = self.cmd("RSET").await;
             return Ok(all(m.rcpts, o));
         }
-        let mut out = vec![];
+        let mut out = refused;
         let mut accepted = vec![];
         for (r, reply) in m.rcpts.iter().zip(rcpt_replies.iter()) {
             if reply.ok() {
@@ -473,7 +553,7 @@ impl Client {
             tokio::time::timeout(Duration::from_secs(600), self.read_reply()).await.map_err(to_io)??
         };
         let o = if final_reply.ok() {
-            RcptOutcome::Sent { relayed: !dsn_ok }
+            RcptOutcome::Sent { relayed: !dsn_ok, tracked: tracking.then(|| self.host.clone()) }
         } else if final_reply.permanent() {
             RcptOutcome::Permanent(final_reply.describe())
         } else {
@@ -738,9 +818,9 @@ mod tests {
     }
     #[test]
     fn notify() {
-        let d = RcptDsn { notify: "SUCCESS,DELAY".into(), orcpt: String::new() };
+        let d = RcptDsn { notify: "SUCCESS,DELAY".into(), orcpt: String::new(), rrvs: String::new() };
         assert!(d.wants("SUCCESS") && d.wants("DELAY") && !d.wants("FAILURE"));
         assert!(RcptDsn::default().wants("FAILURE"));
-        assert!(!RcptDsn { notify: "NEVER".into(), orcpt: String::new() }.wants("FAILURE"));
+        assert!(!RcptDsn { notify: "NEVER".into(), orcpt: String::new(), rrvs: String::new() }.wants("FAILURE"));
     }
 }

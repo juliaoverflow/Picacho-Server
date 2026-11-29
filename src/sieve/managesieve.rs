@@ -16,6 +16,8 @@ struct Session {
     account: Option<Account>,
     pending_tls: bool,
     quit: bool,
+    /// The SCRAM hashes offered (src/scram.rs).
+    scram: crate::scram::Offer,
 }
 
 enum Tok {
@@ -98,7 +100,8 @@ fn tokenize(cmd: &[u8]) -> Result<Vec<Tok>, String> {
 }
 
 pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
-    let mut s = Session { state, conn: Conn::new(stream), peer: peer.ip(), account: None, pending_tls: false, quit: false };
+    let mut s = Session { state, conn: Conn::new(stream), peer: peer.ip(), account: None, pending_tls: false, quit: false, scram: Default::default() };
+    s.scram = crate::scram::offered(&s.state).await;
     if s.state.limiter.is_banned(s.peer) && !crate::util::ip_in_list(s.peer, &s.state.settings().security.allowlist) {
         s.conn.push("BYE \"Too many failed logins. Try again later.\"\r\n");
         let _ = s.conn.flush().await;
@@ -126,7 +129,20 @@ impl Session {
         let host = self.state.hostname();
         self.conn.push("\"IMPLEMENTATION\" \"Picacho Server\"\r\n");
         if self.account.is_none() && self.auth_ok() {
-            self.conn.push(if crate::gssapi::available(&self.state) { "\"SASL\" \"PLAIN OAUTHBEARER XOAUTH2 GSSAPI\"\r\n" } else { "\"SASL\" \"PLAIN OAUTHBEARER XOAUTH2\"\r\n" });
+            let mut mechs = String::from("PLAIN OAUTHBEARER XOAUTH2");
+            let tls = self.tls();
+            for m in crate::gssapi::offered(&self.state, tls) {
+                mechs.push(' ');
+                mechs.push_str(m);
+            }
+            if crate::external::offered(&self.state, self.conn.stream()) {
+                mechs.push_str(" EXTERNAL");
+            }
+            for m in self.scram.names(&self.state, tls) {
+                mechs.push(' ');
+                mechs.push_str(&m);
+            }
+            self.conn.push(&format!("\"SASL\" \"{mechs}\"\r\n"));
         } else if self.account.is_none() {
             self.conn.push("\"SASL\" \"\"\r\n");
         }
@@ -138,6 +154,38 @@ impl Session {
     }
 
     /// A SASL continuation (a quoted base64 string), the client's answer back.
+    /// SASL EXTERNAL: the verified client certificate (src/external.rs).
+    async fn auth_external(&mut self, initial: Option<String>) -> anyhow::Result<()> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let data = match initial {
+            Some(i) => i,
+            None => match self.sasl_step("").await? {
+                Some(d) => d,
+                None => {
+                    self.no("Authentication cancelled.");
+                    return Ok(());
+                }
+            },
+        };
+        let Some(authz) = b64.decode(data.trim()).ok().and_then(|r| crate::external::authzid(&r)) else {
+            self.no("Invalid authorization identity.");
+            return Ok(());
+        };
+        let der = self.conn.stream().peer_cert().unwrap_or_default();
+        match crate::external::login(&self.state, &der, &authz, crate::auth::Service::Sieve).await {
+            Ok(a) => {
+                self.state.event("info", "auth", &format!("managesieve certificate login {} from {}", a.email, self.peer));
+                self.account = Some(a);
+                self.ok("Logged in.");
+            }
+            Err(_) => {
+                crate::metrics::AUTH_FAILURES.inc();
+                self.no("This certificate doesn't name a mailbox here.");
+            }
+        }
+        Ok(())
+    }
+
     async fn sasl_step(&mut self, data: &str) -> anyhow::Result<Option<String>> {
         self.conn.push(&format!("{}\r\n", quote(data)));
         self.conn.flush().await?;
@@ -150,10 +198,63 @@ impl Session {
         })
     }
 
-    /// SASL GSSAPI (RFC 4752): Kerberos sign-in.
-    async fn auth_gssapi(&mut self, initial: Option<String>) -> anyhow::Result<()> {
+    /// SASL SCRAM (RFC 5802, RFC 7677); the server's proof comes in the OK
+    /// (RFC 5804 2.1, the SASL response code).
+    async fn auth_scram(&mut self, mech: crate::scram::Mech, initial: Option<String>) -> anyhow::Result<()> {
+        let binding = if self.tls() { crate::scram::channel_binding(&self.state) } else { None };
         let b64 = base64::engine::general_purpose::STANDARD;
-        let Ok(mut ex) = crate::gssapi::Exchange::new() else {
+        let first = match initial {
+            Some(i) => i,
+            None => match self.sasl_step("").await? {
+                Some(d) => d,
+                None => {
+                    self.no("Authentication cancelled.");
+                    return Ok(());
+                }
+            },
+        };
+        let Ok(raw) = b64.decode(first.trim()) else {
+            self.no("Invalid base64.");
+            return Ok(());
+        };
+        let (ex, sf) = match crate::scram::Exchange::start(&self.state, mech, binding, &raw, crate::auth::Service::Sieve, self.peer).await {
+            Ok(x) => x,
+            Err(e) => {
+                self.no(&format!("{e}."));
+                return Ok(());
+            }
+        };
+        let Some(fin) = self.sasl_step(&b64.encode(sf)).await? else {
+            self.no("Authentication cancelled.");
+            return Ok(());
+        };
+        let Ok(fin) = b64.decode(fin.trim()) else {
+            self.no("Invalid base64.");
+            return Ok(());
+        };
+        match ex.finish(&self.state, &fin).await {
+            Ok(done) if done.access == crate::auth::Access::Write => {
+                self.state.event("info", "auth", &format!("managesieve scram login {} from {}", done.account.email, self.peer));
+                self.account = Some(done.account);
+                self.conn.push(&format!("OK (SASL {}) \"Logged in.\"\r\n", quote(&b64.encode(done.server_final.as_bytes()))));
+            }
+            Ok(_) => self.no("This sign-in can't change filters."),
+            Err(crate::auth::AuthError::Banned) => {
+                self.conn.push("BYE \"Too many failed attempts.\"\r\n");
+                self.quit = true;
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                self.no("Authentication failed.");
+            }
+        }
+        Ok(())
+    }
+
+    /// SASL GSSAPI (RFC 4752) or GS2-KRB5 (RFC 5801): Kerberos sign-in.
+    async fn auth_gssapi(&mut self, ex: anyhow::Result<crate::gssapi::Exchange>, initial: Option<String>) -> anyhow::Result<()> {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let Ok(mut ex) = ex else {
             self.no("Kerberos isn't available.");
             return Ok(());
         };
@@ -230,7 +331,7 @@ impl Session {
             if self.pending_tls {
                 self.pending_tls = false;
                 let old = std::mem::replace(&mut self.conn, Conn::new(Stream::Duplex(tokio::io::duplex(1).0)));
-                let tls = tokio::time::timeout(Duration::from_secs(30), old.reader.into_inner().upgrade(&self.state.tls.acceptor)).await??;
+                let tls = tokio::time::timeout(Duration::from_secs(30), old.reader.into_inner().upgrade(&self.state.tls.mail_acceptor)).await??;
                 self.conn = Conn::new(tls);
                 self.capabilities();
                 self.conn.push("OK\r\n");
@@ -425,8 +526,16 @@ impl Session {
             return Ok(());
         }
         let mech = args.first().map(|m| m.to_ascii_uppercase()).unwrap_or_default();
-        if mech == "GSSAPI" && crate::gssapi::available(&self.state) {
-            return self.auth_gssapi(args.get(1).cloned()).await;
+        let tls = self.tls();
+        if let Some(ex) = crate::gssapi::exchange_for(&self.state, &mech, tls) {
+            return self.auth_gssapi(ex, args.get(1).cloned()).await;
+        }
+        if mech == "EXTERNAL" && crate::external::offered(&self.state, self.conn.stream()) {
+            return self.auth_external(args.get(1).cloned()).await;
+        }
+        let tls = self.tls();
+        if let Some(m) = self.scram.mech(&self.state, &mech, tls) {
+            return self.auth_scram(m, args.get(1).cloned()).await;
         }
         let initial = match args.get(1) {
             Some(i) => i.clone(),

@@ -213,7 +213,7 @@ async fn store_file(ctx: &Ctx, id: &str, name: &str, ctype: &str, data: &[u8]) -
         props.insert("displayname".into(), json!("Attachments"));
         st.db.dav_put(pid, &NewNode { path: COLLECTION, collection: true, kind: "attachments", blob: "", size: 0, etag: "", ctype: "", props: &props, uid: "", comp: "", dtstart: None, dtend: None }).await?;
     }
-    let key = write_blob(st, "calendars", data).await?;
+    let key = write_blob(st, pid, "calendars", data).await?;
     let mut props = Map::new();
     props.insert("filename".into(), json!(name));
     let path = format!("{COLLECTION}/{id}");

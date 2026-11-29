@@ -75,6 +75,11 @@ fn expand<'a>(
             out.insert(Target::Peer(addr.to_string(), domain.transport.clone()));
             return Ok(());
         }
+        // ODMR (RFC 2645): held until the domain's server collects it (ATRN).
+        if domain.mode == "odmr" {
+            out.insert(Target::Peer(addr.to_string(), crate::odmr::peer_name(&domain.name)));
+            return Ok(());
+        }
         if let Some(orig) = srs_reverse(state, addr).await {
             out.insert(Target::Remote(orig));
             return Ok(());
