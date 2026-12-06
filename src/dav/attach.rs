@@ -77,7 +77,9 @@ fn wanted(c: &Comp, rids: &Option<Vec<String>>) -> bool {
 
 /// The event's components to change (not VTIMEZONE).
 fn targets<'a>(cal: &'a mut Comp, rids: &Option<Vec<String>>) -> Vec<&'a mut Comp> {
-    cal.comps.iter_mut().filter(|c| c.name != "VTIMEZONE").filter(|c| wanted(c, rids)).collect()
+    // RECURRENCE-IDs read in the event's own zones (VTIMEZONE rules too).
+    let hit: Vec<bool> = ical::with_zones(cal, || cal.comps.iter().map(|c| c.name != "VTIMEZONE" && wanted(c, rids)).collect());
+    cal.comps.iter_mut().zip(hit).filter(|(_, h)| *h).map(|(c, _)| c).collect()
 }
 
 /// Every MANAGED-ID an event links to.
@@ -123,7 +125,7 @@ pub async fn post(ctx: &Ctx, user: &str, path: &str, query: &str, h: &HeaderMap,
     if let Some(rs) = &rids {
         // Each rid must name the series (M) or an occurrence on record.
         for r in rs {
-            let known = r == "M" || cal.comps.iter().filter_map(|c| c.prop("RECURRENCE-ID")).any(|p| ical::prop_when(p).map(|w| w.utc()) == ical::parse_when(r, None).map(|w| w.utc()));
+            let known = r == "M" || ical::with_zones(&cal, || cal.comps.iter().filter_map(|c| c.prop("RECURRENCE-ID")).any(|p| ical::prop_when(p).map(|w| w.utc()) == ical::parse_when(r, None).map(|w| w.utc())));
             if !known {
                 return Ok(refuse("valid-rid"));
             }
@@ -188,7 +190,11 @@ pub async fn post(ctx: &Ctx, user: &str, path: &str, query: &str, h: &HeaderMap,
             if !new_id.is_empty() {
                 drop_file(ctx, &new_id).await?;
             }
-            return Ok(if e == "overQuota" { precondition(StatusCode::INSUFFICIENT_STORAGE, DAV, "quota-not-exceeded") } else { refuse("valid-calendar-data") });
+            return Ok(match e.as_str() {
+                "overQuota" => precondition(StatusCode::INSUFFICIENT_STORAGE, DAV, "quota-not-exceeded"),
+                store::TOO_LARGE => refuse("max-resource-size"),
+                _ => refuse("valid-calendar-data"),
+            });
         }
     };
     // Files no event of the owner links to any more.
@@ -213,10 +219,10 @@ async fn store_file(ctx: &Ctx, id: &str, name: &str, ctype: &str, data: &[u8]) -
         props.insert("displayname".into(), json!("Attachments"));
         st.db.dav_put(pid, &NewNode { path: COLLECTION, collection: true, kind: "attachments", blob: "", size: 0, etag: "", ctype: "", props: &props, uid: "", comp: "", dtstart: None, dtend: None }).await?;
     }
-    let key = write_blob(st, pid, "calendars", data).await?;
+    let path = format!("{COLLECTION}/{id}");
+    let key = write_blob(st, pid, "calendars", &path, data).await?;
     let mut props = Map::new();
     props.insert("filename".into(), json!(name));
-    let path = format!("{COLLECTION}/{id}");
     st.db.dav_put(pid, &NewNode { path: &path, collection: false, kind: "", blob: &key, size: data.len() as i64, etag: &etag_of(data), ctype, props: &props, uid: "", comp: "", dtstart: None, dtend: None }).await?;
     st.db.dav_usage(pid, data.len() as i64).await?;
     Ok(())

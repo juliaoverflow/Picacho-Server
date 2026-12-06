@@ -80,7 +80,7 @@ async fn load_object(ctx: &Ctx, n: &Node, query_tz: Option<&str>) -> Option<ical
     if obj.name == "VCALENDAR" {
         let tz = match query_tz {
             Some(t) => Some(t.to_string()),
-            None => ctx.state.db.dav_node(ctx.principal.id, &n.parent).await.ok().flatten().and_then(|p| p.prop_str("timezone")).and_then(|t| ical::timezone_of(&t)),
+            None => ctx.state.db.dav_node(ctx.principal.id, &n.parent).await.ok().flatten().and_then(|p| p.prop_str("timezone")).and_then(|t| ical::floating_zone_of(&t)),
         };
         if let Some(tz) = tz {
             ical::apply_floating(&mut obj, &tz);
@@ -139,7 +139,7 @@ async fn query(ctx: &Ctx, t: &Target, doc: &Element, depth: &str, calendar: bool
     let mut w = multistatus();
     let mut count = 0;
     let mut truncated = false;
-    let query_tz = doc.child(CALDAV, "timezone").and_then(|t| ical::timezone_of(&t.text()));
+    let query_tz = doc.child(CALDAV, "timezone").and_then(|t| ical::floating_zone_of(&t.text()));
     for n in items {
         let Some(obj) = load_object(ctx, &n, query_tz.as_deref()).await else { continue };
         let ok = match filter {
@@ -204,29 +204,109 @@ async fn multiget(ctx: &Ctx, doc: &Element) -> Result<Response> {
     Ok(xml_response(StatusCode::MULTI_STATUS, w.finish()))
 }
 
+/// Collected busy periods merged once this many have piled up.
+const MERGE_EVERY: usize = 4096;
+
+/// Busy periods in [rs, re) of one stored calendar object, floating times
+/// read in its calendar's zone (RFC 4791 7.3); with `attending`, only the
+/// events those addresses attend (JMAP `includeInAvailability`). Its
+/// VAVAILABILITYs go to `avail`, to be combined with the others (RFC 7953
+/// 5, 7.2.3).
+fn object_busy(
+    data: &[u8],
+    tz: Option<&str>,
+    attending: Option<&[String]>,
+    rs: chrono::DateTime<chrono::Utc>,
+    re: chrono::DateTime<chrono::Utc>,
+    avail: &mut Vec<ical::Comp>,
+) -> Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, String)> {
+    let Ok(mut obj) = ical::parse(&String::from_utf8_lossy(data)) else { return vec![] };
+    if obj.name != "VCALENDAR" {
+        return vec![];
+    }
+    if let Some(tz) = tz {
+        ical::apply_floating(&mut obj, tz);
+    }
+    ical::collect_availabilities(&obj, rs, re, avail);
+    if let Some(a) = attending {
+        ical::keep_attending(&mut obj, a);
+    }
+    ical::busy(&obj, rs, re)
+}
+
+/// free-busy-query (RFC 4791 7.10) on a calendar, a calendar home or one
+/// calendar object. On a calendar or home, availability (RFC 7953: the
+/// VAVAILABILITYs in the calendars read and the owner's
+/// `calendar-availability`) makes time outside it busy, as the scheduling
+/// outbox answers; one object counts its own VAVAILABILITYs; a home leaves out transparent calendars
+/// (RFC 6638 9.1) and the scheduling inbox and outbox.
 async fn free_busy(ctx: &Ctx, t: &Target, doc: &Element) -> Result<Response> {
     let Some(tr) = doc.child(CALDAV, "time-range").filter(|t| ical::valid_time_range(t)) else {
         return Ok(empty(StatusCode::BAD_REQUEST));
     };
     let rs = tr.attr("start").and_then(ical::parse_utc).unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
     let re = tr.attr("end").and_then(ical::parse_utc).unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
-    let Some((coll, items)) = members(ctx, t, "1").await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
-    if coll.collection && !coll.is_calendar() && coll.kind != "calendar-home" {
-        return Ok(empty(StatusCode::FORBIDDEN));
+    let Target::Node(_, path) = t else { return Ok(empty(StatusCode::NOT_FOUND)) };
+    let Some(n) = super::directory::lookup(ctx, path).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
+    let db = &ctx.state.db;
+    if !n.collection {
+        // One calendar object: its own busy time, in its calendar's zone.
+        let tz = db.dav_node(ctx.principal.id, &n.parent).await?.as_ref().and_then(super::schedule::zone_of);
+        let mut avail = vec![];
+        let mut periods = match read_blob(&ctx.state, &n).await {
+            Ok(data) => object_busy(&data, tz.as_deref(), None, rs, re, &mut avail),
+            Err(_) => vec![],
+        };
+        // Its own availability, if it is one (RFC 7953 7.2.3).
+        let refs: Vec<&ical::Comp> = avail.iter().collect();
+        periods.extend(ical::availability_busy_of(&refs, rs, re));
+        return Ok(free_busy_response(rs, re, ical::merge_busy(periods)));
     }
+    // The calendars to read, each with the zone its floating times are in.
+    let home = n.kind == "calendar-home";
+    let calendars: Vec<(Node, Option<String>)> = if n.is_calendar() {
+        let tz = super::schedule::zone_of(&n);
+        vec![(n, tz)]
+    } else if n.kind == "calendar-home" {
+        // A sharee sees only the calendars shared with them.
+        let shared = if ctx.me.is_some() { Some(super::share::visible_in_home(&ctx.state, ctx.principal.id, ctx.me().id, n.section()).await) } else { None };
+        db.dav_children(ctx.principal.id, &n.path)
+            .await?
+            .into_iter()
+            .filter(|c| c.collection && c.is_calendar() && !super::schedule::is_transparent(c) && shared.as_ref().is_none_or(|s| s.contains(&c.id)))
+            .map(|c| {
+                let tz = super::schedule::zone_of(&c);
+                (c, tz)
+            })
+            .collect()
+    } else {
+        return Ok(empty(StatusCode::FORBIDDEN));
+    };
     let mut periods = vec![];
-    for n in items {
-        if let Some(c) = load_object(ctx, &n, None).await {
-            periods.extend(ical::busy(&c, rs, re));
+    let mut avail = vec![];
+    let mut merge_at = MERGE_EVERY;
+    let mut addrs = None;
+    for (cal, tz) in &calendars {
+        // Like transparency, "attending" applies where the home is asked.
+        let attending = if home { super::schedule::attending_addrs(&ctx.state, &ctx.principal, cal, &mut addrs).await? } else { None };
+        for item in db.dav_children(ctx.principal.id, &cal.path).await?.into_iter().filter(|x| !x.collection) {
+            let Ok(data) = read_blob(&ctx.state, &item).await else { continue };
+            periods.extend(object_busy(&data, tz.as_deref(), attending, rs, re, &mut avail));
+            // Keep memory bounded on big calendars: merge as we go (and
+            // less often when what's left doesn't merge, to stay linear).
+            if periods.len() >= merge_at {
+                periods = ical::merge_busy(periods);
+                merge_at = MERGE_EVERY.max(periods.len() * 2);
+            }
         }
     }
-    // Merge across resources too.
-    let all = ical::Comp { name: "VCALENDAR".into(), comps: vec![ical::Comp {
-        name: "VFREEBUSY".into(),
-        props: periods.iter().map(|(a, b, k)| ical::Prop { name: "FREEBUSY".into(), params: vec![("FBTYPE".into(), k.clone())], value: format!("{}/{}", ical::fmt_utc(*a), ical::fmt_utc(*b)) }).collect(),
-        comps: vec![],
-    }], props: vec![] };
-    let periods = ical::busy(&all, rs, re);
+    // The calendars' VAVAILABILITYs and the inbox's, combined (RFC 7953 5).
+    periods.extend(super::schedule::availability_busy(&ctx.state, ctx.principal.id, rs, re, avail).await?);
+    Ok(free_busy_response(rs, re, ical::merge_busy(periods)))
+}
+
+/// The VFREEBUSY answer to a free-busy-query.
+fn free_busy_response(rs: chrono::DateTime<chrono::Utc>, re: chrono::DateTime<chrono::Utc>, periods: Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, String)>) -> Response {
     let mut fb = ical::Comp { name: "VFREEBUSY".into(), ..Default::default() };
     fb.props.push(ical::Prop { name: "DTSTAMP".into(), params: vec![], value: ical::fmt_utc(chrono::Utc::now()) });
     fb.props.push(ical::Prop { name: "DTSTART".into(), params: vec![], value: ical::fmt_utc(rs) });
@@ -240,7 +320,7 @@ async fn free_busy(ctx: &Ctx, t: &Target, doc: &Element) -> Result<Response> {
         props: vec![ical::Prop { name: "VERSION".into(), params: vec![], value: "2.0".into() }, ical::Prop { name: "PRODID".into(), params: vec![], value: "-//Picacho Server//DAV//EN".into() }],
         comps: vec![fb],
     };
-    Ok(([(header::CONTENT_TYPE, "text/calendar; charset=utf-8")], ical::serialize(&cal)).into_response())
+    ([(header::CONTENT_TYPE, "text/calendar; charset=utf-8")], ical::serialize(&cal)).into_response()
 }
 
 fn token_number(tok: &str, coll: i64) -> Option<i64> {
@@ -415,3 +495,7 @@ fn check_data_types(doc: &Element) -> Option<Response> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "report_tests.rs"]
+mod report_tests;

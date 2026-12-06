@@ -208,7 +208,10 @@ pub async fn mdn_send(ctx: &mut Ctx, args: &Value) -> R {
     let Some(ident) = ids.iter().find(|i| i.id == identity) else {
         return Err(MethodError::invalid("identityId not found"));
     };
-    let from_name = ident.row.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| ctx.account.display_name.clone());
+    let from_name = ident.name();
+    // On behalf of a mailbox: Sender and the envelope name the account.
+    let on_behalf = ident.delegation.is_some()
+        && crate::submit::authority(&ctx.state, &ctx.account, &ident.email).await == Some(crate::submit::Authority::OnBehalf);
     let (mut sent, mut not_sent) = (Map::new(), Map::new());
     let mut email_updates = Map::new();
     let Some(send) = args.get("send").and_then(|v| v.as_object()) else {
@@ -256,6 +259,9 @@ pub async fn mdn_send(ctx: &mut Ctx, args: &Value) -> R {
         let msgid = format!("{}@{}", crate::util::random_token(), crate::util::domain_of(&ident.email));
         let mut m = String::new();
         m.push_str(&format!("From: {} <{}>\r\n", super::mail::encode_header_text(&header_text(&from_name)), ident.email));
+        if on_behalf {
+            m.push_str(&format!("Sender: {} <{}>\r\n", super::mail::encode_header_text(&header_text(&ctx.account.display_name)), ctx.account.email));
+        }
         m.push_str(&format!("To: <{to}>\r\n"));
         m.push_str(&format!("Subject: {}\r\n", super::mail::encode_header_text(&subject)));
         m.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
@@ -298,7 +304,7 @@ pub async fn mdn_send(ctx: &mut Ctx, args: &Value) -> R {
             identity: ident.id.clone(),
             email_id: 0,
             thread_id: 0,
-            sender: ident.email.clone(),
+            sender: if on_behalf { ctx.account.email.clone() } else { ident.email.clone() },
             rcpts: vec![to],
             message: m.into_bytes(),
             dsn: Default::default(),

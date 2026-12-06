@@ -85,6 +85,7 @@ impl Db {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn track_update(&self, envid: &str, certifier: &str, rcpt: &str, action: &str, status: &str, remote: &str, diag: &str) -> Result<()> {
         let _g = self.wl().await;
         sqlx::query(

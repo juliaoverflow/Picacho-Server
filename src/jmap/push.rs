@@ -22,6 +22,32 @@ pub const VAPID_CAP: &str = "urn:ietf:params:jmap:webpush-vapid";
 const MAX_PER_ACCOUNT: i64 = 50;
 const DEFAULT_LIFETIME: i64 = 7 * 86400;
 const MAX_LIFETIME: i64 = 30 * 86400;
+/// Verification pushes one account may cause in an hour (JMAP's
+/// PushSubscription and the zero-access subscriptions together): each one
+/// is a POST to a URL the caller chose.
+pub(super) const VERIFICATIONS_PER_HOUR: usize = 10;
+/// Accounts the limiter remembers before it forgets those with no recent pushes.
+const VERIFICATION_ACCOUNTS: usize = 10_000;
+
+static VERIFICATIONS: std::sync::LazyLock<dashmap::DashMap<i64, std::collections::VecDeque<std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether `account` may be sent one more verification push now (and counts it).
+pub(super) fn verification_allowed(account: i64) -> bool {
+    let hour = Duration::from_secs(3600);
+    let now = std::time::Instant::now();
+    if VERIFICATIONS.len() >= VERIFICATION_ACCOUNTS {
+        VERIFICATIONS.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < hour));
+    }
+    let mut q = VERIFICATIONS.entry(account).or_default();
+    while q.front().is_some_and(|t| now.duration_since(*t) >= hour) {
+        q.pop_front();
+    }
+    if q.len() >= VERIFICATIONS_PER_HOUR {
+        return false;
+    }
+    q.push_back(now);
+    true
+}
 
 fn b64u() -> base64::engine::GeneralPurpose {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -163,7 +189,15 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 
 /// RFC 8291 3.4: encrypt `plain` for the user agent's key and auth secret.
 pub fn encrypt(p256dh: &[u8], auth: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+    encrypt_padded(p256dh, auth, plain, 0)
+}
+
+/// `encrypt`, padding the record (RFC 8188 2: the delimiter, then zeros)
+/// to at least `pad_to` octets, so its size doesn't tell what it says.
+pub fn encrypt_padded(p256dh: &[u8], auth: &[u8], plain: &[u8], pad_to: usize) -> Result<Vec<u8>> {
     use aes_gcm::aead::{Aead, KeyInit};
+    // One record of at most 4096 octets: content, delimiter and 16-octet tag.
+    anyhow::ensure!(plain.len().max(pad_to) < 4096 - 16, "push message too large");
     let rng = ring::rand::SystemRandom::new();
     let private = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).map_err(|_| anyhow::anyhow!("ECDH key"))?;
     let as_public = private.compute_public_key().map_err(|_| anyhow::anyhow!("ECDH key"))?.as_ref().to_vec();
@@ -175,8 +209,12 @@ pub fn encrypt(p256dh: &[u8], auth: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let prk = hmac(&salt, &[&ikm]);
     let cek = &hmac(&prk, &[b"Content-Encoding: aes128gcm\0", &[1]])[..16];
     let nonce = &hmac(&prk, &[b"Content-Encoding: nonce\0", &[1]])[..12];
-    let mut padded = plain.to_vec();
+    let mut padded = Vec::with_capacity(plain.len().max(pad_to) + 1);
+    padded.extend_from_slice(plain);
     padded.push(2);
+    if padded.len() < pad_to {
+        padded.resize(pad_to, 0);
+    }
     let cipher = aes_gcm::Aes128Gcm::new_from_slice(cek).map_err(|_| anyhow::anyhow!("key"))?;
     let ct = cipher.encrypt(aes_gcm::Nonce::from_slice(nonce), padded.as_ref()).map_err(|_| anyhow::anyhow!("encryption failed"))?;
     let mut out = Vec::with_capacity(16 + 4 + 1 + 65 + ct.len());
@@ -188,8 +226,10 @@ pub fn encrypt(p256dh: &[u8], auth: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Whether a push URL may be used: https, on public addresses.
-async fn check_url(url: &str) -> Result<url::Url, &'static str> {
+/// Whether a push URL may be used: https, on public addresses. Returns the
+/// addresses checked, so the request goes to them and not to whatever the
+/// name resolves to next (DNS rebinding); none when private ones are allowed.
+pub(super) async fn check_url(url: &str) -> Result<(url::Url, Vec<std::net::SocketAddr>), &'static str> {
     let u = url::Url::parse(url).map_err(|_| "The push URL isn't a URL.")?;
     let insecure_ok = std::env::var("PICACHO_PUSH_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
     if u.scheme() != "https" && !(insecure_ok && u.scheme() == "http") {
@@ -197,6 +237,7 @@ async fn check_url(url: &str) -> Result<url::Url, &'static str> {
     }
     let host = u.host_str().ok_or("The push URL has no host.")?.to_string();
     let port = u.port_or_known_default().unwrap_or(443);
+    let mut checked = Vec::new();
     if !insecure_ok {
         let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((host.as_str(), port)))
             .await
@@ -206,19 +247,39 @@ async fn check_url(url: &str) -> Result<url::Url, &'static str> {
         if addrs.is_empty() || !addrs.iter().all(|a| crate::util::is_public_ip(a.ip())) {
             return Err("Push URLs must be on the public internet.");
         }
+        checked = addrs;
     }
-    Ok(u)
+    Ok((u, checked))
 }
 
-/// POST one push message.
-async fn deliver(state: &State, s: &Sub, body: &Value, urgency: &str) -> Result<bool> {
-    let u = check_url(&s.url).await.map_err(|e| anyhow::anyhow!(e))?;
+/// What became of a push message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delivered {
+    /// The push service took it.
+    Accepted,
+    /// 404/410: the endpoint is gone (RFC 8030 7.3); drop the subscription.
+    Gone,
+    /// Any other answer.
+    Refused,
+}
+
+/// Why Web Push is off under `[crypto] cnsa`.
+pub(super) const CNSA_OFF: &str = "Web Push is off on this server: RFC 8291 encryption and RFC 8292 VAPID need P-256 and AES-128, which its CNSA policy doesn't allow. Use EventSource or WebSocket push.";
+
+/// POST one push message to `url`: encrypted (RFC 8291) when the keys are
+/// given, padded to `pad_to` octets, with VAPID.
+pub(super) async fn post(state: &State, url: &str, p256dh: &str, auth: &str, body: &Value, urgency: &str, pad_to: usize) -> Result<Delivered> {
+    anyhow::ensure!(!state.config.crypto.cnsa, "{CNSA_OFF}");
+    let (u, addrs) = check_url(url).await.map_err(|e| anyhow::anyhow!(e))?;
     let plain = body.to_string();
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?;
-    let mut req = client.post(u.clone()).header("TTL", "86400").header("Urgency", urgency);
-    if !s.p256dh.is_empty() && !s.auth.is_empty() {
-        let (Some(k), Some(a)) = (decode_key(&s.p256dh), decode_key(&s.auth)) else { anyhow::bail!("the subscription's keys are invalid") };
-        let ct = encrypt(&k, &a, plain.as_bytes())?;
+    let mut client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none());
+    if let (Some(host), false) = (u.host_str(), addrs.is_empty()) {
+        client = client.resolve_to_addrs(host, &addrs);
+    }
+    let mut req = client.build()?.post(u.clone()).header("TTL", "86400").header("Urgency", urgency);
+    if !p256dh.is_empty() && !auth.is_empty() {
+        let (Some(k), Some(a)) = (decode_key(p256dh), decode_key(auth)) else { anyhow::bail!("the subscription's keys are invalid") };
+        let ct = encrypt_padded(&k, &a, plain.as_bytes(), pad_to)?;
         req = req.header("Content-Encoding", "aes128gcm").header("Content-Type", "application/octet-stream").body(ct);
     } else {
         req = req.header("Content-Type", "application/json; charset=utf-8").body(plain);
@@ -227,12 +288,27 @@ async fn deliver(state: &State, s: &Sub, body: &Value, urgency: &str) -> Result<
         req = req.header("Authorization", v);
     }
     let r = req.send().await.context("push")?;
-    // 404/410: the endpoint is gone (RFC 8030 7.3).
-    if matches!(r.status().as_u16(), 404 | 410) {
-        state.db.delete_push_subscription(s.id).await?;
-        return Ok(false);
+    Ok(match r.status().as_u16() {
+        404 | 410 => Delivered::Gone,
+        _ if r.status().is_success() => Delivered::Accepted,
+        _ => Delivered::Refused,
+    })
+}
+
+/// The subscription's keys, as `post` takes them: valid ones, or none.
+pub(super) fn valid_keys(p256dh: &str, auth: &str) -> bool {
+    decode_key(p256dh).is_some_and(|b| b.len() == 65 && b[0] == 4) && decode_key(auth).is_some_and(|b| b.len() == 16)
+}
+
+/// POST one push message.
+async fn deliver(state: &State, s: &Sub, body: &Value, urgency: &str) -> Result<bool> {
+    match post(state, &s.url, &s.p256dh, &s.auth, body, urgency, 0).await? {
+        Delivered::Gone => {
+            state.db.delete_push_subscription(s.id).await?;
+            Ok(false)
+        }
+        d => Ok(d == Delivered::Accepted),
     }
-    Ok(r.status().is_success())
 }
 
 // ------------------------------------------------------------------ methods
@@ -259,7 +335,7 @@ fn sub_json(s: &Sub, props: Option<&[String]>) -> Value {
     Value::Object(o)
 }
 
-fn parse_expires(v: Option<&Value>) -> Result<i64, &'static str> {
+pub(super) fn parse_expires(v: Option<&Value>) -> Result<i64, &'static str> {
     let now = crate::util::now();
     let t = match v {
         None | Some(Value::Null) => now + DEFAULT_LIFETIME,
@@ -316,6 +392,10 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String
             let mut verify: Vec<i64> = vec![];
             if let Some(c) = args.get("create").and_then(|v| v.as_object()) {
                 for (cid, obj) in c {
+                    if ctx.state.config.crypto.cnsa {
+                        not_created.insert(cid.clone(), set_error("forbidden", CNSA_OFF));
+                        continue;
+                    }
                     let existing = ctx.state.db.push_subscriptions(Some(ctx.account.id)).await?.len() as i64;
                     if existing >= MAX_PER_ACCOUNT {
                         not_created.insert(cid.clone(), set_error("overQuota", "Too many push subscriptions."));
@@ -342,8 +422,7 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String
                                 not_created.insert(cid.clone(), set_error("invalidProperties", "keys needs p256dh and auth."));
                                 continue;
                             };
-                            let ok = decode_key(p).is_some_and(|b| b.len() == 65 && b[0] == 4) && decode_key(a).is_some_and(|b| b.len() == 16);
-                            if !ok {
+                            if !valid_keys(p, a) {
                                 not_created.insert(cid.clone(), set_error("invalidProperties", "keys.p256dh must be a P-256 point and keys.auth 16 bytes."));
                                 continue;
                             }
@@ -364,6 +443,10 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String
                             continue;
                         }
                     };
+                    if !verification_allowed(ctx.account.id) {
+                        not_created.insert(cid.clone(), set_error("rateLimit", "Too many new push subscriptions this hour."));
+                        continue;
+                    }
                     let code = crate::util::random_token();
                     let types_s = types.as_ref().map(|t| serde_json::to_string(t).unwrap_or_default()).unwrap_or_default();
                     let id = ctx.state.db.create_push_subscription(ctx.account.id, device, url, &p256dh, &auth, expires, &types_s, &code).await?;
@@ -460,18 +543,32 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String
     }
 }
 
-/// Push StateChanges to verified subscriptions as states move on.
+/// Every how many rounds (of 2 seconds) Web Push looks at accounts
+/// shared with each subscription's account.
+const SHARED_ROUNDS: u64 = 3;
+
+/// Push StateChanges to verified subscriptions as states move on (and,
+/// for zero-access accounts, their opaque changes: `za_events.rs`).
 pub fn spawn(state: State) {
+    super::za_events::spawn_push(state.clone());
     tokio::spawn(async move {
+        // Accounts shared with each subscription's account, at their states
+        // when last looked at (by subscription), and how many rounds ran.
+        let mut shared_seen: std::collections::HashMap<i64, Map<String, Value>> = std::collections::HashMap::new();
+        let mut round: u64 = 0;
         loop {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
+            round += 1;
             let subs = match state.db.push_subscriptions(None).await {
                 Ok(s) => s,
                 Err(_) => continue,
             };
+            shared_seen.retain(|id, _| subs.iter().any(|s| s.id == *id));
+            // Shared accounts are looked at every few rounds (they cost more).
+            let look_shared = round.is_multiple_of(SHARED_ROUNDS);
             let now = crate::util::now();
             for mut s in subs {
                 if s.expires <= now {
@@ -482,18 +579,41 @@ pub fn spawn(state: State) {
                     continue;
                 }
                 let Ok(st) = state.db.jmap_state(s.account_id).await else { continue };
-                let st_s = st.to_string();
-                if st_s == s.last_state {
+                // The last state pushed keeps the shared accounts' too
+                // (`push_state_text`), so what moved in them while the
+                // server was down is pushed once it's back.
+                let (own_last, kept) = super::shared::push_state_of(&s.last_state).map_or((None, None), |(o, k)| (Some(o), k));
+                let own_moved = own_last != Some(st);
+                if !own_moved && !look_shared {
                     continue;
                 }
                 let Ok(Some(acc)) = state.db.get_account(s.account_id).await else { continue };
-                let changed = super::push_types(st, None, s.types.as_deref());
-                s.last_state = st_s;
-                let _ = state.db.update_push_subscription(&s).await;
-                if changed.is_empty() {
+                let mut all = Map::new();
+                if look_shared {
+                    let fresh = super::shared::push_states(&state, &acc, s.types.as_deref()).await;
+                    // Without a last look (in memory, or kept), this one
+                    // only sets where to start from.
+                    if let Some(old) = shared_seen.get(&s.id).or(kept.as_ref()) {
+                        all = super::shared::moved(old, &fresh);
+                    }
+                    shared_seen.insert(s.id, fresh);
+                }
+                if own_moved {
+                    let changed = super::push_types(st, None, s.types.as_deref());
+                    if !changed.is_empty() {
+                        all.insert(account_id(&acc), Value::Object(changed));
+                    }
+                }
+                let seen = shared_seen.get(&s.id).or(kept.as_ref()).cloned().unwrap_or_default();
+                let text = super::shared::push_state_text(st, &seen);
+                if text != s.last_state {
+                    s.last_state = text;
+                    let _ = state.db.update_push_subscription(&s).await;
+                }
+                if all.is_empty() {
                     continue;
                 }
-                let body = json!({"@type": "StateChange", "changed": {account_id(&acc): changed}});
+                let body = json!({"@type": "StateChange", "changed": all});
                 let st2 = state.clone();
                 tokio::spawn(async move {
                     if let Err(e) = deliver(&st2, &s, &body, "normal").await {

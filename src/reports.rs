@@ -140,6 +140,7 @@ async fn dmarc_rua(state: &State, domain: &str) -> Vec<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report_mail(state: &State, to: &str, subject: &str, report_type: &str, text: &str, ctype: &str, filename: &str, data: &[u8]) -> Vec<u8> {
     use base64::Engine;
     let (_, contact) = org(state);
@@ -302,7 +303,9 @@ async fn send_tls_reports(state: &State) {
             .await
             .unwrap_or_default();
         // One policy entry per policy type.
-        let mut policies: std::collections::BTreeMap<String, (String, i64, i64, Vec<Value>, std::collections::BTreeSet<String>)> = Default::default();
+        /// A policy's (string, sessions passed, failed, failure details, MX hosts).
+        type PolicyEntry = (String, i64, i64, Vec<Value>, std::collections::BTreeSet<String>);
+        let mut policies: std::collections::BTreeMap<String, PolicyEntry> = Default::default();
         for rec in &recs {
             let ptype: String = rec.get(0);
             let e = policies.entry(ptype.clone()).or_default();
@@ -442,6 +445,7 @@ fn summarize_dmarc(doc: &crate::xml::Element) -> Option<(String, String, String,
     Some((org, id, domain, begin, end, json!({"messages": total, "passed": pass, "failed": total - pass, "records": rows})))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn store_report(state: &State, kind: &str, org: &str, id: &str, domain: &str, begin: i64, end: i64, summary: &Value, data: &str) {
     let _g = state.db.wl().await;
     let r = sqlx::query(

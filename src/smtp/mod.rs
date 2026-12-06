@@ -1228,6 +1228,31 @@ impl Session {
     }
 
     async fn accept_message(&mut self, body: Vec<u8>) -> Result<String, DataError> {
+        // Authenticated mail: From and Sender must be the account's own or
+        // Send As addresses, or a Send on Behalf mailbox in From with Sender
+        // naming the account, as MAIL FROM is checked.
+        let account = self.account.clone();
+        if let Some(acc) = &account {
+            if self.state.settings().security.enforce_sender_ownership && !acc.is_admin() {
+                if let Err(m) = crate::submit::check_authors(&self.state, acc, &crate::submit::authors(&body)).await {
+                    return Err(DataError::Reject(550, format!("5.7.1 {m}")));
+                }
+            }
+        }
+        // Copies for delegated mailboxes' Sent folders; held mail files its
+        // copy when it's released (submit::deliver).
+        let copy = match (&account, self.hold) {
+            (Some(acc), None) if self.state.db.files_delegated_copies(acc.id).await.unwrap_or(false) => Some((acc.clone(), body.clone())),
+            _ => None,
+        };
+        let result = self.accept_message_inner(body).await;
+        if let (Ok(_), Some((acc, body))) = (&result, copy) {
+            crate::submit::file_delegated_copy(&self.state, &acc, &body).await;
+        }
+        result
+    }
+
+    async fn accept_message_inner(&mut self, mut body: Vec<u8>) -> Result<String, DataError> {
         let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
         let sender = self.from.clone().unwrap_or_default();
         let authed = self.account.is_some();
@@ -1322,6 +1347,14 @@ impl Session {
                         summary = Some(auth);
                     }
                 }
+            }
+        }
+        // Only the receiving MTA may say which BIMI logo applies (BIMI
+        // draft §7.8): drop a sender's BIMI-Location and BIMI-Indicator
+        // from mail from the Internet, after DKIM has been checked.
+        if !authed {
+            if let Some(stripped) = crate::bimi::strip_receiver_headers(&body) {
+                body = stripped;
             }
         }
         // Content filter.
@@ -1524,6 +1557,19 @@ async fn check_inbound(
         }
     }
     let _ = spf.result() == SpfResult::Pass;
+    // BIMI, for mail that passed DMARC under an enforcing policy.
+    let bimi = match tokio::time::timeout(Duration::from_secs(20), crate::bimi::evaluate(auth.resolver(), body, dmarc.as_ref().ok(), &dkim)).await {
+        Ok(o) => o,
+        Err(_) => crate::bimi::Outcome {
+            verdict: crate::bimi::Verdict::TempError,
+            reason: "BIMI checks timed out",
+            domain: String::new(),
+            selector: String::new(),
+            authority: None,
+            authority_uri: String::new(),
+        },
+    };
+    ar = ar.with_raw_result("bimi", &bimi.entry());
     let header = mail_auth::headers::HeaderWriter::to_header(&ar);
     // ARC-seal mail we are about to forward, so the next hop can trust our results.
     let mut arc_out = String::new();

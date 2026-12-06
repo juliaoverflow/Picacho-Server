@@ -57,6 +57,7 @@ fn node(path: String, id: i64, collection: bool, etag: String, props: Map<String
         dtend: None,
         created_at: t,
         updated_at: t,
+        resource_id: id,
     }
 }
 

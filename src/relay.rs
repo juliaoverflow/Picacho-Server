@@ -157,6 +157,8 @@ fn err(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({"error": msg}))).into_response()
 }
 
+// Errors are axum responses, as in `jmap/rest.rs`.
+#[allow(clippy::result_large_err)]
 async fn peer_auth(state: &State, headers: &HeaderMap) -> Result<Peer, Response> {
     if !state.settings().relay.accept_downstream {
         return Err(err(StatusCode::NOT_FOUND, "This server does not accept relay peers."));

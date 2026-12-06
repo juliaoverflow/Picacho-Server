@@ -99,6 +99,16 @@ fn selected(cert: &[u8], selector: u8) -> Option<Vec<u8>> {
 
 pub fn matches(t: &Tlsa, cert: &[u8]) -> bool {
     let Some(content) = selected(cert, t.selector) else { return false };
+    digest_matches(t, content)
+}
+
+/// Whether a SubjectPublicKeyInfo (DER) matches `t`, a record on the key
+/// (selector 1): for a key that has no certificate yet (src/acme.rs).
+pub fn matches_spki(t: &Tlsa, spki: &[u8]) -> bool {
+    t.selector == 1 && digest_matches(t, spki.to_vec())
+}
+
+fn digest_matches(t: &Tlsa, content: Vec<u8>) -> bool {
     let digest = match t.matching {
         0 => content,
         1 => Sha256::digest(&content).to_vec(),
@@ -123,7 +133,7 @@ pub struct DaneVerifier {
 
 impl DaneVerifier {
     pub fn new(records: Vec<Tlsa>, names: Vec<String>) -> Self {
-        Self { records, names, provider: Arc::new(rustls::crypto::ring::default_provider()) }
+        Self { records, names, provider: Arc::new(crate::tls::provider(crate::tls::Policy::Standard)) }
     }
 }
 
@@ -185,7 +195,7 @@ pub struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
 
 impl Default for AnyCert {
     fn default() -> Self {
-        Self(Arc::new(rustls::crypto::ring::default_provider()))
+        Self(Arc::new(crate::tls::provider(crate::tls::Policy::Standard)))
     }
 }
 

@@ -145,6 +145,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                     }
                     let (pairs, added) = state.db.copy_messages(mb.id, &[row.uid], dst.id).await?;
                     state.db.add_usage(owner, added).await?;
+                    crate::za::reseal_soon(state, owner, crate::za::Scope::Mailbox(dst.id));
                     if !f.is_empty() {
                         let ups: Vec<FlagUpdate> = pairs.iter().map(|p| FlagUpdate { uid: p.1, flags: f.join(" ") }).collect();
                         state.db.set_flags(dst.id, &ups).await?;

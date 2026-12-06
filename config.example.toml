@@ -28,7 +28,9 @@
 # key  = "/etc/letsencrypt/live/mail.example.com/privkey.pem"
 # min_version = "1.2"             # or "1.3"
 # watch_files = false             # reload cert/key when they change on disk
-# client_ca = "/etc/picacho/client-ca.pem"   # client certificates from these CAs sign in (SASL EXTERNAL)
+# client_ca = "/etc/picacho/client-ca.pem"   # client certificates from these CAs sign in (SASL EXTERNAL; JMAP and DAV over HTTPS)
+# client_crl = ["/etc/picacho/client-ca.crl", "http://pki.example.com/ca.crl"]   # revoked client certificates: files re-read on change, URLs downloaded hourly
+# client_crl_required = false     # refuse certificates from CAs without a current CRL
 
 # [tls.acme]
 # Automatic certificates (Let's Encrypt by default). HTTP-01 challenges are
@@ -45,7 +47,7 @@
 # encrypt = false                 # AES-256-GCM for all messages/attachments
 # encryption_key_file = "/etc/picacho/storage.key"  # 32 bytes raw/hex/base64; generated in data_dir if omitted
 # cache_mb = 64                   # in-memory cache of recently read messages
-# full_text_index = true          # index for SEARCH BODY/HEADER (SQLite FTS5 trigram / pg_trgm)
+# full_text_index = true          # index for IMAP SEARCH BODY/HEADER and JMAP body/text filters (SQLite FTS5 trigram / pg_trgm)
 
 [storage.database]
 # Accounts, folders, flags, queue, sessions.
@@ -104,6 +106,8 @@
 # metrics_allow = ["127.0.0.1", "::1"]
 # metrics_token_file = "/run/secrets/metrics-token"   # or Authorization: Bearer <token>
 # wkd = true                      # publish accounts' encryption keys (Web Key Directory, /.well-known/openpgpkey)
+# client_certificates = true      # with tls and [tls] client_ca: client certificates sign in to JMAP, CalDAV, CardDAV, WebDAV
+# client_cert_header = "X-SSL-Client-Cert"   # behind a TLS-ending proxy (from trusted_proxies only): nginx proxy_set_header X-SSL-Client-Cert $ssl_client_escaped_cert;
 
 [log]
 # level = "info"                  # or a filter like "info,picacho_server=debug"
@@ -145,3 +149,13 @@
 # Open-mode sessions signed in with a Pinal app password.
 # accounts_url = "https://accounts.pinal.tech"
 # secret_file = "/etc/picacho/za-internal.secret"   # = ZA_INTERNAL_SECRET at Pinal Accounts
+
+[crypto]
+# TLS always offers post-quantum key exchange first (X25519MLKEM768, then
+# ML-KEM-1024), with X25519, P-384 and P-256 for clients without it. Turn on
+# to allow only what NSA's CNSA 2.0/1.0 suites approve where this server
+# chooses: TLS 1.3 with AES-256-GCM-SHA384 and ML-KEM-1024 or P-384 on the
+# listeners, RSA-3072 DKIM keys, ES384/RSA-3072+ access tokens, no Web
+# Push. Older clients that lack both ML-KEM-1024 and P-384 can't connect.
+# See docs/CRYPTO.md.
+# cnsa = false

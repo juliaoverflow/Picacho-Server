@@ -373,7 +373,8 @@ async fn perform_setup(state: &State, b: &SetupBody, oidc_key: Option<&str>) -> 
     };
     if let Some(mut d) = state.db.get_domain(domain_id).await? {
         if d.dkim_private.is_empty() {
-            let (private, public) = tokio::task::spawn_blocking(crate::smtp::delivery::generate_dkim)
+            let bits = crate::smtp::delivery::dkim_bits(state.config.crypto.cnsa);
+            let (private, public) = tokio::task::spawn_blocking(move || crate::smtp::delivery::generate_dkim(bits))
                 .await
                 .map_err(|e| anyhow::anyhow!(e))??;
             d.dkim_private = private;
@@ -812,8 +813,9 @@ async fn create_domain(AxState(state): AxState<State>, headers: HeaderMap, Json(
 
 async fn set_dkim(state: &State, id: i64) -> Result<Domain, ApiError> {
     let mut d = state.db.get_domain(id).await?.ok_or_else(not_found)?;
+    let bits = crate::smtp::delivery::dkim_bits(state.config.crypto.cnsa);
     let (private, public) =
-        tokio::task::spawn_blocking(crate::smtp::delivery::generate_dkim).await.map_err(|e| anyhow::anyhow!(e))??;
+        tokio::task::spawn_blocking(move || crate::smtp::delivery::generate_dkim(bits)).await.map_err(|e| anyhow::anyhow!(e))??;
     d.dkim_private = private;
     d.dkim_public = public;
     d.dkim_selector = format!("picacho{}", chrono::Utc::now().format("%Y%m%d"));
@@ -836,6 +838,26 @@ struct DomainPatch {
     transport: Option<String>,
     catch_all: Option<String>,
     active: Option<bool>,
+    bimi_logo: Option<String>,
+    bimi_certificate: Option<String>,
+}
+
+/// Checks the BIMI addresses set for a domain: both empty, or an https SVG
+/// logo with an optional https mark certificate.
+fn check_bimi(logo: &str, certificate: &str) -> Result<(), ApiError> {
+    if logo.is_empty() {
+        if !certificate.is_empty() {
+            return Err(bad("Set the BIMI logo address before the mark certificate."));
+        }
+        return Ok(());
+    }
+    if !crate::bimi::location_valid(logo) {
+        return Err(bad("The BIMI logo must be an https:// address of an SVG file (SVG Tiny PS)."));
+    }
+    if !certificate.is_empty() && !crate::bimi::authority_valid(certificate) {
+        return Err(bad("The BIMI mark certificate must be an https:// address (a PEM file)."));
+    }
+    Ok(())
 }
 
 async fn update_domain(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>, Json(b): Json<DomainPatch>) -> R {
@@ -859,9 +881,18 @@ async fn update_domain(AxState(state): AxState<State>, headers: HeaderMap, Path(
     if let Some(a) = b.active {
         d.active = a;
     }
+    if b.bimi_logo.is_some() || b.bimi_certificate.is_some() {
+        let logo = b.bimi_logo.map(|v| v.trim().to_string()).unwrap_or_else(|| d.bimi_logo.clone());
+        let cert = b.bimi_certificate.map(|v| v.trim().to_string()).unwrap_or_else(|| d.bimi_certificate.clone());
+        check_bimi(&logo, &cert)?;
+        d.bimi_logo = logo;
+        d.bimi_certificate = cert;
+    }
     state.db.update_domain(&d).await?;
     state.event("info", "admin", &format!("{} updated domain {}", who.email, d.name));
-    Ok(Json(serde_json::to_value(d).unwrap()))
+    let mut v = serde_json::to_value(&d).unwrap();
+    v["dns"] = dns_records(&state, &d);
+    Ok(Json(v))
 }
 
 async fn delete_domain(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>) -> R {
@@ -921,6 +952,9 @@ fn dns_records(state: &State, d: &Domain) -> Value {
         "value": format!("v=DMARC1; p=quarantine; rua=mailto:postmaster@{}", d.name),
         "purpose": "DMARC: tell receivers how to treat spoofed mail",
     }));
+    if let Some(r) = bimi_record(d) {
+        recs.push(r);
+    }
     recs.push(json!({"type": "SRV", "name": format!("_imaps._tcp.{}", d.name), "value": format!("0 1 993 {host}."), "purpose": "Client autodiscovery (IMAP)"}));
     recs.push(json!({"type": "SRV", "name": format!("_submissions._tcp.{}", d.name), "value": format!("0 1 465 {host}."), "purpose": "Client autodiscovery (SMTP)"}));
     let web_port = state.config.web.public_url.as_deref().and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.port_or_known_default()).or(state.config.web.listen.first().map(|a| a.port())).unwrap_or(443);
@@ -950,9 +984,36 @@ fn dns_records(state: &State, d: &Domain) -> Value {
                 let h = hex::encode(sha2::Sha256::digest(c.tbs_certificate.subject_pki.raw));
                 recs.push(json!({"type": "TLSA", "name": format!("_25._tcp.{host}"), "value": format!("3 1 1 {h}"), "purpose": "DANE: authenticates this MX (needs DNSSEC; update when the key changes)"}));
             }
+            // A move to a P-384 key under way (src/acme.rs): its record too,
+            // published before the key changes.
+            if let Some(next) = crate::acme::pending_next_spki(&state.config) {
+                use sha2::Digest;
+                let h = hex::encode(sha2::Sha256::digest(&next));
+                recs.push(json!({"type": "TLSA", "name": format!("_25._tcp.{host}"), "value": format!("3 1 1 {h}"), "purpose": "DANE: the next certificate's ECDSA P-384 key; publish it next to the current record (the key changes once it's been in DNS for two days, then remove the old one)"}));
+            }
         }
     }
     json!(recs)
+}
+
+/// The optional BIMI record for a domain with a logo set up.
+fn bimi_record(d: &Domain) -> Option<Value> {
+    if d.bimi_logo.is_empty() {
+        return None;
+    }
+    let v = format!("v=BIMI1; l={}; a={}", d.bimi_logo, d.bimi_certificate);
+    Some(json!({
+        "type": "TXT",
+        "name": format!("{}._bimi.{}", crate::bimi::DEFAULT_SELECTOR, d.name),
+        "value": v,
+        "zone_value": chunk_txt(&v),
+        "optional": true,
+        "purpose": if d.bimi_certificate.is_empty() {
+            "BIMI (optional): your logo beside your mail. Needs DMARC p=quarantine or p=reject; most mailbox providers also want a Verified or Common Mark Certificate (a=)"
+        } else {
+            "BIMI (optional): your logo beside your mail, vouched for by your mark certificate. Needs DMARC p=quarantine or p=reject"
+        },
+    }))
 }
 
 /// Live DNS check: compare what's published with what's recommended.
@@ -990,12 +1051,14 @@ async fn domain_dns(AxState(state): AxState<State>, headers: HeaderMap, Path(key
     };
     let dmarc = txt(format!("_dmarc.{}", d.name)).await.into_iter().find(|t| t.starts_with("v=DMARC1"));
     let dkim_ok = dkim.as_ref().map(|t| t.replace(' ', "").contains(&format!("p={}", d.dkim_public))).unwrap_or(false);
+    let bimi = crate::bimi::health(r, &d.name, dmarc.as_deref(), &d.bimi_logo, &d.bimi_certificate).await;
     Ok(Json(json!({
         "available": true,
         "mx": {"found": mx, "ok": mx.iter().any(|m| m.eq_ignore_ascii_case(&host))},
         "spf": {"found": spf, "ok": spf.is_some()},
         "dkim": {"found": dkim, "ok": dkim_ok},
         "dmarc": {"found": dmarc, "ok": dmarc.is_some()},
+        "bimi": bimi,
     })))
 }
 
@@ -1745,6 +1808,8 @@ fn ext_admin_routes() -> Router<State> {
         .route("/directory/preview", get(directory_preview))
         .route("/za/sessions/{account}/revoke", post(za_revoke))
         .route("/accounts/{id}/referrals", get(admin_get_referrals).put(admin_put_referrals))
+        .route("/accounts/{id}/delegations", get(admin_list_delegations).post(admin_grant_delegation))
+        .route("/accounts/{id}/delegations/{grant}", delete(admin_revoke_delegation))
 }
 
 /// Zero-access (ZERO-ACCESS.md 4.5): Pinal Accounts calls this when an
@@ -1793,6 +1858,73 @@ async fn admin_put_referrals(AxState(state): AxState<State>, headers: HeaderMap,
     state.db.set_account_pref(a.id, "mailbox_referrals", b.mailbox_referrals.filter(|m| !m.is_empty()).map(|m| json!(m)).unwrap_or(Value::Null)).await?;
     state.event("info", "admin", &format!("{} changed the IMAP referrals of {}", who.email, a.email));
     admin_get_referrals(AxState(state), headers, Path(key)).await
+}
+
+/// Send As and Send on Behalf (src/delegation.rs): the mailboxes an
+/// account may send as or on behalf of, and the accounts that may send as
+/// or on behalf of its own address.
+async fn delegations_json(state: &State, a: &Account) -> R {
+    let grants = state.db.delegations_of(a.id).await?;
+    let delegates = state.db.delegates_of(&a.email).await?;
+    Ok(Json(json!({"grants": grants, "delegates": delegates})))
+}
+
+async fn admin_list_delegations(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>) -> R {
+    admin(&state, &headers).await?;
+    let a = resolve_account(&state, &key).await?;
+    delegations_json(&state, &a).await
+}
+
+#[derive(Deserialize)]
+struct NewDelegation {
+    /// The mailbox: an account's address or an alias on this server.
+    address: String,
+    /// "send_as" or "send_on_behalf".
+    kind: String,
+    /// File a copy of what's sent in the mailbox's Sent folder (accounts
+    /// only); left out, a grant the account already holds keeps its value.
+    #[serde(default)]
+    copy_to_sent: Option<bool>,
+}
+
+/// Let the account send as (or on behalf of) a mailbox; granting one it
+/// already holds changes how.
+async fn admin_grant_delegation(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>, Json(b): Json<NewDelegation>) -> R {
+    let who = admin(&state, &headers).await?;
+    let a = resolve_account(&state, &key).await?;
+    let kind = crate::delegation::Kind::parse(&b.kind).ok_or_else(|| bad("kind is send_as or send_on_behalf."))?;
+    let addr = normalize_address(&b.address).filter(|x| !x.starts_with('@')).ok_or_else(|| bad("The mailbox must be an email address."))?;
+    if state.db.account_by_email(&addr).await?.is_none() && state.db.alias_by_source(&addr).await?.is_none() {
+        return Err(bad("No account or alias on this server has that address."));
+    }
+    if crate::submit::matches_identity(&addr, &a.email) || crate::submit::authority(&state, &a, &addr).await == Some(crate::submit::Authority::Own) {
+        return Err(bad(format!("{addr} is already one of {}'s own addresses.", a.email)));
+    }
+    let held = state.db.delegations_of(a.id).await?;
+    if !held.iter().any(|g| g.address == addr) && held.len() >= crate::delegation::MAX_PER_ACCOUNT {
+        return Err(bad(format!("An account can hold at most {} of these.", crate::delegation::MAX_PER_ACCOUNT)));
+    }
+    if b.copy_to_sent == Some(true) && state.db.account_by_email(&addr).await?.is_none() {
+        return Err(bad("Only an account's mailbox has a Sent folder to keep copies in."));
+    }
+    state.db.grant_delegation(a.id, &addr, kind, b.copy_to_sent).await?;
+    let how = match kind {
+        crate::delegation::Kind::SendAs => "send as",
+        crate::delegation::Kind::SendOnBehalf => "send on behalf of",
+    };
+    state.event("info", "admin", &format!("{} let {} {how} {addr}", who.email, a.email));
+    delegations_json(&state, &a).await
+}
+
+async fn admin_revoke_delegation(AxState(state): AxState<State>, headers: HeaderMap, Path((key, grant)): Path<(String, i64)>) -> R {
+    let who = admin(&state, &headers).await?;
+    let a = resolve_account(&state, &key).await?;
+    let g = state.db.delegations_of(a.id).await?.into_iter().find(|g| g.id == grant).ok_or_else(not_found)?;
+    if !state.db.revoke_delegation(a.id, grant).await? {
+        return Err(not_found());
+    }
+    state.event("info", "admin", &format!("{} took back {}'s permission to send as {}", who.email, a.email, g.address));
+    delegations_json(&state, &a).await
 }
 
 /// Endpoints of this server, for identity providers and provisioning tools.
@@ -2395,6 +2527,7 @@ fn me_routes() -> Router<State> {
         .route("/export", get(me_export))
         .route("/migrate", post(me_migrate))
         .route("/servers", get(me_servers))
+        .route("/apple-profile", post(me_apple_profile))
 }
 
 async fn me_get(AxState(state): AxState<State>, headers: HeaderMap) -> R {
@@ -2505,15 +2638,27 @@ async fn admin_delete_key(AxState(state): AxState<State>, headers: HeaderMap, Pa
 
 async fn me_addresses(AxState(state): AxState<State>, headers: HeaderMap) -> R {
     let a = me_account(&state, &headers, false).await?;
-    let aliases: Vec<String> = state
+    // Aliases that deliver to it, directly or through other aliases (as
+    // the sender check follows them), from one listing.
+    let all = state.db.list_aliases().await?;
+    let by_source: std::collections::HashMap<&str, &crate::db::Alias> = all.iter().map(|x| (x.source.as_str(), x)).collect();
+    let mut aliases: Vec<String> = vec![];
+    for x in all.iter().filter(|x| x.active) {
+        let lookup = |s: String| std::future::ready(Ok(by_source.get(s.as_str()).map(|y| (*y).clone())));
+        if crate::submit::delivers_to(&x.destination, &a.email, lookup).await {
+            aliases.push(x.source.clone());
+        }
+    }
+    // Mailboxes an administrator lets it send as or on behalf of.
+    let delegated: Vec<Value> = state
         .db
-        .list_aliases()
+        .delegations_of(a.id)
         .await?
         .into_iter()
-        .filter(|x| x.active && x.destination.split([',', ' ']).any(|d| d.trim().eq_ignore_ascii_case(&a.email)))
-        .map(|x| x.source)
+        .filter(|g| g.live)
+        .map(|g| json!({"address": g.address, "kind": g.kind, "name": g.name}))
         .collect();
-    Ok(Json(json!({"primary": a.email, "aliases": aliases, "plus_addressing": true})))
+    Ok(Json(json!({"primary": a.email, "aliases": aliases, "delegated": delegated, "plus_addressing": true})))
 }
 
 async fn me_list_sieve(AxState(state): AxState<State>, headers: HeaderMap) -> R {
@@ -2620,6 +2765,29 @@ async fn me_export(AxState(state): AxState<State>, headers: HeaderMap) -> Result
 async fn me_migrate(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<crate::ops::MigrateRequest>) -> R {
     let a = me_account_for(&state, &headers, true, false).await?;
     Ok(Json(json!({"id": crate::ops::start_migration(&state, a.id, b)})))
+}
+
+/// An Apple configuration profile with a new app password installed in it
+/// (scopes `mail dav`, named "Apple profile"), so Mail, Calendar and
+/// Contacts work on the device even where account passwords are off for
+/// mail apps; Apple's profiles have no OAuth sign-in for IMAP or DAV. The
+/// profile holds a secret, so it is made on POST, shown once and not cached.
+/// Like other app passwords, apps signed in with the provider's tokens can't
+/// ask for one, and zero-access accounts (whose mail opens only with a Pinal
+/// app password) are refused.
+async fn me_apple_profile(AxState(state): AxState<State>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let a = me_account_for(&state, &headers, true, false).await?;
+    if crate::za::is_zero_access(&state, a.id).await {
+        return Err(bad("This mailbox is zero-access: an app password from here can't open its mail. Use a Pinal app password instead."));
+    }
+    let scopes = "mail dav";
+    let (secret, hash, prefix) = crate::auth::generate_token();
+    let name = format!("Apple profile ({})", chrono::Utc::now().format("%Y-%m-%d"));
+    let id = state.db.create_token(a.id, &name, &hash, &prefix, scopes, None).await?;
+    crate::scram::remember(&state, a.id, &format!("token:{id}"), &secret).await;
+    let profile = crate::web::wellknown::mobileconfig_profile(&state, &headers, &a.email, Some(&secret)).await;
+    let body = json!({"id": id, "name": name, "scopes": scopes, "filename": crate::web::wellknown::mobileconfig_filename(&a.email), "profile": profile});
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
 async fn me_servers(AxState(state): AxState<State>, headers: HeaderMap) -> R {

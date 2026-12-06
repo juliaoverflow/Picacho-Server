@@ -74,6 +74,10 @@ pub struct Domain {
     pub dkim_public: String,
     pub active: bool,
     pub created_at: i64,
+    /// BIMI logo address (`l=`, an https SVG); empty when not set up.
+    pub bimi_logo: String,
+    /// BIMI mark certificate address (`a=`, an https PEM); may be empty.
+    pub bimi_certificate: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,6 +222,19 @@ pub struct NewMessage<'a> {
     pub thread_id: i64,
 }
 
+/// A message `Db::copy_message` made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopiedMessage {
+    pub id: i64,
+    pub uid: i64,
+    pub thread_id: i64,
+    pub blob: String,
+    pub size: i64,
+    /// Where the original is: its mailbox and UID there.
+    pub src_mailbox: i64,
+    pub src_uid: i64,
+}
+
 /// An API token as listed in the console (never the secret).
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiToken {
@@ -281,6 +298,8 @@ fn domain_from(r: &AnyRow) -> Result<Domain> {
         dkim_public: r.try_get("dkim_public")?,
         active: b(r.try_get("active")?),
         created_at: r.try_get("created_at")?,
+        bimi_logo: r.try_get("bimi_logo")?,
+        bimi_certificate: r.try_get("bimi_certificate")?,
     })
 }
 
@@ -358,7 +377,7 @@ fn queue_from(r: &AnyRow) -> Result<QueueItem> {
 }
 
 const ACCOUNT_COLS: &str = "id, email, domain_id, password_hash, display_name, role, quota_bytes, used_bytes, active, can_send_external, forward_to, keep_copy, created_at, last_login, oidc_sub";
-const DOMAIN_COLS: &str = "id, name, mode, transport, catch_all, dkim_selector, dkim_private, dkim_public, active, created_at";
+const DOMAIN_COLS: &str = "id, name, mode, transport, catch_all, dkim_selector, dkim_private, dkim_public, active, created_at, bimi_logo, bimi_certificate";
 const MAILBOX_COLS: &str = "id, account_id, name, uidvalidity, uidnext, modseq, recent_uid, special_use, keywords";
 const MESSAGE_COLS: &str = "id, uid, blob, size, internal_date, flags, envelope, bodystructure, body, modseq, meta, msgid, thread_id, mailbox_id, saved_at";
 const QUEUE_COLS: &str = "id, sender, recipients, blob, size, attempts, next_attempt, last_error, status, route, created_at, dsn, requiretls, delay_notified, peer, submission_id";
@@ -411,7 +430,8 @@ fn schema(kind: &DatabaseKind) -> Vec<String> {
             transport TEXT NOT NULL DEFAULT '', catch_all TEXT NOT NULL DEFAULT '',
             dkim_selector TEXT NOT NULL DEFAULT '', dkim_private TEXT NOT NULL DEFAULT '',
             dkim_public TEXT NOT NULL DEFAULT '', active {int} NOT NULL DEFAULT 1,
-            created_at {int} NOT NULL)"),
+            created_at {int} NOT NULL, bimi_logo TEXT NOT NULL DEFAULT '',
+            bimi_certificate TEXT NOT NULL DEFAULT '')"),
         s("CREATE TABLE IF NOT EXISTS accounts (
             id {id}, email TEXT NOT NULL UNIQUE, domain_id {int} NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
             password_hash TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
@@ -478,6 +498,8 @@ fn schema(kind: &DatabaseKind) -> Vec<String> {
         s("CREATE TABLE IF NOT EXISTS expunged (mailbox_id {int} NOT NULL, uid {int} NOT NULL, modseq {int} NOT NULL, PRIMARY KEY (mailbox_id, uid))"),
         s("CREATE TABLE IF NOT EXISTS changes (id {id}, account_id {int} NOT NULL, kind TEXT NOT NULL, obj_id {int} NOT NULL, op TEXT NOT NULL, ts {int} NOT NULL)"),
         s("CREATE INDEX IF NOT EXISTS changes_acc ON changes (account_id, id)"),
+        // /changes and /queryChanges read one kind's changes after a state.
+        s("CREATE INDEX IF NOT EXISTS changes_kind ON changes (account_id, kind, id)"),
         s("CREATE TABLE IF NOT EXISTS api_tokens (
             id {id}, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, name TEXT NOT NULL,
             token_hash TEXT NOT NULL UNIQUE, prefix TEXT NOT NULL, scopes TEXT NOT NULL,
@@ -558,9 +580,15 @@ impl Db {
             let _ = sqlx::query(&format!("ALTER TABLE messages ADD COLUMN {col}")).execute(&self.pool).await;
         }
         let _ = sqlx::query(&format!("ALTER TABLE queue ADD COLUMN submission_id {int} NOT NULL DEFAULT 0")).execute(&self.pool).await;
+        for col in ["bimi_logo", "bimi_certificate"] {
+            let _ = sqlx::query(&format!("ALTER TABLE domains ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")).execute(&self.pool).await;
+        }
         for idx in [
             "CREATE INDEX IF NOT EXISTS messages_msgid ON messages (msgid)",
             "CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id)",
+            // Zero-access apps page through a mailbox's changes by mod-sequence
+            // (`GET /v1/mail/za/mailboxes/{id}/messages?since=`).
+            "CREATE INDEX IF NOT EXISTS messages_modseq ON messages (mailbox_id, modseq, uid)",
         ] {
             sqlx::query(idx).execute(&self.pool).await?;
         }
@@ -650,7 +678,7 @@ impl Db {
         let _g = self.wl().await;
         sqlx::query(
             "UPDATE domains SET mode=$1, transport=$2, catch_all=$3, dkim_selector=$4,
-             dkim_private=$5, dkim_public=$6, active=$7 WHERE id=$8",
+             dkim_private=$5, dkim_public=$6, active=$7, bimi_logo=$8, bimi_certificate=$9 WHERE id=$10",
         )
         .bind(&d.mode)
         .bind(&d.transport)
@@ -659,6 +687,8 @@ impl Db {
         .bind(&d.dkim_private)
         .bind(&d.dkim_public)
         .bind(d.active as i64)
+        .bind(&d.bimi_logo)
+        .bind(&d.bimi_certificate)
         .bind(d.id)
         .execute(&self.pool)
         .await?;
@@ -802,6 +832,11 @@ impl Db {
         sqlx::query("DELETE FROM mailboxes WHERE account_id = $1").bind(id).execute(&mut *tx.tx).await?;
         sqlx::query("DELETE FROM subscriptions WHERE account_id = $1").bind(id).execute(&mut *tx.tx).await?;
         sqlx::query("DELETE FROM web_sessions WHERE account_id = $1").bind(id).execute(&mut *tx.tx).await?;
+        // Send As / on Behalf grants it holds, and those others hold on it.
+        crate::delegation::forget_holder(&mut tx, id).await?;
+        if let Some(r) = sqlx::query("SELECT email FROM accounts WHERE id = $1").bind(id).fetch_optional(&mut *tx.tx).await? {
+            crate::delegation::forget_mailbox(&mut tx, &r.get::<String, _>(0)).await?;
+        }
         sqlx::query("DELETE FROM accounts WHERE id = $1").bind(id).execute(&mut *tx.tx).await?;
         let dropped = Self::release_blobs(&mut tx, &blobs).await?;
         tx.commit().await?;
@@ -895,8 +930,13 @@ impl Db {
     }
 
     pub async fn delete_alias(&self, id: i64) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query("DELETE FROM aliases WHERE id = $1").bind(id).execute(&self.pool).await?;
+        let mut tx = self.begin().await?;
+        // Send As / on Behalf grants on the alias's address go with it.
+        if let Some(r) = sqlx::query("SELECT source FROM aliases WHERE id = $1").bind(id).fetch_optional(&mut *tx.tx).await? {
+            crate::delegation::forget_mailbox(&mut tx, &r.get::<String, _>(0)).await?;
+        }
+        sqlx::query("DELETE FROM aliases WHERE id = $1").bind(id).execute(&mut *tx.tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -992,14 +1032,28 @@ impl Db {
     }
 
     /// Rename a mailbox (and its children). Gives renamed mailboxes a new
-    /// UIDVALIDITY as RFC 3501 requires for reused names.
+    /// UIDVALIDITY as RFC 3501 requires for reused names. Subscriptions stay
+    /// under the old names, as IMAP RENAME leaves them.
     pub async fn rename_mailbox(&self, account_id: i64, from: &str, to: &str, delim: char) -> Result<()> {
+        self.rename_mailbox_tree(account_id, from, to, delim, false).await
+    }
+
+    /// Rename a mailbox and its children, each taking its subscription with
+    /// it (JMAP `isSubscribed` is a property of the mailbox): subscribed
+    /// ones stay subscribed under their new names and unsubscribed ones stay
+    /// unsubscribed, whatever a stale subscription at a new name said.
+    pub async fn rename_mailbox_keep_subscriptions(&self, account_id: i64, from: &str, to: &str, delim: char) -> Result<()> {
+        self.rename_mailbox_tree(account_id, from, to, delim, true).await
+    }
+
+    async fn rename_mailbox_tree(&self, account_id: i64, from: &str, to: &str, delim: char, move_subscriptions: bool) -> Result<()> {
         let mut tx = self.begin().await?;
         let prefix = format!("{from}{delim}");
         let rows = sqlx::query("SELECT id, name FROM mailboxes WHERE account_id = $1")
             .bind(account_id)
             .fetch_all(&mut *tx.tx)
             .await?;
+        let mut renamed: Vec<(String, String)> = vec![];
         for r in rows {
             let id: i64 = r.get(0);
             let name: String = r.get(1);
@@ -1016,6 +1070,32 @@ impl Db {
                 .execute(&mut *tx.tx)
                 .await?;
             Self::log_change(&mut tx, account_id, "Mailbox", id, "u").await?;
+            renamed.push((name, new));
+        }
+        if move_subscriptions && !renamed.is_empty() {
+            let subscribed: std::collections::HashSet<String> = sqlx::query("SELECT name FROM subscriptions WHERE account_id = $1")
+                .bind(account_id)
+                .fetch_all(&mut *tx.tx)
+                .await?
+                .iter()
+                .map(|r| r.get::<String, _>(0))
+                .collect();
+            // Every old and new name is cleared first, then the subscribed
+            // ones are written back under their new names.
+            for name in renamed.iter().flat_map(|(old, new)| [old, new]).filter(|n| subscribed.contains(*n)) {
+                sqlx::query("DELETE FROM subscriptions WHERE account_id = $1 AND name = $2")
+                    .bind(account_id)
+                    .bind(name)
+                    .execute(&mut *tx.tx)
+                    .await?;
+            }
+            for (_, new) in renamed.iter().filter(|(old, _)| subscribed.contains(old)) {
+                sqlx::query("INSERT INTO subscriptions (account_id, name) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                    .bind(account_id)
+                    .bind(new)
+                    .execute(&mut *tx.tx)
+                    .await?;
+            }
         }
         tx.commit().await
     }
@@ -1028,24 +1108,69 @@ impl Db {
         Ok(rows.iter().map(|r| r.get::<String, _>(0)).collect())
     }
 
+    /// Subscribe to a name. When that adds a subscription for a mailbox
+    /// that exists, the mailbox's `isSubscribed` changed: it's logged for
+    /// JMAP Mailbox/changes.
     pub async fn subscribe(&self, account_id: i64, name: &str) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query("INSERT INTO subscriptions (account_id, name) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        let mut tx = self.begin().await?;
+        let added = sqlx::query("INSERT INTO subscriptions (account_id, name) VALUES ($1, $2) ON CONFLICT DO NOTHING")
             .bind(account_id)
             .bind(name)
-            .execute(&self.pool)
-            .await?;
+            .execute(&mut *tx.tx)
+            .await?
+            .rows_affected();
+        if added > 0 {
+            Self::log_subscription_change(&mut tx, account_id, name).await?;
+        }
+        tx.commit().await
+    }
+
+    /// Unsubscribe from a name, logging the mailbox's change as
+    /// [`Db::subscribe`] does.
+    pub async fn unsubscribe(&self, account_id: i64, name: &str) -> Result<()> {
+        let mut tx = self.begin().await?;
+        let removed = sqlx::query("DELETE FROM subscriptions WHERE account_id = $1 AND name = $2")
+            .bind(account_id)
+            .bind(name)
+            .execute(&mut *tx.tx)
+            .await?
+            .rows_affected();
+        if removed > 0 {
+            Self::log_subscription_change(&mut tx, account_id, name).await?;
+        }
+        tx.commit().await
+    }
+
+    /// An "updated" Mailbox change for the mailbox called `name`, if there
+    /// is one (IMAP may subscribe to names no mailbox has).
+    async fn log_subscription_change(tx: &mut WriteTx<'_>, account_id: i64, name: &str) -> Result<()> {
+        let id = sqlx::query("SELECT id FROM mailboxes WHERE account_id = $1 AND name = $2")
+            .bind(account_id)
+            .bind(name)
+            .fetch_optional(&mut *tx.tx)
+            .await?
+            .map(|r| r.get::<i64, _>(0));
+        if let Some(id) = id {
+            Self::log_change(tx, account_id, "Mailbox", id, "u").await?;
+        }
         Ok(())
     }
 
-    pub async fn unsubscribe(&self, account_id: i64, name: &str) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query("DELETE FROM subscriptions WHERE account_id = $1 AND name = $2")
+    /// Set a mailbox's SPECIAL-USE attribute (its JMAP role), logging the
+    /// change for Mailbox/changes.
+    pub async fn set_special_use(&self, account_id: i64, mailbox_id: i64, special: &str) -> Result<()> {
+        let mut tx = self.begin().await?;
+        let n = sqlx::query("UPDATE mailboxes SET special_use = $1 WHERE id = $2 AND account_id = $3")
+            .bind(special)
+            .bind(mailbox_id)
             .bind(account_id)
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+            .execute(&mut *tx.tx)
+            .await?
+            .rows_affected();
+        if n > 0 {
+            Self::log_change(&mut tx, account_id, "Mailbox", mailbox_id, "u").await?;
+        }
+        tx.commit().await
     }
 
     /// Mark messages above the current recent mark as recent for this
@@ -1213,7 +1338,7 @@ impl Db {
         Ok((uid, modseq, id))
     }
 
-    async fn log_change(tx: &mut WriteTx<'_>, account_id: i64, kind: &str, obj: i64, op: &str) -> Result<()> {
+    pub(crate) async fn log_change(tx: &mut WriteTx<'_>, account_id: i64, kind: &str, obj: i64, op: &str) -> Result<()> {
         sqlx::query("INSERT INTO changes (account_id, kind, obj_id, op, ts) VALUES ($1, $2, $3, $4, $5)")
             .bind(account_id)
             .bind(kind)
@@ -1517,6 +1642,55 @@ impl Db {
         Ok((pairs, added))
     }
 
+    /// Copy one message of `from_account`, by id, into mailbox `dst` (JMAP
+    /// Email/copy). The blob is shared, not written again. `flags` and
+    /// `internal_date` replace the original's where given. Within one
+    /// account the copy stays in the original's thread; into another it
+    /// joins the thread of a message there it refers to (`refs`), else
+    /// starts one. `None` if the message isn't there (any more).
+    pub async fn copy_message(&self, id: i64, from_account: i64, dst: i64, flags: Option<&str>, internal_date: Option<i64>, refs: &[String]) -> Result<Option<CopiedMessage>> {
+        let mut tx = self.begin().await?;
+        let r = sqlx::query(
+            "SELECT m.blob, m.size, m.internal_date, m.flags, m.envelope, m.bodystructure, m.body, m.subject, m.from_addr, m.meta, m.msgid, m.thread_id, m.mailbox_id, m.uid
+             FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id WHERE m.id = $1 AND b.account_id = $2",
+        )
+        .bind(id)
+        .bind(from_account)
+        .fetch_optional(&mut *tx.tx)
+        .await?;
+        let Some(r) = r else { return Ok(None) };
+        let Some(dst_account) = sqlx::query("SELECT account_id FROM mailboxes WHERE id = $1").bind(dst).fetch_optional(&mut *tx.tx).await?.map(|r| r.get::<i64, _>(0)) else {
+            return Ok(None);
+        };
+        let blob: String = r.get(0);
+        let size: i64 = r.get(1);
+        let old_flags: String = r.get(3);
+        let flags = flags.map(String::from).unwrap_or_else(|| crate::imap::flags_without_recent(&old_flags));
+        let (envelope, bs, body): (String, String, String) = (r.get(4), r.get(5), r.get(6));
+        let (subject, from_addr, meta, msgid): (String, String, String, String) = (r.get(7), r.get(8), r.get(9), r.get(10));
+        let same_account = dst_account == from_account;
+        let nm = NewMessage {
+            meta: &meta,
+            msgid: &msgid,
+            refs: if same_account { &[] } else { refs },
+            thread_id: if same_account { r.get(11) } else { 0 },
+            blob: &blob,
+            size,
+            internal_date: internal_date.unwrap_or_else(|| r.get(2)),
+            flags: &flags,
+            envelope: &envelope,
+            bodystructure: &bs,
+            body: &body,
+            subject: &subject,
+            from_addr: &from_addr,
+        };
+        let (uid, _, new_id) = Self::insert_message_tx(&mut tx, dst, &nm).await?;
+        Self::ref_blob_tx(&mut tx, &blob, size).await?;
+        let thread_id: i64 = sqlx::query("SELECT thread_id FROM messages WHERE id = $1").bind(new_id).fetch_one(&mut *tx.tx).await?.get(0);
+        tx.commit().await?;
+        Ok(Some(CopiedMessage { id: new_id, uid, thread_id, blob, size, src_mailbox: r.get(12), src_uid: r.get(13) }))
+    }
+
     pub async fn recent_messages(&self, account_id: i64, limit: i64) -> Result<Vec<serde_json::Value>> {
         let rows = sqlx::query(
             "SELECT m.uid, m.size, m.internal_date, m.flags, m.subject, m.from_addr, b.name
@@ -1804,6 +1978,29 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(message_from).collect()
+    }
+
+    /// The messages in these mailboxes (a shared account's readable ones).
+    pub async fn messages_in_mailboxes(&self, mailboxes: &[i64]) -> Result<Vec<MessageRow>> {
+        let mut out = vec![];
+        for chunk in mailboxes.chunks(400) {
+            let list = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+            let rows = sqlx::query(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE mailbox_id IN ({list})")).fetch_all(&self.pool).await?;
+            for r in &rows {
+                out.push(message_from(r)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The mailboxes of `account_id` holding a message stored as `blob`.
+    pub async fn blob_mailboxes(&self, account_id: i64, blob: &str) -> Result<Vec<i64>> {
+        let rows = sqlx::query("SELECT DISTINCT m.mailbox_id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id WHERE b.account_id = $1 AND m.blob = $2")
+            .bind(account_id)
+            .bind(blob)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
     }
 
     pub async fn messages_missing_meta(&self, limit: i64) -> Result<Vec<(i64, String)>> {
@@ -2203,9 +2400,66 @@ impl Db {
         Ok(Some((rows.iter().map(|r| (r.get::<i64, _>(1), r.get::<String, _>(2))).collect(), new_state, more)))
     }
 
+    /// Note that `viewer` changed something of its own about object `obj`
+    /// (of `kind`) in `owner`'s account, shared with it.
+    pub async fn log_shared_change(&self, viewer: i64, owner: i64, kind: &str, obj: i64) -> Result<()> {
+        let _g = self.wl().await;
+        sqlx::query("INSERT INTO shared_changes (viewer_id, owner_id, kind, obj_id, ts) VALUES ($1, $2, $3, $4, $5)")
+            .bind(viewer)
+            .bind(owner)
+            .bind(kind)
+            .bind(obj)
+            .bind(now())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The state of what `viewer` changed for itself in `owner`'s account.
+    pub async fn shared_state(&self, viewer: i64, owner: i64) -> Result<i64> {
+        let r = sqlx::query("SELECT CAST(COALESCE(MAX(id), 0) AS BIGINT) FROM shared_changes WHERE viewer_id = $1 AND owner_id = $2")
+            .bind(viewer)
+            .bind(owner)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(r.get(0))
+    }
+
+    /// The objects of `kind` `viewer` changed for itself in `owner`'s
+    /// account after `since` (at most `limit`, then the state they reach),
+    /// or None when `since` is older than what's kept.
+    pub async fn shared_changes_since(&self, viewer: i64, owner: i64, kind: &str, since: i64, limit: i64) -> Result<Option<(Vec<i64>, i64)>> {
+        let pruned: i64 = self.get_setting("shared_changes_pruned_below").await?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if since < pruned {
+            return Ok(None);
+        }
+        let rows = sqlx::query("SELECT id, obj_id FROM shared_changes WHERE viewer_id = $1 AND owner_id = $2 AND kind = $3 AND id > $4 ORDER BY id LIMIT $5")
+            .bind(viewer)
+            .bind(owner)
+            .bind(kind)
+            .bind(since)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        let upto = if rows.len() as i64 >= limit { rows.last().map(|r| r.get::<i64, _>(0)).unwrap_or(since) } else { self.shared_state(viewer, owner).await? };
+        Ok(Some((rows.iter().map(|r| r.get::<i64, _>(1)).collect(), upto)))
+    }
+
     pub async fn prune_changes(&self, keep_days: i64) -> Result<()> {
         let _g = self.wl().await;
         let cutoff = now() - keep_days * 86400;
+        let r = sqlx::query("SELECT CAST(COALESCE(MAX(id), 0) AS BIGINT) FROM shared_changes WHERE ts < $1").bind(cutoff).fetch_one(&self.pool).await?;
+        let shared_below: i64 = r.get(0);
+        if shared_below > 0 {
+            sqlx::query("DELETE FROM shared_changes WHERE id <= $1").bind(shared_below).execute(&self.pool).await?;
+            sqlx::query(
+                "INSERT INTO settings (name, value) VALUES ('shared_changes_pruned_below', $1)
+                 ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+            )
+            .bind(shared_below.to_string())
+            .execute(&self.pool)
+            .await?;
+        }
         let r = sqlx::query("SELECT CAST(COALESCE(MAX(id), 0) AS BIGINT) FROM changes WHERE ts < $1")
             .bind(cutoff)
             .fetch_one(&self.pool)

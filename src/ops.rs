@@ -191,13 +191,14 @@ pub fn spawn_maintenance(state: State) {
         loop {
             crate::filter::prune_greylist(&state).await;
             crate::reports::run(&state).await;
-            if tick % 24 == 0 {
+            if tick.is_multiple_of(24) {
                 if let Err(e) = apply_retention(&state).await {
                     tracing::warn!("retention: {e:#}");
                 }
                 if let Err(e) = sweep_orphans(&state).await {
                     tracing::warn!("orphan sweep: {e:#}");
                 }
+                crate::dav::links::prune(&state).await;
                 let _g = state.db.wl().await;
                 let _ = sqlx::query("DELETE FROM mta_sts_cache WHERE expires_at < $1").bind(now() - 86400).execute(&state.db.pool).await;
                 let _ = sqlx::query("DELETE FROM dav_locks WHERE expires_at < $1").bind(now()).execute(&state.db.pool).await;
@@ -544,7 +545,10 @@ impl ImapClient {
         let tls = |tcp| async {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+            let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(crate::tls::provider(crate::tls::Policy::Standard)))
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
             let name = rustls::pki_types::ServerName::try_from(req.host.clone())?;
             let s = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg)).connect(name, tcp).await?;
             Ok::<_, anyhow::Error>(ImapStream::Tls(Box::new(s)))
@@ -620,7 +624,7 @@ fn parse_list(line: &str) -> Option<(String, String, char)> {
     } else {
         let d = rest.chars().nth(1).unwrap_or('/');
         let d = if d == '\\' { rest.chars().nth(2).unwrap_or('/') } else { d };
-        (d, rest.splitn(2, ' ').nth(1).map(|r| &rest[rest.len() - r.len() - 1..]).unwrap_or(""))
+        (d, rest.split_once(' ').map(|x| x.1).map(|r| &rest[rest.len() - r.len() - 1..]).unwrap_or(""))
     };
     let name = rest.trim();
     let name = if name.starts_with('"') { name.trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\") } else { name.to_string() };

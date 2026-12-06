@@ -60,6 +60,8 @@ const LIVE: &[(&str, &str)] = &[
     (DAV, "sync-token"),
     (DAV, "quota-available-bytes"),
     (DAV, "quota-used-bytes"),
+    (DAV, "resource-id"),
+    (DAV, "parent-set"),
     (CS, "getctag"),
 ];
 
@@ -74,8 +76,70 @@ fn writable(ns: &str, name: &str) -> Option<&'static str> {
         (APPLE, "calendar-color") => Some("color"),
         (APPLE, "calendar-order") => Some("order"),
         (CALDAV, "schedule-calendar-transp") => Some("transp"),
+        (CALDAV, n) => default_alarm_key(n),
         _ => None,
     }
+}
+
+/// The CalDAV default alarm properties (draft-daboo-valarm-extensions 9) and
+/// the keys they're kept under; JMAP's default alerts are the same values.
+pub const DEFAULT_ALARMS: &[(&str, &str)] = &[
+    ("default-alarm-vevent-datetime", "alarm_vevent_datetime"),
+    ("default-alarm-vevent-date", "alarm_vevent_date"),
+    ("default-alarm-vtodo-datetime", "alarm_vtodo_datetime"),
+    ("default-alarm-vtodo-date", "alarm_vtodo_date"),
+];
+
+fn default_alarm_key(name: &str) -> Option<&'static str> {
+    DEFAULT_ALARMS.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
+}
+
+/// A calendar's default alarms kept under `key`: the stored text, or, for a
+/// value a CalDAV client stored before these properties were understood,
+/// the text of the dead property.
+pub fn default_alarm_text(n: &Node, key: &str) -> Option<String> {
+    if let Some(t) = n.prop_str(key) {
+        return Some(t);
+    }
+    let (name, _) = DEFAULT_ALARMS.iter().find(|(_, k)| *k == key)?;
+    let x = n.prop_str(&dead_key(CALDAV, name))?;
+    crate::xml::parse(x.as_bytes()).ok().map(|e| e.text())
+}
+
+/// Set (Some) or remove (None) the default alarms kept under `key`, along
+/// with any dead property a CalDAV client stored them in before.
+pub fn set_default_alarm(props: &mut Map<String, Value>, key: &str, text: Option<String>) {
+    if let Some((name, _)) = DEFAULT_ALARMS.iter().find(|(_, k)| *k == key) {
+        props.remove(&dead_key(CALDAV, name));
+    }
+    match text {
+        Some(t) => props.insert(key.into(), json!(t)),
+        None => props.remove(key),
+    };
+}
+
+/// Whether a collection's default alarms differ between two sets of
+/// properties (as stored, or as dead properties from before).
+pub fn default_alarms_changed(before: &Map<String, Value>, after: &Map<String, Value>) -> bool {
+    DEFAULT_ALARMS.iter().any(|(name, key)| before.get(*key) != after.get(*key) || before.get(&dead_key(CALDAV, name)) != after.get(&dead_key(CALDAV, name)))
+}
+
+/// After a PROPPATCH: a calendar whose default alarms changed brings the
+/// events using them up to date.
+async fn refresh_if_alarms_changed(ctx: &Ctx, n: &Node, props: &Map<String, Value>) -> Result<()> {
+    if n.is_calendar() && default_alarms_changed(&n.props, props) {
+        store::refresh_default_alarms(&ctx.state, &ctx.principal, &Node { props: props.clone(), ..n.clone() }).await?;
+    }
+    Ok(())
+}
+
+/// A calendar's `calendar-timezone` for an IANA zone (RFC 7809 5.2: the
+/// VTIMEZONE comes from the zone database), or None for an unknown zone.
+pub fn calendar_timezone(id: &str) -> Option<String> {
+    let year = chrono::Datelike::year(&chrono::Utc::now());
+    let z = tzdist::vtimezone_range(id, year - 1, year + 5)?;
+    let cal = ical::Comp { name: "VCALENDAR".into(), props: vec![ical::Prop { name: "VERSION".into(), params: vec![], value: "2.0".into() }, ical::Prop { name: "PRODID".into(), params: vec![], value: "-//Picacho Server//DAV//EN".into() }], comps: vec![z] };
+    Some(ical::serialize(&cal))
 }
 
 fn protected(ns: &str, name: &str) -> bool {
@@ -86,6 +150,10 @@ fn protected(ns: &str, name: &str) -> bool {
 fn dead_key(ns: &str, name: &str) -> String {
     format!("{{{ns}}}{name}")
 }
+
+/// The largest `calendar-availability` value taken (RFC 7953 8: the
+/// complexity of availability is limited).
+const MAX_AVAILABILITY_BYTES: usize = 256 * 1024;
 
 /// Apply <set> properties (MKCOL/MKCALENDAR/PROPPATCH). Returns the names
 /// that can't be set; when non-empty nothing should be stored.
@@ -115,7 +183,7 @@ pub fn apply_set(kind: &str, props: &mut Map<String, Value>, set: &[Element]) ->
         // RFC 7953 7.2.4: VAVAILABILITY components, on the scheduling inbox.
         if e.is(CALDAV, "calendar-availability") {
             let t = e.text();
-            let ok = kind == "schedule-inbox" && ical::parse(&t).is_ok_and(|c| c.name == "VCALENDAR" && c.comps.iter().any(|x| x.name == "VAVAILABILITY") && c.comps.iter().all(|x| matches!(x.name.as_str(), "VAVAILABILITY" | "VTIMEZONE")));
+            let ok = kind == "schedule-inbox" && t.len() <= MAX_AVAILABILITY_BYTES && ical::parse(&t).is_ok_and(|c| ical::valid_availability_property(&c));
             if ok || t.trim().is_empty() {
                 props.insert("availability".into(), json!(t));
             } else {
@@ -126,14 +194,35 @@ pub fn apply_set(kind: &str, props: &mut Map<String, Value>, set: &[Element]) ->
         // RFC 7809 5.2: set by name; the VTIMEZONE comes from the zone database.
         if e.is(CALDAV, "calendar-timezone-id") {
             let id = e.text().trim().to_string();
-            let year = chrono::Datelike::year(&chrono::Utc::now());
-            match tzdist::vtimezone_range(&id, year - 1, year + 5) {
+            match calendar_timezone(&id) {
                 Some(z) if kind == "calendar" => {
-                    let cal = ical::Comp { name: "VCALENDAR".into(), props: vec![ical::Prop { name: "VERSION".into(), params: vec![], value: "2.0".into() }, ical::Prop { name: "PRODID".into(), params: vec![], value: "-//Picacho Server//DAV//EN".into() }], comps: vec![z] };
-                    props.insert("timezone".into(), json!(ical::serialize(&cal)));
+                    props.insert("timezone".into(), json!(z));
                     props.insert("timezone_id".into(), json!(id));
                 }
                 _ => failed.push((e.ns.clone(), e.name.clone())),
+            }
+            continue;
+        }
+        // RFC 6638 9.1: the value is an element, <C:opaque/> or <C:transparent/>.
+        if e.is(CALDAV, "schedule-calendar-transp") {
+            match e.elements().find(|c| c.ns == CALDAV).map(|c| c.name.as_str()) {
+                Some(v @ ("opaque" | "transparent")) if kind == "calendar" => {
+                    props.insert("transp".into(), json!(v));
+                    // Set over CalDAV, every event counts again (JMAP "all").
+                    props.remove(ATTENDING_KEY);
+                }
+                _ => failed.push((e.ns.clone(), e.name.clone())),
+            }
+            continue;
+        }
+        // Default alarms: VALARMs, on calendars and the calendar home.
+        if let Some(k) = (e.ns == CALDAV).then(|| default_alarm_key(&e.name)).flatten() {
+            let t = e.text();
+            if matches!(kind, "calendar" | "calendar-home") && jscal::default_alerts_of(&t).is_some() {
+                props.insert(k.into(), json!(t.trim()));
+                props.remove(&dead_key(&e.ns, &e.name));
+            } else {
+                failed.push((e.ns.clone(), e.name.clone()));
             }
             continue;
         }
@@ -240,6 +329,37 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 }
             }
             w.close(DAV, "lockdiscovery");
+        }
+        // RFC 5842 3.1: the same in every binding of a resource, and only there.
+        (DAV, "resource-id") => {
+            let id = match res {
+                Res::Node(n) if !directory::is_virtual(n) => bind::resource_id(st, "node", n.resource_id).await,
+                Res::Principal(p) => bind::resource_id(st, "principal", p.id).await,
+                _ => return false,
+            };
+            let Ok(id) = id else { return false };
+            w.open(DAV, "resource-id");
+            w.text_el(DAV, "href", &id);
+            w.close(DAV, "resource-id");
+        }
+        // RFC 5842 3.2: where the resource is bound, and by what name.
+        (DAV, "parent-set") => {
+            let Some(n) = node.filter(|n| !directory::is_virtual(n)) else { return false };
+            let bindings = if n.collection { vec![n.clone()] } else { st.db.dav_bindings(ctx.principal.id, n.resource_id).await.unwrap_or_default() };
+            w.open(DAV, "parent-set");
+            for b in &bindings {
+                w.open(DAV, "parent");
+                if b.parent.is_empty() {
+                    // A home, bound in its section by the owner's name.
+                    w.text_el(DAV, "href", &format!("/dav/{}/", b.section()));
+                    w.text_el(DAV, "segment", &user);
+                } else {
+                    w.text_el(DAV, "href", &href_node(&user, &b.parent, true));
+                    w.text_el(DAV, "segment", b.name());
+                }
+                w.close(DAV, "parent");
+            }
+            w.close(DAV, "parent-set");
         }
         (DAV, "current-user-principal") => {
             w.open(DAV, "current-user-principal");
@@ -553,7 +673,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         (CALDAV, "supported-calendar-component-set") => match node {
             Some(n) if n.is_calendar() => {
                 w.open(CALDAV, name);
-                for c in n.prop_str("components").unwrap_or_else(|| "VEVENT,VTODO,VJOURNAL".into()).split(',').filter(|s| !s.is_empty()) {
+                for c in n.prop_str("components").unwrap_or_else(|| "VEVENT,VTODO,VJOURNAL,VAVAILABILITY".into()).split(',').filter(|s| !s.is_empty()) {
                     w.open_attrs(CALDAV, "comp", &[("name", c)]);
                     w.close(CALDAV, "comp");
                 }
@@ -637,6 +757,10 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             }
             _ => return false,
         },
+        (CALDAV, _) if default_alarm_key(name).is_some() => match node.and_then(|n| default_alarm_text(n, default_alarm_key(name).unwrap_or_default())) {
+            Some(t) => w.text_el(CALDAV, name, &t),
+            None => return false,
+        },
         _ => {
             // Dead property?
             let Some(n) = node else { return false };
@@ -663,6 +787,10 @@ fn dead_names(res: &Res) -> Vec<(String, String)> {
             .props
             .keys()
             .filter_map(|k| {
+                // Default alarms are set like dead properties, so listed with them.
+                if let Some((name, _)) = DEFAULT_ALARMS.iter().find(|(_, key)| key == k) {
+                    return Some((CALDAV.to_string(), name.to_string()));
+                }
                 let k = k.strip_prefix('{')?;
                 let (ns, name) = k.split_once('}')?;
                 Some((ns.to_string(), name.to_string()))
@@ -751,6 +879,8 @@ pub fn multistatus() -> Writer {
     w
 }
 
+// Errors are axum responses, as in `jmap/rest.rs`.
+#[allow(clippy::result_large_err)]
 pub fn parse_want(body: &[u8]) -> Result<Want, Response> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Want::All(vec![]));
@@ -861,6 +991,9 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
     if let Some(r) = locks::check_write(ctx, user, path, h, false).await? {
         return Ok(r);
     }
+    if let Some(r) = locks::check_resource(ctx, user, &n, h).await? {
+        return Ok(r);
+    }
     let doc = match crate::xml::parse(body) {
         Ok(d) if d.is(DAV, "propertyupdate") => d,
         _ => return Ok(empty(StatusCode::BAD_REQUEST)),
@@ -904,6 +1037,19 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
                 }
                 if let Some(k) = writable(&e.ns, &e.name) {
                     props.remove(k);
+                    match k {
+                        "transp" => {
+                            props.remove(ATTENDING_KEY);
+                        }
+                        // RFC 7809: the zone by name goes with the VTIMEZONE.
+                        "timezone" | "timezone_id" => {
+                            props.remove("timezone");
+                            props.remove("timezone_id");
+                        }
+                        _ => {}
+                    }
+                    // A default alarm may still be held as a dead property.
+                    props.remove(&dead_key(&e.ns, &e.name));
                 } else {
                     props.remove(&dead_key(&e.ns, &e.name));
                 }
@@ -917,6 +1063,9 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
         ctx.state.db.dav_set_props(n.id, &props).await?;
         if n.collection {
             let _ = ctx.state.db.dav_change(n.id, "", false).await;
+            // JMAP clients see the calendar's or address book's new properties.
+            jmap_collection_updated(&ctx.state, ctx.principal.id, &n).await;
+            refresh_if_alarms_changed(ctx, &n, &props).await?;
         } else {
             record_change(&ctx.state, ctx.principal.id, path, false).await;
         }
@@ -926,6 +1075,9 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
         ctx.state.db.dav_set_props(n.id, &props).await?;
         if n.collection {
             let _ = ctx.state.db.dav_change(n.id, "", false).await;
+            // JMAP clients see the calendar's or address book's new properties.
+            jmap_collection_updated(&ctx.state, ctx.principal.id, &n).await;
+            refresh_if_alarms_changed(ctx, &n, &props).await?;
         } else {
             record_change(&ctx.state, ctx.principal.id, path, false).await;
         }

@@ -14,7 +14,9 @@
 //! `relay.cloudflare_inbound`). The message is delivered as mail from the
 //! Internet would be, except that SPF and DMARC are taken from the
 //! `Authentication-Results` Cloudflare added (the connection is
-//! Cloudflare's, not the sender's). [`WORKER`] is the Worker to deploy.
+//! Cloudflare's, not the sender's). BIMI is evaluated here on Cloudflare's
+//! DMARC pass (`bimi::evaluate_relayed`) and recorded in an
+//! `Authentication-Results` of our own. [`WORKER`] is the Worker to deploy.
 use crate::state::State;
 use axum::body::Bytes;
 use axum::extract::State as AxState;
@@ -213,6 +215,27 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
     };
     let auth = cloudflare_results(&raw);
     let sec = state.settings().security.clone();
+    // BIMI, on Cloudflare's DMARC result; then a sender's BIMI-Location and
+    // BIMI-Indicator are dropped (only the receiver may set them).
+    let mut bimi_header = String::new();
+    if sec.verify_inbound {
+        if let Some(r) = state.resolver.as_ref() {
+            let (spf, dmarc) = auth.as_ref().map(|a| (a.spf.as_str(), a.dmarc.as_str())).unwrap_or(("none", "none"));
+            let outcome = match tokio::time::timeout(std::time::Duration::from_secs(20), crate::bimi::evaluate_relayed(r, &raw, sender, spf, dmarc)).await {
+                Ok(o) => o,
+                Err(_) => crate::bimi::Outcome {
+                    verdict: crate::bimi::Verdict::TempError,
+                    reason: "BIMI checks timed out",
+                    domain: String::new(),
+                    selector: String::new(),
+                    authority: None,
+                    authority_uri: String::new(),
+                },
+            };
+            bimi_header = crate::bimi::header(&state.hostname(), &outcome);
+        }
+    }
+    let raw = crate::bimi::strip_receiver_headers(&raw).unwrap_or(raw);
     let accounts: Vec<i64> = targets.iter().filter_map(|t| if let Target::Local(a) = t { Some(*a) } else { None }).collect();
     let ctx = crate::filter::Context {
         sender: sender.to_string(),
@@ -235,6 +258,7 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
     let id = uuid::Uuid::new_v4().simple().to_string();
     let mut message = format!("Return-Path: <{sender}>\r\n").into_bytes();
     message.extend_from_slice(&crate::filter::apply_headers(&verdict, Vec::new()));
+    message.extend_from_slice(bimi_header.as_bytes());
     message.extend_from_slice(format!("Received: from mx.cloudflare.net (Cloudflare Email Routing)\r\n\tby {host} (Picacho Server) with HTTPS id {id}\r\n\tfor <{rcpt}>; {}\r\n", chrono::Utc::now().to_rfc2822()).as_bytes());
     message.extend_from_slice(&raw);
     for t in targets {

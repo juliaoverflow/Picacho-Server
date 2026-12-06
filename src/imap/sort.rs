@@ -42,8 +42,12 @@ pub enum Crit {
     Annotation(usize),
 }
 
+/// Sort criteria (each with whether it's reversed), and the (entry,
+/// attribute) of each ANNOTATION criterion.
+pub type Criteria = (Vec<(Crit, bool)>, Vec<(String, String)>);
+
 /// Sort criteria, and the (entry, attribute) of each ANNOTATION criterion.
-pub fn parse_criteria_ann(atoms: &[String]) -> Result<(Vec<(Crit, bool)>, Vec<(String, String)>), String> {
+pub fn parse_criteria_ann(atoms: &[String]) -> Result<Criteria, String> {
     let mut out = vec![];
     let mut anns = vec![];
     let mut reverse = false;

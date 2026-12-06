@@ -5,21 +5,31 @@
 //! Authentication: HTTP Basic (account password or app token) or
 //! `Authorization: Bearer` with a token holding the `jmap` scope. GETs also
 //! accept a console session cookie (EventSource can't send headers); POSTs
-//! never do, so cookies can't be used for cross-site requests.
+//! never do, so cookies can't be used for cross-site requests. Over HTTPS
+//! with `[tls] client_ca`, a verified client certificate signs in too
+//! (without an `Authorization` header, or with Basic and an empty password
+//! naming the account), except on requests other sites make.
 mod blob;
+mod copy;
 mod dav;
 mod extra;
 mod mail;
+mod mailbox_query;
 mod masked;
+mod search;
+mod shared;
 pub mod notify;
 pub mod push;
-mod tasks;
+pub(crate) mod tasks;
 mod za_rest;
+mod za_dav;
+mod za_events;
 mod submission;
 mod ws;
 mod rest;
 
 use crate::db::Account;
+use crate::external::PeerCert;
 use crate::state::State;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State as AxState};
@@ -74,8 +84,9 @@ pub fn routes(state: State) -> Router {
         .route("/jmap/ws", get(ws::upgrade))
         .with_state(state.clone());
     // The Pinal Mail REST API sits on the same engine, with its ciphertext
-    // routes for zero-access accounts.
-    jmap.merge(rest::routes(state.clone())).merge(za_rest::routes(state))
+    // routes for zero-access accounts and their opaque push (JMAP's push
+    // refuses those accounts, as all of JMAP does).
+    jmap.merge(rest::routes(state.clone())).merge(za_rest::routes(state.clone())).merge(za_events::routes(state.clone())).merge(za_dav::routes(state))
 }
 
 fn problem(status: StatusCode, kind: &str, detail: &str) -> Response {
@@ -89,6 +100,8 @@ fn unauthorized() -> Response {
     r
 }
 
+const ZERO_ACCESS: &str = "Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app.";
+
 fn secure(state: &State, headers: &HeaderMap, peer: SocketAddr) -> bool {
     let sec = state.settings().security.clone();
     state.config.web.tls
@@ -99,21 +112,42 @@ fn secure(state: &State, headers: &HeaderMap, peer: SocketAddr) -> bool {
 }
 
 /// Authenticate a JMAP request. `allow_cookie` for GET endpoints only.
-async fn authenticate(state: &State, headers: &HeaderMap, peer: SocketAddr, allow_cookie: bool) -> Result<Account, Response> {
-    authenticate_access(state, headers, peer, allow_cookie).await.map(|x| x.0)
+#[allow(clippy::result_large_err)]
+async fn authenticate(state: &State, headers: &HeaderMap, peer: SocketAddr, cert: &PeerCert, allow_cookie: bool) -> Result<Account, Response> {
+    authenticate_access(state, headers, peer, cert, allow_cookie).await.map(|x| x.0)
 }
 
 /// Like `authenticate`, also returning the access level (read-only tokens).
+#[allow(clippy::result_large_err)]
 async fn authenticate_access(
     state: &State,
     headers: &HeaderMap,
     peer: SocketAddr,
+    cert: &PeerCert,
     allow_cookie: bool,
 ) -> Result<(Account, crate::auth::Access), Response> {
-    use crate::auth::{access, Access, Service};
+    use crate::auth::{access, Access, AuthError, Service};
+    // A verified client certificate (src/external.rs) signs in with full
+    // access, as a password does: here when Basic names the account, after
+    // the console cookie when there's no Authorization header.
+    fn refused(e: AuthError) -> Response {
+        match e {
+            AuthError::ZeroAccess => problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS),
+            AuthError::NotPermitted => problem(StatusCode::FORBIDDEN, "about:blank", "This client certificate can't sign in here."),
+            _ => unauthorized(),
+        }
+    }
+    if headers.contains_key(header::AUTHORIZATION) {
+        if let Some(r) = crate::external::http_login(state, cert, headers, Service::Jmap).await {
+            return r.map(|a| (a, Access::Write)).map_err(refused);
+        }
+    }
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     if let Some(t) = auth.strip_prefix("Bearer ").map(str::trim) {
         return match crate::auth::bearer_principal(state, t).await {
+            // Tokens can't read a zero-access account's mail (src/auth.rs,
+            // `zero_access_login`): its apps use /v1/mail/za/*, push included.
+            Some(p) if crate::za::is_zero_access(state, p.account.id).await => Err(problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS)),
             Some(p) => match access(&p.scopes, Service::Jmap) {
                 Access::None => Err(problem(StatusCode::FORBIDDEN, "about:blank", "This token doesn't grant JMAP access.")),
                 lvl => Ok((p.account, lvl)),
@@ -141,7 +175,7 @@ async fn authenticate_access(
                 Err(problem(StatusCode::FORBIDDEN, "about:blank", "Account passwords are turned off; use an app password or OAuth."))
             }
             Err(crate::auth::AuthError::Banned) => Err(problem(StatusCode::TOO_MANY_REQUESTS, "about:blank", "Too many failed logins.")),
-            Err(crate::auth::AuthError::ZeroAccess) => Err(problem(StatusCode::FORBIDDEN, "about:blank", "Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app.")),
+            Err(crate::auth::AuthError::ZeroAccess) => Err(problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS)),
             Err(_) => Err(unauthorized()),
         };
     }
@@ -150,6 +184,9 @@ async fn authenticate_access(
             if let Some(tok) = c.split(';').find_map(|x| x.trim().strip_prefix("pm_session=")) {
                 if let Ok(Some(id)) = state.db.session_account(&crate::util::sha256_hex(tok.as_bytes())).await {
                     if let Ok(Some(a)) = state.db.get_account(id).await {
+                        if a.active && crate::za::is_zero_access(state, a.id).await {
+                            return Err(problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS));
+                        }
                         if a.active {
                             return Ok((a, Access::Write));
                         }
@@ -157,6 +194,9 @@ async fn authenticate_access(
                 }
             }
         }
+    }
+    if let Some(r) = crate::external::http_login(state, cert, headers, Service::Jmap).await {
+        return r.map(|a| (a, Access::Write)).map_err(refused);
     }
     Err(unauthorized())
 }
@@ -178,8 +218,8 @@ pub fn base_url(state: &State, headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
-    let a = match authenticate(&state, &headers, peer, true).await {
+async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<SocketAddr>, cert: PeerCert, headers: HeaderMap) -> Response {
+    let a = match authenticate(&state, &headers, peer, &cert, true).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -217,7 +257,12 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
     if let Some(k) = push::application_server_key(&state).await {
         caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
     }
-    Json(json!({
+    // Accounts that share mailboxes with this one (shared.rs).
+    let shared = shared::shared_accounts(&state, &a).await.unwrap_or_else(|e| {
+        tracing::warn!("jmap: shared accounts of {}: {e:#}", a.id);
+        vec![]
+    });
+    let mut session = json!({
         "capabilities": caps,
         "accounts": {
             id.clone(): {
@@ -271,8 +316,15 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         "uploadUrl": format!("{base}/jmap/upload/{{accountId}}/"),
         "eventSourceUrl": format!("{base}/jmap/eventsource?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
         "state": jstate.to_string(),
-    }))
-    .into_response()
+    });
+    for (owner, view) in &shared {
+        let kinds = shared::dav_kinds(&state, owner, view).await.unwrap_or_else(|e| {
+            tracing::warn!("jmap: shared collections of {}: {e:#}", owner.id);
+            Default::default()
+        });
+        session["accounts"][account_id(owner)] = shared::session_account(owner, view, &kinds, max_upload as i64);
+    }
+    Json(session).into_response()
 }
 
 /// `wss://` (or `ws://` for local http) for the WebSocket endpoint.
@@ -323,6 +375,9 @@ pub struct Ctx {
     pub using: Vec<String>,
     /// `jmap:read` tokens may not change anything.
     pub read_only: bool,
+    /// Set when `account` is another's, shared with the sign-in: the
+    /// mailboxes it may see and what it may do in them (`shared.rs`).
+    pub view: Option<std::sync::Arc<shared::SharedView>>,
 }
 
 impl Ctx {
@@ -395,10 +450,11 @@ fn resolve_refs(args: &mut Map<String, Value>, responses: &[Value]) -> Result<()
 async fn api(
     AxState(state): AxState<State>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    cert: PeerCert,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (account, level) = match authenticate_access(&state, &headers, peer, false).await {
+    let (account, level) = match authenticate_access(&state, &headers, peer, &cert, false).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -427,7 +483,7 @@ pub async fn process(state: &State, account: Account, level: crate::auth::Access
     if calls.len() > MAX_CALLS {
         return Err(("urn:ietf:params:jmap:error:limit", "Too many method calls".into()));
     }
-    let mut ctx = Ctx { state: state.clone(), account, created: HashMap::new(), using, read_only: level == crate::auth::Access::Read };
+    let mut ctx = Ctx { state: state.clone(), account, created: HashMap::new(), using, read_only: level == crate::auth::Access::Read, view: None };
     if let Some(c) = req.get("createdIds").and_then(|v| v.as_object()) {
         for (k, v) in c {
             if let Some(v) = v.as_str() {
@@ -472,11 +528,12 @@ pub async fn process(state: &State, account: Account, level: crate::auth::Access
 async fn upload(
     AxState(state): AxState<State>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    cert: PeerCert,
     Path(account): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let a = match authenticate(&state, &headers, peer, false).await {
+    let a = match authenticate(&state, &headers, peer, &cert, false).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -516,18 +573,26 @@ struct DownloadQuery {
 async fn download(
     AxState(state): AxState<State>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    cert: PeerCert,
     Path((account, blob, name)): Path<(String, String, String)>,
     Query(q): Query<DownloadQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let a = match authenticate(&state, &headers, peer, true).await {
+    let a = match authenticate(&state, &headers, peer, &cert, true).await {
         Ok(a) => a,
         Err(r) => return r,
     };
-    if account != account_id(&a) {
-        return problem(StatusCode::NOT_FOUND, "about:blank", "No such account.");
-    }
-    let data = match mail::blob_bytes(&state, &a, &blob).await {
+    // The sign-in's own account, or one sharing mailboxes with it.
+    let found = if account == account_id(&a) {
+        mail::blob_bytes(&state, &a, &blob).await
+    } else {
+        match shared::shared_account(&state, &a, &account).await {
+            Ok(Some((owner, view))) => shared::blob_bytes(&state, &owner, &view, &blob).await,
+            Ok(None) => return problem(StatusCode::NOT_FOUND, "about:blank", "No such account."),
+            Err(e) => Err(e),
+        }
+    };
+    let data = match found {
         Ok(Some(d)) => d,
         Ok(None) => return problem(StatusCode::NOT_FOUND, "about:blank", "Blob not found."),
         Err(e) => {
@@ -558,6 +623,9 @@ struct EventQuery {
     types: Option<String>,
 }
 
+/// How often (in seconds) push looks at accounts shared with the sign-in.
+pub(crate) const SHARED_EVERY: u64 = 3;
+
 /// Every type a StateChange can name.
 const PUSH_TYPES: &[&str] = &[
     "Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission", "Identity", "Calendar", "CalendarEvent", "AddressBook", "ContactCard", "TaskList", "Task",
@@ -584,24 +652,40 @@ pub(crate) fn push_types(st: i64, dir: Option<i64>, wanted: Option<&[String]>) -
 async fn eventsource(
     AxState(state): AxState<State>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    cert: PeerCert,
     Query(q): Query<EventQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let a = match authenticate(&state, &headers, peer, true).await {
+    let a = match authenticate(&state, &headers, peer, &cert, true).await {
         Ok(a) => a,
         Err(r) => return r,
     };
     let ping = q.ping.filter(|p| *p > 0).map(|p| p.clamp(5, 300));
     let close_after_state = q.closeafter.as_deref() == Some("state");
     let wanted: Option<Vec<String>> = q.types.as_deref().map(str::trim).filter(|t| !t.is_empty() && *t != "*").map(|t| t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
-    let start = state.db.jmap_state(a.id).await.unwrap_or(0);
+    let mut start = state.db.jmap_state(a.id).await.unwrap_or(0);
+    // HTML's event source sends the id of the last event it had (each is
+    // a pushState, `shared::push_state_text`): what moved since then, in
+    // the sign-in's account and those shared with it, is sent at once.
+    let resume = headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(shared::push_state_of);
+    if let Some((own, _)) = &resume {
+        start = *own;
+    }
     let wants_contacts = wanted.as_ref().is_none_or(|w| w.iter().any(|t| t == "AddressBook" || t == "ContactCard"));
     let dir_start = if wants_contacts && state.settings().directory.enabled && crate::directory::refresh(&state, &a).await.is_ok() { state.db.directory_state(a.id).await.ok() } else { None };
+    // Accounts shared with the sign-in, at their states (shared.rs), or as
+    // the last event had them (then looked at again at once).
+    let (shared_start, look_shared) = match resume.and_then(|(_, m)| m) {
+        Some(m) => (m, true),
+        None => (shared::push_states(&state, &a, wanted.as_deref()).await, false),
+    };
     struct S {
         state: State,
         account: crate::db::Account,
         last: i64,
         dir: Option<i64>,
+        shared: serde_json::Map<String, Value>,
+        look_shared: bool,
         wanted: Option<Vec<String>>,
         wants_contacts: bool,
         ticks: u64,
@@ -611,7 +695,7 @@ async fn eventsource(
         first: bool,
         started: std::time::Instant,
     }
-    let init = S { state, account: a, last: start, dir: dir_start, wanted, wants_contacts, ticks: 0, ping, done: false, close_after_state, first: true, started: std::time::Instant::now() };
+    let init = S { state, account: a, last: start, dir: dir_start, shared: shared_start, look_shared, wanted, wants_contacts, ticks: 0, ping, done: false, close_after_state, first: true, started: std::time::Instant::now() };
     let stream = futures::stream::unfold(init, |mut s| async move {
         if s.done {
             return None;
@@ -636,19 +720,33 @@ async fn eventsource(
             if !s.state.settings().directory.enabled {
                 dir = None;
             }
-            if now != s.last || dir != s.dir {
+            // Shared accounts move with their owners; look every few seconds.
+            let mut shared_moved = serde_json::Map::new();
+            if s.look_shared || s.ticks.is_multiple_of(SHARED_EVERY) {
+                s.look_shared = false;
+                let fresh = shared::push_states(&s.state, &s.account, s.wanted.as_deref()).await;
+                shared_moved = shared::moved(&s.shared, &fresh);
+                s.shared = fresh;
+            }
+            if now != s.last || dir != s.dir || !shared_moved.is_empty() {
+                let own_moved = now != s.last || dir != s.dir;
                 s.last = now;
                 s.dir = dir;
-                let acc = account_id(&s.account);
+                let mut all = shared_moved;
                 let changed = push_types(now, dir, s.wanted.as_deref());
-                if changed.is_empty() {
+                if own_moved && !changed.is_empty() {
+                    all.insert(account_id(&s.account), Value::Object(changed));
+                }
+                if all.is_empty() {
                     continue;
                 }
-                let ev = json!({"@type": "StateChange", "changed": {acc: changed}});
+                let ev = json!({"@type": "StateChange", "changed": all});
                 if s.close_after_state {
                     s.done = true;
                 }
-                return Some((Ok(Bytes::from(format!("event: state\ndata: {ev}\n\n"))), s));
+                // The id resumes from here (Last-Event-ID).
+                let id = shared::push_state_text(now, &s.shared);
+                return Some((Ok(Bytes::from(format!("event: state\nid: {id}\ndata: {ev}\n\n"))), s));
             }
             if let Some(p) = s.ping {
                 if s.ticks % p == 0 {

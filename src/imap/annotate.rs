@@ -120,6 +120,31 @@ impl Db {
         Ok(())
     }
 
+    /// As `copy_annotations`, for copies into another person's account:
+    /// only the shared values and `viewer`'s own private ones, not the
+    /// private values of anyone else (the original's owner, say).
+    pub async fn copy_annotations_for(&self, src: i64, dst: i64, pairs: &[(i64, i64)], viewer: i64) -> Result<()> {
+        let _g = self.wl().await;
+        for (s, d) in pairs {
+            sqlx::query(
+                "INSERT INTO annotations (message_id, owner_id, entry, value)
+                 SELECT dm.id, a.owner_id, a.entry, a.value FROM annotations a
+                 JOIN messages sm ON sm.id = a.message_id AND sm.mailbox_id = $1 AND sm.uid = $2
+                 JOIN messages dm ON dm.mailbox_id = $3 AND dm.uid = $4
+                 WHERE a.owner_id IN (0, $5)
+                 ON CONFLICT (message_id, owner_id, entry) DO NOTHING",
+            )
+            .bind(src)
+            .bind(s)
+            .bind(dst)
+            .bind(d)
+            .bind(viewer)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Give messages a new mod-sequence (an annotation changed, RFC 5257
     /// with CONDSTORE). Returns it.
     pub async fn touch_messages(&self, mailbox_id: i64, uids: &[i64]) -> Result<i64> {
@@ -240,8 +265,11 @@ pub fn format(req: &Request, entries: &Entries) -> String {
     out
 }
 
+/// One annotation change: (entry, attribute, value; `None` removes it).
+pub type StoreEntry = (String, String, Option<Vec<u8>>);
+
 /// `(entry (attr value ...) ...)` of STORE/APPEND: (entry, attribute, value).
-pub fn parse_store(arg: &super::proto::Arg) -> Result<Vec<(String, String, Option<Vec<u8>>)>, String> {
+pub fn parse_store(arg: &super::proto::Arg) -> Result<Vec<StoreEntry>, String> {
     use super::proto::Arg;
     let Arg::List(items) = arg else { return Err("ANNOTATION needs a list".into()) };
     let mut out = vec![];

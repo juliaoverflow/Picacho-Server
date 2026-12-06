@@ -9,6 +9,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Patched crates ([patch.crates-io] in Cargo.toml), next to this repository.
+      - uses: actions/checkout@v4
+        with:
+          repository: pinaltech/Picacho-Patches
+          path: patches-checkout
+      - name: Put the patched crates next to the repository
+        run: mv patches-checkout ../Picacho-Patches
       - uses: actions/setup-node@v4
         with:
           node-version: 24

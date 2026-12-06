@@ -18,7 +18,7 @@
   let detail = $state(null);
   let check = $state(null);
   let checking = $state(false);
-  let form = $state({ mode: 'local', transport: '', catch_all: '' });
+  let form = $state({ mode: 'local', transport: '', catch_all: '', bimi_logo: '', bimi_certificate: '' });
   let saving = $state(false);
   let creating = $state(false);
   let draft = $state({ name: '', mode: 'local', transport: '', dkim: true });
@@ -41,7 +41,7 @@
     if (id) {
       get(`/admin/domains/${id}`).then((d) => {
         detail = d;
-        form = { mode: d.mode, transport: d.transport, catch_all: d.catch_all };
+        form = { mode: d.mode, transport: d.transport, catch_all: d.catch_all, bimi_logo: d.bimi_logo ?? '', bimi_certificate: d.bimi_certificate ?? '' };
         runCheck(id);
       }).catch((e) => toast.error(e));
     }
@@ -69,6 +69,7 @@
     if (t === 'MX') return check.mx;
     if (rec.name.includes('._domainkey.')) return check.dkim;
     if (rec.name.startsWith('_dmarc.')) return check.dmarc;
+    if (rec.name.includes('._bimi.')) return check.bimi;
     if (t === 'TXT') return check.spf;
     return null;
   }
@@ -79,6 +80,7 @@
       detail = { ...detail, ...(await patch(`/admin/domains/${detail.id}`, form)) };
       toast.ok('Domain saved.');
       load();
+      runCheck(detail.id);
     } catch (e) {
       toast.error(e);
     } finally {
@@ -223,6 +225,16 @@
               <span class="hint">Mail to addresses that don’t exist goes here instead of being rejected. Leave empty to reject.</span>
             </label>
           {/if}
+          <label class="field" style="margin-top:14px">
+            <span>BIMI logo</span>
+            <input class="input mono" bind:value={form.bimi_logo} placeholder="https://example.com/bimi/logo.svg (optional)" />
+            <span class="hint">An https address of your logo as SVG Tiny PS. Mail apps that support BIMI show it beside your mail once DMARC is set to quarantine or reject.</span>
+          </label>
+          <label class="field" style="margin-top:14px">
+            <span>BIMI mark certificate</span>
+            <input class="input mono" bind:value={form.bimi_certificate} placeholder="https://example.com/bimi/vmc.pem (optional)" />
+            <span class="hint">The https address of your Verified or Common Mark Certificate (PEM). Most mailbox providers show logos only with one.</span>
+          </label>
           <div class="row" style="margin-top:14px"><button class="btn primary" onclick={save} disabled={saving}>Save</button></div>
         </div>
 
@@ -238,13 +250,15 @@
                   <span class="mono small name">{r.name}</span>
                   <span class="spacer"></span>
                   {#if st}
-                    {#if st.ok}<span class="chip accent"><Icon name="check" size={12} stroke={2.6} /> Found</span>
+                    {#if st.optional && !st.found}<span class="chip">Optional</span>
+                    {:else if st.ok}<span class="chip accent"><Icon name="check" size={12} stroke={2.6} /> Found</span>
                     {:else if st.found && (Array.isArray(st.found) ? st.found.length : true)}<span class="chip warning">Different</span>
                     {:else}<span class="chip danger">Missing</span>{/if}
                   {/if}
                 </div>
                 <div class="rec-val"><code>{r.value}</code><Copy value={r.zone_value ?? r.value} /></div>
                 <div class="hint">{r.purpose}</div>
+                {#if st?.issues?.length}{#each st.issues as issue}<div class="hint">{issue}</div>{/each}{/if}
               </div>
             {/each}
           </div>

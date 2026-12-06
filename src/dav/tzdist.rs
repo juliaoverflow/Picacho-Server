@@ -150,7 +150,13 @@ async fn zone(Path(tzid): Path<String>, Query(q): Query<HashMap<String, String>>
 pub fn strip_standard_zones(text: &str) -> String {
     let Ok(mut cal) = super::ical::parse(text) else { return text.to_string() };
     let before = cal.comps.len();
-    cal.comps.retain(|c| !(c.name == "VTIMEZONE" && c.prop("TZID").is_some_and(|t| super::ical::zone(&t.value).is_some())));
+    // A VTIMEZONE whose rules differ from its name's zone isn't standard:
+    // the client couldn't fetch it back.
+    let custom = super::tzrules::overrides(&cal);
+    cal.comps.retain(|c| {
+        !(c.name == "VTIMEZONE"
+            && c.prop("TZID").is_some_and(|t| super::ical::zone(&t.value).is_some() && !custom.iter().any(|(id, _)| id == t.value.trim().trim_matches('"'))))
+    });
     if cal.comps.len() == before {
         return text.to_string();
     }

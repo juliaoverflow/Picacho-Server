@@ -158,8 +158,7 @@ async fn kerberos_sign_in_over_imap_and_smtp() {
     let b64 = base64::engine::general_purpose::STANDARD;
     let realm = realm();
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::default();
-    cfg.hostname = Some("localhost".into());
+    let mut cfg = Config { hostname: Some("localhost".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
     cfg.kerberos = Some(Kerberos { enabled: true, keytab: realm.dir.path().join("keytab"), realm: "MAIL.TEST".into(), domain: "example.test".into() });
     let state = AppState::new(cfg).await.unwrap();

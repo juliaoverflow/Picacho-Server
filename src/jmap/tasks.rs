@@ -2,32 +2,50 @@
 //! the CalDAV store, as JSCalendar Tasks (RFC 8984 5.2). On top of what
 //! events share, a task has `progress` (VTODO STATUS, with `failed` kept
 //! as `X-JMAP-PROGRESS`), `progressUpdated` (COMPLETED or LAST-MODIFIED),
-//! and `estimatedDuration`; `priority`, `keywords` and `relatedTo` (for
-//! subtasks) are shared with events (src/dav/jscal.rs).
-use crate::dav::ical::{Comp, Prop};
+//! `estimatedDuration` and Picacho's `pinal.tech:waiting` (RFC 8984 3.3
+//! vendor property: waiting on others, kept as NEEDS-ACTION with
+//! `X-PICACHO-TASK-STATUS:WAITING`, as the Picacho app writes over
+//! CalDAV). These are mapped for the master and for each changed
+//! occurrence (`task_fields`, `apply_task_fields`, called from
+//! src/dav/jscal.rs); `priority`, `keywords`, `relatedTo`, `start`, `due`,
+//! `recurrenceRule` and `recurrenceOverrides` are in src/dav/jscal.rs.
+use crate::dav::ical::{self, Comp, Prop};
 use crate::dav::jscal;
 use serde_json::{json, Map, Value};
+
+/// The vendor property of a task that waits on others.
+pub const WAITING: &str = "pinal.tech:waiting";
+/// Its VTODO property (`X-PICACHO-TASK-STATUS:WAITING`).
+const TASK_STATUS: &str = "X-PICACHO-TASK-STATUS";
 
 fn prop(name: &str, value: impl Into<String>) -> Prop {
     Prop { name: name.into(), params: vec![], value: value.into() }
 }
 
-fn master(cal: &Comp) -> Option<&Comp> {
-    cal.comps.iter().find(|c| c.name == "VTODO" && c.prop("RECURRENCE-ID").is_none()).or_else(|| cal.comps.iter().find(|c| c.name == "VTODO"))
+fn set(c: &mut Comp, name: &str, v: Option<Prop>) {
+    c.props.retain(|p| !p.name.eq_ignore_ascii_case(name));
+    if let Some(v) = v {
+        c.props.push(v);
+    }
 }
 
 fn utc_text(v: &str) -> Option<String> {
-    let t = crate::dav::ical::parse_utc(v)?;
+    let t = ical::parse_utc(v)?;
     Some(t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-/// A VTODO calendar object as a JSCalendar Task.
-pub fn to_jstask(cal: &Comp) -> Option<Map<String, Value>> {
-    let mut o = jscal::to_jscalendar(cal)?;
-    let c = master(cal)?;
-    o.insert("@type".into(), json!("Task"));
-    let status = c.prop("STATUS").map(|s| s.value.to_ascii_uppercase()).unwrap_or_default();
-    let failed = c.prop("X-JMAP-PROGRESS").is_some_and(|x| x.value.eq_ignore_ascii_case("failed"));
+/// Whether a VTODO is still to do and not under way (STATUS NEEDS-ACTION
+/// or none, not completed): the only state that can be waiting.
+fn to_do(c: &Comp) -> bool {
+    let status = c.prop("STATUS").map(|s| s.value.trim().to_ascii_uppercase()).unwrap_or_default();
+    matches!(status.as_str(), "" | "NEEDS-ACTION") && c.prop("COMPLETED").is_none()
+}
+
+/// The Task properties of one VTODO (the master or a changed occurrence),
+/// in place of the Event `status`.
+pub(crate) fn task_fields(c: &Comp, o: &mut Map<String, Value>) {
+    let status = c.prop("STATUS").map(|s| s.value.trim().to_ascii_uppercase()).unwrap_or_default();
+    let failed = c.prop("X-JMAP-PROGRESS").is_some_and(|x| x.value.trim().eq_ignore_ascii_case("failed"));
     let progress = match status.as_str() {
         "COMPLETED" => "completed",
         "IN-PROCESS" => "in-process",
@@ -40,10 +58,73 @@ pub fn to_jstask(cal: &Comp) -> Option<Map<String, Value>> {
     o.insert("progress".into(), json!(progress));
     let updated = c.prop("COMPLETED").filter(|_| progress == "completed").or(c.prop("LAST-MODIFIED")).and_then(|p| utc_text(&p.value));
     o.insert("progressUpdated".into(), updated.map(Value::from).unwrap_or(Value::Null));
-    // priority, keywords and relatedTo come from jscal::to_jscalendar.
-    if let Some(d) = c.prop("ESTIMATED-DURATION") {
-        o.insert("estimatedDuration".into(), json!(d.value));
+    if let Some(d) = c.prop("ESTIMATED-DURATION").and_then(|d| ical::parse_duration(&d.value)) {
+        o.insert("estimatedDuration".into(), json!(jscal::duration_text(d.num_seconds())));
     }
+    // Waiting only while still to do: an app that starts or finishes the
+    // task changes STATUS, which wins.
+    let waiting = c.prop(TASK_STATUS).is_some_and(|x| x.value.trim().eq_ignore_ascii_case("WAITING"));
+    if waiting && progress == "needs-action" {
+        o.insert(WAITING.into(), json!(true));
+    }
+}
+
+/// Write the Task properties `o` names onto a VTODO (master or
+/// occurrence), after the rest of the JSCalendar object.
+pub(crate) fn apply_task_fields(c: &mut Comp, o: &Map<String, Value>) -> Result<(), String> {
+    if let Some(v) = o.get("progress") {
+        // null resets it to its default (RFC 8984 5.2.5).
+        let p = match v {
+            Value::Null => "needs-action",
+            Value::String(s) => s.as_str(),
+            _ => return Err("progress must be a string".into()),
+        };
+        let status = match p {
+            "needs-action" | "pending" => "NEEDS-ACTION",
+            "in-process" => "IN-PROCESS",
+            "completed" => "COMPLETED",
+            "failed" | "cancelled" => "CANCELLED",
+            other => return Err(format!("Unknown progress {}", other.chars().take(64).collect::<String>())),
+        };
+        set(c, "STATUS", Some(prop("STATUS", status)));
+        set(c, "X-JMAP-PROGRESS", (p == "failed").then(|| prop("X-JMAP-PROGRESS", "failed")));
+        if p == "completed" {
+            if c.prop("COMPLETED").is_none() {
+                let when = o.get("progressUpdated").and_then(|v| v.as_str()).and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&chrono::Utc)).unwrap_or_else(chrono::Utc::now);
+                set(c, "COMPLETED", Some(prop("COMPLETED", ical::fmt_utc(when))));
+            }
+            set(c, "PERCENT-COMPLETE", Some(prop("PERCENT-COMPLETE", "100")));
+        } else {
+            set(c, "COMPLETED", None);
+        }
+    }
+    if let Some(v) = o.get("estimatedDuration") {
+        let d = match v {
+            Value::Null => None,
+            Value::String(s) => Some(ical::parse_duration(s).filter(|d| *d >= chrono::Duration::zero()).ok_or("Invalid estimatedDuration")?),
+            _ => return Err("Invalid estimatedDuration".into()),
+        };
+        set(c, "ESTIMATED-DURATION", d.map(|d| prop("ESTIMATED-DURATION", jscal::duration_text(d.num_seconds()))));
+    }
+    if o.contains_key(WAITING) || o.contains_key("progress") {
+        let waiting = match o.get(WAITING) {
+            Some(v) => v.as_bool().unwrap_or(false),
+            None => c.prop(TASK_STATUS).is_some_and(|x| x.value.trim().eq_ignore_ascii_case("WAITING")),
+        };
+        // A task under way or finished isn't waiting any more.
+        let waiting = waiting && to_do(c);
+        set(c, TASK_STATUS, waiting.then(|| prop(TASK_STATUS, "WAITING")));
+        if waiting && c.prop("STATUS").is_none() {
+            c.props.push(prop("STATUS", "NEEDS-ACTION"));
+        }
+    }
+    Ok(())
+}
+
+/// A VTODO calendar object as a JSCalendar Task.
+pub fn to_jstask(cal: &Comp) -> Option<Map<String, Value>> {
+    let mut o = jscal::to_jscalendar(cal)?;
+    o.insert("@type".into(), json!("Task"));
     Some(o)
 }
 
@@ -52,63 +133,14 @@ pub fn to_jstask(cal: &Comp) -> Option<Map<String, Value>> {
 pub fn apply_jstask(current: Option<&Comp>, o: &Map<String, Value>) -> Result<Comp, String> {
     let mut o2 = o.clone();
     o2.insert("@type".into(), json!("Task"));
-    let progress = o.get("progress").and_then(|p| p.as_str()).map(String::from);
-    if let Some(p) = &progress {
-        let status = match p.as_str() {
-            "needs-action" | "pending" => "needs-action",
-            "in-process" => "in-process",
-            "completed" => "completed",
-            "failed" | "cancelled" => "cancelled",
-            other => return Err(format!("Unknown progress {other}")),
-        };
-        o2.insert("status".into(), json!(status));
+    o2.remove("taskListIds");
+    let cal = jscal::apply_jscalendar(current, &o2)?;
+    if !cal.comps.iter().any(|c| c.name == "VTODO" && c.prop("RECURRENCE-ID").is_none()) {
+        return Err("not a task".into());
     }
-    for k in ["progress", "progressUpdated", "estimatedDuration", "taskListIds"] {
-        o2.remove(k);
-    }
-    let mut cal = jscal::apply_jscalendar(current, &o2)?;
-    let c = cal.comps.iter_mut().find(|c| c.name == "VTODO" && c.prop("RECURRENCE-ID").is_none()).ok_or("not a task")?;
-    let set = |c: &mut Comp, name: &str, v: Option<Prop>| {
-        c.props.retain(|p| !p.name.eq_ignore_ascii_case(name));
-        if let Some(v) = v {
-            c.props.push(v);
-        }
-    };
-    if let Some(p) = &progress {
-        set(c, "X-JMAP-PROGRESS", (p == "failed").then(|| prop("X-JMAP-PROGRESS", "failed")));
-        if p == "completed" {
-            if c.prop("COMPLETED").is_none() {
-                let when = o.get("progressUpdated").and_then(|v| v.as_str()).and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&chrono::Utc)).unwrap_or_else(chrono::Utc::now);
-                set(c, "COMPLETED", Some(prop("COMPLETED", when.format("%Y%m%dT%H%M%SZ").to_string())));
-            }
-            set(c, "PERCENT-COMPLETE", Some(prop("PERCENT-COMPLETE", "100")));
-        } else {
-            set(c, "COMPLETED", None);
-        }
-    }
-    if let Some(v) = o.get("estimatedDuration") {
-        set(c, "ESTIMATED-DURATION", v.as_str().map(|d| prop("ESTIMATED-DURATION", d)));
-    }
-    let now = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    set(c, "LAST-MODIFIED", Some(prop("LAST-MODIFIED", now)));
     Ok(cal)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn tasks_roundtrip() {
-        let o: Map<String, Value> = serde_json::from_value(json!({"title": "Buy milk", "due": "2026-12-01T09:00:00", "timeZone": "Europe/Berlin", "progress": "in-process", "priority": 1, "keywords": {"home": true}})).unwrap();
-        let cal = apply_jstask(None, &o).unwrap();
-        let text = crate::dav::ical::serialize(&cal);
-        assert!(text.contains("BEGIN:VTODO") && text.contains("STATUS:IN-PROCESS") && text.contains("PRIORITY:1") && text.contains("CATEGORIES:home"), "{text}");
-        let back = to_jstask(&crate::dav::ical::parse(&text).unwrap()).unwrap();
-        assert_eq!(back["progress"], "in-process");
-        assert_eq!(back["priority"], 1);
-        assert_eq!(back["keywords"]["home"], true);
-        let done: Map<String, Value> = serde_json::from_value(json!({"progress": "failed"})).unwrap();
-        let cal2 = apply_jstask(Some(&cal), &done).unwrap();
-        assert_eq!(to_jstask(&cal2).unwrap()["progress"], "failed");
-    }
-}
+#[path = "tasks_tests.rs"]
+mod tasks_tests;

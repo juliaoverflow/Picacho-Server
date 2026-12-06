@@ -201,10 +201,21 @@ async fn srs_reverse(state: &State, addr: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- DKIM
 
-/// Generate an RSA-2048 DKIM key: (private PKCS#1 DER base64, public base64).
-pub fn generate_dkim() -> anyhow::Result<(String, String)> {
+/// The size of new DKIM keys: RSA-2048, what receivers expect, or RSA-3072
+/// under `[crypto] cnsa` (CNSA 1.0's smallest RSA; RFC 8301 has verifiers
+/// take up to 4096).
+pub fn dkim_bits(cnsa: bool) -> usize {
+    if cnsa {
+        3072
+    } else {
+        2048
+    }
+}
+
+/// Generate an RSA DKIM key of `bits`: (private PKCS#1 DER base64, public base64).
+pub fn generate_dkim(bits: usize) -> anyhow::Result<(String, String)> {
     use base64::Engine;
-    let pair = mail_auth::dkim::generate::DkimKeyPair::generate_rsa(2048).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let pair = mail_auth::dkim::generate::DkimKeyPair::generate_rsa(bits).map_err(|e| anyhow::anyhow!("{e}"))?;
     let b = base64::engine::general_purpose::STANDARD;
     Ok((b.encode(pair.private_key()), b.encode(pair.public_key())))
 }

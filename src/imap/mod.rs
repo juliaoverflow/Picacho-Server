@@ -1395,6 +1395,8 @@ impl Session {
             let dst = self.state.db.create_mailbox(acc, &to, "").await?;
             let uids: Vec<i64> = self.state.db.view(src.id).await?.iter().map(|r| r.uid).collect();
             self.state.db.copy_messages(src.id, &uids, dst).await?;
+            // Zero-access, Open mode: resealed to the new mailbox's key.
+            crate::za::reseal_soon(&self.state, acc, crate::za::Scope::Mailbox(dst));
             let (_, blobs, _) = self.state.db.expunge(src.id, &uids).await?;
             self.state.blobs.delete_all(&blobs).await;
             self.state.hub.notify(src.id);
@@ -1832,7 +1834,7 @@ impl Session {
         let max = self.state.settings().limits.max_message_bytes as usize;
         // Parse every message first: MULTIAPPEND is all or nothing.
         let mut msgs: Vec<(Vec<String>, Option<i64>, Vec<u8>)> = vec![];
-        let mut notes: Vec<Vec<(String, String, Option<Vec<u8>>)>> = vec![];
+        let mut notes: Vec<Vec<annotate::StoreEntry>> = vec![];
         let mut i = 1;
         while i < args.len() {
             let mut flags: Vec<String> = vec![];
@@ -3424,6 +3426,8 @@ impl Session {
         if !in_place {
             self.state.db.copy_annotations(src_id, dst.id, &pairs).await?;
         }
+        // Zero-access, Open mode: resealed to the destination mailbox's key.
+        crate::za::reseal_soon(&self.state, acc, crate::za::Scope::Mailbox(dst.id));
         self.state.hub.notify(dst.id);
         let dst = self.state.db.mailbox_by_id(dst.id).await?.unwrap_or(dst);
         let src_uids: Vec<i64> = pairs.iter().map(|p| p.0).collect();
@@ -3513,16 +3517,22 @@ impl Session {
         let Some(ident) = args.get(1).and_then(|a| a.string()).map(|s| s.to_ascii_lowercase()) else {
             return Ok(Resp::Bad("Missing identifier.".into()));
         };
-        if ident.starts_with('-') {
-            return Ok(Resp::No("Negative rights are not supported.".into()));
+        // RFC 4314 §2: "-identifier" entries take rights away from it.
+        let negative = acl::is_negative(&ident);
+        let subject = acl::subject(&ident);
+        if subject.is_empty() || acl::is_negative(subject) || ident.len() > 320 || ident.chars().any(|c| c.is_control()) {
+            return Ok(Resp::Bad("Invalid identifier.".into()));
         }
-        let valid_ident = ident == "anyone" || ident == "authenticated" || self.state.db.account_by_email(&ident).await?.is_some();
+        let is_owner = self.state.db.get_account(mb.account_id).await?.is_some_and(|o| o.email == subject);
+        let valid_ident = subject == "anyone" || subject == "authenticated" || is_owner || self.state.db.account_by_email(subject).await?.is_some();
         match cmd {
             "LISTRIGHTS" => {
                 let mut line = format!("* LISTRIGHTS {quoted} ");
                 crate::mime::imap_string(&mut line, ident.as_bytes());
-                let is_owner = self.state.db.get_account(mb.account_id).await?.is_some_and(|o| o.email == ident);
-                if is_owner {
+                if is_owner && negative {
+                    // The owner's rights can't be taken away.
+                    line.push_str(" \"\"");
+                } else if is_owner {
                     line.push_str(&format!(" {}", acl::ALL_RIGHTS));
                 } else {
                     line.push_str(" \"\" l r s w i p k x t e a");
@@ -3538,6 +3548,9 @@ impl Session {
                 // SETACL mailbox identifier [+|-]rights
                 if !valid_ident {
                     return Ok(Resp::No("No such user.".into()));
+                }
+                if is_owner && negative {
+                    return Ok(Resp::No("[CANNOT] The mailbox owner's rights can't be revoked.".into()));
                 }
                 let Some(spec) = args.get(2).and_then(|a| a.string()) else {
                     return Ok(Resp::Bad("Missing rights.".into()));

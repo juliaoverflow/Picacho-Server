@@ -235,8 +235,26 @@ pub struct Claims {
     pub raw: Value,
 }
 
+/// Whether CNSA 1.0/2.0 allow a token signature (`[crypto] cnsa`): ECDSA
+/// on P-384 with SHA-384, or RSA of at least 3072 bits with SHA-384/512.
+fn cnsa_signature(alg: &str, k: &Jwk) -> bool {
+    match alg {
+        "ES384" => k.crv.as_deref() == Some("P-384"),
+        "RS384" | "RS512" | "PS384" | "PS512" => {
+            let n = k.n.iter().skip_while(|b| **b == 0).count();
+            n * 8 >= 3072
+        }
+        _ => false,
+    }
+}
+
 /// Verify a JWT access token for this resource.
 pub async fn verify(cfg: &OidcSettings, token: &str) -> Result<Claims, String> {
+    verify_with(cfg, token, false).await
+}
+
+/// `verify`; `cnsa`: only signatures CNSA approves (`cnsa_signature`).
+pub async fn verify_with(cfg: &OidcSettings, token: &str, cnsa: bool) -> Result<Claims, String> {
     let issuer = cfg.issuer.trim().trim_end_matches('/');
     let resource = cfg.resource.trim();
     if issuer.is_empty() || resource.is_empty() {
@@ -264,10 +282,11 @@ pub async fn verify(cfg: &OidcSettings, token: &str) -> Result<Claims, String> {
     let sig = b64(sig)?;
     let signed = &token[..h.len() + 1 + p.len()];
     let keys = keys_for(issuer, kid).await?;
-    let ok = keys
-        .iter()
-        .filter(|k| kid.is_none() || k.kid.as_deref() == kid)
-        .any(|k| verify_sig(alg, k, signed.as_bytes(), &sig));
+    let candidates: Vec<&Jwk> = keys.iter().filter(|k| kid.is_none() || k.kid.as_deref() == kid).collect();
+    if cnsa && !candidates.is_empty() && !candidates.iter().any(|k| cnsa_signature(alg, k)) {
+        return Err("This server only accepts tokens signed with ES384, or RSA-3072 or larger with SHA-384/512 ([crypto] cnsa).".into());
+    }
+    let ok = candidates.iter().filter(|k| !cnsa || cnsa_signature(alg, k)).any(|k| verify_sig(alg, k, signed.as_bytes(), &sig));
     if !ok {
         return Err("Bad token signature.".into());
     }
@@ -336,7 +355,7 @@ pub async fn principal(state: &State, token: &str) -> Option<Principal> {
     let (account_id, scopes) = match cached {
         Some((id, scopes, exp)) if exp + 30 >= t => (id, scopes),
         _ => {
-            let claims = match verify(&cfg, token).await {
+            let claims = match verify_with(&cfg, token, state.config.crypto.cnsa).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::debug!("access token refused: {e}");
@@ -432,5 +451,28 @@ mod tests {
         assert!(has("caldav:read") && has("carddav") && has("sieve") && has("account"));
         assert!(!looks_like_jwt("pmk_abc"));
         assert!(looks_like_jwt("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"));
+    }
+
+    #[test]
+    fn cnsa_token_signatures() {
+        let jwk = |kty: &str, crv: Option<&str>, n_bytes: usize| Jwk {
+            kid: None,
+            kty: kty.into(),
+            alg: None,
+            crv: crv.map(String::from),
+            n: [vec![0u8], vec![0xC5; n_bytes]].concat(),
+            e: vec![1, 0, 1],
+            x: vec![],
+            y: vec![],
+        };
+        assert!(cnsa_signature("ES384", &jwk("EC", Some("P-384"), 0)));
+        assert!(!cnsa_signature("ES384", &jwk("EC", Some("P-256"), 0)));
+        assert!(!cnsa_signature("ES256", &jwk("EC", Some("P-256"), 0)));
+        assert!(!cnsa_signature("EdDSA", &jwk("OKP", Some("Ed25519"), 0)));
+        // RSA from 3072 bits (a leading zero byte doesn't count), SHA-384/512 only.
+        assert!(cnsa_signature("PS384", &jwk("RSA", None, 384)));
+        assert!(cnsa_signature("RS512", &jwk("RSA", None, 512)));
+        assert!(!cnsa_signature("RS384", &jwk("RSA", None, 256)));
+        assert!(!cnsa_signature("RS256", &jwk("RSA", None, 384)));
     }
 }

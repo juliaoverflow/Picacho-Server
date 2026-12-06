@@ -30,6 +30,7 @@ pub fn router(state: State) -> Router {
         .merge(crate::relay::routes(state.clone()))
         .merge(crate::cloudflare::routes(state.clone()))
         .merge(wellknown::routes(state.clone()))
+        .merge(wellknown::oauth_metadata_routes(state.clone()))
         .merge(crate::dav::routes(state.clone()))
         .fallback(static_file)
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -59,11 +60,15 @@ async fn guard(
     let set = |h: &mut HeaderMap, k: &'static str, v: &'static str| {
         h.insert(k, HeaderValue::from_static(v));
     };
-    set(
-        h,
-        "content-security-policy",
-        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
-    );
+    // Downloads of stored content set a stricter policy of their own (a
+    // sandbox); keep it.
+    if !h.contains_key("content-security-policy") {
+        set(
+            h,
+            "content-security-policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+        );
+    }
     set(h, "x-content-type-options", "nosniff");
     set(h, "x-frame-options", "DENY");
     set(h, "referrer-policy", "no-referrer");
@@ -114,6 +119,10 @@ pub async fn serve(state: State, addr: SocketAddr) -> Result<SocketAddr, String>
         .lock()
         .push(serde_json::json!({"protocol": if tls { "HTTPS" } else { "HTTP" }, "address": addr.to_string()}));
     let app = router(state.clone());
+    let proxy_header = match &state.config.web.client_cert_header {
+        Some(h) => Some(axum::http::HeaderName::from_bytes(h.trim().as_bytes()).map_err(|_| format!("[web] client_cert_header: {h:?} isn't a header name"))?),
+        None => None,
+    };
     tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
@@ -124,20 +133,48 @@ pub async fn serve(state: State, addr: SocketAddr) -> Result<SocketAddr, String>
             let _ = tcp.set_nodelay(true);
             let app = app.clone();
             let state = state.clone();
+            let proxy_header = proxy_header.clone();
             tokio::spawn(async move {
-                let svc = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
-                    req.extensions_mut().insert(ConnectInfo(peer));
-                    let mut app = app.clone();
-                    async move { app.call(req.map(Body::new)).await }
-                });
+                // `cert`: the connection's verified client certificate
+                // (only asked for with `[tls] client_ca`), read once.
+                let svc_state = state.clone();
+                let svc = move |cert: Option<crate::external::ClientCert>| {
+                    let state = svc_state.clone();
+                    let proxy_header = proxy_header.clone();
+                    hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
+                        req.extensions_mut().insert(ConnectInfo(peer));
+                        // HTTP/2 names the host in `:authority`, not Host
+                        // (RFC 9113 8.3.1): give handlers one place to look
+                        // (public URLs, the Origin check of src/external.rs).
+                        if !req.headers().contains_key(header::HOST) {
+                            if let Some(h) = req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()) {
+                                req.headers_mut().insert(header::HOST, h);
+                            }
+                        }
+                        // Behind a proxy that ends TLS, each request
+                        // carries its own client's certificate (one upstream
+                        // connection serves many clients).
+                        let forwarded = proxy_header.as_ref().and_then(|h| crate::external::take_forwarded(&state, peer, h, req.headers_mut()));
+                        if let Some(c) = forwarded.unwrap_or_else(|| cert.clone()) {
+                            req.extensions_mut().insert(c);
+                        }
+                        let mut app = app.clone();
+                        async move { app.call(req.map(Body::new)).await }
+                    })
+                };
                 let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
                 if tls {
-                    let Ok(Ok(s)) = tokio::time::timeout(std::time::Duration::from_secs(15), state.tls.acceptor.accept(tcp)).await else {
+                    let Ok(Ok(s)) = tokio::time::timeout(std::time::Duration::from_secs(15), state.tls.web_acceptor.accept(tcp)).await else {
                         return;
                     };
-                    let _ = builder.serve_connection_with_upgrades(TokioIo::new(s), svc).await;
+                    let cert = if state.tls.web_client_auth {
+                        s.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| crate::external::ClientCert::from_der(c))
+                    } else {
+                        None
+                    };
+                    let _ = builder.serve_connection_with_upgrades(TokioIo::new(s), svc(cert)).await;
                 } else {
-                    let _ = builder.serve_connection_with_upgrades(TokioIo::new(tcp), svc).await;
+                    let _ = builder.serve_connection_with_upgrades(TokioIo::new(tcp), svc(None)).await;
                 }
             });
         }

@@ -1,0 +1,64 @@
+# Cryptography inventory
+
+Which algorithms Picacho Server uses for key establishment, signatures,
+certificates and encryption, and how each stands against NSA's CNSA suites
+and quantum computers. The NSA asks operators to keep such an inventory.
+CNSA 1.0 allows AES-256, SHA-384, ECDH/ECDSA on P-384 and RSA/DH of 3072
+bits or more. CNSA 2.0 adds ML-KEM-1024 and ML-DSA-87, and its transition
+replaces the classical algorithms.
+
+Status: ✓ approved, ✗ not approved, ~ depends on the other party.
+
+## Policies
+
+| Setting | What it does |
+|---|---|
+| Default | TLS offers post-quantum key exchange first, keeps classical algorithms for interoperability, and makes P-384 certificate keys. |
+| `[crypto] cnsa = true` | The server's listeners accept only CNSA's TLS choices. It also makes RSA-3072 DKIM keys, accepts only ES384 or RSA-3072+ (SHA-384/512) access tokens, and turns Web Push off. Connections this server makes to others keep the default policy, because the remote side decides what it supports. |
+
+The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/config.rs` (`Crypto`).
+
+## Key establishment
+
+| Where | Default | `cnsa` | Notes |
+|---|---|---|---|
+| TLS listeners (IMAP, POP3, SMTP, submission, ManageSieve, HTTPS) | X25519MLKEM768, ML-KEM-1024, X25519, P-384, P-256 | ML-KEM-1024 ✓, P-384 ✓ | rustls on AWS-LC. The hybrid protects sessions recorded now from a future quantum computer. With `cnsa`, browsers fall back to P-384, since they don't offer ML-KEM-1024. |
+| Outgoing TLS (SMTP delivery, LDAP, PostgreSQL, HTTP clients, ACME, relays) | same as the listeners' default | same | Same `provider` (`src/outbound/mod.rs`, `src/ldap.rs`, `src/ops.rs`). The process default is installed for libraries that build their own clients (reqwest, lettre, hyper-rustls). sqlx uses AWS-LC's default groups, which put X25519MLKEM768 first. |
+| Zero-access sealing (`src/za.rs`) | HPKE X25519 + HKDF-SHA256 + AES-256-GCM | ✗ unchanged | The format is shared with Pinal's apps (`za.js`). Moving to a hybrid ML-KEM KEM needs a new format version, agreed with Pinal Accounts and the apps, plus resealing stored keys. **This is the most important open item:** this ciphertext is kept for a long time. |
+| OpenPGP keys made for accounts (`src/encryption.rs`) | Curve25519 ECDH | ✗ unchanged | Must stay what mail apps read until OpenPGP's post-quantum keys (draft-ietf-openpgp-pqc) are deployed in them. |
+| Web Push (`src/jmap/push.rs`) | P-256 ECDH, AES-128-GCM (RFC 8291) | off | The standard requires these algorithms, so `cnsa` turns Web Push off. EventSource and WebSocket push work over TLS instead. |
+
+## Signatures and certificates
+
+| Where | Default | `cnsa` | Notes |
+|---|---|---|---|
+| Server certificate key (ACME, self-signed: `src/acme.rs`, `src/tls.rs`) | ECDSA P-384 | ✓ | An existing P-256 or RSA ACME key is replaced at a renewal once DNS allows it (see below). Self-signed files that already exist are kept, because clients may have accepted them. |
+| Configured certificates (`[tls] cert/key`) | whatever is configured | warning if not P-384, P-521 or RSA-3072+ | Checked at startup and at every reload. |
+| DKIM signing (`src/smtp/delivery.rs`) | RSA-2048, SHA-256 | RSA-3072 for new keys | Existing keys are kept; regenerate them in the console to change. DKIM has no post-quantum algorithm yet. |
+| Access tokens from the identity provider (`src/resource.rs`) | RS/PS 256–512 (RSA-2048+), ES256, ES384, EdDSA | ES384, or RS/PS 384/512 with RSA-3072+ | The provider chooses. With `cnsa`, check that Pinal Accounts signs with one of these. |
+| VAPID for Web Push | ES256 (RFC 8292) | off | |
+| Checking others' signatures (certificate chains, S/MIME incl. legacy SHA-1, inbound DKIM/ARC, DNSSEC for DANE) | ~ | ~ | Refusing the other party's algorithms would refuse their mail or connection. |
+| ACME account key (instant-acme) | ES256 | ~ | Chosen by the library; the CA only uses it to sign requests. |
+
+### Moving the ACME key to P-384 without breaking DANE
+
+1. When the current key isn't P-384, the server makes the next key (`<data_dir>/tls/acme-next-key.pem`). The console's DNS records then list its `3 1 1` TLSA record next to the current one.
+2. At each check (twice a day) and renewal, the server looks up the DNSSEC-validated TLSA records for `_25._tcp.<host>`:
+   - If no DANE-EE key record pins the current key, the key changes now.
+   - If the current key is pinned, it waits until a record for the next key appears, and then for two more days (longer than resolvers cache records).
+3. The key changes with a new certificate. Afterwards, remove the old TLSA record.
+
+## Symmetric cryptography and hashes
+
+| Where | Algorithm | CNSA | Notes |
+|---|---|---|---|
+| Storage encryption (`src/blob.rs`), zero-access content | AES-256-GCM | ✓ | Already secure against quantum attacks. |
+| TLS cipher suites | AES-256-GCM first, then AES-128-GCM and ChaCha20 (TLS 1.2 allowed) | TLS_AES_256_GCM_SHA384 only, TLS 1.3 only | |
+| HMACs (sessions, URLAUTH, storage keys, SRS, webhooks), SCRAM-SHA-256 | SHA-256 | ✗ unchanged | Secure against quantum attacks at this strength. Moving them to SHA-384 would invalidate existing sessions, tokens and stored SCRAM keys. SCRAM-SHA-512 is offered once every account has keys. |
+| Passwords | Argon2 | not covered | |
+
+## Open items
+
+- **Zero-access and OpenPGP:** post-quantum formats, which need Pinal and the mail apps.
+- **ML-DSA certificates:** need CAs, browsers and mail clients to support them. Until then, P-384 is used.
+- **CNSA 2.0 for outgoing connections:** remote mail servers rarely offer ML-KEM-1024 or P-384-only TLS 1.3, so applying it would make delivery fall back to plaintext or fail.

@@ -587,7 +587,7 @@ impl Session {
             return Ok(());
         };
         match crate::auth::login_service(&self.state, &user, &pass, self.peer, crate::auth::Service::Sieve).await {
-            Ok((a, access)) if access == crate::auth::Access::Write => {
+            Ok((a, crate::auth::Access::Write)) => {
                 self.state.event("info", "auth", &format!("managesieve login {} from {}", a.email, self.peer));
                 self.account = Some(a);
                 self.ok("Logged in.");

@@ -265,6 +265,9 @@ impl<'a> KeyParser<'a> {
     }
 }
 
+/// ANNOTATE: an entry's (name, private value, shared value).
+pub type MessageAnnotation = (String, Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// Message facts available without loading content.
 pub struct Ctx<'a> {
     pub msn: i64,
@@ -287,7 +290,7 @@ pub struct Ctx<'a> {
     /// COMPARATOR (RFC 5255): how strings match; None is the default.
     pub cmp: Option<Comparator>,
     /// ANNOTATE: (entry, private value, shared value) of this message.
-    pub annotations: &'a [(String, Option<Vec<u8>>, Option<Vec<u8>>)],
+    pub annotations: &'a [MessageAnnotation],
 }
 
 pub struct Content {

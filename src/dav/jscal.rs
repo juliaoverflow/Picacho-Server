@@ -7,12 +7,35 @@
 //! sequence, free/busy, priority, keywords (CATEGORIES), categories
 //! (CONCEPT), relatedTo, links (ATTACH, IMAGE, LINK, URL), locations
 //! (LOCATION, GEO, VLOCATION), virtualLocations (CONFERENCE), recurrence
-//! rules (with RSCALE/SKIP), exclusions and changed occurrences,
-//! participants and alerts; for cards, name, emails, phones, structured
+//! rules (with RSCALE/SKIP; a task's also as the singular `recurrenceRule`
+//! of draft-ietf-jmap-tasks), exclusions and changed occurrences (override
+//! PatchObjects, JSON Pointer keys included, anchored at DTSTART or a
+//! start-less task's DUE), participants and alerts (with RFC 9074
+//! ACKNOWLEDGED as `acknowledged`, keyed by VALARM UID, RFC 9074 4); a
+//! rewritten occurrence keeps its own properties JSON doesn't describe,
+//! and unused VTIMEZONEs are dropped; a task's start and due each map to
+//! DTSTART and DUE, and null removes them; for cards, name, emails, phones, structured
 //! addresses (RFC 9554 components, LABEL, CC, GEO, TZ), organization, note,
 //! birth and death dates and places, speakToAs (GRAMGENDER, PRONOUNS),
 //! onlineServices (SOCIALPROFILE, IMPP), preferredLanguages (LANG), links
-//! (URL, CONTACT-URI), created, photo and group members. A JMAP change updates the stored iCalendar/vCard property
+//! (URL, CONTACT-URI), created, photo and group members. Pronunciations
+//! (RFC 9554 PHONETIC and SCRIPT lines, paired by ALTID; in vCard 3.0,
+//! X-PHONETIC-N and X-PHONETIC-ADR with X-PHONETIC, X-SCRIPT and X-ALTID,
+//! and Apple's X-PHONETIC-FIRST-NAME/-MIDDLE-NAME/-LAST-NAME) are names'
+//! and addresses' phonetic components with phoneticSystem and
+//! phoneticScript (RFC 9555), never values of their own; an organization's
+//! (ORG;PHONETIC, Apple's X-PHONETIC-ORG) are the vendor properties
+//! `pinal.tech:phonetic`, `pinal.tech:phoneticSystem` and
+//! `pinal.tech:phoneticScript`. Titles (TITLE, ROLE; one in the
+//! organization's group has its `organizationId`) and nicknames (NICKNAME)
+//! are mapped too. Other languages' versions of the name, titles,
+//! addresses, organization, note and nicknames (LANGUAGE-tagged lines
+//! sharing the main line's ALTID) are `localizations`, patches by field. A
+//! vCard group (`item1.EMAIL`) is read as its property, and Apple's
+//! X-ABLabel in it as the entry's `label`. A full name derived from the name (FN;DERIVED=TRUE)
+//! is left out of JSContact and derived again, marked so, when a change
+//! leaves `full` out; other derived lines carry `vCardParams` `derived`.
+//! A JMAP change updates the stored iCalendar/vCard property
 //! by property, so what JSCalendar/JSContact doesn't describe is kept.
 use super::ical::{self, Comp, Prop, When};
 use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Utc};
@@ -39,8 +62,10 @@ fn unescape(v: &str) -> String {
     out
 }
 
+/// A TEXT value (RFC 6350 3.4). A lone CR, which some readers take for a
+/// line break, is dropped, so JSON text can't start a line of its own.
 fn escape(v: &str) -> String {
-    v.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
+    v.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n").replace('\r', "")
 }
 
 // ------------------------------------------------------------------ time
@@ -53,6 +78,9 @@ fn local_of(w: When) -> (String, Option<String>, bool) {
         When::Utc(t) => (t.format("%Y-%m-%dT%H:%M:%S").to_string(), Some("Etc/UTC".into()), false),
         When::Local(n, Some(tz)) => (n.format("%Y-%m-%dT%H:%M:%S").to_string(), Some(tz.name().to_string()), false),
         When::Local(n, None) => (n.format("%Y-%m-%dT%H:%M:%S").to_string(), None, false),
+        // Rules no IANA zone has: the same instant in the zone that names
+        // them (JSCalendar clients read IANA names), so it stays exact.
+        When::Custom(n, z) => (z.to_utc(n).with_timezone(&z.zone()).format("%Y-%m-%dT%H:%M:%S").to_string(), Some(z.zone().name().to_string()), false),
     }
 }
 
@@ -91,6 +119,32 @@ fn when_prop(name: &str, local: &str, zone: Option<&str>, all_day: bool) -> Opti
         Some(z) => Prop { name: name.into(), params: vec![("TZID".into(), z.into())], value: n.format("%Y%m%dT%H%M%S").to_string() },
         None => p(name, n.format("%Y%m%dT%H%M%S").to_string()),
     })
+}
+
+/// The TZID to write for a JSCalendar `timeZone` on `c`: the one `c`
+/// already uses when it reads as that zone (a Windows name, or a
+/// VTIMEZONE of its own the zone only names), so an edit that leaves the
+/// zone alone keeps it; else the zone's name.
+fn written_zone(c: &Comp, zone: Option<&str>) -> Option<String> {
+    let z = zone?;
+    let current = c.prop("DTSTART").or_else(|| c.prop("DUE")).and_then(|p| p.param("TZID"));
+    if let Some(t) = current {
+        if super::tzrules::context_zone(t).or_else(|| ical::zone(t)).is_some_and(|tz| tz.name() == z) {
+            return Some(t.to_string());
+        }
+    }
+    Some(z.to_string())
+}
+
+/// A LocalDateTime `local` in the zone JSCalendar named `tzid` by, as the
+/// local time to write with `tzid`: the same, unless `tzid` is read by a
+/// VTIMEZONE no zone matches (see `local_of`), when it's the same instant
+/// in those rules.
+fn written_local(local: &str, tzid: Option<&str>) -> String {
+    let Some(super::tzrules::ContextZone::Rules(z)) = tzid.and_then(super::tzrules::context_resolve) else { return local.to_string() };
+    let Ok(n) = NaiveDateTime::parse_from_str(local, "%Y-%m-%dT%H:%M:%S") else { return local.to_string() };
+    let Some(at) = z.zone().from_local_datetime(&n).earliest() else { return local.to_string() };
+    z.local_of(at.with_timezone(&Utc)).format("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
 /// A LocalDateTime in `zone` as UTC.
@@ -382,10 +436,17 @@ fn alert_of(a: &Comp) -> Option<Value> {
         }
         o
     };
-    Some(json!({"@type": "Alert", "trigger": trigger, "action": if action == "email" { "email" } else { "display" }}))
+    let mut out = json!({"@type": "Alert", "trigger": trigger, "action": if action == "email" { "email" } else { "display" }});
+    // RFC 9074 6 / RFC 8984 4.5.2: when it was last dismissed.
+    if let Some(ack) = a.prop("ACKNOWLEDGED").and_then(|x| ical::parse_utc(&x.value)) {
+        out["acknowledged"] = json!(ack.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    }
+    Some(out)
 }
 
-fn alarm_of(a: &Value) -> Option<Comp> {
+/// A VALARM for a JSCalendar Alert: `prev`, the VALARM the alert was read
+/// from, keeps what JSON doesn't describe (DESCRIPTION, UID, ATTENDEE, …).
+fn alarm_of(a: &Value, prev: Option<&Comp>) -> Option<Comp> {
     let t = &a["trigger"];
     let trigger = match t["@type"].as_str().unwrap_or("OffsetTrigger") {
         "AbsoluteTrigger" => {
@@ -403,7 +464,164 @@ fn alarm_of(a: &Value) -> Option<Comp> {
         }
     };
     let action = if a["action"].as_str() == Some("email") { "EMAIL" } else { "DISPLAY" };
-    Some(Comp { name: "VALARM".into(), props: vec![p("ACTION", action), trigger, p("DESCRIPTION", "Reminder")], comps: vec![] })
+    let acknowledged = match &a["acknowledged"] {
+        Value::Null => None,
+        v => Some(p("ACKNOWLEDGED", ical::fmt_utc(DateTime::parse_from_rfc3339(v.as_str()?).ok()?.with_timezone(&Utc)))),
+    };
+    let mut c = prev.cloned().unwrap_or_else(|| Comp { name: "VALARM".into(), props: vec![], comps: vec![] });
+    set_prop(&mut c, "ACTION", Some(p("ACTION", action)));
+    set_prop(&mut c, "TRIGGER", Some(trigger));
+    set_prop(&mut c, "ACKNOWLEDGED", acknowledged);
+    if c.prop("DESCRIPTION").is_none() {
+        c.props.push(p("DESCRIPTION", "Reminder"));
+    }
+    Some(c)
+}
+
+/// A component's own VALARMs (not its calendar's defaults) by alert id:
+/// the VALARM's UID (RFC 9074 4) where that is a JMAP Id not taken yet,
+/// else `a1`, `a2`, … by position. Writing finds the VALARM an alert was
+/// read from by the same ids, so an alert keeps what its VALARM had
+/// besides even when others before it are added or removed.
+fn alarm_keys(c: &Comp) -> Vec<(String, &Comp)> {
+    let mut out: Vec<(String, &Comp)> = vec![];
+    for (i, a) in c.sub("VALARM").filter(|x| !is_default_alarm(x) && alert_of(x).is_some()).enumerate() {
+        let taken = |id: &str, out: &[(String, &Comp)]| out.iter().any(|(k, _)| k == id);
+        let id = match a.prop("UID").map(|u| u.value.trim().to_string()).filter(|id| is_jmap_id(id) && !taken(id, &out)) {
+            Some(id) => id,
+            None => (i + 1..).map(|n| format!("a{n}")).find(|id| !taken(id, &out)).unwrap_or_default(),
+        };
+        out.push((id, a));
+    }
+    out
+}
+
+/// The most default alerts a calendar keeps per kind (with or without a time).
+pub const MAX_DEFAULT_ALERTS: usize = 32;
+
+/// The VALARM property that keeps a default alert's JMAP id.
+const ALERT_ID: &str = "X-JMAP-ID";
+
+/// Whether `s` is a JMAP Id (RFC 8620 1.2).
+fn is_jmap_id(s: &str) -> bool {
+    (1..=255).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// JMAP default alerts (`defaultAlertsWithTime`/`defaultAlertsWithoutTime`,
+/// an Id[Alert] map) as the text of a CalDAV default alarm property
+/// (draft-daboo-valarm-extensions 9: VALARM components one after another).
+/// Each VALARM keeps its alert's id in X-JMAP-ID so the map reads back the
+/// same; an empty map is the empty text (no alarms).
+pub fn default_alarms_text(alerts: &Map<String, Value>) -> Result<String, String> {
+    if alerts.len() > MAX_DEFAULT_ALERTS {
+        return Err(format!("At most {MAX_DEFAULT_ALERTS} default alerts"));
+    }
+    let mut out = String::new();
+    for (id, a) in alerts {
+        if !is_jmap_id(id) {
+            return Err(format!("Invalid alert id {:?}", id.chars().take(40).collect::<String>()));
+        }
+        if !a.is_object() || a.get("@type").is_some_and(|t| t != "Alert") {
+            return Err(format!("Alert {id} isn't an Alert"));
+        }
+        let mut c = alarm_of(a, None).ok_or_else(|| format!("Invalid alert {id}"))?;
+        c.props.push(p(ALERT_ID, id));
+        out.push_str(&ical::serialize(&c));
+    }
+    Ok(out)
+}
+
+/// The JMAP default alerts of a CalDAV default alarm property's text, or
+/// None when it isn't VALARMs. Alerts keep the id they were written with
+/// (X-JMAP-ID) and are otherwise `a1`, `a2`, … in order.
+pub fn default_alerts_of(text: &str) -> Option<Map<String, Value>> {
+    if text.trim().is_empty() {
+        return Some(Map::new());
+    }
+    if text.len() > 64 * 1024 {
+        return None;
+    }
+    let wrap = ical::parse(&format!("BEGIN:X-ALARMS\r\n{}\r\nEND:X-ALARMS\r\n", text.trim())).ok()?;
+    if wrap.name != "X-ALARMS" || !wrap.props.is_empty() || wrap.comps.is_empty() || wrap.comps.len() > MAX_DEFAULT_ALERTS || wrap.comps.iter().any(|c| c.name != "VALARM") {
+        return None;
+    }
+    let mut out = Map::new();
+    for (i, c) in wrap.comps.iter().enumerate() {
+        let alert = alert_of(c)?;
+        let id = match c.prop(ALERT_ID).map(|x| x.value.clone()).filter(|id| is_jmap_id(id) && !out.contains_key(id)) {
+            Some(id) => id,
+            None => (i + 1..).map(|n| format!("a{n}")).find(|id| !out.contains_key(id))?,
+        };
+        out.insert(id, alert);
+    }
+    Some(out)
+}
+
+/// JMAP `useDefaultAlerts: true` on a VEVENT/VTODO.
+pub const USE_DEFAULT_ALERTS: &str = "X-JMAP-USEDEFAULTALERTS";
+
+/// The mark on a VALARM that is one of its calendar's default alarms, put
+/// there for `useDefaultAlerts`: not one of the event's own alerts.
+const DEFAULT_ALARM: &str = "X-JMAP-DEFAULT-ALARM";
+
+fn is_default_alarm(c: &Comp) -> bool {
+    c.name == "VALARM" && c.prop(DEFAULT_ALARM).is_some()
+}
+
+fn uses_default_alerts(c: &Comp) -> bool {
+    c.prop(USE_DEFAULT_ALERTS).is_some_and(|x| x.value.trim().eq_ignore_ascii_case("TRUE"))
+}
+
+/// The VALARMs of a default alarm property's text, marked as defaults.
+fn default_valarms(text: &str) -> Vec<Comp> {
+    if text.trim().is_empty() || text.len() > 64 * 1024 || default_alerts_of(text).is_none() {
+        return vec![];
+    }
+    let Ok(wrap) = ical::parse(&format!("BEGIN:X-ALARMS\r\n{}\r\nEND:X-ALARMS\r\n", text.trim())) else { return vec![] };
+    wrap.comps
+        .into_iter()
+        .map(|mut c| {
+            c.props.retain(|x| !x.name.eq_ignore_ascii_case(ALERT_ID) && !x.name.eq_ignore_ascii_case(DEFAULT_ALARM));
+            if c.prop("DESCRIPTION").is_none() {
+                c.props.push(p("DESCRIPTION", "Reminder"));
+            }
+            c.props.push(p(DEFAULT_ALARM, "TRUE"));
+            c
+        })
+        .collect()
+}
+
+/// JMAP `useDefaultAlerts` (JMAP Calendars, JMAP Tasks): the events and
+/// tasks in `cal` (masters and overrides) that use their calendar's
+/// default alerts get exactly `coll`'s default alarms, VEVENT or VTODO,
+/// with or without a time of day as they start (a task with neither start
+/// nor due has nothing for alarms to be relative to, so none); the others
+/// lose any default alarms they had. CalDAV clients so see the alarms that
+/// apply. Returns whether anything changed.
+pub fn apply_default_alarms(cal: &mut Comp, coll: &crate::dav::Node) -> bool {
+    let mut changed = false;
+    for c in cal.comps.iter_mut().filter(|c| c.name == "VEVENT" || c.name == "VTODO") {
+        let before = c.comps.clone();
+        c.comps.retain(|x| !is_default_alarm(x));
+        if uses_default_alerts(c) {
+            // The event's own alerts are ignored while it uses the defaults.
+            c.comps.retain(|x| x.name != "VALARM");
+            let anchor = if c.name == "VTODO" { c.prop("DTSTART").or(c.prop("DUE")) } else { c.prop("DTSTART") };
+            if let Some(w) = anchor.and_then(ical::prop_when) {
+                let key = match (c.name.as_str(), w.is_date()) {
+                    ("VEVENT", false) => "alarm_vevent_datetime",
+                    ("VEVENT", true) => "alarm_vevent_date",
+                    (_, false) => "alarm_vtodo_datetime",
+                    (_, true) => "alarm_vtodo_date",
+                };
+                if let Some(text) = crate::dav::default_alarm_text(coll, key) {
+                    c.comps.extend(default_valarms(&text));
+                }
+            }
+        }
+        changed |= c.comps != before;
+    }
+    changed
 }
 
 /// The JSCalendar properties of one VEVENT/VTODO (overrides aside).
@@ -415,10 +633,25 @@ fn event_props(c: &Comp) -> Map<String, Value> {
     }
     o.insert("title".into(), json!(c.prop("SUMMARY").map(|x| unescape(&x.value)).unwrap_or_default()));
     o.insert("description".into(), json!(c.prop("DESCRIPTION").map(|x| unescape(&x.value)).unwrap_or_default()));
-    let start = c.prop("DTSTART").and_then(ical::prop_when).or_else(|| c.prop("DUE").and_then(ical::prop_when));
-    if let Some(s) = start {
+    if c.name == "VTODO" {
+        // A task has a start (DTSTART) and a due time (DUE, or DTSTART plus
+        // DURATION), each optional; the zone is the first one's.
+        let start = c.prop("DTSTART").and_then(ical::prop_when);
+        let due = c.prop("DUE").and_then(ical::prop_when).or_else(|| when_plus(start?, ical::parse_duration(&c.prop("DURATION")?.value)?));
+        if let Some(anchor) = start.or(due) {
+            let (_, zone, all_day) = local_of(anchor);
+            if let Some(s) = start {
+                o.insert("start".into(), json!(local_of(s).0));
+            }
+            if let Some(d) = due {
+                o.insert("due".into(), json!(override_key(d, zone.as_deref())));
+            }
+            o.insert("timeZone".into(), zone.map(Value::from).unwrap_or(Value::Null));
+            o.insert("showWithoutTime".into(), json!(all_day));
+        }
+    } else if let Some(s) = c.prop("DTSTART").and_then(ical::prop_when) {
         let (local, zone, all_day) = local_of(s);
-        o.insert(if c.name == "VTODO" && c.prop("DTSTART").is_none() { "due" } else { "start" }.into(), json!(local));
+        o.insert("start".into(), json!(local));
         o.insert("timeZone".into(), zone.map(Value::from).unwrap_or(Value::Null));
         o.insert("showWithoutTime".into(), json!(all_day));
         if c.name == "VEVENT" {
@@ -539,6 +772,11 @@ fn event_props(c: &Comp) -> Map<String, Value> {
     let zone = o.get("timeZone").and_then(|z| z.as_str()).map(String::from);
     let rules: Vec<Value> = c.props_named("RRULE").filter_map(|r| rule_of(&r.value, zone.as_deref())).collect();
     if !rules.is_empty() {
+        // draft-ietf-jmap-tasks: a task has one rule (`recurrenceRule`);
+        // RFC 8984's list is there too for clients that read that.
+        if c.name == "VTODO" {
+            o.insert("recurrenceRule".into(), rules[0].clone());
+        }
         o.insert("recurrenceRules".into(), Value::Array(rules));
     }
     let mut people = Map::new();
@@ -578,16 +816,47 @@ fn event_props(c: &Comp) -> Map<String, Value> {
     if !people.is_empty() {
         o.insert("participants".into(), Value::Object(people));
     }
-    let alerts: Map<String, Value> = c.sub("VALARM").filter_map(alert_of).enumerate().map(|(i, a)| (format!("a{}", i + 1), a)).collect();
+    // The calendar's default alarms put there for useDefaultAlerts aren't
+    // the event's own alerts.
+    let alerts: Map<String, Value> = alarm_keys(c).into_iter().filter_map(|(k, a)| Some((k, alert_of(a)?))).collect();
     if !alerts.is_empty() {
         o.insert("alerts".into(), Value::Object(alerts));
+    }
+    if uses_default_alerts(c) {
+        o.insert("useDefaultAlerts".into(), json!(true));
+    }
+    if c.name == "VTODO" {
+        crate::jmap::tasks::task_fields(c, &mut o);
     }
     o
 }
 
+/// A date or date-time moved by `d` (a VTODO's DTSTART plus DURATION).
+fn when_plus(w: When, d: chrono::Duration) -> Option<When> {
+    Some(match w {
+        When::Date(x) => When::Date(x.checked_add_signed(chrono::Duration::days(d.num_days()))?),
+        When::Utc(t) => When::Utc(t.checked_add_signed(d)?),
+        When::Local(n, tz) => When::Local(n.checked_add_signed(d)?, tz),
+        When::Custom(n, z) => When::Custom(n.checked_add_signed(d)?, z),
+    })
+}
+
+/// Keys a recurrence override must not patch (RFC 8984 4.3.5), and those
+/// JMAP keeps outside the object.
+const NOT_IN_OVERRIDES: [&str; 21] = [
+    "@type", "uid", "id", "excluded", "method", "prodId", "privacy", "replyTo", "sentBy", "timeZones", "relatedTo",
+    "recurrenceId", "recurrenceIdTimeZone", "recurrenceRule", "recurrenceRules", "excludedRecurrenceRules", "recurrenceOverrides",
+    "calendarIds", "taskListIds", "created", "updated",
+];
+
 /// A calendar object resource as a JSCalendar object: the master, with its
 /// changed and excluded occurrences as recurrenceOverrides.
 pub fn to_jscalendar(cal: &Comp) -> Option<Map<String, Value>> {
+    // Windows and custom TZIDs come out as the IANA zones they stand for.
+    ical::with_zones(cal, || to_jscalendar_in(cal))
+}
+
+fn to_jscalendar_in(cal: &Comp) -> Option<Map<String, Value>> {
     let objs: Vec<&Comp> = cal.comps.iter().filter(|c| c.name == "VEVENT" || c.name == "VTODO").collect();
     let master = *objs.iter().find(|c| c.prop("RECURRENCE-ID").is_none()).or(objs.first())?;
     let mut o = event_props(master);
@@ -602,9 +871,15 @@ pub fn to_jscalendar(cal: &Comp) -> Option<Map<String, Value>> {
     }
     for c in objs.iter().filter(|c| c.prop("RECURRENCE-ID").is_some()) {
         let Some(rid) = c.prop("RECURRENCE-ID").and_then(ical::prop_when) else { continue };
+        // A PatchObject on the master: what differs, and null for what
+        // the occurrence doesn't have.
         let mut patch = Map::new();
-        for (k, v) in event_props(c) {
-            if !matches!(k.as_str(), "@type" | "uid" | "recurrenceRules") && o.get(&k) != Some(&v) {
+        let occ = event_props(c);
+        for k in o.keys().filter(|k| !occ.contains_key(*k) && !NOT_IN_OVERRIDES.contains(&k.as_str())) {
+            patch.insert(k.clone(), Value::Null);
+        }
+        for (k, v) in occ {
+            if !NOT_IN_OVERRIDES.contains(&k.as_str()) && o.get(&k) != Some(&v) {
                 patch.insert(k, v);
             }
         }
@@ -656,10 +931,23 @@ fn apply_props(c: &mut Comp, o: &Map<String, Value>) -> Result<(), String> {
                 return Err(format!("Unknown time zone {z}"));
             }
         }
-        let (field, key) = if c.name == "VTODO" && (o.contains_key("due") || c.prop("DTSTART").is_none() && !o.contains_key("start")) { ("DUE", "due") } else { ("DTSTART", "start") };
-        if let Some(start) = get(key).as_str() {
-            let sp = when_prop(field, start, zone.as_deref(), all_day).ok_or("start must be a LocalDateTime")?;
-            set_prop(c, field, Some(sp));
+        let zone = written_zone(c, zone.as_deref());
+        if c.name == "VTODO" {
+            // start and due each: set, or removed when null or absent.
+            for (field, key) in [("DTSTART", "start"), ("DUE", "due")] {
+                let v = match get(key) {
+                    Value::Null => None,
+                    Value::String(s) => Some(when_prop(field, &written_local(&s, zone.as_deref()), zone.as_deref(), all_day).ok_or(format!("{key} must be a LocalDateTime"))?),
+                    _ => return Err(format!("{key} must be a LocalDateTime")),
+                };
+                set_prop(c, field, v);
+            }
+            // DUE and DURATION are exclusive, and DURATION needs DTSTART
+            // (RFC 5545 3.6.2); the due time stands for both.
+            c.props.retain(|x| !x.name.eq_ignore_ascii_case("DURATION"));
+        } else if let Some(start) = get("start").as_str() {
+            let sp = when_prop("DTSTART", &written_local(start, zone.as_deref()), zone.as_deref(), all_day).ok_or("start must be a LocalDateTime")?;
+            set_prop(c, "DTSTART", Some(sp));
         } else if c.name == "VEVENT" {
             return Err("start is required".into());
         }
@@ -806,12 +1094,9 @@ fn apply_props(c: &mut Comp, o: &Map<String, Value>) -> Result<(), String> {
             c.props.push(Prop { name: "CONFERENCE".into(), params, value: uri });
         }
     }
-    if let Some(r) = o.get("recurrenceRules") {
-        let zone = o.get("timeZone").and_then(|z| z.as_str()).map(String::from).or_else(|| event_props(c).get("timeZone").and_then(|z| z.as_str()).map(String::from));
+    if let Some(rules) = recurrence_rules(c, o)? {
         c.props.retain(|x| !x.name.eq_ignore_ascii_case("RRULE"));
-        for rule in r.as_array().into_iter().flatten() {
-            c.props.push(p("RRULE", rrule_of(rule, zone.as_deref()).ok_or("Invalid recurrence rule")?));
-        }
+        c.props.extend(rules.into_iter().map(|r| p("RRULE", r)));
     }
     if let Some(people) = o.get("participants") {
         c.props.retain(|x| !x.name.eq_ignore_ascii_case("ORGANIZER") && !x.name.eq_ignore_ascii_case("ATTENDEE"));
@@ -843,12 +1128,76 @@ fn apply_props(c: &mut Comp, o: &Map<String, Value>) -> Result<(), String> {
         }
     }
     if let Some(a) = o.get("alerts") {
-        c.comps.retain(|x| x.name != "VALARM");
-        for al in a.as_object().into_iter().flatten().map(|(_, v)| v) {
-            c.comps.push(alarm_of(al).ok_or("Invalid alert")?);
+        // The VALARMs as read, by alert id, so a changed alert keeps what
+        // its VALARM had besides.
+        let old: Vec<(String, Comp)> = alarm_keys(c).into_iter().map(|(k, a)| (k, a.clone())).collect();
+        c.comps.retain(|x| x.name != "VALARM" || is_default_alarm(x));
+        for (key, al) in a.as_object().into_iter().flatten() {
+            let prev = old.iter().find(|(k, _)| k == key).map(|(_, a)| a);
+            let mut alarm = alarm_of(al, prev).ok_or("Invalid alert")?;
+            // A new alert's id becomes its VALARM's UID, so it reads back
+            // under the same id.
+            if alarm.prop("UID").is_none() && is_jmap_id(key) {
+                alarm.props.push(p("UID", key));
+            }
+            c.comps.push(alarm);
         }
     }
+    match o.get("useDefaultAlerts") {
+        None => {}
+        Some(Value::Bool(true)) => set_prop(c, USE_DEFAULT_ALERTS, Some(p(USE_DEFAULT_ALERTS, "TRUE"))),
+        Some(Value::Bool(false) | Value::Null) => set_prop(c, USE_DEFAULT_ALERTS, None),
+        Some(_) => return Err("useDefaultAlerts must be a Boolean".into()),
+    }
+    if c.name == "VTODO" {
+        crate::jmap::tasks::apply_task_fields(c, o)?;
+    }
     Ok(())
+}
+
+/// The RRULEs `o` asks for, or `None` to keep them. `recurrenceRule`
+/// (draft-ietf-jmap-tasks, one rule or null) and RFC 8984's
+/// `recurrenceRules` may both be there, as in a whole object read back
+/// with a change merged in: the one that differs from what's stored wins.
+fn recurrence_rules(c: &Comp, o: &Map<String, Value>) -> Result<Option<Vec<String>>, String> {
+    let (one, many) = (o.get("recurrenceRule"), o.get("recurrenceRules"));
+    if one.is_none() && many.is_none() {
+        return Ok(None);
+    }
+    let zone = match o.get("timeZone") {
+        Some(z) => z.as_str().map(String::from),
+        None => event_props(c).get("timeZone").and_then(|z| z.as_str()).map(String::from),
+    };
+    let zone = zone.as_deref();
+    let rule = |r: &Value| -> Result<String, String> {
+        if !r.is_object() {
+            return Err("Invalid recurrence rule".into());
+        }
+        rrule_of(r, zone).ok_or_else(|| "Invalid recurrence rule".into())
+    };
+    let single = one
+        .map(|r| match r {
+            Value::Null => Ok(vec![]),
+            r => rule(r).map(|x| vec![x]),
+        })
+        .transpose()?;
+    let list = many
+        .map(|r| match r {
+            Value::Null => Ok(vec![]),
+            Value::Array(a) => a.iter().map(rule).collect::<Result<Vec<_>, _>>(),
+            _ => Err("recurrenceRules must be a list".to_string()),
+        })
+        .transpose()?;
+    Ok(Some(match (single, list) {
+        (Some(s), Some(l)) => {
+            // Stored rules, written the same way, to compare with.
+            let first = c.props_named("RRULE").find_map(|r| rule_of(&r.value, zone).and_then(|j| rrule_of(&j, zone)));
+            if s.first() != first.as_ref() { s } else { l }
+        }
+        (Some(s), None) => s,
+        (None, Some(l)) => l,
+        (None, None) => return Ok(None),
+    }))
 }
 
 /// A VTIMEZONE for an IANA zone: its offsets in `year`, and the dates it
@@ -896,9 +1245,26 @@ pub fn vtimezone(zone: &str, year: i32) -> Option<Comp> {
     Some(c)
 }
 
-/// Add a VTIMEZONE for each TZID used and not yet defined.
+/// Every TZID parameter in `c` and its components.
+fn tzids_used(c: &Comp, out: &mut Vec<String>) {
+    for t in c.props.iter().filter_map(|pr| pr.param("TZID")) {
+        if !out.iter().any(|u| u == t) {
+            out.push(t.to_string());
+        }
+    }
+    for sub in c.comps.iter().filter(|x| x.name != "VTIMEZONE") {
+        tzids_used(sub, out);
+    }
+}
+
+/// Drop the VTIMEZONEs nothing refers to any more (a time zone changed or
+/// removed through JMAP), then add a VTIMEZONE for each TZID used and not
+/// yet defined.
 fn add_timezones(cal: &mut Comp) {
     use chrono::Datelike;
+    let mut referenced = vec![];
+    tzids_used(cal, &mut referenced);
+    cal.comps.retain(|t| t.name != "VTIMEZONE" || t.prop("TZID").is_some_and(|z| referenced.contains(&z.value)));
     let defined: Vec<String> = cal.sub("VTIMEZONE").filter_map(|t| t.prop("TZID").map(|x| x.value.clone())).collect();
     let mut used: Vec<(String, i32)> = vec![];
     for c in cal.comps.iter().filter(|c| c.name != "VTIMEZONE") {
@@ -918,9 +1284,117 @@ fn add_timezones(cal: &mut Comp) {
     }
 }
 
+/// Properties of a VEVENT/VTODO that the JSCalendar object describes (or
+/// that are the master's alone): an occurrence gets these from the master
+/// and its override; everything else is the occurrence's own.
+const DESCRIBED: [&str; 38] = [
+    "UID", "RECURRENCE-ID", "DTSTAMP", "LAST-MODIFIED", "SUMMARY", "DESCRIPTION", "STYLED-DESCRIPTION", "X-ALT-DESC", "DTSTART", "DTEND", "DUE",
+    "DURATION", "STATUS", "SEQUENCE", "TRANSP", "PERCENT-COMPLETE", "PRIORITY", "CATEGORIES", "CONCEPT", "RELATED-TO", "ATTACH", "IMAGE", "LINK",
+    "URL", "LOCATION", "GEO", "CONFERENCE", "RRULE", "RDATE", "EXDATE", "EXRULE", "ORGANIZER", "ATTENDEE", "COMPLETED", "ESTIMATED-DURATION",
+    "X-JMAP-PROGRESS", "X-PICACHO-TASK-STATUS", USE_DEFAULT_ALERTS,
+];
+
+/// A changed occurrence rebuilt from the master (`occ`) gets back what the
+/// stored one (`old`) had that JSCalendar doesn't describe: its X- and
+/// other properties and components, rather than the master's. With
+/// `alerts` (the override sets them), its own VALARMs too, so a changed
+/// alert keeps what its VALARM had.
+fn keep_own(occ: &mut Comp, old: &Comp, alerts: bool) {
+    let described = |n: &str| DESCRIBED.iter().any(|d| d.eq_ignore_ascii_case(n));
+    occ.props.retain(|x| described(&x.name));
+    occ.props.extend(old.props.iter().filter(|x| !described(&x.name)).cloned());
+    occ.comps.retain(|x| matches!(x.name.as_str(), "VALARM" | "VLOCATION"));
+    occ.comps.extend(old.comps.iter().filter(|x| !matches!(x.name.as_str(), "VALARM" | "VLOCATION")).cloned());
+    if alerts {
+        occ.comps.retain(|x| x.name != "VALARM" || is_default_alarm(x));
+        occ.comps.extend(old.comps.iter().filter(|x| x.name == "VALARM" && !is_default_alarm(x)).cloned());
+    }
+}
+
+/// The properties of one occurrence to write on a copy of the master: its
+/// override (a PatchObject, RFC 8984 4.3.5, whose keys may be JSON
+/// Pointers such as `alerts/a1/acknowledged`) applied to the master's
+/// JSON, as the whole top-level properties it touches (null where it
+/// removes one). The occurrence starts (or, for a task without a start,
+/// is due) at its key, and unless the override says, a task's due time is
+/// as far after that as the master's is after its start.
+fn override_props(base: &Map<String, Value>, at: &str, anchor: &str, patch: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    // Only the top-level properties the patch touches are copied from the
+    // master; `seen` notes those, whether or not the master has them.
+    let mut view = Map::new();
+    let mut seen: Vec<String> = vec![];
+    for (path, v) in patch {
+        let parts = pointer_parts(path)?;
+        if NOT_IN_OVERRIDES.contains(&parts[0].as_str()) {
+            continue;
+        }
+        if !seen.contains(&parts[0]) {
+            if let Some(x) = base.get(&parts[0]) {
+                view.insert(parts[0].clone(), x.clone());
+            }
+            seen.push(parts[0].clone());
+        }
+        patch_at(&mut view, &parts, v)?;
+    }
+    let mut po: Map<String, Value> = seen.into_iter().map(|k| (k.clone(), view.get(&k).cloned().unwrap_or(Value::Null))).collect();
+    po.entry(anchor.to_string()).or_insert_with(|| json!(at));
+    if anchor == "start" && !po.contains_key("due") {
+        let local = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok();
+        let field = |k: &str| base.get(k).and_then(|v| v.as_str()).and_then(local);
+        if let (Some(s), Some(d), Some(here)) = (field("start"), field("due"), local(at)) {
+            if let Some(due) = here.checked_add_signed(d - s) {
+                po.insert("due".into(), json!(due.format("%Y-%m-%dT%H:%M:%S").to_string()));
+            }
+        }
+    }
+    Ok(po)
+}
+
+/// Most levels a patch pointer may have.
+const MAX_POINTER_DEPTH: usize = 16;
+/// Most changed (not excluded) occurrences one object may have.
+const MAX_CHANGED_OCCURRENCES: usize = 1000;
+
+/// A PatchObject key (RFC 8620 5.3, RFC 6901) as its unescaped parts.
+fn pointer_parts(path: &str) -> Result<Vec<String>, String> {
+    let parts: Vec<String> = path.split('/').map(|s| s.replace("~1", "/").replace("~0", "~")).collect();
+    if parts[0].is_empty() || parts.len() > MAX_POINTER_DEPTH {
+        return Err(format!("Invalid patch path {}", path.chars().take(128).collect::<String>()));
+    }
+    Ok(parts)
+}
+
+/// Set (or, with null, remove) the value at `parts` in `o`; objects on the
+/// way are made when missing, but a pointer can't go through anything else.
+fn patch_at(o: &mut Map<String, Value>, parts: &[String], v: &Value) -> Result<(), String> {
+    let (last, path) = parts.split_last().ok_or("Invalid patch path")?;
+    let mut cur = o;
+    for key in path {
+        let next = cur.entry(key.clone()).or_insert_with(|| json!({}));
+        if next.is_null() {
+            *next = json!({});
+        }
+        cur = next.as_object_mut().ok_or_else(|| format!("Invalid patch path {}", parts.join("/").chars().take(128).collect::<String>()))?;
+    }
+    if v.is_null() {
+        cur.remove(last);
+    } else {
+        cur.insert(last.clone(), v.clone());
+    }
+    Ok(())
+}
+
 /// Apply a JSCalendar object (new, or the current JSON with a patch
 /// merged in) to `cal`, or to a new VCALENDAR. Returns the object to store.
 pub fn apply_jscalendar(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Comp, String> {
+    match cal {
+        // The current values are read in the event's own zones.
+        Some(c) => ical::with_zones(c, || apply_jscalendar_in(cal, o)),
+        None => apply_jscalendar_in(cal, o),
+    }
+}
+
+fn apply_jscalendar_in(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Comp, String> {
     let kind = if o.get("@type").and_then(|t| t.as_str()) == Some("Task") { "VTODO" } else { "VEVENT" };
     let mut cal = cal.cloned().unwrap_or_else(|| Comp {
         name: "VCALENDAR".into(),
@@ -946,24 +1420,45 @@ pub fn apply_jscalendar(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
     set_prop(&mut cal.comps[idx], "DTSTAMP", Some(p("DTSTAMP", stamp.clone())));
     set_prop(&mut cal.comps[idx], "LAST-MODIFIED", Some(p("LAST-MODIFIED", stamp)));
     if let Some(ov) = o.get("recurrenceOverrides") {
+        let ov = match ov {
+            Value::Null => Map::new(),
+            Value::Object(m) => m.clone(),
+            _ => return Err("recurrenceOverrides must be an object".into()),
+        };
         let master = cal.comps[idx].clone();
-        let zone = event_props(&master).get("timeZone").and_then(|z| z.as_str()).map(String::from);
-        let all_day = master.prop("DTSTART").and_then(ical::prop_when).is_some_and(|w| w.is_date());
-        cal.comps.retain(|c| c.prop("RECURRENCE-ID").is_none());
+        let base = event_props(&master);
+        let zone = written_zone(&master, base.get("timeZone").and_then(|z| z.as_str()));
+        // Occurrences are where the master starts: DTSTART, or a task's
+        // DUE when it has no start (RFC 5545 3.8.4.4).
+        let (anchor, field) = if master.name == "VTODO" && master.prop("DTSTART").is_none() { ("due", "DUE") } else { ("start", "DTSTART") };
+        let all_day = master.prop(field).and_then(ical::prop_when).is_some_and(|w| w.is_date());
+        // The changed occurrences as stored, for what they have of their
+        // own that JSCalendar doesn't describe.
+        let (stored, kept): (Vec<Comp>, Vec<Comp>) = std::mem::take(&mut cal.comps).into_iter().partition(|c| c.prop("RECURRENCE-ID").is_some());
+        cal.comps = kept;
         let idx = find_master(&cal).unwrap_or(0);
         cal.comps[idx].props.retain(|x| !x.name.eq_ignore_ascii_case("EXDATE"));
-        for (at, patch) in ov.as_object().into_iter().flatten() {
-            let rid = when_prop("RECURRENCE-ID", at, zone.as_deref(), all_day).ok_or("Invalid recurrenceOverrides key")?;
-            if patch["excluded"].as_bool().unwrap_or(false) {
+        // Each changed occurrence is a copy of the master: a bound on them
+        // keeps one request from growing into a huge object.
+        let changed = ov.values().filter(|v| !v.get("excluded").and_then(|e| e.as_bool()).unwrap_or(false)).count();
+        if changed > MAX_CHANGED_OCCURRENCES {
+            return Err(format!("At most {MAX_CHANGED_OCCURRENCES} changed occurrences"));
+        }
+        for (at, patch) in &ov {
+            let rid = when_prop("RECURRENCE-ID", &written_local(at, zone.as_deref()), zone.as_deref(), all_day).ok_or("Invalid recurrenceOverrides key")?;
+            let patch = patch.as_object().ok_or("A recurrence override must be an object")?;
+            if patch.get("excluded").and_then(|e| e.as_bool()).unwrap_or(false) {
                 cal.comps[idx].props.push(Prop { name: "EXDATE".into(), ..rid });
                 continue;
             }
+            let at_utc = ical::prop_when(&rid).map(|w| w.utc());
+            let before = stored.iter().find(|c| c.prop("RECURRENCE-ID").and_then(ical::prop_when).map(|w| w.utc()) == at_utc);
             let mut occ = master.clone();
-            occ.props.retain(|x| !matches!(x.name.to_ascii_uppercase().as_str(), "RRULE" | "RDATE" | "EXDATE"));
+            occ.props.retain(|x| !matches!(x.name.to_ascii_uppercase().as_str(), "RRULE" | "RDATE" | "EXDATE" | "EXRULE"));
             occ.props.push(rid);
-            let mut po: Map<String, Value> = patch.as_object().cloned().unwrap_or_default().into_iter().filter(|(k, _)| !k.contains('/')).collect();
-            if !po.contains_key("start") {
-                po.insert("start".into(), json!(at));
+            let po = override_props(&base, at, anchor, patch)?;
+            if let Some(old) = before {
+                keep_own(&mut occ, old, po.contains_key("alerts"));
             }
             apply_props(&mut occ, &po)?;
             cal.comps.push(occ);
@@ -1037,6 +1532,512 @@ fn pref_param(x: &Value) -> Option<(String, String)> {
     x["pref"].as_u64().filter(|n| (1..=100).contains(n)).map(|n| ("PREF".into(), n.to_string()))
 }
 
+/// Whether a line is derived from the card's other lines (RFC 9554 4.4
+/// `DERIVED=TRUE`).
+fn is_derived(pr: &Prop) -> bool {
+    pr.param("DERIVED").is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+/// Whether a line gives how another line of the same name is said (RFC
+/// 9554 4.6 `PHONETIC`), rather than a value of its own.
+fn is_phonetic(pr: &Prop) -> bool {
+    pr.param("PHONETIC").is_some()
+}
+/// A line's value split at `sep` where it isn't escaped, still escaped.
+fn split_escaped(v: &str, sep: char) -> Vec<&str> {
+    let mut out = vec![];
+    let (mut start, mut esc) = (0, false);
+    for (i, c) in v.char_indices() {
+        if esc {
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else if c == sep {
+            out.push(&v[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    out.push(&v[start..]);
+    out
+}
+/// A structured value's fields (N, ADR), unescaped and trimmed.
+fn value_fields(v: &str) -> Vec<String> {
+    split_escaped(v, ';').into_iter().map(|f| unescape(f).trim().to_string()).collect()
+}
+/// Whether two structured values say the same, however escaped and
+/// however many empty fields they end with.
+fn same_value(a: &str, b: &str) -> bool {
+    let norm = |v: &str| {
+        let mut f: Vec<Vec<String>> = split_escaped(v, ';').into_iter().map(|f| split_escaped(f, ',').into_iter().map(|x| unescape(x).trim().to_string()).collect()).collect();
+        while f.last().is_some_and(|l| l.iter().all(String::is_empty)) {
+            f.pop();
+        }
+        f
+    };
+    norm(a) == norm(b)
+}
+/// An ISO 15924 script code (`Latn`), as JSContact writes it.
+fn script_code(v: &str) -> Option<String> {
+    let v = v.trim();
+    (v.len() == 4 && v.bytes().all(|b| b.is_ascii_alphabetic())).then(|| v[..1].to_ascii_uppercase() + &v[1..].to_ascii_lowercase())
+}
+/// A phonetic system's name (`ipa`, `jyut`, `piny`, a registered token).
+fn phonetic_system(v: &str) -> Option<String> {
+    let v = v.trim().to_ascii_lowercase();
+    (valid_token(&v) && v.len() <= 64).then_some(v)
+}
+/// JSContact phoneticSystem and phoneticScript (RFC 9553 2.2.1, 2.5.1) of
+/// a PHONETIC line's PHONETIC and SCRIPT parameters (RFC 9555 2.3.3), or a
+/// vCard 3.0 X-PHONETIC-* line's X-PHONETIC and X-SCRIPT: PHONETIC=script
+/// names the script alone. `prefix` puts them under a vendor name.
+fn phonetic_of(pr: &Prop, x: &mut Value, prefix: &str) {
+    if let Some(s) = pr.param("PHONETIC").or(pr.param("X-PHONETIC")).and_then(phonetic_system).filter(|s| s != "script") {
+        x[format!("{prefix}phoneticSystem")] = json!(s);
+    }
+    if let Some(s) = pr.param("SCRIPT").or(pr.param("X-SCRIPT")).and_then(script_code) {
+        x[format!("{prefix}phoneticScript")] = json!(s);
+    }
+}
+/// The parameters of the line saying how `x` (a Name, an Address, or an
+/// Organization under `prefix`) is said: PHONETIC (always: it marks the
+/// line) and SCRIPT in vCard 4.0; X-PHONETIC and X-SCRIPT, where given, on
+/// vCard 3.0's X-PHONETIC-* lines, which the name already marks.
+fn phonetic_params(x: &Value, prefix: &str, v4: bool) -> Vec<(String, String)> {
+    let system = x[format!("{prefix}phoneticSystem")].as_str().and_then(phonetic_system);
+    let script = x[format!("{prefix}phoneticScript")].as_str().and_then(script_code);
+    let (sys_name, script_name) = if v4 { ("PHONETIC", "SCRIPT") } else { ("X-PHONETIC", "X-SCRIPT") };
+    let mut out = vec![];
+    match system {
+        Some(s) => out.push((sys_name.to_string(), s)),
+        None if v4 => out.push((sys_name.to_string(), "script".into())),
+        None => {}
+    }
+    out.extend(script.map(|s| (script_name.to_string(), s)));
+    out
+}
+/// A component's phonetic text, where it has one.
+fn phonetic_text(comp: &Value) -> Option<&str> {
+    comp["phonetic"].as_str().map(str::trim).filter(|v| !v.is_empty())
+}
+/// The parameter pairing a line with its pronunciation: ALTID (RFC 9554
+/// 4.6) in vCard 4.0, X-ALTID on vCard 3.0's lines (which have no ALTID).
+fn altid_name(v4: bool) -> &'static str {
+    if v4 { "ALTID" } else { "X-ALTID" }
+}
+/// The line saying how `main` (an N, ADR or ORG) is said: a PHONETIC line
+/// of the same name paired by ALTID, else vCard 3.0's X-PHONETIC-<name>
+/// paired by X-ALTID. One without the pairing is taken for a line without,
+/// where that line is the only one it could be about.
+fn phonetic_for<'a>(c: &'a Comp, name: &str, main: &Prop, only: bool) -> Option<&'a Prop> {
+    let x_name = format!("X-PHONETIC-{name}");
+    let find = |mut lines: Box<dyn Iterator<Item = &'a Prop> + 'a>, alt: &str| match main.param(alt) {
+        Some(id) => lines.find(|x| x.param(alt) == Some(id)),
+        None if only => lines.find(|x| x.param(alt).is_none()),
+        None => None,
+    };
+    let name4 = name.to_string();
+    find(Box::new(c.props.iter().filter(move |x| x.is(&name4) && is_phonetic(x))), "ALTID")
+        .or_else(|| find(Box::new(c.props.iter().filter(move |x| x.is(&x_name))), "X-ALTID"))
+}
+/// A copy of `pr` with `name`'s parameter set to `v` (or taken off).
+fn with_param(pr: &Prop, name: &str, v: Option<&str>) -> Prop {
+    let mut out = pr.clone();
+    out.params.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    if let Some(v) = v {
+        out.params.insert(0, (name.into(), v.into()));
+    }
+    out
+}
+/// The JSContact properties other languages' versions are kept for
+/// (RFC 9553 2.7.1 `localizations`), and the vCard properties they are.
+const LOCALIZABLE: [(&str, &[&str]); 6] = [
+    ("name", &["FN", "N"]),
+    ("titles", &["TITLE", "ROLE"]),
+    ("addresses", &["ADR"]),
+    ("organizations", &["ORG"]),
+    ("notes", &["NOTE"]),
+    ("nicknames", &["NICKNAME"]),
+];
+/// The most languages, and the most localized values over all of them, a
+/// card's localizations are read or written for.
+const MAX_LANGUAGES: usize = 64;
+const MAX_LOCALIZED: usize = 512;
+/// Whether a line is a pronunciation of some kind (RFC 9554 PHONETIC, or
+/// a vCard 3.0 X-PHONETIC-* line).
+fn says_how(x: &Prop) -> bool {
+    is_phonetic(x) || x.base_name().to_ascii_uppercase().starts_with("X-PHONETIC-")
+}
+/// For each line of `c`, whether it's another language's version of an
+/// earlier one (RFC 6350 5.1, 5.4): a line of the same name and ALTID, in
+/// a language other than the first's, and not a pronunciation.
+fn variant_flags(c: &Comp) -> Vec<bool> {
+    let mut first: std::collections::HashMap<(String, String), Option<String>> = Default::default();
+    c.props
+        .iter()
+        .map(|x| {
+            let Some(a) = x.param("ALTID").filter(|_| !is_phonetic(x)) else { return false };
+            let key = (x.base_name().to_ascii_uppercase(), a.to_string());
+            let lang = x.param("LANGUAGE").map(|l| l.trim().to_ascii_lowercase());
+            match first.get(&key) {
+                None => {
+                    first.insert(key, lang);
+                    false
+                }
+                Some(f) => lang.is_some() && lang != *f,
+            }
+        })
+        .collect()
+}
+/// The first line of the same name and ALTID as line `i` (its main one).
+fn main_index(c: &Comp, i: usize) -> Option<usize> {
+    let x = &c.props[i];
+    let a = x.param("ALTID")?;
+    c.props.iter().position(|y| y.is(x.base_name()) && !is_phonetic(y) && y.param("ALTID") == Some(a))
+}
+/// `c` without other languages' versions of its lines.
+fn without_variants(c: &Comp) -> Comp {
+    let flags = variant_flags(c);
+    Comp { props: c.props.iter().zip(&flags).filter(|(_, v)| !**v).map(|(x, _)| x.clone()).collect(), ..c.clone() }
+}
+/// `c` as read in language `lang`: each localizable line with a version in
+/// it replaced by that version, which the main language's pronunciation
+/// no longer goes with.
+fn localized_view(c: &Comp, lang: &str) -> Comp {
+    let flags = variant_flags(c);
+    let mut props = c.props.clone();
+    let mut replaced: Vec<(String, String)> = vec![];
+    for (i, x) in c.props.iter().enumerate() {
+        let ours = flags[i] && x.param("LANGUAGE").is_some_and(|l| l.trim().eq_ignore_ascii_case(lang)) && LOCALIZABLE.iter().any(|(_, ps)| ps.iter().any(|p| x.is(p)));
+        let Some(j) = main_index(c, i).filter(|_| ours) else { continue };
+        props[j] = Prop { name: c.props[j].name.clone(), ..x.clone() };
+        replaced.push((x.base_name().to_ascii_uppercase(), x.param("ALTID").unwrap_or_default().to_string()));
+    }
+    let name_replaced = replaced.iter().any(|(n, _)| n == "N");
+    let props = props
+        .into_iter()
+        .zip(flags)
+        .filter(|(x, variant)| {
+            if *variant {
+                return false;
+            }
+            let base = x.base_name().to_ascii_uppercase();
+            if is_phonetic(x) {
+                return !replaced.iter().any(|(n, a)| *n == base && x.param("ALTID") == Some(a.as_str()));
+            }
+            !(name_replaced && base.starts_with("X-PHONETIC-") && matches!(base.as_str(), "X-PHONETIC-N" | "X-PHONETIC-FIRST-NAME" | "X-PHONETIC-MIDDLE-NAME" | "X-PHONETIC-LAST-NAME"))
+        })
+        .map(|(x, _)| x)
+        .collect();
+    Comp { props, ..c.clone() }
+}
+/// Whether a line is one a localization can change, or one reading those
+/// needs (pronunciations, the version).
+fn is_localizable(x: &Prop) -> bool {
+    x.is("VERSION") || says_how(x) || LOCALIZABLE.iter().any(|(_, ps)| ps.iter().any(|p| x.is(p)))
+}
+/// `c` with only the lines localizations are about.
+fn localizable_only(c: &Comp) -> Comp {
+    Comp { name: c.name.clone(), props: c.props.iter().filter(|x| is_localizable(x)).cloned().collect(), comps: vec![] }
+}
+/// Whether two lines of `prop` are the same value (an address by its first
+/// seven fields, which RFC 9554's rewriting keeps).
+fn same_line(prop: &str, a: &str, b: &str) -> bool {
+    if prop.eq_ignore_ascii_case("ADR") {
+        let seven = |v: &str| split_escaped(v, ';').into_iter().take(7).collect::<Vec<_>>().join(";");
+        return same_value(&seven(a), &seven(b));
+    }
+    same_value(a, b)
+}
+/// An ALTID no line of `prop` in `c` has.
+fn free_altid(c: &Comp, prop: &str) -> String {
+    let used: Vec<&str> = c.props_named(prop).filter_map(|x| x.param("ALTID")).collect();
+    (1..).map(|n: u32| n.to_string()).find(|a| !used.contains(&a.as_str())).unwrap_or_default()
+}
+/// Writes `localizations` (RFC 9553 2.7.1) as other languages' versions of
+/// the localizable lines (RFC 6350 5.1, 5.4): each is the line the object
+/// patched for the language gives, with its main line's ALTID (given one
+/// where it had none) and the language's LANGUAGE, after the main line.
+/// The versions the card had go first; patches of other properties, which
+/// a vCard has no versions of, aren't kept.
+fn write_localizations(c: &mut Comp, old: Option<&Comp>, o: &Map<String, Value>, loc: &Value) -> Result<(), String> {
+    let flags = variant_flags(c);
+    let mut i = 0;
+    c.props.retain(|x| {
+        let drop = flags[i] && LOCALIZABLE.iter().any(|(_, ps)| ps.iter().any(|p| x.is(p)));
+        i += 1;
+        !drop
+    });
+    let small = localizable_only(c);
+    // Patches apply to the object as written, the card's where it left a
+    // property out.
+    let mut src = card_json(&small);
+    for (key, _) in LOCALIZABLE {
+        if let Some(v) = o.get(key).filter(|v| !v.is_null()) {
+            src.insert(key.into(), v.clone());
+        }
+    }
+    let mut count = 0;
+    for (lang, patch) in loc.as_object().into_iter().flatten().take(MAX_LANGUAGES) {
+        let (Some(lang), Some(patch)) = (language_tag(lang), patch.as_object()) else { continue };
+        let mut local = src.clone();
+        let mut touched: Vec<(&str, Option<String>)> = vec![];
+        for (path, v) in patch {
+            let parts = pointer_parts(path)?;
+            let Some(&(key, _)) = LOCALIZABLE.iter().find(|(k, _)| *k == parts[0]) else { continue };
+            patch_at(&mut local, &parts, v)?;
+            let ids: Vec<Option<String>> = match parts.get(1) {
+                _ if key == "name" => vec![None],
+                Some(id) => vec![Some(id.clone())],
+                // A whole property: each of its entries.
+                None => local.get(key).and_then(Value::as_object).into_iter().flat_map(|m| m.keys().cloned().map(Some)).collect(),
+            };
+            for id in ids {
+                if !touched.contains(&(key, id.clone())) {
+                    touched.push((key, id));
+                }
+            }
+        }
+        for (key, id) in touched {
+            count += 1;
+            if count > MAX_LOCALIZED {
+                return Err(format!("At most {MAX_LOCALIZED} localized values"));
+            }
+            let entry = |m: &Map<String, Value>| match &id {
+                None => m.get("name").cloned(),
+                Some(id) => m.get(key).and_then(|x| x.get(id)).cloned(),
+            };
+            let (Some(main), Some(there)) = (entry(&src), entry(&local)) else { continue };
+            if there.is_null() || main == there {
+                continue;
+            }
+            let wrap = |v: Value| -> Map<String, Value> {
+                let mut m = Map::new();
+                match &id {
+                    None => m.insert("name".into(), v),
+                    Some(id) => m.insert(key.into(), json!({ id.as_str(): v })),
+                };
+                m
+            };
+            let small = localizable_only(c);
+            let (ours, theirs) = (apply_jscontact(Some(&small), &wrap(main))?, apply_jscontact(Some(&small), &wrap(there))?);
+            let props = LOCALIZABLE.iter().find(|(k, _)| *k == key).map(|(_, ps)| *ps).unwrap_or_default();
+            for &prop in props {
+                let pick = |s: &Comp| s.props.iter().find(|x| x.is(prop) && !says_how(x)).cloned();
+                let (Some(mine), Some(mut line)) = (pick(&ours), pick(&theirs)) else { continue };
+                if same_line(prop, &mine.value, &line.value) {
+                    continue;
+                }
+                // The card's line it's a version of.
+                let Some(at) = c.props.iter().position(|x| x.is(prop) && !says_how(x) && same_line(prop, &x.value, &mine.value)) else { continue };
+                let altid = match c.props[at].param("ALTID") {
+                    Some(a) => a.to_string(),
+                    None => {
+                        // The ALTID the line had, where no other has it now.
+                        let had = old.and_then(|k| k.props_named(prop).find(|x| !says_how(x) && x.param("ALTID").is_some() && same_line(prop, &x.value, &mine.value))).and_then(|x| x.param("ALTID")).and_then(clean);
+                        let a = had.filter(|a| !c.props_named(prop).any(|x| x.param("ALTID") == Some(a.as_str()))).unwrap_or_else(|| free_altid(c, prop));
+                        c.props[at] = with_param(&c.props[at], "ALTID", Some(&a));
+                        a
+                    }
+                };
+                line.params.retain(|(k, _)| !["ALTID", "LANGUAGE", "DERIVED", "PREF", "PHONETIC", "SCRIPT"].iter().any(|n| k.eq_ignore_ascii_case(n)));
+                line.params.insert(0, ("LANGUAGE".into(), lang.into()));
+                line.params.insert(0, ("ALTID".into(), altid.clone()));
+                line.name = match c.props[at].group() {
+                    Some(g) => format!("{g}.{prop}"),
+                    None => prop.to_string(),
+                };
+                let after = c.props.iter().rposition(|x| x.is(prop) && x.param("ALTID") == Some(altid.as_str())).map_or(c.props.len(), |j| j + 1);
+                c.props.insert(after, line);
+            }
+        }
+    }
+    Ok(())
+}
+/// The languages `c` has other versions of its localizable lines in.
+fn variant_languages(c: &Comp) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for (x, v) in c.props.iter().zip(variant_flags(c)) {
+        let Some(l) = x.param("LANGUAGE").and_then(language_tag).filter(|_| v && LOCALIZABLE.iter().any(|(_, ps)| ps.iter().any(|p| x.is(p)))) else { continue };
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(l)) && out.len() < MAX_LANGUAGES {
+            out.push(l.to_string());
+        }
+    }
+    out
+}
+/// A JSON Pointer segment for `s` (RFC 6901 3).
+fn pointer_segment(s: &str) -> String {
+    s.replace('~', "~0").replace('/', "~1")
+}
+/// The localization patch (RFC 9553 2.7.1) taking card JSON `base` to
+/// `local`, for the localizable properties: by field, so a patch names
+/// only what the language changes (`name/full`, `titles/t1/name`).
+fn localization_patch(base: &Map<String, Value>, local: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut fields = |path: String, a: &Value, b: &Value| {
+        let keys: Vec<&String> = a.as_object().into_iter().flat_map(|m| m.keys()).chain(b.as_object().into_iter().flat_map(|m| m.keys())).collect();
+        for k in keys {
+            if a.get(k) != b.get(k) && !out.contains_key(&format!("{path}/{}", pointer_segment(k))) {
+                out.insert(format!("{path}/{}", pointer_segment(k)), b.get(k).cloned().unwrap_or(Value::Null));
+            }
+        }
+    };
+    for (key, _) in LOCALIZABLE {
+        let (a, b) = (base.get(key).unwrap_or(&Value::Null), local.get(key).unwrap_or(&Value::Null));
+        if key == "name" {
+            fields("name".into(), a, b);
+            continue;
+        }
+        for (id, entry) in b.as_object().into_iter().flatten() {
+            if let Some(main) = a.get(id).filter(|m| *m != entry) {
+                fields(format!("{key}/{}", pointer_segment(id)), main, entry);
+            }
+        }
+    }
+    out
+}
+/// The label of a line (RFC 9555: Apple's X-ABLabel in the same group).
+fn label_of(c: &Comp, pr: &Prop) -> Option<String> {
+    let g = pr.group()?;
+    c.props.iter().find(|x| x.is("X-ABLABEL") && x.group().is_some_and(|h| h.eq_ignore_ascii_case(g))).map(|x| unescape(&x.value)).filter(|l| !l.trim().is_empty())
+}
+/// Gives lines their labels (a JSContact object's `label`): each line and
+/// an X-ABLabel in a group of their own. A line the card had, with the
+/// same label, keeps its group and label line; others get `itemN`.
+struct Labeller<'a> {
+    next: std::cell::Cell<u32>,
+    old: Option<&'a Comp>,
+    used: std::cell::RefCell<Vec<String>>,
+}
+impl Labeller<'_> {
+    fn label(&self, line: Prop, x: &Value) -> Vec<Prop> {
+        let Some(label) = x["label"].as_str().and_then(clean) else { return vec![line] };
+        let base = line.base_name().to_string();
+        let kept = self.old.and_then(|c| {
+            c.props.iter().filter(|y| y.is(&base) && same_value(&y.value, &line.value)).find_map(|y| {
+                let g = y.group()?;
+                let only = c.props.iter().filter(|z| z.group() == Some(g) && !z.base_name().to_ascii_uppercase().starts_with("X-AB")).count() == 1;
+                (only && label_of(c, y).as_deref() == Some(label.as_str()) && !self.used.borrow().iter().any(|u| u.eq_ignore_ascii_case(g))).then(|| g.to_string())
+            })
+        });
+        if let Some(g) = kept {
+            self.used.borrow_mut().push(g.clone());
+            return vec![Prop { name: format!("{g}.{base}"), ..line }];
+        }
+        let n = self.next.get();
+        self.next.set(n + 1);
+        vec![Prop { name: format!("item{n}.{base}"), ..line }, Prop { name: format!("item{n}.X-ABLabel"), params: vec![], value: escape(&label) }]
+    }
+}
+/// The first `itemN` group number free in `c`.
+fn next_item(c: &Comp) -> u32 {
+    c.props.iter().filter_map(|x| x.group()?.to_ascii_lowercase().strip_prefix("item")?.parse::<u32>().ok()).max().map_or(1, |n| n.saturating_add(1))
+}
+/// Drops Apple's group-only lines (X-ABLabel, X-ABADR, …) whose group no
+/// longer has a line of its own.
+fn drop_orphan_labels(c: &mut Comp) {
+    let apple = |x: &Prop| x.base_name().to_ascii_uppercase().starts_with("X-AB");
+    let live: Vec<String> = c.props.iter().filter(|x| !apple(x)).filter_map(|x| x.group()).map(str::to_ascii_lowercase).collect();
+    c.props.retain(|x| !apple(x) || x.group().is_none_or(|g| live.contains(&g.to_ascii_lowercase())));
+}
+/// A language tag (RFC 5646), as a LANGUAGE parameter and a localizations
+/// key take it.
+fn language_tag(v: &str) -> Option<&str> {
+    let v = v.trim();
+    ((1..=35).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(v)
+}
+/// A Name's components of N's fields by position, each value of a field
+/// one component, with the pronunciation at the same place where `phon`
+/// has one (RFC 9555 2.3.1, 2.3.3).
+fn name_components(value: &str, phon: Option<&str>) -> Vec<Value> {
+    let values = |v: &str| -> Vec<Vec<String>> { split_escaped(v, ';').into_iter().map(|f| split_escaped(f, ',').into_iter().map(|x| unescape(x).trim().to_string()).collect()).collect() };
+    let parts = values(value);
+    let phon = phon.map(values).unwrap_or_default();
+    let mut out = vec![];
+    for (i, kind) in [(3, "title"), (1, "given"), (2, "given2"), (0, "surname"), (4, "credential")] {
+        for (j, v) in parts.get(i).into_iter().flatten().enumerate().filter(|(_, v)| !v.is_empty()) {
+            let mut x = json!({"kind": kind, "value": v});
+            if let Some(ph) = phon.get(i).and_then(|f| f.get(j)).filter(|p| !p.is_empty()) {
+                x["phonetic"] = json!(ph);
+            }
+            out.push(x);
+        }
+    }
+    out
+}
+/// The components of a Name of one kind (with a value).
+fn kind_in<'a>(comps: &'a [Value], k: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+    comps.iter().filter(move |x| x["kind"].as_str() == Some(k) && x["value"].is_string())
+}
+/// N's value for a Name's components (each kind's values comma-separated),
+/// and the full name they give.
+fn n_value_of(comps: &[Value]) -> (String, String) {
+    let field = |k: &'static str| kind_in(comps, k).filter_map(|x| x["value"].as_str()).map(|v| escape(v.trim())).collect::<Vec<_>>().join(",");
+    let part = |k: &'static str| kind_in(comps, k).filter_map(|x| x["value"].as_str()).collect::<Vec<_>>().join(" ");
+    let full = [part("given"), part("given2"), part("surname")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    (format!("{};{};{};{};{}", field("surname"), field("given"), field("given2"), field("title"), field("credential")), full)
+}
+/// The vendor prefix of what JSContact has no property for (RFC 9553
+/// 1.8.2): an organization's pronunciation.
+const VENDOR: &str = "pinal.tech:";
+/// Marks the JSContact object of a DERIVED=TRUE line with the vCard
+/// parameter (RFC 9555 3.3.2 `vCardParams`).
+fn mark_derived(pr: &Prop, x: &mut Value) {
+    if is_derived(pr) {
+        x["vCardParams"] = json!({"derived": "true"});
+    }
+}
+/// Whether a JSContact object says its line is derived (`vCardParams`).
+fn marked_derived(x: &Value) -> bool {
+    x["vCardParams"].as_object().into_iter().flatten().any(|(k, v)| {
+        k.eq_ignore_ascii_case("derived") && (v.as_bool() == Some(true) || v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("true")))
+    })
+}
+/// DERIVED=TRUE for an object marked so (`vCardParams`), where the line
+/// it becomes is still what was derived: on a new card, always (in vCard
+/// 4.0, which has the parameter); on a card already kept, only where that
+/// card has a derived line of the name with the same value, since a value
+/// changed is no longer what the card's other lines gave.
+fn derived_param(old: Option<&Comp>, v4: bool, name: &str, value: &str, x: &Value) -> Option<(String, String)> {
+    let keep = match old {
+        _ if !marked_derived(x) => false,
+        // An address is rewritten with RFC 9554's fields after the seven
+        // (the street's parts): those seven say what it is.
+        Some(c) if name.eq_ignore_ascii_case("ADR") => {
+            let seven = |v: &str| split_escaped(v, ';').into_iter().take(7).collect::<Vec<_>>().join(";");
+            c.props_named(name).any(|l| is_derived(l) && same_value(&seven(&l.value), &seven(value)))
+        }
+        Some(c) => c.props_named(name).any(|l| is_derived(l) && same_value(&l.value, value)),
+        None => v4,
+    };
+    keep.then(|| ("DERIVED".into(), "TRUE".into()))
+}
+/// Whether JSContact `o` says what vCard 4.0 says in its own terms (RFC
+/// 9554 parameters, ALTID): a new card for it is written as 4.0, where 3.0
+/// would need X- lines and parameters (and can't have other languages'
+/// names at all).
+fn needs_vcard4(o: &Map<String, Value>) -> bool {
+    let name = o.get("name").unwrap_or(&Value::Null);
+    let comps = name["components"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let phonetic = comps.iter().any(|c| phonetic_text(c).is_some());
+    // Apple's X-PHONETIC-* lines, which other apps read, keep only given,
+    // middle and family names.
+    let name_v4 = phonetic
+        && (name["phoneticSystem"].is_string() || name["phoneticScript"].is_string() || comps.iter().any(|c| phonetic_text(c).is_some() && !matches!(c["kind"].as_str(), Some("given" | "given2" | "surname"))));
+    let entries = |key: &str| o.get(key).and_then(Value::as_object).into_iter().flat_map(|m| m.values());
+    let addr_v4 = entries("addresses").any(|a| a["components"].as_array().into_iter().flatten().any(|c| phonetic_text(c).is_some()));
+    let derived = ["emails", "phones", "addresses", "organizations", "notes", "onlineServices", "preferredLanguages", "links"]
+        .iter()
+        .flat_map(|k| entries(k))
+        .chain(o.get("speakToAs").and_then(|s| s["pronouns"].as_object()).into_iter().flat_map(|m| m.values()))
+        .any(marked_derived);
+    // Other languages' names are LANGUAGE-tagged N and FN lines, of which
+    // vCard 3.0 has one each.
+    let localized = o.get("localizations").and_then(Value::as_object).is_some_and(|m| m.values().any(|p| p.as_object().is_some_and(|p| p.keys().any(|k| k == "name" || k.starts_with("name/")))));
+    let org_v4 = entries("organizations").any(|x| x.get(format!("{VENDOR}phonetic")).is_some_and(Value::is_string) || x["units"].as_array().into_iter().flatten().any(|u| u.get(format!("{VENDOR}phonetic")).is_some_and(Value::is_string)));
+    name_v4 || addr_v4 || derived || localized || org_v4
+}
+/// Apple's phonetic name lines (vCard 3.0), and the name kinds they give.
+const APPLE_PHONETIC: [(&str, &str); 3] = [("X-PHONETIC-FIRST-NAME", "given"), ("X-PHONETIC-MIDDLE-NAME", "given2"), ("X-PHONETIC-LAST-NAME", "surname")];
+
 /// A JSContact PartialDate or Timestamp for a vCard date (BDAY, DEATHDATE).
 fn partial_date(v: &str) -> Value {
     match v.strip_prefix("--") {
@@ -1079,15 +2080,40 @@ fn place_prop(name: &str, place: &Value) -> Option<Prop> {
     Some(Prop { name: name.into(), params: vec![("VALUE".into(), "uri".into())], value: geo })
 }
 
-fn vcard_values(c: &Comp, name: &str) -> Vec<(String, Option<i64>)> {
+/// EMAIL or TEL values with their PREF, whether they're derived, and
+/// their label.
+fn vcard_values(c: &Comp, name: &str) -> Vec<(String, Option<i64>, bool, Option<String>)> {
     c.props_named(name)
-        .map(|x| (unescape(&x.value).trim().trim_start_matches("tel:").to_string(), x.param("PREF").and_then(|p| p.parse().ok())))
-        .filter(|(v, _)| !v.is_empty())
+        .map(|x| (unescape(&x.value).trim().trim_start_matches("tel:").to_string(), x.param("PREF").and_then(|p| p.parse().ok()), is_derived(x), label_of(c, x)))
+        .filter(|(v, _, _, _)| !v.is_empty())
         .collect()
 }
 
-/// A vCard as a JSContact Card.
+/// A vCard as a JSContact Card, with other languages' versions of its
+/// lines as `localizations` (RFC 9553 2.7.1).
 pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
+    let base = without_variants(c);
+    let mut o = card_json(&base);
+    let mut local = Map::new();
+    let mut count = 0;
+    // Each language is read from the lines it can change, not the card.
+    let small = localizable_only(c);
+    let small_base = card_json(&without_variants(&small));
+    for lang in variant_languages(c) {
+        let patch = localization_patch(&small_base, &card_json(&localized_view(&small, &lang)));
+        count += patch.len();
+        if !patch.is_empty() && count <= MAX_LOCALIZED {
+            local.insert(lang, Value::Object(patch));
+        }
+    }
+    if !local.is_empty() {
+        o.insert("localizations".into(), Value::Object(local));
+    }
+    o
+}
+
+/// A vCard without other languages' versions of its lines as JSContact.
+fn card_json(c: &Comp) -> Map<String, Value> {
     let mut o = Map::new();
     o.insert("@type".into(), json!("Card"));
     o.insert("version".into(), json!("1.0"));
@@ -1097,25 +2123,69 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
     if let Some(k) = c.prop("KIND").or(c.prop("X-ADDRESSBOOKSERVER-KIND")) {
         o.insert("kind".into(), json!(k.value.to_ascii_lowercase()));
     }
-    let full = c.prop("FN").map(|f| unescape(&f.value)).unwrap_or_default();
-    let mut components = vec![];
-    if let Some(n) = c.prop("N") {
-        let parts: Vec<String> = n.value.split(';').map(unescape).collect();
-        for (i, kind) in [(3, "title"), (1, "given"), (2, "given2"), (0, "surname"), (4, "credential")] {
-            if let Some(v) = parts.get(i).filter(|v| !v.is_empty()) {
-                components.push(json!({"kind": kind, "value": v}));
+    let fn_line = c.props_named("FN").find(|f| !is_phonetic(f));
+    let full = fn_line.map(|f| unescape(&f.value)).unwrap_or_default();
+    let mut components: Vec<Value> = vec![];
+    let mut name = json!({"@type": "Name"});
+    // The name, not a pronunciation of it (RFC 9554 4.6) nor another
+    // language's version.
+    let n_line = c.props_named("N").find(|n| !is_phonetic(n));
+    if let Some(n) = n_line {
+        let only = c.props_named("N").filter(|x| !is_phonetic(x)).count() == 1;
+        let phon_line = phonetic_for(c, "N", n, only);
+        components = name_components(&n.value, phon_line.map(|x| x.value.as_str()));
+        if let Some(pl) = phon_line.filter(|_| components.iter().any(|x| x.get("phonetic").is_some())) {
+            phonetic_of(pl, &mut name, "");
+        }
+        // Apple's vCard 3.0 lines for the given, middle and family names
+        // (where no PHONETIC line says how the name is said): they win over
+        // X-PHONETIC-N where another app changed or removed them since.
+        if !phon_line.is_some_and(is_phonetic) {
+            let x_n = phon_line.is_some();
+            for (prop, kind) in APPLE_PHONETIC {
+                let apple = c.prop(prop).map(|x| unescape(&x.value).trim().to_string()).filter(|v| !v.is_empty());
+                let now = components.iter().filter(|x| x["kind"] == kind).filter_map(phonetic_text).collect::<Vec<_>>().join(" ");
+                if apple.as_deref().unwrap_or("") == now || (apple.is_none() && !x_n) {
+                    continue;
+                }
+                for x in components.iter_mut().filter(|x| x["kind"] == kind) {
+                    if let Some(m) = x.as_object_mut() {
+                        m.remove("phonetic");
+                    }
+                }
+                if let (Some(ph), Some(x)) = (apple, components.iter_mut().find(|x| x["kind"] == kind)) {
+                    x["phonetic"] = json!(ph);
+                }
             }
         }
     }
-    o.insert("name".into(), json!({"@type": "Name", "full": full, "components": components}));
+    // A full name derived from the components (RFC 9554 4.4) is left for
+    // the reader to derive (RFC 9555 2.3.1).
+    if !(fn_line.is_some_and(is_derived) && !components.is_empty()) {
+        name["full"] = json!(full);
+    }
+    name["components"] = Value::Array(components);
+    if !name["components"].as_array().is_some_and(|c| c.iter().any(|x| x.get("phonetic").is_some())) {
+        if let Some(m) = name.as_object_mut() {
+            m.remove("phoneticSystem");
+            m.remove("phoneticScript");
+        }
+    }
+    o.insert("name".into(), name);
     for (name, key, ty, field, prefix) in [("EMAIL", "emails", "EmailAddress", "address", "e"), ("TEL", "phones", "Phone", "number", "t")] {
         let m: Map<String, Value> = vcard_values(c, name)
             .into_iter()
             .enumerate()
-            .map(|(i, (v, pref))| {
+            .map(|(i, (v, pref, derived, label))| {
                 let mut e = json!({"@type": ty, field: v});
                 if let Some(pr) = pref {
                     e["pref"] = json!(pr);
+                }
+                if derived {
+                    e["vCardParams"] = json!({"derived": "true"});
+                }
+                if let Some(l) = label {
+                    e["label"] = json!(l);
                 }
                 (format!("{prefix}{}", i + 1), e)
             })
@@ -1124,12 +2194,16 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
             o.insert(key.into(), Value::Object(m));
         }
     }
-    let adrs: Map<String, Value> = c
-        .props_named("ADR")
+    // Addresses, each with its pronunciation (RFC 9554 4.6) if it has one.
+    let main_adrs: Vec<&Prop> = c.props_named("ADR").filter(|a| !is_phonetic(a)).collect();
+    let adrs: Map<String, Value> = main_adrs
+        .iter()
         .enumerate()
-        .filter_map(|(i, a)| {
-            let fields: Vec<String> = a.value.split(';').map(unescape).map(|f| f.trim().to_string()).collect();
+        .filter_map(|(i, &a)| {
+            let fields = value_fields(&a.value);
             let get = |n: usize| fields.get(n).map(String::as_str).unwrap_or("");
+            let phon_line = phonetic_for(c, "ADR", a, main_adrs.len() == 1);
+            let phon = phon_line.map(|x| value_fields(&x.value)).unwrap_or_default();
             // RFC 9554's street number and name stand in for the street.
             let split_street = !get(10).is_empty() || !get(11).is_empty();
             let mut components = vec![];
@@ -1137,8 +2211,13 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
                 if (n == 2 && split_street) || get(n).is_empty() {
                     continue;
                 }
-                components.push(json!({"kind": ADR_KINDS[n], "value": get(n)}));
+                let mut comp = json!({"kind": ADR_KINDS[n], "value": get(n)});
+                if let Some(ph) = phon.get(n).filter(|p| !p.is_empty()) {
+                    comp["phonetic"] = json!(ph);
+                }
+                components.push(comp);
             }
+            let has_phonetic = components.iter().any(|x| x.get("phonetic").is_some());
             let label = a.param("LABEL").map(param_untext).filter(|l| !l.trim().is_empty());
             if components.is_empty() && label.is_none() {
                 return None;
@@ -1163,23 +2242,96 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
             if let Some(pr) = a.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
                 x["pref"] = json!(pr);
             }
+            if let Some(pl) = phon_line.filter(|_| has_phonetic) {
+                phonetic_of(pl, &mut x, "");
+            }
+            mark_derived(a, &mut x);
             Some((format!("a{}", i + 1), x))
         })
         .collect();
     if !adrs.is_empty() {
         o.insert("addresses".into(), Value::Object(adrs));
     }
-    if let Some(org) = c.prop("ORG") {
-        let parts: Vec<String> = org.value.split(';').map(unescape).collect();
+    if let Some(org) = c.props_named("ORG").find(|x| !is_phonetic(x)) {
+        let parts: Vec<String> = split_escaped(&org.value, ';').into_iter().map(unescape).collect();
+        // How it's said (an ORG;PHONETIC line, or Apple's X-PHONETIC-ORG),
+        // which JSContact has no property for: vendor properties.
+        let only = c.props_named("ORG").filter(|x| !is_phonetic(x)).count() == 1;
+        let phon_line = phonetic_for(c, "ORG", org, only);
+        let phon: Vec<String> = phon_line.map(|x| value_fields(&x.value)).unwrap_or_default();
+        let ph = |i: usize| phon.get(i).filter(|p| !p.is_empty());
         let mut x = json!({"@type": "Organization", "name": parts.first().cloned().unwrap_or_default()});
-        let units: Vec<Value> = parts.iter().skip(1).filter(|u| !u.is_empty()).map(|u| json!({"@type": "OrgUnit", "name": u})).collect();
+        if let Some(p) = ph(0) {
+            x[format!("{VENDOR}phonetic")] = json!(p);
+        }
+        let units: Vec<Value> = parts
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, u)| !u.is_empty())
+            .map(|(i, u)| {
+                let mut unit = json!({"@type": "OrgUnit", "name": u});
+                if let Some(p) = ph(i) {
+                    unit[format!("{VENDOR}phonetic")] = json!(p);
+                }
+                unit
+            })
+            .collect();
         if !units.is_empty() {
             x["units"] = Value::Array(units);
         }
+        if let Some(pl) = phon_line.filter(|_| phon.iter().any(|p| !p.is_empty())) {
+            phonetic_of(pl, &mut x, VENDOR);
+        }
+        mark_derived(org, &mut x);
         o.insert("organizations".into(), json!({"o1": x}));
     }
+    // TITLE and ROLE (RFC 6350 6.6.1, 6.6.2), one in the organization's
+    // group belonging to it (RFC 9555 2.2.6 `organizationId`).
+    let org_group = c.props_named("ORG").find(|x| !is_phonetic(x)).and_then(Prop::group);
+    let titles: Map<String, Value> = c
+        .props
+        .iter()
+        .filter(|x| (x.is("TITLE") || x.is("ROLE")) && !is_phonetic(x) && !x.value.trim().is_empty())
+        .enumerate()
+        .map(|(i, x)| {
+            let mut t = json!({"@type": "Title", "name": unescape(&x.value)});
+            if x.is("ROLE") {
+                t["kind"] = json!("role");
+            }
+            if x.group().is_some_and(|g| org_group.is_some_and(|o| o.eq_ignore_ascii_case(g))) {
+                t["organizationId"] = json!("o1");
+            }
+            mark_derived(x, &mut t);
+            (format!("t{}", i + 1), t)
+        })
+        .collect();
+    if !titles.is_empty() {
+        o.insert("titles".into(), Value::Object(titles));
+    }
+    // NICKNAME (RFC 6350 6.2.3): each of a line's values a Nickname, the
+    // first `n<line>` and the rest `n<line>-<j>`.
+    let mut nicks = Map::new();
+    for (i, x) in c.props_named("NICKNAME").filter(|x| !is_phonetic(x)).enumerate() {
+        for (j, v) in split_escaped(&x.value, ',').into_iter().map(|v| unescape(v).trim().to_string()).filter(|v| !v.is_empty()).enumerate() {
+            let mut n = json!({"@type": "Nickname", "name": v});
+            if let Some(ctx) = contexts_of(x) {
+                n["contexts"] = ctx;
+            }
+            if let Some(pr) = x.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
+                n["pref"] = json!(pr);
+            }
+            mark_derived(x, &mut n);
+            nicks.insert(if j == 0 { format!("n{}", i + 1) } else { format!("n{}-{}", i + 1, j + 1) }, n);
+        }
+    }
+    if !nicks.is_empty() {
+        o.insert("nicknames".into(), Value::Object(nicks));
+    }
     if let Some(n) = c.prop("NOTE") {
-        o.insert("notes".into(), json!({"n1": {"@type": "Note", "note": unescape(&n.value)}}));
+        let mut x = json!({"@type": "Note", "note": unescape(&n.value)});
+        mark_derived(n, &mut x);
+        o.insert("notes".into(), json!({"n1": x}));
     }
     let mut ann = Map::new();
     if let Some(b) = c.prop("BDAY") {
@@ -1216,6 +2368,7 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
             if let Some(ctx) = contexts_of(pr) {
                 x["contexts"] = ctx;
             }
+            mark_derived(pr, &mut x);
             (format!("k{}", i + 1), x)
         })
         .collect();
@@ -1229,7 +2382,7 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
     // RFC 9554 SOCIALPROFILE and IMPP as online services.
     let mut online = Map::new();
     for (i, pr) in c.props_named("SOCIALPROFILE").chain(c.props_named("IMPP")).enumerate() {
-        let impp = pr.name.eq_ignore_ascii_case("IMPP");
+        let impp = pr.is("IMPP");
         let v = unescape(&pr.value).trim().to_string();
         if v.is_empty() {
             continue;
@@ -1255,6 +2408,10 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
         if let Some(n) = pr.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
             x["pref"] = json!(n);
         }
+        mark_derived(pr, &mut x);
+        if let Some(l) = label_of(c, pr) {
+            x["label"] = json!(l);
+        }
         online.insert(format!("s{}", i + 1), x);
     }
     if !online.is_empty() {
@@ -1272,6 +2429,7 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
             if let Some(ctx) = contexts_of(l) {
                 x["contexts"] = ctx;
             }
+            mark_derived(l, &mut x);
             (format!("l{}", i + 1), x)
         })
         .collect();
@@ -1283,7 +2441,7 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
     for (i, pr) in c.props_named("URL").chain(c.props_named("CONTACT-URI")).enumerate() {
         let Some(uri) = clean(&unescape(&pr.value)) else { continue };
         let mut x = json!({"@type": "Link", "uri": uri});
-        if pr.name.eq_ignore_ascii_case("CONTACT-URI") {
+        if pr.is("CONTACT-URI") {
             x["kind"] = json!("contact");
         }
         if let Some(ctx) = contexts_of(pr) {
@@ -1291,6 +2449,10 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
         }
         if let Some(n) = pr.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
             x["pref"] = json!(n);
+        }
+        mark_derived(pr, &mut x);
+        if let Some(l) = label_of(c, pr) {
+            x["label"] = json!(l);
         }
         links.insert(format!("k{}", i + 1), x);
     }
@@ -1322,54 +2484,134 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
 /// Write JSContact properties onto a vCard (or a new one), keeping the
 /// lines JSContact doesn't describe.
 pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Comp, String> {
-    let mut c = card.cloned().unwrap_or_else(|| Comp { name: "VCARD".into(), props: vec![p("VERSION", "3.0")], comps: vec![] });
+    let version = if needs_vcard4(o) { "4.0" } else { "3.0" };
+    let mut c = card.cloned().unwrap_or_else(|| Comp { name: "VCARD".into(), props: vec![p("VERSION", version)], comps: vec![] });
+    // RFC 9554's parameters (DERIVED, PHONETIC, SCRIPT, LABEL) and ALTID
+    // are vCard 4.0's.
+    let v4 = c.prop("VERSION").is_some_and(|v| v.value.trim().starts_with('4'));
     if c.prop("UID").is_none() {
         let uid = o.get("uid").and_then(|u| u.as_str()).map(String::from).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         c.props.push(p("UID", uid));
     }
     let set_all = |c: &mut Comp, name: &str, values: Vec<Prop>| {
-        c.props.retain(|x| !x.name.eq_ignore_ascii_case(name));
+        c.props.retain(|x| !x.is(name));
         c.props.extend(values);
     };
+    // Labels go in groups of their own (`itemN.X-ABLabel`).
+    let labels = Labeller { next: std::cell::Cell::new(next_item(&c)), old: card, used: Default::default() };
+    let next_group = &labels.next;
+    // Apple's X-PHONETIC-* lines are written on vCard 3.0 cards, and on
+    // 4.0 ones that had them, for the apps that read only those.
+    let had_apple = |names: &[&str]| card.is_some_and(|c| c.props.iter().any(|x| names.iter().any(|n| x.is(n))));
     if let Some(n) = o.get("name") {
         let comps = n["components"].as_array().cloned().unwrap_or_default();
-        let part = |k: &str| comps.iter().filter(|x| x["kind"].as_str() == Some(k)).filter_map(|x| x["value"].as_str()).collect::<Vec<_>>().join(" ");
-        let full = n["full"]
-            .as_str()
-            .map(String::from)
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| [part("given"), part("given2"), part("surname")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "));
-        let (mut given, mut surname) = (part("given"), part("surname"));
+        let of_kind = |k: &'static str| kind_in(&comps, k);
+        // N's fields: the values of a kind comma-separated, and the
+        // pronunciations at the same places (RFC 9555 2.3.3).
+        let field = |k: &'static str| of_kind(k).filter_map(|x| x["value"].as_str()).map(|v| escape(v.trim())).collect::<Vec<_>>().join(",");
+        let phon_field = |k: &'static str| {
+            let v: Vec<String> = of_kind(k).map(|x| phonetic_text(x).map(escape).unwrap_or_default()).collect();
+            if v.iter().all(String::is_empty) { String::new() } else { v.join(",") }
+        };
+        let given_full = n["full"].as_str().filter(|f| !f.is_empty());
+        let full = given_full.map(String::from).unwrap_or_else(|| n_value_of(&comps).1);
+        let (mut given, mut surname) = (field("given"), field("surname"));
         if given.is_empty() && surname.is_empty() {
             match full.trim().rsplit_once(' ') {
-                Some((g, s)) => (given, surname) = (g.into(), s.into()),
-                None => given = full.trim().into(),
+                Some((g, s)) => (given, surname) = (escape(g), escape(s)),
+                None => given = escape(full.trim()),
             }
         }
-        set_all(&mut c, "FN", vec![p("FN", escape(&full))]);
-        let n = format!("{};{};{};{};{}", escape(&surname), escape(&given), escape(&part("given2")), escape(&part("title")), escape(&part("credential")));
-        set_all(&mut c, "N", vec![p("N", n)]);
+        let n_value = format!("{surname};{given};{};{};{}", field("given2"), field("title"), field("credential"));
+        let old_fn_main = card.and_then(|c| c.props_named("FN").find(|f| !is_phonetic(f)));
+        let old_fn = old_fn_main.filter(|f| is_derived(f));
+        let old_n = card.and_then(|c| c.props_named("N").find(|f| !is_phonetic(f)));
+        let fn_line = match (given_full, old_fn) {
+            // The derived full name the card had: still so.
+            (Some(f), Some(old)) if unescape(&old.value) == f => old.clone(),
+            (Some(f), _) => p("FN", escape(f)),
+            // Derived (RFC 9554 4.4); the card's own derivation is kept
+            // while the name it came from is unchanged.
+            (None, Some(old)) if old_n.is_some_and(|x| same_value(&x.value, &n_value)) => old.clone(),
+            (None, _) => {
+                let mut pr = p("FN", escape(&full));
+                if v4 && !full.is_empty() {
+                    pr.params.push(("DERIVED".into(), "TRUE".into()));
+                }
+                pr
+            }
+        };
+        // Other languages' versions stay (`localizations` below rewrites
+        // them), paired with the name by the ALTID it had.
+        let variants = |prop: &str, main: Option<&Prop>| -> Vec<Prop> {
+            match (card, main) {
+                (Some(c), Some(m)) => {
+                    let flags = variant_flags(c);
+                    let a = m.param("ALTID");
+                    c.props.iter().zip(flags).filter(|(x, v)| *v && x.is(prop) && a.is_some() && x.param("ALTID") == a).map(|(x, _)| x.clone()).collect()
+                }
+                _ => vec![],
+            }
+        };
+        let altid_of = |old: Option<&Prop>| old.and_then(|x| x.param("ALTID")).and_then(clean).unwrap_or_else(|| "1".into());
+        let fn_variants = variants("FN", old_fn_main);
+        let fn_line = if fn_variants.is_empty() { fn_line } else { with_param(&fn_line, "ALTID", Some(&altid_of(old_fn_main))) };
+        set_all(&mut c, "FN", std::iter::once(fn_line).chain(fn_variants).collect());
+        let phon_value = format!("{};{};{};{};{}", phon_field("surname"), phon_field("given"), phon_field("given2"), phon_field("title"), phon_field("credential"));
+        let phon = phon_value.chars().any(|ch| ch != ';');
+        let n_variants = variants("N", old_n);
+        let mut main = p("N", n_value);
+        if (v4 && phon) || !n_variants.is_empty() {
+            main.params.push(("ALTID".into(), altid_of(old_n)));
+        }
+        let mut lines = vec![];
+        if v4 && phon {
+            // The pronunciation, paired by ALTID (RFC 9554 4.6).
+            let mut params = vec![("ALTID".into(), altid_of(old_n))];
+            params.extend(phonetic_params(n, "", true));
+            lines.push(Prop { name: "N".into(), params, value: phon_value.clone() });
+        }
+        lines.insert(0, main);
+        lines.extend(n_variants);
+        set_all(&mut c, "N", lines);
+        // vCard 3.0 has no PHONETIC: X-PHONETIC-N says all of it (system,
+        // script, every field), and Apple's lines the given, middle and
+        // family names.
+        let x_n = (!v4 && phon).then(|| Prop { name: "X-PHONETIC-N".into(), params: phonetic_params(n, "", false), value: phon_value });
+        set_all(&mut c, "X-PHONETIC-N", x_n.into_iter().collect());
+        let apple = !v4 || had_apple(&APPLE_PHONETIC.map(|(n, _)| n));
+        for (prop, kind) in APPLE_PHONETIC {
+            let v: Vec<&str> = of_kind(kind).filter_map(phonetic_text).collect();
+            let line = (apple && !v.is_empty()).then(|| p(prop, escape(&v.join(" "))));
+            set_all(&mut c, prop, line.into_iter().collect());
+        }
     }
     for (key, field, name) in [("emails", "address", "EMAIL"), ("phones", "number", "TEL")] {
         let Some(m) = o.get(key) else { continue };
-        let mut v: Vec<(i64, String, Option<i64>)> = m
+        let mut v: Vec<(i64, String, Option<i64>, &Value)> = m
             .as_object()
             .into_iter()
             .flatten()
-            .filter_map(|(_, e)| Some((e["pref"].as_i64().unwrap_or(100), e[field].as_str()?.to_string(), e["pref"].as_i64())))
+            .filter_map(|(_, e)| Some((e["pref"].as_i64().unwrap_or(100), e[field].as_str()?.to_string(), e["pref"].as_i64(), e)))
             .collect();
         v.sort_by_key(|x| x.0);
         let props = v
             .into_iter()
-            .map(|(_, val, pref)| Prop { name: name.into(), params: pref.map(|n| vec![("PREF".into(), n.to_string())]).unwrap_or_default(), value: escape(&val) })
+            .flat_map(|(_, val, pref, e)| {
+                let value = escape(&val);
+                let mut params: Vec<(String, String)> = pref.map(|n| vec![("PREF".into(), n.to_string())]).unwrap_or_default();
+                params.extend(derived_param(card, v4, name, &value, e));
+                labels.label(Prop { name: name.into(), params, value }, e)
+            })
             .collect();
         set_all(&mut c, name, props);
     }
     if let Some(a) = o.get("addresses") {
-        let v4 = c.prop("VERSION").is_some_and(|v| v.value.trim().starts_with('4'));
         let mut props = vec![];
-        for (_, x) in a.as_object().into_iter().flatten() {
+        for (index, (_, x)) in a.as_object().into_iter().flatten().enumerate() {
             let mut fields: Vec<String> = vec![String::new(); 18];
+            // Each field's pronunciation (RFC 9555 2.3.2).
+            let mut phon: Vec<String> = vec![String::new(); 18];
             let comps = x["components"].as_array().cloned().unwrap_or_default();
             for comp in comps.iter().filter(|c| c["kind"].as_str() != Some("separator")) {
                 let (Some(kind), Some(val)) = (comp["kind"].as_str(), comp["value"].as_str()) else { continue };
@@ -1399,6 +2641,13 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
                     f.push(' ');
                 }
                 f.push_str(val.trim());
+                if let Some(ph) = phonetic_text(comp) {
+                    let f = &mut phon[n];
+                    if !f.is_empty() {
+                        f.push(' ');
+                    }
+                    f.push_str(ph);
+                }
             }
             let full = x["full"].as_str().map(str::trim).filter(|f| !f.is_empty()).map(String::from);
             let has_parts = fields.iter().any(|f| !f.is_empty());
@@ -1407,8 +2656,9 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
                 fields[2] = f.clone();
             } else {
                 // The street, for apps that read only the first seven.
-                let street: Vec<&str> = [10, 11, 12, 13, 7, 8, 9, 16, 17].iter().map(|&n| fields[n].as_str()).filter(|s| !s.is_empty()).collect();
-                fields[2] = street.join(" ");
+                let street = |f: &[String]| [10, 11, 12, 13, 7, 8, 9, 16, 17].iter().map(|&n| f[n].as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+                fields[2] = street(&fields);
+                phon[2] = street(&phon);
                 if !fields[14].is_empty() || !fields[15].is_empty() {
                     let d: Vec<&str> = [14, 15].iter().map(|&n| fields[n].as_str()).filter(|s| !s.is_empty()).collect();
                     if fields[3].is_empty() {
@@ -1418,7 +2668,16 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             }
             let n = if v4 && fields[7..].iter().any(|f| !f.is_empty()) { 18 } else { 7 };
             let value = fields[..n].iter().map(|f| escape(f)).collect::<Vec<_>>().join(";");
-            let mut params: Vec<(String, String)> = vec![];
+            // The pronunciation, paired by ALTID (RFC 9554 4.6); in vCard
+            // 3.0, an X-PHONETIC-ADR paired by X-ALTID.
+            let phonetic = (has_parts && phon.iter().any(|f| !f.is_empty())).then(|| {
+                let altid = (index + 1).to_string();
+                let mut params = vec![(altid_name(v4).to_string(), altid)];
+                params.extend(phonetic_params(x, "", v4));
+                let name = if v4 { "ADR" } else { "X-PHONETIC-ADR" };
+                Prop { name: name.into(), params, value: phon[..n].iter().map(|f| escape(f)).collect::<Vec<_>>().join(";") }
+            });
+            let mut params: Vec<(String, String)> = phonetic.as_ref().map(|ph| vec![ph.params[0].clone()]).unwrap_or_default();
             if let Some(f) = full.as_ref().filter(|_| v4 && has_parts) {
                 params.push(("LABEL".into(), param_text(f)));
             }
@@ -1433,27 +2692,139 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             if let Some(tz) = x["timeZone"].as_str().and_then(clean) {
                 params.push(("TZ".into(), param_text(&tz)));
             }
+            params.extend(derived_param(card, v4, "ADR", &value, x));
             props.push(Prop { name: "ADR".into(), params, value });
+            props.extend(phonetic);
         }
+        let (x_adr, props): (Vec<Prop>, Vec<Prop>) = props.into_iter().partition(|x| x.is("X-PHONETIC-ADR"));
         set_all(&mut c, "ADR", props);
+        set_all(&mut c, "X-PHONETIC-ADR", x_adr);
     }
     if let Some(org) = o.get("organizations") {
-        let props = org
-            .as_object()
-            .into_iter()
-            .flatten()
-            .take(1)
-            .map(|(_, x)| {
-                let mut parts = vec![escape(x["name"].as_str().unwrap_or(""))];
-                parts.extend(x["units"].as_array().into_iter().flatten().filter_map(|u| u["name"].as_str()).map(escape));
-                p("ORG", parts.join(";"))
-            })
-            .collect();
+        let ph_key = format!("{VENDOR}phonetic");
+        let old_org = card.and_then(|c| c.props_named("ORG").find(|x| !is_phonetic(x)));
+        let (mut props, mut x_org) = (vec![], vec![]);
+        if let Some((_, x)) = org.as_object().into_iter().flatten().next() {
+            let units: Vec<&Value> = x["units"].as_array().into_iter().flatten().filter(|u| u["name"].is_string()).collect();
+            let mut parts = vec![escape(x["name"].as_str().unwrap_or(""))];
+            parts.extend(units.iter().filter_map(|u| u["name"].as_str()).map(escape));
+            let value = parts.join(";");
+            let mut main = Prop { name: "ORG".into(), params: derived_param(card, v4, "ORG", &value, x).into_iter().collect(), value };
+            // How it's said, from the vendor properties; an app that doesn't
+            // know them leaves them out, so the card's own pronunciation
+            // stays while the organization is the same.
+            let mentioned = [ph_key.clone(), format!("{VENDOR}phoneticSystem"), format!("{VENDOR}phoneticScript")].iter().any(|k| x.get(k).is_some()) || units.iter().any(|u| u.get(&ph_key).is_some());
+            match old_org {
+                Some(old) if !mentioned && same_value(&old.value, &main.value) => {
+                    if let Some(a) = old.param("ALTID") {
+                        main = with_param(&main, "ALTID", Some(a));
+                    }
+                    props.push(main);
+                    props.extend(card.into_iter().flat_map(|c| c.props_named("ORG")).filter(|l| is_phonetic(l)).cloned());
+                    x_org.extend(card.into_iter().flat_map(|c| c.props_named("X-PHONETIC-ORG")).cloned());
+                }
+                _ => {
+                    let text = |v: &Value| v[&ph_key].as_str().and_then(clean).map(|t| escape(&t)).unwrap_or_default();
+                    let mut phon: Vec<String> = std::iter::once(text(x)).chain(units.iter().map(|u| text(u))).collect();
+                    while phon.len() > 1 && phon.last().is_some_and(String::is_empty) {
+                        phon.pop();
+                    }
+                    let said = phon.iter().any(|f| !f.is_empty());
+                    if said && v4 {
+                        // Paired by ALTID (RFC 9554 4.6).
+                        let altid = old_org.and_then(|o| o.param("ALTID")).and_then(clean).unwrap_or_else(|| "1".into());
+                        main.params.insert(0, ("ALTID".into(), altid.clone()));
+                        let mut params = vec![("ALTID".into(), altid)];
+                        params.extend(phonetic_params(x, VENDOR, true));
+                        props.push(main);
+                        props.push(Prop { name: "ORG".into(), params, value: phon.join(";") });
+                    } else {
+                        props.push(main);
+                    }
+                    // Apple's line, in vCard 3.0 and where the card had it.
+                    if said && (!v4 || had_apple(&["X-PHONETIC-ORG"])) {
+                        x_org.push(Prop { name: "X-PHONETIC-ORG".into(), params: phonetic_params(x, VENDOR, false), value: phon.join(";") });
+                    }
+                }
+            }
+        }
         set_all(&mut c, "ORG", props);
+        set_all(&mut c, "X-PHONETIC-ORG", x_org);
+    }
+    if let Some(t) = o.get("titles") {
+        // The organization a title belongs to (`organizationId`) shares a
+        // group with it (RFC 9555 2.2.6): the card's one organization.
+        let org_id = match o.get("organizations").and_then(Value::as_object) {
+            Some(m) => m.keys().next().cloned(),
+            None => Some("o1".to_string()),
+        };
+        let (mut lines, mut linked) = (vec![], false);
+        for (_, x) in t.as_object().into_iter().flatten() {
+            let Some(name) = x["name"].as_str().and_then(clean) else { continue };
+            let prop = if x["kind"].as_str() == Some("role") { "ROLE" } else { "TITLE" };
+            let value = escape(&name);
+            let mut line = Prop { name: prop.into(), params: derived_param(card, v4, prop, &value, x).into_iter().collect(), value };
+            if org_id.is_some() && x["organizationId"].as_str() == org_id.as_deref() {
+                line.name = format!("\0.{prop}");
+                linked = true;
+            }
+            lines.push(line);
+        }
+        let (titles, roles): (Vec<Prop>, Vec<Prop>) = lines.into_iter().partition(|x| x.is("TITLE"));
+        set_all(&mut c, "TITLE", titles);
+        set_all(&mut c, "ROLE", roles);
+        // The placeholder group becomes the organization's (or a new one).
+        let org_at = c.props.iter().position(|x| x.is("ORG") && !is_phonetic(x));
+        // The organization's group, else the one it had (where nothing
+        // else took it since), else a new one.
+        let old_group = card.and_then(|k| k.props_named("ORG").find(|x| !is_phonetic(x))).and_then(Prop::group).filter(|g| !c.props.iter().any(|x| x.group().is_some_and(|h| h.eq_ignore_ascii_case(g)) && !x.is("TITLE") && !x.is("ROLE")));
+        let group = match org_at {
+            Some(i) if linked => Some(c.props[i].group().or(old_group).map(String::from).unwrap_or_else(|| {
+                let n = next_group.get();
+                next_group.set(n + 1);
+                format!("item{n}")
+            })),
+            _ => None,
+        };
+        if let (Some(i), Some(g)) = (org_at, &group) {
+            c.props[i].name = format!("{g}.ORG");
+        }
+        for x in c.props.iter_mut().filter(|x| x.group() == Some("\0")) {
+            x.name = match &group {
+                Some(g) => format!("{g}.{}", x.base_name()),
+                None => x.base_name().to_string(),
+            };
+        }
+    }
+    if let Some(n) = o.get("nicknames") {
+        // One line for each run of nicknames with the same TYPE and PREF.
+        let mut lines: Vec<Prop> = vec![];
+        for (_, x) in n.as_object().into_iter().flatten() {
+            let Some(name) = x["name"].as_str().and_then(clean) else { continue };
+            let params: Vec<(String, String)> = type_param(x).into_iter().chain(pref_param(x)).collect();
+            match lines.last_mut() {
+                Some(last) if last.params.iter().filter(|(k, _)| k != "DERIVED").eq(params.iter()) => {
+                    last.value = format!("{},{}", last.value, escape(&name));
+                }
+                _ => {
+                    let value = escape(&name);
+                    let mut params = params;
+                    params.extend(derived_param(card, v4, "NICKNAME", &value, x));
+                    lines.push(Prop { name: "NICKNAME".into(), params, value });
+                }
+            }
+        }
+        set_all(&mut c, "NICKNAME", lines);
     }
     if let Some(n) = o.get("notes") {
-        let note = n.as_object().and_then(|m| m.values().find_map(|x| x["note"].as_str().map(String::from)));
-        set_all(&mut c, "NOTE", note.map(|t| vec![p("NOTE", escape(&t))]).unwrap_or_default());
+        let note = n.as_object().and_then(|m| m.values().find_map(|x| Some((x["note"].as_str()?, x))));
+        let props = note
+            .map(|(t, x)| {
+                let value = escape(t);
+                vec![Prop { name: "NOTE".into(), params: derived_param(card, v4, "NOTE", &value, x).into_iter().collect(), value }]
+            })
+            .unwrap_or_default();
+        set_all(&mut c, "NOTE", props);
     }
     if let Some(a) = o.get("anniversaries") {
         let find = |kind: &str| a.as_object().and_then(|m| m.values().find(|x| x["kind"].as_str() == Some(kind))).cloned();
@@ -1471,8 +2842,9 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             .into_iter()
             .flatten()
             .filter_map(|(_, x)| {
-                let v = x["pronouns"].as_str().filter(|v| !v.trim().is_empty())?;
-                Some(Prop { name: "PRONOUNS".into(), params: type_param(x).into_iter().chain(pref_param(x)).collect(), value: escape(v) })
+                let value = escape(x["pronouns"].as_str().filter(|v| !v.trim().is_empty())?);
+                let params = type_param(x).into_iter().chain(pref_param(x)).chain(derived_param(card, v4, "PRONOUNS", &value, x)).collect();
+                Some(Prop { name: "PRONOUNS".into(), params, value })
             })
             .collect();
         set_all(&mut c, "PRONOUNS", props);
@@ -1490,7 +2862,8 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             let user = x["user"].as_str().and_then(clean);
             if x["vCardName"].as_str() == Some("impp") {
                 if let Some(u) = uri {
-                    impp.push(Prop { name: "IMPP".into(), params, value: u });
+                    params.extend(derived_param(card, v4, "IMPP", &u, x));
+                    impp.extend(labels.label(Prop { name: "IMPP".into(), params, value: u }, x));
                 }
                 continue;
             }
@@ -1499,11 +2872,14 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
                     if let Some(n) = user {
                         params.push(("USERNAME".into(), param_text(&n)));
                     }
-                    social.push(Prop { name: "SOCIALPROFILE".into(), params, value: u });
+                    params.extend(derived_param(card, v4, "SOCIALPROFILE", &u, x));
+                    social.extend(labels.label(Prop { name: "SOCIALPROFILE".into(), params, value: u }, x));
                 }
                 (None, Some(n)) => {
                     params.insert(0, ("VALUE".into(), "text".into()));
-                    social.push(Prop { name: "SOCIALPROFILE".into(), params, value: escape(&n) });
+                    let value = escape(&n);
+                    params.extend(derived_param(card, v4, "SOCIALPROFILE", &value, x));
+                    social.extend(labels.label(Prop { name: "SOCIALPROFILE".into(), params, value }, x));
                 }
                 _ => {}
             }
@@ -1518,7 +2894,8 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             .flatten()
             .filter_map(|(_, x)| {
                 let l = x["language"].as_str().filter(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))?;
-                Some(Prop { name: "LANG".into(), params: type_param(x).into_iter().chain(pref_param(x)).collect(), value: l.into() })
+                let params = type_param(x).into_iter().chain(pref_param(x)).chain(derived_param(card, v4, "LANG", l, x)).collect();
+                Some(Prop { name: "LANG".into(), params, value: l.into() })
             })
             .collect();
         set_all(&mut c, "LANG", props);
@@ -1527,11 +2904,13 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
         let (mut urls, mut contact) = (vec![], vec![]);
         for (_, x) in v.as_object().into_iter().flatten() {
             let Some(uri) = x["uri"].as_str().and_then(clean) else { continue };
-            let params: Vec<(String, String)> = type_param(x).into_iter().chain(pref_param(x)).collect();
-            if x["kind"].as_str() == Some("contact") {
-                contact.push(Prop { name: "CONTACT-URI".into(), params, value: uri });
+            let name = if x["kind"].as_str() == Some("contact") { "CONTACT-URI" } else { "URL" };
+            let params: Vec<(String, String)> = type_param(x).into_iter().chain(pref_param(x)).chain(derived_param(card, v4, name, &uri, x)).collect();
+            let lines = labels.label(Prop { name: name.into(), params, value: uri }, x);
+            if name == "CONTACT-URI" {
+                contact.extend(lines);
             } else {
-                urls.push(Prop { name: "URL".into(), params, value: uri });
+                urls.extend(lines);
             }
         }
         set_all(&mut c, "URL", urls);
@@ -1545,6 +2924,8 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
         let photo = m.as_object().and_then(|m| m.values().find(|x| x["kind"].as_str() == Some("photo")).and_then(|x| x["uri"].as_str().map(String::from)));
         let props = photo
             .map(|uri| match uri.strip_prefix("data:").and_then(|r| r.split_once(";base64,")) {
+                // vCard 4.0 keeps a photo as a URI, data: ones too.
+                Some(_) if v4 => vec![p("PHOTO", uri)],
                 Some((mime, data)) => {
                     let ty = mime.rsplit('/').next().unwrap_or("jpeg").to_ascii_uppercase();
                     vec![Prop { name: "PHOTO".into(), params: vec![("ENCODING".into(), "b".into()), ("TYPE".into(), ty)], value: data.into() }]
@@ -1569,9 +2950,17 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
     if c.prop("FN").is_none() {
         c.props.push(p("FN", ""));
     }
+    if let Some(loc) = o.get("localizations").filter(|_| v4) {
+        write_localizations(&mut c, card, o, loc)?;
+    }
+    drop_orphan_labels(&mut c);
     set_all(&mut c, "REV", vec![p("REV", ical::fmt_utc(Utc::now()))]);
     Ok(c)
 }
+
+#[cfg(test)]
+#[path = "jscal_tests.rs"]
+mod jscal_tests;
 
 #[cfg(test)]
 mod tests {

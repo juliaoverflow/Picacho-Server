@@ -25,6 +25,23 @@ pub struct Config {
     pub kerberos: Option<Kerberos>,
     pub zero_access: ZeroAccess,
     pub smime: Smime,
+    pub crypto: Crypto,
+}
+
+/// `[crypto]`: which algorithms the server offers and accepts (docs/CRYPTO.md).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Crypto {
+    /// Only what NSA's CNSA 2.0 and 1.0 suites approve, where this server
+    /// chooses: TLS 1.3 with TLS_AES_256_GCM_SHA384 and ML-KEM-1024 or P-384
+    /// key exchange on its listeners, a warning for a certificate key that
+    /// isn't P-384, P-521 or RSA-3072+, RSA-3072 for new DKIM keys, access
+    /// tokens signed with ES384 or RSA-3072+ with SHA-384/512 only, and no
+    /// Web Push (RFC 8291 and 8292 require P-256 and AES-128). Connections
+    /// this server makes to others (mail delivery, directories, identity
+    /// providers) keep the standard, post-quantum-first policy, since their
+    /// peers decide what they support. Read at startup.
+    pub cnsa: bool,
 }
 
 /// `[kerberos]`: accept Kerberos tickets (SASL GSSAPI, RFC 4752).
@@ -127,7 +144,20 @@ pub struct TlsConfig {
     /// A): a certificate naming an account's address (subjectAltName
     /// rfc822Name, or the subject's emailAddress) signs in as it. Mail
     /// listeners then ask for (but don't require) a client certificate.
+    /// So does the HTTPS console listener (`[web] tls`) unless `[web]
+    /// client_certificates = false`, for JMAP, CalDAV, CardDAV and WebDAV.
+    /// Read at startup: a changed CA file needs a restart.
     pub client_ca: Option<PathBuf>,
+    /// Certificate revocation lists for `client_ca` (PEM or DER): files,
+    /// re-read when they change (checked every minute), or http(s) URLs,
+    /// downloaded every hour and kept in `<data_dir>/tls`. A revoked
+    /// client certificate is refused in the handshake (and when a proxy
+    /// forwards it, `[web] client_cert_header`).
+    pub client_crl: Vec<String>,
+    /// Refuse a client certificate when a CA in its chain has no CRL in
+    /// `client_crl`, or that CRL is past its nextUpdate. Off: such
+    /// certificates are accepted (and stale CRLs still used).
+    pub client_crl_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,6 +364,17 @@ pub struct Web {
     /// Publish accounts' OpenPGP keys (their encryption-at-rest keys) in
     /// the Web Key Directory at /.well-known/openpgpkey.
     pub wkd: bool,
+    /// With `tls` and `[tls] client_ca`: ask HTTPS clients for a client
+    /// certificate (not requiring one). A verified certificate signs in to
+    /// JMAP, CalDAV, CardDAV and WebDAV as the account it names.
+    pub client_certificates: bool,
+    /// Behind a reverse proxy that ends TLS: the request header carrying
+    /// the client certificate it received (e.g. `X-SSL-Client-Cert` with
+    /// nginx's `$ssl_client_escaped_cert`, `X-Forwarded-Client-Cert` from
+    /// Envoy, `X-Forwarded-Tls-Client-Cert` from Traefik). Taken only from
+    /// `trusted_proxies`, and verified here against `[tls] client_ca` and
+    /// `client_crl`; removed from every other request.
+    pub client_cert_header: Option<String>,
 }
 
 impl Default for Web {
@@ -348,6 +389,8 @@ impl Default for Web {
             metrics_allow: vec!["127.0.0.1".into(), "::1".into()],
             metrics_token_file: None,
             wkd: true,
+            client_certificates: true,
+            client_cert_header: None,
         }
     }
 }

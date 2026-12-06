@@ -72,8 +72,19 @@ pub async fn store_message(
     } else {
         crate::mime::summarize(raw)
     };
+    // Sealed to the destination mailbox's folder key, else the service key.
     let sealed = match &za_key {
-        Some(k) => Some(crate::za::seal_message(account_id, k, raw, &summary)?),
+        Some(k) => {
+            let to = crate::za::seal_target(state, account_id, k, mb.id).await?;
+            match crate::za::seal_message(account_id, &to, raw, &summary) {
+                Ok(s) => Some(s),
+                Err(e) if to.key.folder().is_some() => {
+                    tracing::warn!(account_id, mailbox = mb.id, error = %e, "zero-access folder key refused; sealing to the service key");
+                    Some(crate::za::seal_message(account_id, &crate::za::SealKey::service(k), raw, &summary)?)
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         None => None,
     };
     let key = match &sealed {

@@ -192,6 +192,14 @@
      },
      "active": {
       "type": "boolean"
+     },
+     "bimi_logo": {
+      "type": "string",
+      "description": "BIMI logo address (`l=`): an https URL of an SVG Tiny PS file; empty when BIMI isn't set up. When set, `dns` suggests the optional `default._bimi.<domain>` TXT record."
+     },
+     "bimi_certificate": {
+      "type": "string",
+      "description": "BIMI mark certificate address (`a=`): an https URL of a Verified or Common Mark Certificate (PEM); may be empty (self-asserted). Needs `bimi_logo`."
      }
     }
    },
@@ -241,6 +249,14 @@
      },
      "active": {
       "type": "boolean"
+     },
+     "bimi_logo": {
+      "type": "string",
+      "description": "BIMI logo address (`l=`): an https URL of an SVG Tiny PS file; empty when BIMI isn't set up. When set, `dns` suggests the optional `default._bimi.<domain>` TXT record."
+     },
+     "bimi_certificate": {
+      "type": "string",
+      "description": "BIMI mark certificate address (`a=`): an https URL of a Verified or Common Mark Certificate (PEM); may be empty (self-asserted). Needs `bimi_logo`."
      }
     }
    },
@@ -354,6 +370,76 @@
        "type": "string"
       },
       "description": "Folder name → imap:// URL (MAILBOX-REFERRALS, RFC 2193). Those folders are listed by RLIST/RLSUB and refused with [REFERRAL] elsewhere. INBOX can't be referred."
+     }
+    }
+   },
+   "Delegation": {
+    "type": "object",
+    "description": "A Send As or Send on Behalf grant: the account (delegate) may send as the mailbox at address.",
+    "properties": {
+     "id": {
+      "type": "integer"
+     },
+     "account_id": {
+      "type": "integer",
+      "description": "The account allowed to send"
+     },
+     "delegate": {
+      "type": "string",
+      "description": "Its address"
+     },
+     "address": {
+      "type": "string",
+      "description": "The mailbox (an account or alias on this server)"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "send_as",
+       "send_on_behalf"
+      ],
+      "description": "send_as: the address may be in From and the envelope, as the account's own. send_on_behalf: in From only, with Sender and the envelope naming the account."
+     },
+     "created_at": {
+      "type": "integer"
+     },
+     "name": {
+      "type": "string",
+      "description": "The mailbox's display name, when it is an account"
+     },
+     "live": {
+      "type": "boolean",
+      "description": "Whether the mailbox is there and enabled; a grant counts only while it is"
+     },
+     "copy_to_sent": {
+      "type": "boolean",
+      "description": "What the account sends as or on behalf of the mailbox is also filed, read, in the mailbox's Sent folder when it goes out (accounts only)"
+     },
+     "mailbox_account": {
+      "type": [
+       "integer",
+       "null"
+      ],
+      "description": "The mailbox's account id, when it is an account"
+     }
+    }
+   },
+   "Delegations": {
+    "type": "object",
+    "properties": {
+     "grants": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Delegation"
+      },
+      "description": "Mailboxes this account may send as or on behalf of"
+     },
+     "delegates": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Delegation"
+      },
+      "description": "Accounts that may send as or on behalf of this account's address"
      }
     }
    }
@@ -956,7 +1042,8 @@
       },
       "description": "Domain id or name"
      }
-    ]
+    ],
+    "description": "Looks up the domain's MX, SPF, DKIM, DMARC and BIMI records in public DNS. `bimi` (optional; `optional: true`) reports what is published at `default._bimi.<domain>` or its organizational domain (`found`, `found_at`, `location`, `authority`), whether DMARC is enforcing (`dmarc_enforced`), the mark certificate check (`certificate`: `ok`, `kind` verified|common, `holder`, `not_after`, or `error`), whether it matches the configured `bimi_logo`/`bimi_certificate` (`matches`), and `issues` to fix."
    }
   },
   "/aliases": {
@@ -1859,6 +1946,142 @@
      },
      "403": {
       "description": "The token lacks the admin scope"
+     }
+    }
+   }
+  },
+  "/accounts/{id}/delegations": {
+   "get": {
+    "summary": "Send As and Send on Behalf: the mailboxes the account may send as or on behalf of, and who may send as it",
+    "tags": [
+     "Accounts"
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Account id or email"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The account's grants and delegates",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Delegations"
+        }
+       }
+      }
+     }
+    }
+   },
+   "post": {
+    "summary": "Let the account send as, or on behalf of, a mailbox (an account or alias here); granting one it holds changes the kind",
+    "tags": [
+     "Accounts"
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Account id or email"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "address",
+         "kind"
+        ],
+        "properties": {
+         "address": {
+          "type": "string"
+         },
+         "kind": {
+          "type": "string",
+          "enum": [
+           "send_as",
+           "send_on_behalf"
+          ]
+         },
+         "copy_to_sent": {
+          "type": "boolean",
+          "description": "File copies in the mailbox's Sent folder (accounts only). Left out, a grant the account already holds keeps its value; a new one is off."
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The account's grants and delegates",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Delegations"
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "Not a mailbox on this server, already the account's own address, or too many grants"
+     }
+    }
+   }
+  },
+  "/accounts/{id}/delegations/{grant}": {
+   "delete": {
+    "summary": "Take a Send As or Send on Behalf grant back",
+    "tags": [
+     "Accounts"
+    ],
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "Account id or email"
+     },
+     {
+      "name": "grant",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "integer"
+      },
+      "description": "Grant id"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The account's grants and delegates",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Delegations"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "The account holds no such grant"
      }
     }
    }

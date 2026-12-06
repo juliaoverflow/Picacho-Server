@@ -124,6 +124,104 @@ pub async fn discover(issuer: &str) -> Result<Discovery, String> {
     Ok(disc)
 }
 
+/// The largest provider discovery document republished.
+const MAX_METADATA: usize = 256 * 1024;
+
+/// The provider's discovery document as this server republishes it at
+/// `/.well-known/oauth-authorization-server` and
+/// `/.well-known/openid-configuration` (RFC 8414, OpenID Connect Discovery),
+/// so apps that look for OAuth metadata on the server they sync with find
+/// the identity provider's endpoints.
+///
+/// Kept for an hour; a failed fetch is remembered for a minute, so these
+/// unauthenticated paths can't make this server fetch from the provider on
+/// every hit while it is unreachable. Only one fetch runs at a time. Only
+/// the configured issuer's document is kept, so memory stays bounded.
+pub async fn published_metadata(issuer: &str) -> Result<bytes::Bytes, String> {
+    const FRESH: Duration = Duration::from_secs(3600);
+    const RETRY: Duration = Duration::from_secs(60);
+    type Kept = (String, Instant, Result<bytes::Bytes, String>);
+    static KEPT: parking_lot::Mutex<Option<Kept>> = parking_lot::Mutex::new(None);
+    static FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let issuer = issuer.trim().trim_end_matches('/').to_string();
+    if !allowed_url(&issuer) {
+        return Err("The issuer must be an https:// URL.".into());
+    }
+    let kept = || {
+        KEPT.lock()
+            .as_ref()
+            .filter(|(i, at, r)| *i == issuer && at.elapsed() < if r.is_ok() { FRESH } else { RETRY })
+            .map(|(_, _, r)| r.clone())
+    };
+    if let Some(r) = kept() {
+        return r;
+    }
+    let _one = FETCH.lock().await;
+    // Another request may have fetched it while this one waited.
+    if let Some(r) = kept() {
+        return r;
+    }
+    let r = fetch_metadata(&issuer).await;
+    if let Err(e) = &r {
+        tracing::warn!("OAuth metadata from {issuer}: {e}");
+    }
+    *KEPT.lock() = Some((issuer, Instant::now(), r.clone()));
+    r
+}
+
+async fn fetch_metadata(issuer: &str) -> Result<bytes::Bytes, String> {
+    let url = format!("{issuer}/.well-known/openid-configuration");
+    let mut r = http()
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't reach {url}: {e}"))?;
+    if !r.status().is_success() {
+        return Err(format!("{url} answered HTTP {}", r.status()));
+    }
+    let too_big = || format!("{url} is larger than {} KiB", MAX_METADATA / 1024);
+    if r.content_length().is_some_and(|n| n > MAX_METADATA as u64) {
+        return Err(too_big());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(|e| format!("Couldn't read {url}: {e}"))? {
+        if body.len() + chunk.len() > MAX_METADATA {
+            return Err(too_big());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    republishable(issuer, &body)
+}
+
+/// Checks a discovery document fetched from `issuer` before it is served
+/// again: a JSON object naming exactly that issuer (OpenID Connect
+/// Discovery §4.3, RFC 8414 §3.3), with https authorization and token
+/// endpoints (and keys, where listed). Returned re-serialized, so only
+/// well-formed JSON is passed on. The issuer is never rewritten: the
+/// provider's tokens, ID tokens and RFC 9207 `iss` name it, and apps check
+/// them against this document.
+pub(crate) fn republishable(issuer: &str, body: &[u8]) -> Result<bytes::Bytes, String> {
+    let d: Value = serde_json::from_slice(body).map_err(|e| format!("Invalid discovery document: {e}"))?;
+    if !d.is_object() {
+        return Err("The discovery document isn't a JSON object.".into());
+    }
+    let s = |k: &str| d.get(k).and_then(Value::as_str);
+    let found = s("issuer").ok_or("Discovery document has no issuer")?;
+    if found.trim_end_matches('/') != issuer.trim_end_matches('/') {
+        return Err(format!("Issuer mismatch: the provider says {found}"));
+    }
+    for k in ["authorization_endpoint", "token_endpoint"] {
+        if !s(k).is_some_and(allowed_url) {
+            return Err(format!("The discovery document has no https {k}."));
+        }
+    }
+    if d.get("jwks_uri").is_some_and(|v| !v.as_str().is_some_and(allowed_url)) {
+        return Err("The discovery document's jwks_uri isn't https.".into());
+    }
+    serde_json::to_vec(&d).map(bytes::Bytes::from).map_err(|e| e.to_string())
+}
+
 /// Only same-site relative paths are followed after sign-in.
 pub fn safe_next(next: &str) -> String {
     if next.starts_with('/') && !next.starts_with("//") && !next.contains('\\') && next.len() < 2048 {
@@ -473,3 +571,7 @@ pub async fn resolve_account(state: &State, cfg: &OidcSettings, id: &Identity) -
     }
     Ok(a)
 }
+
+#[cfg(test)]
+#[path = "oidc_tests.rs"]
+mod oidc_tests;

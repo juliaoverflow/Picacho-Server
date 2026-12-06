@@ -11,6 +11,9 @@ config.toml
 .env
 *.pem
 *.key
+# Public certificates the server ships and tests with (BIMI roots, mark certificates)
+!/assets/bimi/*.pem
+!/tests/fixtures/bimi/*.pem
 
 # Editor and OS files
 /.claude/

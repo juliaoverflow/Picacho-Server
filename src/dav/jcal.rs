@@ -3,7 +3,8 @@
 //! iCalendar / vCard text; these convert at the edges, for clients that
 //! send or ask for `application/calendar+json`, `application/calendar+xml`,
 //! `application/vcard+json` or `application/vcard+xml` (PUT, GET with
-//! Accept, and calendar-data / address-data in REPORTs).
+//! Accept, calendar-data / address-data in REPORTs, and scheduling outbox
+//! POSTs).
 use super::ical::{Comp, Prop};
 use crate::xml::{Element, Node as XNode, Writer};
 use serde_json::{json, Map, Value};
@@ -181,7 +182,7 @@ fn recur_text(v: &Value) -> String {
 
 /// One property's jCal/jCard values.
 fn values_json(p: &Prop, ty: &str, card: bool) -> Vec<Value> {
-    let name = p.name.to_ascii_uppercase();
+    let name = p.base_name().to_ascii_uppercase();
     if ty == "recur" {
         return vec![recur_json(&p.value)];
     }
@@ -222,11 +223,20 @@ fn values_json(p: &Prop, ty: &str, card: bool) -> Vec<Value> {
 }
 
 fn prop_type(p: &Prop, card: bool) -> String {
-    p.param("VALUE").map(|v| v.to_ascii_lowercase()).unwrap_or_else(|| default_type(&p.name, card).to_string())
+    p.param("VALUE").map(|v| v.to_ascii_lowercase()).unwrap_or_else(|| default_type(p.base_name(), card).to_string())
+}
+
+/// A vCard group name (RFC 6350 3.3: letters, digits and hyphens).
+fn valid_group(g: &str) -> bool {
+    !g.is_empty() && g.len() <= 64 && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn params_json(p: &Prop) -> Value {
     let mut o = Map::new();
+    // RFC 7095 3.3.1.2: a vCard group is the "group" parameter.
+    if let Some(g) = p.group() {
+        o.insert("group".into(), json!(g.to_ascii_lowercase()));
+    }
     for (k, v) in &p.params {
         if k.eq_ignore_ascii_case("VALUE") {
             continue;
@@ -243,7 +253,7 @@ fn comp_json(c: &Comp, card: bool) -> Value {
         .iter()
         .map(|p| {
             let ty = prop_type(p, card);
-            let mut a = vec![json!(p.name.to_ascii_lowercase()), params_json(p), json!(ty)];
+            let mut a = vec![json!(p.base_name().to_ascii_lowercase()), params_json(p), json!(ty)];
             a.extend(values_json(p, &ty, card));
             Value::Array(a)
         })
@@ -305,7 +315,13 @@ fn comp_from_json(v: &Value, card: bool) -> Result<Comp, String> {
         let pname = pa[0].as_str().ok_or("property name")?.to_ascii_uppercase();
         let ty = pa[2].as_str().ok_or("property type")?.to_ascii_lowercase();
         let mut params: Vec<(String, String)> = vec![];
+        let mut group = None;
         for (k, v) in pa[1].as_object().into_iter().flatten() {
+            // RFC 7095 3.3.1.2: the group goes back before the name.
+            if card && k.eq_ignore_ascii_case("group") {
+                group = v.as_str().filter(|g| valid_group(g)).map(String::from);
+                continue;
+            }
             let val = match v {
                 Value::Array(x) => x.iter().filter_map(|i| i.as_str()).map(|s| if s.contains([':', ';', ',']) { format!("\"{s}\"") } else { s.to_string() }).collect::<Vec<_>>().join(","),
                 Value::String(s) if s.contains([':', ';', ',']) => format!("\"{s}\""),
@@ -318,7 +334,11 @@ fn comp_from_json(v: &Value, card: bool) -> Result<Comp, String> {
             params.push(("VALUE".into(), ty.to_ascii_uppercase()));
         }
         let vals: Vec<String> = pa[3..].iter().map(|x| value_text(x, &ty, &pname, card)).collect();
-        c.props.push(Prop { name: pname, params, value: vals.join(",") });
+        let name = match group {
+            Some(g) => format!("{g}.{pname}"),
+            None => pname,
+        };
+        c.props.push(Prop { name, params, value: vals.join(",") });
     }
     if !card {
         for sub in a.get(2).and_then(|x| x.as_array()).into_iter().flatten() {
@@ -359,9 +379,23 @@ fn xml_comp(w: &mut Writer, ns: &str, c: &Comp, card: bool) {
     if !card {
         w.open(ns, "properties");
     }
+    // RFC 6351 3.4: a vCard group's properties go in <group name="…">,
+    // one element for each run of lines in the same group.
+    let mut open_group: Option<String> = None;
     for p in &c.props {
+        let group = p.group().filter(|_| card).map(str::to_ascii_lowercase);
+        if open_group != group {
+            if open_group.take().is_some() {
+                w.close(ns, "group");
+            }
+            if let Some(g) = &group {
+                w.open_attrs(ns, "group", &[("name", g)]);
+                open_group = Some(g.clone());
+            }
+        }
         let ty = prop_type(p, card);
-        w.open(ns, &p.name.to_ascii_lowercase());
+        let el = p.base_name().to_ascii_lowercase();
+        w.open(ns, &el);
         let params: Vec<&(String, String)> = p.params.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("VALUE")).collect();
         if !params.is_empty() {
             w.open(ns, "parameters");
@@ -396,7 +430,7 @@ fn xml_comp(w: &mut Writer, ns: &str, c: &Comp, card: bool) {
                     }
                     w.close(ns, "recur");
                 }
-                Value::Array(items) if p.name.eq_ignore_ascii_case("GEO") => {
+                Value::Array(items) if p.is("GEO") => {
                     w.open(ns, "geo");
                     if let (Some(a), Some(b)) = (items.first(), items.get(1)) {
                         w.text_el(ns, "latitude", &a.to_string());
@@ -406,7 +440,7 @@ fn xml_comp(w: &mut Writer, ns: &str, c: &Comp, card: bool) {
                 }
                 Value::Array(items) => {
                     // vCard structured values: each component in its element (RFC 6351).
-                    let names: &[&str] = match p.name.to_ascii_uppercase().as_str() {
+                    let names: &[&str] = match p.base_name().to_ascii_uppercase().as_str() {
                         "N" => &["surname", "given", "additional", "prefix", "suffix"],
                         "ADR" => &["pobox", "ext", "street", "locality", "region", "code", "country"],
                         "GENDER" => &["sex", "identity"],
@@ -424,11 +458,24 @@ fn xml_comp(w: &mut Writer, ns: &str, c: &Comp, card: bool) {
                         }
                     }
                 }
+                // RFC 6321 3.6.9: a period is its start and its end or duration.
+                Value::String(s) if ty == "period" && !card => {
+                    let (a, b) = s.split_once('/').unwrap_or((&s, ""));
+                    w.open(ns, "period");
+                    w.text_el(ns, "start", a);
+                    if !b.is_empty() {
+                        w.text_el(ns, if b.contains('P') { "duration" } else { "end" }, b);
+                    }
+                    w.close(ns, "period");
+                }
                 Value::String(s) => w.text_el(ns, &ty, &s),
                 other => w.text_el(ns, &ty, &other.to_string()),
             }
         }
-        w.close(ns, &p.name.to_ascii_lowercase());
+        w.close(ns, &el);
+    }
+    if open_group.is_some() {
+        w.close(ns, "group");
     }
     if !card {
         w.close(ns, "properties");
@@ -467,8 +514,22 @@ fn elements(e: &Element) -> impl Iterator<Item = &Element> {
 
 fn comp_from_xml(e: &Element, card: bool) -> Result<Comp, String> {
     let mut c = Comp { name: e.name.to_ascii_uppercase(), ..Default::default() };
-    let props: Vec<&Element> = if card { elements(e).collect() } else { e.child(&e.ns, "properties").map(|p| elements(p).collect()).unwrap_or_default() };
-    for p in props {
+    // RFC 6351 3.4: a <group name="…">'s properties are in that group.
+    let props: Vec<(Option<String>, &Element)> = if card {
+        elements(e)
+            .flat_map(|x| {
+                if x.name.eq_ignore_ascii_case("group") {
+                    let g = x.attr("name").filter(|g| valid_group(g)).map(String::from);
+                    elements(x).map(|p| (g.clone(), p)).collect::<Vec<_>>()
+                } else {
+                    vec![(None, x)]
+                }
+            })
+            .collect()
+    } else {
+        e.child(&e.ns, "properties").map(|p| elements(p).map(|x| (None, x)).collect()).unwrap_or_default()
+    };
+    for (group, p) in props {
         let pname = p.name.to_ascii_uppercase();
         if pname == "GROUP" {
             continue;
@@ -500,6 +561,21 @@ fn comp_from_xml(e: &Element, card: bool) -> Result<Comp, String> {
                 recur_text(&Value::Object(o))
             }
             "geo" if !card => format!("{};{}", first.find_text("latitude"), first.find_text("longitude")),
+            // RFC 6321 3.6.9: <period><start/><end/> or <duration/></period>.
+            "period" if !card => vals
+                .iter()
+                .filter(|x| x.name == "period")
+                .map(|x| {
+                    let start = x.child(&x.ns, "start").map(|e| e.text());
+                    let end = x.child(&x.ns, "end").or_else(|| x.child(&x.ns, "duration")).map(|e| e.text());
+                    let s = match (start, end) {
+                        (Some(a), Some(b)) => format!("{}/{}", a.trim(), b.trim()),
+                        _ => x.text(),
+                    };
+                    value_text(&json!(s), "period", &pname, card)
+                })
+                .collect::<Vec<_>>()
+                .join(","),
             "surname" | "pobox" | "sex" => {
                 // Structured: components in order, by element name.
                 let order: &[&str] = match pname.as_str() {
@@ -516,7 +592,11 @@ fn comp_from_xml(e: &Element, card: bool) -> Result<Comp, String> {
         if real_ty != default_type(&pname, card) && real_ty != "unknown" {
             params.push(("VALUE".into(), real_ty.to_ascii_uppercase()));
         }
-        c.props.push(Prop { name: pname, params, value });
+        let name = match group {
+            Some(g) => format!("{g}.{pname}"),
+            None => pname,
+        };
+        c.props.push(Prop { name, params, value });
     }
     if !card {
         if let Some(cs) = e.child(&e.ns, "components") {
@@ -610,6 +690,27 @@ mod tests {
         assert!(back.contains("RRULE:FREQ=WEEKLY;COUNT=3;BYDAY=MO,WE") || back.contains("RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3") || back.contains("FREQ=WEEKLY"), "{back}");
         assert!(back.contains("SUMMARY:Lunch\\, then coffee"), "{back}");
         assert!(back.contains("CATEGORIES:a,b"), "{back}");
+    }
+
+    #[test]
+    fn vcard_groups_in_jcard_and_xcard() {
+        // RFC 7095 3.3.1.2 and RFC 6351 3.4: a group is a parameter in
+        // jCard and an element in xCard, never part of the name.
+        let card = super::super::ical::parse("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A\r\nitem1.EMAIL:a@x.test\r\nitem1.X-ABLabel:Work\r\nTEL:1\r\nEND:VCARD\r\n").unwrap();
+        let j = to_jcard(&card);
+        let email = j[1].as_array().unwrap().iter().find(|p| p[0] == "email").unwrap();
+        assert_eq!(email[1]["group"], "item1", "{j}");
+        assert!(!j.to_string().contains("item1.email"), "{j}");
+        let back = from_jcard(&j.to_string()).unwrap();
+        assert_eq!(back, card);
+        let x = to_xcard(&card);
+        assert!(x.contains("group name=\"item1\"") && !x.contains("item1.email"), "{x}");
+        assert_eq!(x.matches("group name=").count(), 1, "{x}");
+        let back = from_xcard(&x).unwrap();
+        assert_eq!(super::super::ical::serialize(&back), super::super::ical::serialize(&card), "{x}");
+        // A group name that isn't one is dropped, not put in the name.
+        let bad = r#"["vcard",[["version",{},"text","4.0"],["email",{"group":"a.b:c"},"text","a@x.test"]]]"#;
+        assert_eq!(from_jcard(bad).unwrap().props[1].name, "EMAIL");
     }
 
     #[test]

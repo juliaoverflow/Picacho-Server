@@ -53,8 +53,7 @@ struct Srv {
 
 async fn server(domain: &str) -> Srv {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::default();
-    cfg.hostname = Some(format!("mx.{domain}"));
+    let mut cfg = Config { hostname: Some(format!("mx.{domain}")), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
     let state = AppState::new(cfg).await.unwrap();
     let mut s = (*state.settings()).clone();

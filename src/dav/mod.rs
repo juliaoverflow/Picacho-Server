@@ -8,23 +8,42 @@
 //!   addressbooks/<user>/<book>/<x>.vcf
 //!   files/<user>/<any path>            plain WebDAV storage
 //!
+//! The same tree answers at `/remote.php/dav/` too, and files can be
+//! shared by public, read-only, expiring links (`/s/<token>`) made through
+//! Nextcloud's OCS share API (src/dav/links.rs, src/dav/ocs.rs).
+//!
 //! A DAV principal is either linked to a mail account (same sign-in; the
 //! user name is the address) or standalone (its own user name and
 //! password). Files, calendars and contacts each have their own store
 //! (`[storage.dav]`), defaulting to the message store's backend.
+//! Over HTTPS with `[tls] client_ca`, a verified client certificate signs
+//! in as the account it names (src/external.rs).
+//!
+//! Each `dav_nodes` row is a binding (RFC 5842): a path bound to a
+//! resource, `resource_id`. A resource may be bound in several collections
+//! (src/dav/bind.rs); its rows then carry the same content, which every
+//! write updates in all of them.
 pub mod attach;
+mod bind;
 pub mod ical;
 pub mod rscale;
 pub mod itip;
 pub mod jcal;
 pub mod jscal;
 mod directory;
-mod locks;
+pub mod links;
+pub(crate) mod locks;
+mod ocs;
 mod props;
 mod report;
 mod schedule;
 pub mod share;
 pub mod tzdist;
+pub mod tzrules;
+
+pub use props::{calendar_timezone, default_alarm_text, default_alarms_changed, set_default_alarm};
+pub(crate) use bind::MAX_BINDINGS;
+pub(crate) use schedule::busy_of;
 
 use crate::blob::Backend;
 use crate::config::Config;
@@ -51,6 +70,8 @@ pub struct Stores {
     pub files: Backend,
     pub calendars: Backend,
     pub contacts: Backend,
+    /// The installation's namespace for DAV:resource-id URNs (src/dav/bind.rs).
+    pub(crate) resource_ns: tokio::sync::OnceCell<String>,
 }
 
 impl Stores {
@@ -72,7 +93,12 @@ impl Stores {
             };
             Backend::build(&c.kind, &c.path, &c.s3, cfg.data_path(&format!("dav/{name}")), Some(db))
         };
-        Ok(Self { files: build(&cfg.storage.dav.files, "files")?, calendars: build(&cfg.storage.dav.calendars, "calendars")?, contacts: build(&cfg.storage.dav.contacts, "contacts")? })
+        Ok(Self {
+            files: build(&cfg.storage.dav.files, "files")?,
+            calendars: build(&cfg.storage.dav.calendars, "calendars")?,
+            contacts: build(&cfg.storage.dav.contacts, "contacts")?,
+            resource_ns: Default::default(),
+        })
     }
 
     pub fn for_section(&self, section: &str) -> &Backend {
@@ -182,7 +208,8 @@ impl crate::db::Db {
         Ok(())
     }
     pub async fn delete_dav_principal(&self, id: i64) -> Result<Vec<(String, String)>> {
-        let blobs: Vec<(String, String)> = sqlx::query("SELECT path, blob FROM dav_nodes WHERE principal_id = $1 AND blob <> ''")
+        // One entry per object: the bindings of a resource share theirs.
+        let blobs: Vec<(String, String)> = sqlx::query("SELECT MIN(path), blob FROM dav_nodes WHERE principal_id = $1 AND blob <> '' GROUP BY blob")
             .bind(id)
             .fetch_all(&self.pool)
             .await?
@@ -193,11 +220,12 @@ impl crate::db::Db {
         sqlx::query("DELETE FROM dav_changes WHERE collection_id IN (SELECT id FROM dav_nodes WHERE principal_id = $1)").bind(id).execute(&mut *tx.tx).await?;
         sqlx::query("DELETE FROM dav_nodes WHERE principal_id = $1").bind(id).execute(&mut *tx.tx).await?;
         sqlx::query("DELETE FROM dav_locks WHERE principal_id = $1").bind(id).execute(&mut *tx.tx).await?;
+        sqlx::query("DELETE FROM dav_links WHERE principal_id = $1").bind(id).execute(&mut *tx.tx).await?;
         sqlx::query("DELETE FROM dav_principals WHERE id = $1").bind(id).execute(&mut *tx.tx).await?;
         tx.commit().await?;
         Ok(blobs)
     }
-    async fn dav_usage(&self, id: i64, delta: i64) -> Result<()> {
+    pub(crate) async fn dav_usage(&self, id: i64, delta: i64) -> Result<()> {
         let _g = self.wl().await;
         sqlx::query("UPDATE dav_principals SET used_bytes = CASE WHEN used_bytes + $1 < 0 THEN 0 ELSE used_bytes + $1 END WHERE id = $2")
             .bind(delta)
@@ -210,6 +238,10 @@ impl crate::db::Db {
 
 /// The principal of a mail account, created on first use when enabled.
 pub async fn principal_for_account(state: &State, acc: &crate::db::Account) -> Result<Option<Principal>> {
+    // A standalone DAV account's JMAP account (`jmap_account_of`).
+    if acc.id < 0 {
+        return Ok(state.db.dav_principal_by_id(-acc.id).await?.filter(|p| p.account_id.is_none()));
+    }
     if let Some(p) = state.db.dav_principal_for_account(acc.id).await? {
         return Ok(Some(p));
     }
@@ -251,6 +283,9 @@ pub struct Node {
     pub dtend: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The resource this binding is to (RFC 5842): the same in each of its
+    /// bindings, and only in those.
+    pub resource_id: i64,
 }
 
 impl Node {
@@ -272,14 +307,34 @@ impl Node {
     pub fn prop_str(&self, k: &str) -> Option<String> {
         self.props.get(k).and_then(|v| v.as_str()).map(|s| s.to_string())
     }
+    /// A calendar whose events count for free/busy only where the owner
+    /// attends them (JMAP `includeInAvailability: "attending"`; over CalDAV
+    /// it is opaque).
+    pub fn attending_only(&self) -> bool {
+        self.prop_str(ATTENDING_KEY).as_deref() == Some("attending")
+    }
 }
 
-const N_COLS: &str = "id, principal_id, path, parent, collection, kind, blob, size, etag, ctype, props, uid, comp, dtstart, dtend, created_at, updated_at";
+/// The default collection among `colls`: the one at the `chosen` path while
+/// it's there, else the one made with the account (`builtin`), else the
+/// first. Not simply the first: new collections get random names, which
+/// may sort before the built-in one.
+pub fn pick_default<'a>(colls: &'a [Node], chosen: Option<&str>, builtin: &str) -> Option<&'a Node> {
+    chosen.and_then(|c| colls.iter().find(|n| n.path == c)).or_else(|| colls.iter().find(|n| n.path == builtin)).or_else(|| colls.first())
+}
+
+/// The calendar property that holds `includeInAvailability: "attending"`.
+pub const ATTENDING_KEY: &str = "include_in_availability";
+
+const N_COLS: &str = "id, principal_id, path, parent, collection, kind, blob, size, etag, ctype, props, uid, comp, dtstart, dtend, created_at, updated_at, resource_id";
 
 fn node_from(r: &sqlx::any::AnyRow) -> Result<Node> {
     let props: String = r.try_get("props")?;
+    let id: i64 = r.try_get("id")?;
+    let resource: i64 = r.try_get("resource_id")?;
     Ok(Node {
-        id: r.try_get("id")?,
+        id,
+        resource_id: if resource == 0 { id } else { resource },
         principal_id: r.try_get("principal_id")?,
         path: r.try_get("path")?,
         parent: r.try_get("parent")?,
@@ -299,7 +354,7 @@ fn node_from(r: &sqlx::any::AnyRow) -> Result<Node> {
     })
 }
 
-fn parent_of(path: &str) -> String {
+pub(crate) fn parent_of(path: &str) -> String {
     path.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default()
 }
 
@@ -329,6 +384,18 @@ impl crate::db::Db {
     }
     pub async fn dav_children(&self, principal: i64, parent: &str) -> Result<Vec<Node>> {
         let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 ORDER BY path")).bind(principal).bind(parent).fetch_all(&self.pool).await?;
+        rows.iter().map(node_from).collect()
+    }
+    /// Up to `limit` children of `parent` whose paths sort after `after`,
+    /// in path order (a page of a collection's members).
+    pub async fn dav_children_page(&self, principal: i64, parent: &str, after: &str, limit: i64) -> Result<Vec<Node>> {
+        let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 AND path > $3 ORDER BY path LIMIT $4"))
+            .bind(principal)
+            .bind(parent)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(node_from).collect()
     }
     /// The node and everything below it.
@@ -366,6 +433,13 @@ impl crate::db::Db {
     }
     /// Insert or replace a node; returns its id.
     pub async fn dav_put(&self, principal: i64, n: &NewNode<'_>) -> Result<i64> {
+        self.dav_put_as(principal, n, None).await
+    }
+    /// Insert or replace a node; returns its id. A new node is a binding of
+    /// `resource` (a MOVE keeps the resource) or a resource of its own; a
+    /// replaced one stays a binding of its resource. The content written
+    /// is the resource's, so every binding of it gets it (RFC 5842 2).
+    pub async fn dav_put_as(&self, principal: i64, n: &NewNode<'_>, resource: Option<i64>) -> Result<i64> {
         // Zero-access accounts: no readable UIDs or times in the index.
         let za = if n.collection { None } else { self.dav_za_account(principal).await? };
         let hashed;
@@ -376,11 +450,26 @@ impl crate::db::Db {
             }
             None => n,
         };
-        let _g = self.wl().await;
         let t = now();
+        let props = Value::Object(n.props.clone()).to_string();
+        let mut tx = self.begin().await?;
+        if !n.collection {
+            // Every binding gets the new content: none may be added meanwhile
+            // with the old one (src/dav/bind.rs `dav_lock_resources`).
+            let current: Option<i64> = sqlx::query("SELECT resource_id FROM dav_nodes WHERE principal_id = $1 AND path = $2")
+                .bind(principal)
+                .bind(n.path)
+                .fetch_optional(&mut *tx.tx)
+                .await?
+                .map(|r| r.get(0));
+            let mut lock: Vec<i64> = current.into_iter().chain(resource).filter(|r| *r > 0).collect();
+            lock.sort_unstable();
+            lock.dedup();
+            self.dav_lock_resources(&mut tx.tx, &lock).await?;
+        }
         sqlx::query(
-            "INSERT INTO dav_nodes (principal_id, path, parent, collection, kind, blob, size, etag, ctype, props, uid, comp, dtstart, dtend, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15)
+            "INSERT INTO dav_nodes (principal_id, path, parent, collection, kind, blob, size, etag, ctype, props, uid, comp, dtstart, dtend, created_at, updated_at, resource_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16)
              ON CONFLICT (principal_id, path) DO UPDATE SET collection = excluded.collection, kind = excluded.kind, blob = excluded.blob,
              size = excluded.size, etag = excluded.etag, ctype = excluded.ctype, props = excluded.props, uid = excluded.uid, comp = excluded.comp,
              dtstart = excluded.dtstart, dtend = excluded.dtend, updated_at = excluded.updated_at",
@@ -394,25 +483,117 @@ impl crate::db::Db {
         .bind(n.size)
         .bind(n.etag)
         .bind(n.ctype)
-        .bind(Value::Object(n.props.clone()).to_string())
+        .bind(&props)
         .bind(n.uid)
         .bind(n.comp)
         .bind(n.dtstart)
         .bind(n.dtend)
         .bind(t)
-        .execute(&self.pool)
+        .bind(resource.unwrap_or(0))
+        .execute(&mut *tx.tx)
         .await?;
-        let r = sqlx::query("SELECT id FROM dav_nodes WHERE principal_id = $1 AND path = $2").bind(principal).bind(n.path).fetch_one(&self.pool).await?;
-        Ok(r.get(0))
+        let r = sqlx::query("SELECT id, resource_id FROM dav_nodes WHERE principal_id = $1 AND path = $2").bind(principal).bind(n.path).fetch_one(&mut *tx.tx).await?;
+        let id: i64 = r.get(0);
+        let mut rid: i64 = r.get(1);
+        if rid == 0 {
+            sqlx::query("UPDATE dav_nodes SET resource_id = $1 WHERE id = $1").bind(id).execute(&mut *tx.tx).await?;
+            rid = id;
+        }
+        if !n.collection {
+            sqlx::query(
+                "UPDATE dav_nodes SET blob = $1, size = $2, etag = $3, ctype = $4, props = $5, uid = $6, comp = $7, dtstart = $8, dtend = $9, updated_at = $10
+                 WHERE resource_id = $11 AND id <> $12",
+            )
+            .bind(n.blob)
+            .bind(n.size)
+            .bind(n.etag)
+            .bind(n.ctype)
+            .bind(&props)
+            .bind(n.uid)
+            .bind(n.comp)
+            .bind(n.dtstart)
+            .bind(n.dtend)
+            .bind(t)
+            .bind(rid)
+            .bind(id)
+            .execute(&mut *tx.tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
     }
-    pub async fn dav_set_props(&self, id: i64, props: &Map<String, Value>) -> Result<()> {
+    /// A principal's own choices for the collections they see (JMAP
+    /// isSubscribed/isVisible), by node id: one query on the primary key.
+    pub async fn dav_user_props(&self, principal: i64) -> Result<std::collections::HashMap<i64, Map<String, Value>>> {
+        let rows = sqlx::query("SELECT node_id, props FROM dav_user_props WHERE principal_id = $1").bind(principal).fetch_all(&self.pool).await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| {
+                let props: Map<String, Value> = serde_json::from_str(&r.get::<String, _>(1)).ok()?;
+                Some((r.get::<i64, _>(0), props))
+            })
+            .collect())
+    }
+    /// Keep a principal's choices for a collection; none removes the row.
+    pub async fn dav_set_user_props(&self, principal: i64, node: i64, props: &Map<String, Value>) -> Result<()> {
         let _g = self.wl().await;
-        sqlx::query("UPDATE dav_nodes SET props = $1, updated_at = $2 WHERE id = $3").bind(Value::Object(props.clone()).to_string()).bind(now()).bind(id).execute(&self.pool).await?;
+        if props.is_empty() {
+            sqlx::query("DELETE FROM dav_user_props WHERE principal_id = $1 AND node_id = $2").bind(principal).bind(node).execute(&self.pool).await?;
+        } else {
+            sqlx::query("INSERT INTO dav_user_props (principal_id, node_id, props) VALUES ($1, $2, $3) ON CONFLICT (principal_id, node_id) DO UPDATE SET props = excluded.props")
+                .bind(principal)
+                .bind(node)
+                .bind(Value::Object(props.clone()).to_string())
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
-    pub async fn dav_delete(&self, principal: i64, path: &str) -> Result<Vec<Node>> {
-        let nodes = self.dav_subtree(principal, path).await?;
+    /// Set a node's properties: its resource's, in every binding of it.
+    pub async fn dav_set_props(&self, id: i64, props: &Map<String, Value>) -> Result<()> {
         let mut tx = self.begin().await?;
+        let rid: Option<i64> = sqlx::query("SELECT resource_id FROM dav_nodes WHERE id = $1 AND resource_id <> 0").bind(id).fetch_optional(&mut *tx.tx).await?.map(|r| r.get(0));
+        if let Some(r) = rid {
+            self.dav_lock_resources(&mut tx.tx, &[r]).await?;
+        }
+        sqlx::query("UPDATE dav_nodes SET props = $1, updated_at = $2 WHERE id = $3 OR resource_id = $4")
+            .bind(Value::Object(props.clone()).to_string())
+            .bind(now())
+            .bind(id)
+            .bind(rid.unwrap_or(id))
+            .execute(&mut *tx.tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    /// Remove the node at `path` and everything below it; returns what was
+    /// removed. A resource still bound elsewhere (RFC 5842) keeps its
+    /// content: its node comes back without `blob` and with `size` 0, so
+    /// callers neither delete the object nor give the space back.
+    pub async fn dav_delete(&self, principal: i64, path: &str) -> Result<Vec<Node>> {
+        let mut nodes = self.dav_subtree(principal, path).await?;
+        let mut tx = self.begin().await?;
+        let gone: std::collections::HashSet<i64> = nodes.iter().map(|n| n.id).collect();
+        let mut resources: Vec<i64> = nodes.iter().filter(|n| !n.collection).map(|n| n.resource_id).collect();
+        resources.sort_unstable();
+        resources.dedup();
+        // No binding may be added meanwhile to a resource whose object is
+        // freed here; one added before the lock is seen below.
+        self.dav_lock_resources(&mut tx.tx, &resources).await?;
+        let mut kept = std::collections::HashSet::new();
+        for chunk in resources.chunks(500) {
+            let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("${i}")).collect();
+            let sql = format!("SELECT id, resource_id FROM dav_nodes WHERE resource_id IN ({})", marks.join(","));
+            let mut q = sqlx::query(&sql);
+            for r in chunk {
+                q = q.bind(*r);
+            }
+            for row in q.fetch_all(&mut *tx.tx).await? {
+                if !gone.contains(&row.get::<i64, _>(0)) {
+                    kept.insert(row.get::<i64, _>(1));
+                }
+            }
+        }
         for n in &nodes {
             sqlx::query("DELETE FROM dav_nodes WHERE id = $1").bind(n.id).execute(&mut *tx.tx).await?;
             if n.collection {
@@ -420,6 +601,10 @@ impl crate::db::Db {
             }
         }
         tx.commit().await?;
+        for n in nodes.iter_mut().filter(|n| !n.collection && kept.contains(&n.resource_id)) {
+            n.blob.clear();
+            n.size = 0;
+        }
         Ok(nodes)
     }
     /// Record a change in a collection; returns the new sync token number.
@@ -684,8 +869,23 @@ fn secure(state: &State, headers: &HeaderMap, peer: SocketAddr) -> bool {
 /// token scopes allow, per section.
 type Grant = Option<String>;
 
-async fn authenticate(state: &State, headers: &HeaderMap, peer: SocketAddr) -> Result<(Principal, bool, Grant), Response> {
-    use crate::auth::{access, Access, Service};
+// Errors are axum responses, as in `jmap/rest.rs`.
+#[allow(clippy::result_large_err)]
+async fn authenticate(state: &State, headers: &HeaderMap, peer: SocketAddr, cert: &crate::external::PeerCert) -> Result<(Principal, bool, Grant), Response> {
+    use crate::auth::{access, Access, AuthError, Service};
+    // A verified client certificate (src/external.rs) signs in as the
+    // account it names, with full access as a password does.
+    if let Some(r) = crate::external::http_login(state, cert, headers, Service::Dav).await {
+        return match r {
+            Ok(acc) => match principal_for_account(state, &acc).await {
+                Ok(Some(p)) if p.active => Ok((p, false, None)),
+                _ => Err(empty(StatusCode::FORBIDDEN)),
+            },
+            Err(AuthError::ZeroAccess) => Err((StatusCode::FORBIDDEN, "Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app.").into_response()),
+            Err(AuthError::NotPermitted) => Err((StatusCode::FORBIDDEN, "This client certificate can't sign in here.").into_response()),
+            Err(_) => Err(unauthorized(state)),
+        };
+    }
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     if let Some(t) = auth.strip_prefix("Bearer ").map(str::trim) {
         let Some(p) = crate::auth::bearer_principal(state, t).await else { return Err(unauthorized(state)) };
@@ -761,8 +961,11 @@ pub fn routes(state: State) -> Router {
         .route("/dav", axum::routing::any(handle))
         .route("/dav/", axum::routing::any(handle))
         .route("/dav/{*rest}", axum::routing::any(handle))
+        .merge(ocs::remote_routes())
         .layer(axum::extract::DefaultBodyLimit::max(max))
         .merge(tzdist::routes())
+        .merge(ocs::routes())
+        .merge(links::routes())
         .with_state(state)
 }
 
@@ -778,9 +981,9 @@ fn options(state: &State) -> Response {
     // calendar-auto-schedule only when the server sends invitations itself:
     // clients then stop emailing them.
     let classes = if itip::on(state) {
-        "1, 2, 3, access-control, calendar-access, calendar-auto-schedule, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone"
+        "1, 2, 3, access-control, calendar-access, calendar-auto-schedule, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone, calendar-availability"
     } else {
-        "1, 2, 3, access-control, calendar-access, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone"
+        "1, 2, 3, access-control, calendar-access, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone, calendar-availability"
     };
     h.insert("DAV", HeaderValue::from_static(classes));
     h.insert(header::ALLOW, HeaderValue::from_static(ALLOW));
@@ -800,7 +1003,8 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     let headers = req.headers().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
-    let (principal, mut read_only, grant) = match authenticate(&state, &headers, peer).await {
+    let cert = crate::external::PeerCert(req.extensions().get::<crate::external::ClientCert>().cloned());
+    let (principal, mut read_only, grant) = match authenticate(&state, &headers, peer, &cert).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -924,7 +1128,7 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
         "MKCOL" => mkcol(&ctx, &t, &headers, &body, false).await,
         "MKCALENDAR" => mkcol(&ctx, &t, &headers, &body, true).await,
         "ACL" => share::acl_method(&ctx, &t, &body).await,
-        "REBIND" | "UNBIND" | "BIND" => binding(&ctx, &t, &headers, &body, method.as_str()).await,
+        "REBIND" | "UNBIND" | "BIND" => bind::binding(&ctx, &t, &headers, &body, method.as_str()).await,
         "POST" if matches!(&t, Target::Node(_, p) if p.ends_with("/;add-member")) => add_member(&ctx, &t, &headers, body.clone()).await,
         "COPY" | "MOVE" => copy_move(&ctx, &t, &headers, method.as_str() == "MOVE").await,
         "POST" if matches!(&t, Target::Node(_, p) if p == schedule::OUTBOX) => schedule::outbox_post(&ctx, &headers, &body).await,
@@ -938,22 +1142,20 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     match r {
         Ok(mut r) => {
             // RFC 7240 3: which preferences were honoured.
-            let applied: Vec<&str> = prefer
-                .iter()
-                .map(|p| p.as_str())
-                .filter(|p| match *p {
-                    "return=minimal" => matches!(method.as_str(), "PROPFIND" | "PROPPATCH" | "REPORT") && r.status().is_success(),
-                    "return=representation" => method == Method::PUT && r.headers().contains_key(header::CONTENT_LOCATION),
-                    "depth-noroot" => method.as_str() == "PROPFIND",
-                    _ => false,
-                })
-                .collect();
+            let add_member = method == Method::POST && matches!(&t, Target::Node(_, p) if p.ends_with("/;add-member"));
+            let has_location = r.headers().contains_key(header::CONTENT_LOCATION);
+            let mut applied: Vec<&str> = Vec::new();
+            for p in prefer.iter().map(String::as_str) {
+                if !applied.contains(&p) && preference_applied(p, &method, r.status(), has_location) {
+                    applied.push(p);
+                }
+            }
             if !applied.is_empty() {
                 if let Ok(v) = HeaderValue::from_str(&applied.join(", ")) {
                     r.headers_mut().insert("preference-applied", v);
                 }
             }
-            if matches!(method.as_str(), "PROPFIND" | "PROPPATCH" | "REPORT" | "PUT") {
+            if varies_on_prefer(&method, add_member) {
                 r.headers_mut().append(header::VARY, HeaderValue::from_static("Prefer"));
             }
             r
@@ -963,6 +1165,26 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
             empty(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
+}
+
+/// Whether a preference from `prefer_of` was honoured in a response
+/// (RFC 7240 3, RFC 8144). return=representation is honoured where the
+/// write (PUT, or POST to add-member, RFC 5995) sent back the stored
+/// resource, which it marks with Content-Location.
+fn preference_applied(pref: &str, method: &Method, status: StatusCode, has_content_location: bool) -> bool {
+    match pref {
+        "return=minimal" => matches!(method.as_str(), "PROPFIND" | "PROPPATCH" | "REPORT") && status.is_success(),
+        "return=representation" => matches!(*method, Method::PUT | Method::POST) && status.is_success() && has_content_location,
+        "depth-noroot" => method.as_str() == "PROPFIND",
+        _ => false,
+    }
+}
+
+/// Whether the response depends on the Prefer header (and so needs
+/// `Vary: Prefer`): the methods whose answer `preference_applied` can
+/// change, with POST only where it goes to an add-member URL.
+fn varies_on_prefer(method: &Method, add_member: bool) -> bool {
+    matches!(method.as_str(), "PROPFIND" | "PROPPATCH" | "REPORT" | "PUT") || (*method == Method::POST && add_member)
 }
 
 /// The preferences a request states (RFC 7240), lowercase, as `name` or
@@ -999,8 +1221,12 @@ pub mod store {
         Ok(Some(p))
     }
 
+    /// `put`'s reason for a resource over `dav.max_resource_bytes`.
+    pub const TOO_LARGE: &str = "tooLarge";
+
     /// Store (create or replace) a calendar or vCard resource. Err(reason)
-    /// when it isn't valid there, or doesn't fit the quota.
+    /// when it isn't valid there, is larger than a resource may be
+    /// (`TOO_LARGE`), or doesn't fit the quota.
     pub async fn put(state: &State, p: &Principal, path: &str, body: &[u8]) -> Result<std::result::Result<Node, String>> {
         let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
         let parent_path = parent_of(path);
@@ -1008,19 +1234,28 @@ pub mod store {
         if !(parent.is_calendar() || parent.is_addressbook()) {
             return Ok(Err("Not a calendar or address book".into()));
         }
+        // The same max-resource-size a CalDAV/CardDAV PUT has (RFC 4791 5.2.5).
+        if body.len() as u64 > state.settings().dav.max_resource_bytes {
+            return Ok(Err(TOO_LARGE.into()));
+        }
         let existing = state.db.dav_node(p.id, path).await?;
         let ctype = if parent.is_calendar() { "text/calendar" } else { "text/vcard" };
         let meta = match validate_content(&ctx, &p.username, &parent, path, ctype, body, existing.as_ref()).await? {
             Ok(m) => m,
             Err(r) => return Ok(Err(format!("Refused by the calendar rules ({})", r.status()))),
         };
+        if let Some(e) = &existing {
+            if let Some(r) = bind::validate_others(&ctx, &p.username, e, &meta.ctype, body).await? {
+                return Ok(Err(format!("Refused by the rules of another calendar it is in ({})", r.status())));
+            }
+        }
         let old_size = existing.as_ref().map(|n| n.size).unwrap_or(0);
         let used = state.db.dav_principal_by_id(p.id).await?.map(|x| x.used_bytes).unwrap_or(0);
         if p.quota_bytes > 0 && used - old_size + body.len() as i64 > p.quota_bytes {
             return Ok(Err("overQuota".into()));
         }
         let section = path.split('/').next().unwrap_or("calendars").to_string();
-        let key = write_blob(state, p.id, &section, body).await?;
+        let key = write_blob(state, p.id, &section, path, body).await?;
         let etag = etag_of(body);
         let props = existing.as_ref().map(|n| n.props.clone()).unwrap_or_default();
         let ContentMeta { uid, comp, dtstart, dtend, ctype } = meta;
@@ -1029,6 +1264,9 @@ pub mod store {
             delete_blob(state, &section, &old.blob).await;
         }
         state.db.dav_usage(p.id, body.len() as i64 - old_size).await?;
+        if let Some(old) = &existing {
+            jmap_retype(state, p.id, old, &comp).await;
+        }
         record_change(state, p.id, path, false).await;
         Ok(Ok(state.db.dav_node(p.id, path).await?.ok_or_else(|| anyhow::anyhow!("stored node vanished"))?))
     }
@@ -1047,6 +1285,42 @@ pub mod store {
         Ok(true)
     }
 
+    /// Bind the resource of `src` into the calendar or address book at
+    /// `coll` as well (RFC 5842 BIND, for JMAP objects in several
+    /// collections), under its own name there or a new one when that's
+    /// taken; by the rules of that collection. The binding there if it
+    /// already has one.
+    pub async fn bind(state: &State, p: &Principal, src: &Node, coll: &str) -> Result<std::result::Result<Node, String>> {
+        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
+        let Some(parent) = state.db.dav_node(p.id, coll).await? else { return Ok(Err("No such collection".into())) };
+        if !(parent.is_calendar() || parent.is_addressbook()) || src.collection || parent.section() != src.section() {
+            return Ok(Err("Not a calendar or address book for it".into()));
+        }
+        let bindings = state.db.dav_bindings(p.id, src.resource_id).await?;
+        if let Some(b) = bindings.iter().find(|b| b.parent == coll) {
+            return Ok(Ok(b.clone()));
+        }
+        if bindings.len() >= bind::MAX_BINDINGS {
+            return Ok(Err(format!("At most {} collections", bind::MAX_BINDINGS)));
+        }
+        let mut path = format!("{coll}/{}", src.name());
+        if state.db.dav_node(p.id, &path).await?.is_some() {
+            let ext = src.name().rsplit_once('.').map(|(_, e)| e).unwrap_or(if parent.is_calendar() { "ics" } else { "vcf" });
+            path = format!("{coll}/{}.{ext}", uuid::Uuid::new_v4());
+        }
+        let Some(data) = bind::content_of(state, src).await? else { return Ok(Err("The object is gone".into())) };
+        if let Err(r) = validate_content(&ctx, &p.username, &parent, &path, &src.ctype, &data, None).await? {
+            return Ok(Err(format!("Refused by the rules of that collection ({})", r.status())));
+        }
+        let Some(id) = state.db.dav_bind(p.id, src.id, &path).await? else { return Ok(Err("The object is gone".into())) };
+        let _ = state.db.dav_change(parent.id, path.rsplit('/').next().unwrap_or(""), false).await;
+        // Zero-access: bound into another collection, it's resealed to what they share.
+        za_reseal(state, p, Some(parent.id));
+        let n = state.db.dav_node_by_id(p.id, id).await?.ok_or_else(|| anyhow::anyhow!("binding vanished"))?;
+        jmap_change(state, p.id, &n, "c").await;
+        Ok(Ok(n))
+    }
+
     /// Make a calendar ("calendar") or address book ("addressbook").
     pub async fn make_collection(state: &State, p: &Principal, path: &str, kind: &str, props: &Map<String, Value>) -> Result<()> {
         state.db.dav_put(p.id, &NewNode { path, collection: true, kind, blob: "", size: 0, etag: "", ctype: "", props, uid: "", comp: "", dtstart: None, dtend: None }).await?;
@@ -1057,11 +1331,32 @@ pub mod store {
     pub async fn read(state: &State, n: &Node) -> Result<String> {
         Ok(String::from_utf8_lossy(&read_blob(state, n).await?).into_owned())
     }
+
+    /// After calendar `coll`'s default alarms changed: rewrite its events
+    /// and tasks that use them (JMAP `useDefaultAlerts`), so they carry the
+    /// new ones. Objects that don't use them are only read, not rewritten;
+    /// the text is checked for the marker before it's parsed.
+    pub async fn refresh_default_alarms(state: &State, p: &Principal, coll: &Node) -> Result<()> {
+        for n in state.db.dav_children(p.id, &coll.path).await?.into_iter().filter(|n| !n.collection) {
+            let Ok(text) = read(state, &n).await else { continue };
+            if !text.to_ascii_uppercase().contains(jscal::USE_DEFAULT_ALERTS) {
+                continue;
+            }
+            let Ok(mut cal) = ical::parse(&text) else { continue };
+            if !jscal::apply_default_alarms(&mut cal, coll) {
+                continue;
+            }
+            if let Err(e) = put(state, p, &n.path, ical::serialize(&cal).as_bytes()).await? {
+                tracing::warn!("default alarms of {}: {e}", n.path);
+            }
+        }
+        Ok(())
+    }
 }
 
 // ------------------------------------------------------------------ helpers
 
-fn etag_of(data: &[u8]) -> String {
+pub(crate) fn etag_of(data: &[u8]) -> String {
     format!("\"{}\"", &crate::util::sha256_hex(data)[..32])
 }
 
@@ -1082,41 +1377,117 @@ pub async fn read_blob(state: &State, n: &Node) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Store an object's content for principal `pid` (sealed to the account's
-/// key when it's zero-access, src/za.rs).
-async fn write_blob(state: &State, pid: i64, section: &str, data: &[u8]) -> Result<String> {
+/// Store the content of the object at `path` for principal `pid` (sealed
+/// when the account is zero-access, src/za.rs: to its calendar's or address
+/// book's folder key, else the service key; for an object bound in several
+/// collections, to what they share).
+async fn write_blob(state: &State, pid: i64, section: &str, path: &str, data: &[u8]) -> Result<String> {
     let key = format!("dav-{}", uuid::Uuid::new_v4().simple());
     let account = state.db.dav_principal_by_id(pid).await?.and_then(|p| p.account_id);
+    let mut sealed_to = None;
     let sealed;
     let data = match crate::za::dav_key(state, account).await {
-        Some((_, k)) => {
-            sealed = crate::za::seal_dav(&k, data)?;
+        Some((acc, k)) => {
+            let to = crate::za::dav_target(state, acc, &k, pid, &binding_paths(state, pid, path).await?).await?;
+            sealed = crate::za::seal_dav(&to, data)?;
+            sealed_to = Some(to.key);
             &sealed[..]
         }
         None => data,
     };
     state.dav.for_section(section).put_raw(&key, state.blobs.seal_bytes(data)).await?;
+    if let Some(k) = sealed_to {
+        crate::za::note_dav_key(state, &key, &k).await?;
+    }
     Ok(key)
 }
 
-/// Seal a principal's existing objects to a zero-access key (migration).
+/// The paths a write to `path` lands at: the bindings of the resource
+/// there (its content is theirs too), or `path` alone for a new one.
+async fn binding_paths(state: &State, pid: i64, path: &str) -> Result<Vec<String>> {
+    let mut paths = match state.db.dav_node(pid, path).await? {
+        Some(n) if !n.collection => state.db.dav_bindings(pid, n.resource_id).await?.into_iter().map(|b| b.path).collect(),
+        _ => Vec::new(),
+    };
+    if !paths.iter().any(|p| p == path) {
+        paths.push(path.to_string());
+    }
+    Ok(paths)
+}
+
+/// Store an object a zero-access app sealed itself (`PZD1`, `PZD2`), as it
+/// is: only the server's storage encryption goes around it.
+pub(crate) async fn write_sealed_blob(state: &State, section: &str, sealed: &[u8]) -> Result<String> {
+    let sealed_to = crate::za::dav_key_ref(sealed)?;
+    let key = format!("dav-{}", uuid::Uuid::new_v4().simple());
+    state.dav.for_section(section).put_raw(&key, state.blobs.seal_bytes(sealed)).await?;
+    crate::za::note_dav_key(state, &key, &sealed_to).await?;
+    Ok(key)
+}
+
+/// A blob's stored bytes (inside the server's storage encryption only).
+pub(crate) async fn read_stored_raw(state: &State, section: &str, key: &str) -> Result<Vec<u8>> {
+    let raw = state.dav.for_section(section).get_raw(key).await?;
+    state.blobs.open_bytes(raw)
+}
+
+/// Zero-access, Open mode (src/za.rs): after a move, bind, rebind or
+/// unbind, the objects of collection `coll` (`None`: every collection) are
+/// resealed to the key they belong with, in the background. Nothing for
+/// other accounts, or with the keys locked (the app reseals).
+pub(crate) fn za_reseal(state: &State, p: &Principal, coll: Option<i64>) {
+    let Some(acc) = p.account_id else { return };
+    match coll {
+        Some(c) => crate::za::reseal_soon(state, acc, crate::za::Scope::Collection(c)),
+        None => {
+            crate::za::dirty(acc);
+            crate::za::reseal_soon(state, acc, crate::za::Scope::All);
+        }
+    }
+}
+
+/// An object's stored bytes without opening a zero-access seal: what a
+/// zero-access app reads (`PZD1`), or the plaintext of one not sealed yet.
+pub(crate) async fn read_stored_blob(state: &State, n: &Node) -> Result<Vec<u8>> {
+    if n.blob.is_empty() {
+        return Ok(vec![]);
+    }
+    let raw = state.dav.for_section(n.section()).get_raw(&n.blob).await?;
+    state.blobs.open_bytes(raw)
+}
+
+/// Seal a principal's existing objects to a zero-access key (migration):
+/// each to its collection's folder key, if one is registered already.
 pub async fn seal_existing(state: &State, p: &Principal, key: &crate::za::MailKey) -> Result<usize> {
     let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND collection = 0 AND blob <> ''")).bind(p.id).fetch_all(&state.db.pool).await?;
     let mut n = 0;
+    // Once per resource: its bindings share the object.
+    let mut done = std::collections::HashSet::new();
     for r in rows {
         let node = node_from(&r)?;
+        if !done.insert(node.resource_id) {
+            continue;
+        }
         let raw = state.dav.for_section(node.section()).get_raw(&node.blob).await?;
         let data = state.blobs.open_bytes(raw)?;
         if crate::za::is_sealed_dav(&data) {
             continue;
         }
-        let sealed = crate::za::seal_dav(key, &data)?;
-        let new_key = format!("dav-{}", uuid::Uuid::new_v4().simple());
-        state.dav.for_section(node.section()).put_raw(&new_key, state.blobs.seal_bytes(&sealed)).await?;
+        let paths: Vec<String> = state.db.dav_bindings(p.id, node.resource_id).await?.into_iter().map(|b| b.path).collect();
+        let to = crate::za::dav_target(state, p.account_id.unwrap_or(0), key, p.id, if paths.is_empty() { std::slice::from_ref(&node.path) } else { &paths }).await?;
+        let sealed = crate::za::seal_dav(&to, &data)?;
+        let new_key = write_sealed_blob(state, node.section(), &sealed).await?;
         let uid = if node.uid.starts_with("z:") || node.uid.is_empty() { node.uid.clone() } else { crate::za::hash_uid(p.account_id.unwrap_or(0), &node.uid) };
         {
             let _g = state.db.wl().await;
-            sqlx::query("UPDATE dav_nodes SET blob = $1, uid = $2, dtstart = NULL, dtend = NULL WHERE id = $3").bind(&new_key).bind(&uid).bind(node.id).execute(&state.db.pool).await?;
+            sqlx::query("UPDATE dav_nodes SET blob = $1, uid = $2, dtstart = NULL, dtend = NULL WHERE (id = $3 OR resource_id = $4) AND principal_id = $5")
+                .bind(&new_key)
+                .bind(&uid)
+                .bind(node.id)
+                .bind(node.resource_id)
+                .bind(p.id)
+                .execute(&state.db.pool)
+                .await?;
         }
         delete_blob(state, node.section(), &node.blob).await;
         n += 1;
@@ -1124,9 +1495,16 @@ pub async fn seal_existing(state: &State, p: &Principal, key: &crate::za::MailKe
     Ok(n)
 }
 
-async fn delete_blob(state: &State, section: &str, key: &str) {
+pub(crate) async fn delete_blob(state: &State, section: &str, key: &str) {
     if key.is_empty() {
         return;
+    }
+    // Which zero-access key it was sealed to (src/za.rs) goes with it.
+    {
+        let _g = state.db.wl().await;
+        if let Err(e) = sqlx::query("DELETE FROM za_dav_keys WHERE blob = $1").bind(key).execute(&state.db.pool).await {
+            tracing::debug!("dav blob key {key}: {e}");
+        }
     }
     let b = state.dav.for_section(section);
     let r = if is_db(b) {
@@ -1144,45 +1522,186 @@ async fn change_collection(state: &State, principal: i64, parent: &str) -> Optio
     state.db.dav_node(principal, parent).await.ok().flatten().filter(|n| n.collection)
 }
 
+/// Note that the resource at `path` changed (or went): in its collection's
+/// change log, the JMAP change log, and those of the collections holding
+/// its other bindings, whose members changed with it.
 pub async fn record_change(state: &State, principal: i64, path: &str, deleted: bool) {
+    note_change(state, principal, path, deleted, true).await;
+}
+
+/// `record_change`; `bindings`: also for the resource's other bindings (its
+/// content changed), not when only this binding came, went or moved.
+pub(crate) async fn note_change(state: &State, principal: i64, path: &str, deleted: bool, bindings: bool) {
     let parent = parent_of(path);
     if let Some(c) = change_collection(state, principal, &parent).await {
         let name = path.rsplit('/').next().unwrap_or("");
         let _ = state.db.dav_change(c.id, name, deleted).await;
     }
-    if !deleted {
-        if let Ok(Some(n)) = state.db.dav_node(principal, path).await {
-            jmap_change(state, principal, &n, "u").await;
+    if deleted {
+        return;
+    }
+    let Ok(Some(n)) = state.db.dav_node(principal, path).await else { return };
+    jmap_change(state, principal, &n, "u").await;
+    if bindings {
+        for b in bind::others(state, principal, &n).await.unwrap_or_default() {
+            if let Some(c) = change_collection(state, principal, &b.parent).await {
+                let _ = state.db.dav_change(c.id, b.name(), false).await;
+            }
+            jmap_change(state, principal, &b, "u").await;
         }
     }
 }
 
-/// The JMAP kind and id prefix for a DAV node (JMAP Calendars/Contacts).
-pub fn jmap_kind(n: &Node) -> Option<&'static str> {
+/// Whether a calendar collection takes `comp` objects (its
+/// supported-calendar-component-set; none stored means every kind).
+pub fn takes_component(n: &Node, comp: &str) -> bool {
+    n.prop_str("components").is_none_or(|c| c.split(',').any(|x| x.trim().eq_ignore_ascii_case(comp)))
+}
+
+/// The JMAP types a DAV node appears as, judged from the node alone
+/// (JMAP Calendars, Contacts and Tasks). A calendar is a Calendar when it
+/// takes VEVENTs and a TaskList when it takes VTODOs, so a VJOURNAL-only
+/// one (notes) is neither; a VTODO is also a Task; VJOURNALs (notes),
+/// VAVAILABILITYs and VFREEBUSYs aren't JMAP objects at all, and neither
+/// are the scheduling messages in the inbox and outbox (not calendars).
+pub fn jmap_kinds(n: &Node) -> &'static [&'static str] {
     match (n.collection, n.kind.as_str(), n.section()) {
-        (true, "calendar", _) => Some("Calendar"),
-        (true, "addressbook", _) => Some("AddressBook"),
-        (false, _, "calendars") => Some("CalendarEvent"),
-        (false, _, "addressbooks") => Some("ContactCard"),
-        _ => None,
+        (false, _, "calendars") if n.parent == itip::INBOX || n.parent == schedule::OUTBOX => &[],
+        (true, "calendar", _) => match (takes_component(n, "VEVENT"), takes_component(n, "VTODO")) {
+            (true, true) => &["Calendar", "TaskList"],
+            (true, false) => &["Calendar"],
+            (false, true) => &["TaskList"],
+            (false, false) => &[],
+        },
+        (true, "addressbook", _) => &["AddressBook"],
+        (false, _, "calendars") if !n.comp.is_empty() && !n.comp.eq_ignore_ascii_case("VEVENT") && !n.comp.eq_ignore_ascii_case("VTODO") => &[],
+        (false, _, "calendars") if n.comp.eq_ignore_ascii_case("VTODO") => &["CalendarEvent", "Task"],
+        (false, _, "calendars") => &["CalendarEvent"],
+        (false, _, "addressbooks") => &["ContactCard"],
+        _ => &[],
     }
 }
 
-/// Note a DAV change in the linked account's JMAP change log.
-pub async fn jmap_change(state: &State, principal: i64, n: &Node, op: &str) {
-    let Some(kind) = jmap_kind(n) else { return };
+/// `jmap_kinds`, also asking the collection: a VTODO in a calendar that
+/// takes no VEVENTs isn't a CalendarEvent, as that calendar isn't a JMAP
+/// Calendar. The collection is only read for VTODOs; when it's gone (the
+/// object goes with it) the node alone decides.
+async fn jmap_types(state: &State, principal: i64, n: &Node) -> &'static [&'static str] {
+    let kinds = jmap_kinds(n);
+    if kinds != ["CalendarEvent", "Task"] {
+        return kinds;
+    }
+    match state.db.dav_node(principal, &n.parent).await {
+        Ok(Some(c)) if c.collection && !takes_component(&c, "VEVENT") => &["Task"],
+        _ => kinds,
+    }
+}
+
+/// Write `op` for object `id` as each of `kinds` in the JMAP change log of
+/// the principal's account.
+/// The JMAP account whose change log a principal's changes go in: its mail
+/// account's, or for a standalone DAV account (no mail account) its own id
+/// negated, which no mail account has. JMAP reaches the latter only where
+/// it shares calendars or address books (src/jmap/shared.rs).
+pub fn jmap_account_of(p: &Principal) -> i64 {
+    p.account_id.unwrap_or(-p.id)
+}
+
+async fn log_jmap_kinds(state: &State, principal: i64, id: i64, kinds: &[&str], op: &str) {
+    if kinds.is_empty() {
+        return;
+    }
     let Ok(Some(p)) = state.db.dav_principal_by_id(principal).await else { return };
-    let Some(acc) = p.account_id else { return };
+    let acc = jmap_account_of(&p);
+    for k in kinds {
+        let _ = state.db.log_jmap_change(acc, k, id, op).await;
+    }
+}
+
+/// Note a DAV change in the linked account's JMAP change log. A JMAP
+/// object is a resource, whatever bindings it has (its calendarIds name
+/// their collections), so it's logged under the resource's id: a binding
+/// coming or going while others stay is an update of the resource, for the
+/// JMAP types the others still give it.
+pub async fn jmap_change(state: &State, principal: i64, n: &Node, op: &str) {
+    let kinds = jmap_types(state, principal, n).await;
     let op = if op == "u" && n.created_at == n.updated_at { "c" } else { op };
-    let _ = state.db.log_jmap_change(acc, kind, n.id, op).await;
-    // JMAP for Tasks sees the same calendars as task lists and VTODOs as tasks.
-    let also = match kind {
-        "Calendar" => Some("TaskList"),
-        "CalendarEvent" if n.comp.eq_ignore_ascii_case("VTODO") => Some("Task"),
-        _ => None,
-    };
-    if let Some(k) = also {
-        let _ = state.db.log_jmap_change(acc, k, n.id, op).await;
+    if n.collection {
+        log_jmap_kinds(state, principal, n.id, kinds, op).await;
+        return;
+    }
+    let mut kept: Vec<&'static str> = vec![];
+    for b in bind::others(state, principal, n).await.unwrap_or_default() {
+        for k in jmap_types(state, principal, &b).await {
+            if !kept.contains(k) {
+                kept.push(k);
+            }
+        }
+    }
+    let (still, only): (Vec<&'static str>, Vec<&'static str>) = kinds.iter().copied().partition(|k| kept.contains(k));
+    log_jmap_kinds(state, principal, n.resource_id, &still, "u").await;
+    log_jmap_kinds(state, principal, n.resource_id, &only, op).await;
+}
+
+/// Note a change to a collection's properties in the JMAP change log: always
+/// an update (the collection's creation was logged when it was made), even
+/// within the second it was made.
+pub async fn jmap_collection_updated(state: &State, principal: i64, n: &Node) {
+    let kinds = jmap_types(state, principal, n).await;
+    log_jmap_kinds(state, principal, n.id, kinds, "u").await;
+}
+
+/// The JMAP types an object stops and starts being when a write changes
+/// its component from `old` to `new` (an event rewritten as a note, say).
+pub fn jmap_retyped(old: &[&'static str], new: &[&'static str]) -> (Vec<&'static str>, Vec<&'static str>) {
+    (old.iter().filter(|k| !new.contains(k)).copied().collect(), new.iter().filter(|k| !old.contains(k)).copied().collect())
+}
+
+/// The JMAP types a resource has through any of its bindings.
+async fn resource_types(state: &State, principal: i64, resource: i64) -> Vec<&'static str> {
+    let mut out = vec![];
+    for b in state.db.dav_bindings(principal, resource).await.unwrap_or_default() {
+        for k in jmap_types(state, principal, &b).await {
+            if !out.contains(k) {
+                out.push(*k);
+            }
+        }
+    }
+    out
+}
+
+/// After a MOVE or REBIND took a resource that had JMAP types `before`
+/// into another collection: the types that no longer see it (an event
+/// moved into a notes or VTODO-only calendar, say) log it destroyed, and
+/// with `came_too` the types that now do log it created. (A MOVE's new
+/// binding already logged its creation; a REBIND keeps the binding, whose
+/// update logged next then reads as a creation.)
+pub(crate) async fn jmap_rebound(state: &State, principal: i64, resource: i64, before: &[&'static str], came_too: bool) {
+    let after = resource_types(state, principal, resource).await;
+    let (gone, came) = jmap_retyped(before, &after);
+    log_jmap_kinds(state, principal, resource, &gone, "d").await;
+    if came_too {
+        log_jmap_kinds(state, principal, resource, &came, "c").await;
+    }
+}
+
+/// Before `record_change` for a write that replaced `old` (and every other
+/// binding of its resource) with a `comp` object: the JMAP types that no
+/// longer see it log it destroyed, and those that now do log it created
+/// (so the update logged next still reads as a creation to them).
+pub(crate) async fn jmap_retype(state: &State, principal: i64, old: &Node, comp: &str) {
+    if old.collection || old.comp.eq_ignore_ascii_case(comp) {
+        return;
+    }
+    let mut nodes = vec![old.clone()];
+    nodes.extend(bind::others(state, principal, old).await.unwrap_or_default());
+    for n in nodes {
+        // The other bindings already hold the new content; judge them as they were.
+        let before = jmap_types(state, principal, &Node { comp: old.comp.clone(), ..n.clone() }).await;
+        let after = jmap_types(state, principal, &Node { comp: comp.to_string(), ..n.clone() }).await;
+        let (gone, came) = jmap_retyped(before, after);
+        log_jmap_kinds(state, principal, n.resource_id, &gone, "d").await;
+        log_jmap_kinds(state, principal, n.resource_id, &came, "c").await;
     }
 }
 
@@ -1400,6 +1919,11 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
     if let Some(r) = locks::check_write(ctx, user, path, h, false).await? {
         return Ok(r);
     }
+    if let Some(e) = &existing {
+        if let Some(r) = locks::check_resource(ctx, user, e, h).await? {
+            return Ok(r);
+        }
+    }
     if let Some(code) = check_conditional(h, existing.as_ref().map(|n| n.etag.as_str())) {
         return Ok(empty(code));
     }
@@ -1437,6 +1961,11 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
         Err(r) => return Ok(r),
     };
     let ContentMeta { uid, comp, dtstart, dtend, ctype } = meta;
+    if let Some(e) = &existing {
+        if let Some(r) = bind::validate_others(ctx, user, e, &ctype, &body).await? {
+            return Ok(r);
+        }
+    }
     // Implicit scheduling (RFC 6638): may add SCHEDULE-STATUS and SEQUENCE.
     let body: Bytes = if parent.is_calendar() && itip::on(st) {
         let old = match &existing {
@@ -1463,7 +1992,7 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
         return Ok(precondition(StatusCode::INSUFFICIENT_STORAGE, DAV, "quota-not-exceeded"));
     }
     let section = path.split('/').next().unwrap_or("files").to_string();
-    let key = write_blob(st, pid, &section, &body).await?;
+    let key = write_blob(st, pid, &section, path, &body).await?;
     let etag = etag_of(&body);
     let mut props = existing.as_ref().map(|n| n.props.clone()).unwrap_or_default();
     // RFC 6638 3.2.10: a client's write gives the object a new Schedule-Tag;
@@ -1480,6 +2009,9 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
         delete_blob(st, &section, &old.blob).await;
     }
     st.db.dav_usage(pid, body.len() as i64 - old_size).await?;
+    if let Some(old) = &existing {
+        jmap_retype(st, pid, old, &comp).await;
+    }
     record_change(st, pid, path, false).await;
     if existing.is_some() && parent.is_calendar() {
         attach::sweep(ctx).await?;
@@ -1535,47 +2067,6 @@ async fn add_member(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result
         r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&href_node(user, &new_path, false))?);
     }
     Ok(r)
-}
-
-/// BIND, UNBIND and REBIND (RFC 5842) on a collection. REBIND moves a
-/// resource into it under a new name and UNBIND removes one; BIND (a
-/// second name for the same resource) isn't allowed for anything here.
-async fn binding(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8], method: &str) -> Result<Response> {
-    let Target::Node(user, coll) = t else { return Ok(empty(StatusCode::METHOD_NOT_ALLOWED)) };
-    let Some(c) = ctx.state.db.dav_node(ctx.principal.id, coll).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
-    if !c.collection {
-        return Ok(empty(StatusCode::METHOD_NOT_ALLOWED));
-    }
-    let doc = match crate::xml::parse(body) {
-        Ok(d) if d.is(DAV, &method.to_ascii_lowercase()) => d,
-        _ => return Ok(empty(StatusCode::BAD_REQUEST)),
-    };
-    let Some(segment) = doc.child(DAV, "segment").map(|s| s.text().trim().to_string()) else { return Ok(empty(StatusCode::BAD_REQUEST)) };
-    if segment.is_empty() || segment.contains('/') || segment == "." || segment == ".." {
-        return Ok(precondition(StatusCode::FORBIDDEN, DAV, "name-allowed"));
-    }
-    let member = format!("{coll}/{segment}");
-    match method {
-        "UNBIND" => {
-            let r = delete(ctx, &Target::Node(user.clone(), member), h).await?;
-            Ok(if r.status() == StatusCode::NO_CONTENT { empty(StatusCode::OK) } else { r })
-        }
-        "BIND" => Ok(precondition(StatusCode::FORBIDDEN, DAV, "binding-allowed")),
-        _ => {
-            let Some(href) = doc.child(DAV, "href").map(|x| x.text().trim().to_string()) else { return Ok(empty(StatusCode::BAD_REQUEST)) };
-            let Some(Target::Node(su, src)) = target(&href) else { return Ok(precondition(StatusCode::FORBIDDEN, DAV, "cross-server-binding")) };
-            if su != *user {
-                return Ok(precondition(StatusCode::FORBIDDEN, DAV, "cross-server-binding"));
-            }
-            let mut h2 = h.clone();
-            h2.insert("destination", HeaderValue::from_str(&href_node(user, &member, false))?);
-            let r = copy_move(ctx, &Target::Node(su, src), &h2, true).await?;
-            Ok(match r.status() {
-                StatusCode::NO_CONTENT => empty(StatusCode::OK),
-                _ => r,
-            })
-        }
-    }
 }
 
 /// If-Schedule-Tag-Match (RFC 6638 8.3): the object's scheduling version.
@@ -1688,23 +2179,48 @@ async fn delete(ctx: &Ctx, t: &Target, h: &HeaderMap) -> Result<Response> {
     if let Some(code) = check_schedule_tag(h, Some(&n)) {
         return Ok(empty(code));
     }
+    remove_binding(ctx, user, path, &n, h).await
+}
+
+/// Remove the binding at `path` to `n` (DELETE, UNBIND: RFC 5842 2.6, 5).
+/// The resource goes with its last binding, and only then are attendees
+/// told of a cancelled event and sharers of a deleted one.
+pub(crate) async fn remove_binding(ctx: &Ctx, user: &str, path: &str, n: &Node, h: &HeaderMap) -> Result<Response> {
+    let st = &ctx.state;
     if let Some(r) = locks::check_write(ctx, user, path, h, n.collection).await? {
         return Ok(r);
     }
-    let old = if !n.collection && n.section() == "calendars" && itip::on(st) && !path.starts_with(itip::INBOX) {
-        ical::parse(&String::from_utf8_lossy(&read_blob(st, &n).await?)).ok()
+    let others = bind::others(st, ctx.principal.id, n).await?;
+    let last = others.is_empty();
+    let old = if last && !n.collection && n.section() == "calendars" && itip::on(st) && !path.starts_with(itip::INBOX) {
+        ical::parse(&String::from_utf8_lossy(&read_blob(st, n).await?)).ok()
     } else {
         None
     };
-    let before = if ctx.me.is_some() && !n.collection { Some(String::from_utf8_lossy(&read_blob(st, &n).await?).into_owned()) } else { None };
+    let before = if last && ctx.me.is_some() && !n.collection { Some(String::from_utf8_lossy(&read_blob(st, n).await?).into_owned()) } else { None };
+    // A calendar going takes the events it holds the last binding of with
+    // it: their attendees are told, as for a DELETE of each (RFC 6638 3.2).
+    let inside = if n.collection && n.section() == "calendars" && itip::on(st) && !path.starts_with(itip::INBOX) && !attach::touches(path) {
+        scheduling_objects_in(st, ctx.principal.id, path).await?
+    } else {
+        vec![]
+    };
     remove_tree(ctx, path).await?;
+    // Zero-access: the bindings left may now share a folder key.
+    let mut parents: Vec<&str> = others.iter().filter(|o| !o.collection).map(|o| o.parent.as_str()).collect();
+    parents.dedup();
+    for parent in parents {
+        if let Some(c) = st.db.dav_node(ctx.principal.id, parent).await? {
+            za_reseal(st, &ctx.principal, Some(c.id));
+        }
+    }
     if let Some(text) = &before {
         share::announce_change(ctx, path, "destroyed", text).await;
     }
-    if let Some(old) = &old {
-        let no_reply = header_str(h, "schedule-reply").is_some_and(|v| v.trim().eq_ignore_ascii_case("F"));
+    let no_reply = header_str(h, "schedule-reply").is_some_and(|v| v.trim().eq_ignore_ascii_case("F"));
+    for (at, old) in old.iter().map(|o| (path, o)).chain(inside.iter().map(|(p, o)| (p.as_str(), o))) {
         if let Err(e) = itip::on_change(st, &ctx.principal, itip::Change { old: Some(old), new: None, no_reply }).await {
-            tracing::warn!("scheduling {path}: {e:#}");
+            tracing::warn!("scheduling {at}: {e:#}");
         }
     }
     if n.section() == "calendars" && !attach::touches(path) {
@@ -1713,9 +2229,37 @@ async fn delete(ctx: &Ctx, t: &Target, h: &HeaderMap) -> Result<Response> {
     Ok(empty(StatusCode::NO_CONTENT))
 }
 
+/// The scheduling objects (events with an organizer) under collection
+/// `path` whose resources have no binding outside it, once each: those its
+/// removal deletes. Others aren't kept in memory.
+async fn scheduling_objects_in(st: &State, pid: i64, path: &str) -> Result<Vec<(String, ical::Comp)>> {
+    let nodes: Vec<Node> = st.db.dav_subtree(pid, path).await?.into_iter().filter(|x| !x.collection && !attach::touches(&x.path)).collect();
+    if nodes.is_empty() {
+        return Ok(vec![]);
+    }
+    let resources: Vec<i64> = nodes.iter().map(|x| x.resource_id).collect();
+    let elsewhere = st.db.dav_bound_outside(pid, path, &resources).await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for x in nodes {
+        if elsewhere.contains(&x.resource_id) || !seen.insert(x.resource_id) {
+            continue;
+        }
+        let Ok(data) = read_blob(st, &x).await else { continue };
+        if !data.windows(9).any(|w| w.eq_ignore_ascii_case(b"ORGANIZER")) {
+            continue;
+        }
+        if let Ok(c) = ical::parse(&String::from_utf8_lossy(&data)) {
+            out.push((x.path, c));
+        }
+    }
+    Ok(out)
+}
+
 async fn remove_tree(ctx: &Ctx, path: &str) -> Result<()> {
     let st = &ctx.state;
     let nodes = st.db.dav_delete(ctx.principal.id, path).await?;
+    links::forget_deleted(st, ctx.principal.id, &nodes).await;
     let mut freed = 0;
     for n in &nodes {
         delete_blob(st, n.section(), &n.blob).await;
@@ -1793,7 +2337,8 @@ async fn mkcol(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8], calendar: bool
         _ => {}
     }
     if kind == "calendar" {
-        props.insert("components".into(), json!("VEVENT,VTODO,VJOURNAL"));
+        // RFC 7953 7.1: VAVAILABILITY too, advertised where it's taken.
+        props.insert("components".into(), json!("VEVENT,VTODO,VJOURNAL,VAVAILABILITY"));
     }
     // Apply the requested properties (atomically: reject all on any failure).
     let failures = props::apply_set(&kind, &mut props, &set_props);
@@ -1874,6 +2419,7 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
         remove_tree(ctx, &dst).await?;
     }
     let nodes = if node.collection && depth_inf { st.db.dav_subtree(pid, src).await? } else { vec![node.clone()] };
+    let types_before = if mv && !node.collection { resource_types(st, pid, node.resource_id).await } else { vec![] };
     let mut added = 0i64;
     for n in &nodes {
         let new_path = format!("{dst}{}", &n.path[src.len()..]);
@@ -1882,19 +2428,34 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
         } else {
             let data = read_blob(st, n).await?;
             added += n.size;
-            write_blob(st, pid, n.section(), &data).await?
+            write_blob(st, pid, n.section(), &new_path, &data).await?
         };
         let props = n.props.clone();
+        // A move keeps the resource (and so its other bindings' object);
+        // a copy is a new one with an object of its own.
+        let resource = if mv { Some(n.resource_id) } else { None };
         st.db
-            .dav_put(pid, &NewNode { path: &new_path, collection: n.collection, kind: &n.kind, blob: &blob, size: n.size, etag: &n.etag, ctype: &n.ctype, props: &props, uid: &n.uid, comp: &n.comp, dtstart: n.dtstart, dtend: n.dtend })
+            .dav_put_as(pid, &NewNode { path: &new_path, collection: n.collection, kind: &n.kind, blob: &blob, size: n.size, etag: &n.etag, ctype: &n.ctype, props: &props, uid: &n.uid, comp: &n.comp, dtstart: n.dtstart, dtend: n.dtend }, resource)
             .await?;
-        record_change(st, pid, &new_path, false).await;
+        note_change(st, pid, &new_path, false, false).await;
     }
     if mv {
         // Remove the source rows without deleting blobs now owned by the destination.
-        st.db.dav_delete(pid, src).await?;
-        record_change(st, pid, src, true).await;
+        let gone = st.db.dav_delete(pid, src).await?;
+        note_change(st, pid, src, true, false).await;
+        // JMAP: moved collections are new ones (new ids), so the old ones
+        // go; a moved object keeps its resource, and so its id, but may stop
+        // being an event or task where it went.
+        for c in gone.iter().filter(|c| c.collection) {
+            log_jmap_kinds(st, pid, c.id, jmap_kinds(c), "d").await;
+        }
+        if !node.collection {
+            jmap_rebound(st, pid, node.resource_id, &types_before, false).await;
+        }
         locks::drop_locks(st, pid, src).await;
+        // Zero-access: moved objects keep their seal; resealed to the
+        // destination's key (a moved collection is a new one: everything).
+        za_reseal(st, &ctx.principal, (!node.collection).then_some(dp.id));
     } else if added > 0 {
         st.db.dav_usage(pid, added).await?;
     }
@@ -1909,18 +2470,29 @@ pub async fn export_into<W: std::io::Write + std::io::Seek>(state: &State, accou
     let Some(p) = state.db.dav_principal_for_account(account_id).await? else { return Ok(()) };
     let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 ORDER BY path")).bind(p.id).fetch_all(&state.db.pool).await?;
     let mut collections = serde_json::Map::new();
+    // Resources bound more than once (RFC 5842): every binding is a file of
+    // its own (any importer gets them all), and `.bindings.json` says which
+    // are the same resource, so an import here binds them again.
+    let mut bound: std::collections::HashMap<i64, Vec<String>> = Default::default();
     for r in rows {
         let n = node_from(&r)?;
         if n.collection {
             collections.insert(n.path.clone(), json!({"kind": n.kind, "props": n.props}));
             continue;
         }
+        bound.entry(n.resource_id).or_default().push(n.path.clone());
         let data = read_blob(state, &n).await?;
         z.start_file(format!("dav/{}", n.path), opt)?;
         z.write_all(&data)?;
     }
     z.start_file("dav/.collections.json", opt)?;
     z.write_all(serde_json::to_vec(&collections)?.as_slice())?;
+    let mut groups: Vec<Vec<String>> = bound.into_values().filter(|g| g.len() > 1).collect();
+    if !groups.is_empty() {
+        groups.sort();
+        z.start_file(format!("dav/{}", bind::MANIFEST), opt)?;
+        z.write_all(serde_json::to_vec(&json!({"version": 1, "groups": groups}))?.as_slice())?;
+    }
     Ok(())
 }
 
@@ -1930,6 +2502,10 @@ pub async fn import_entry(state: &State, account_id: i64, name: &str, data: &[u8
     let Some(p) = principal_for_account(state, &acc).await? else { return Ok(false) };
     ensure_homes(state, &p).await?;
     let rel = name.trim_start_matches("dav/");
+    if rel == bind::MANIFEST {
+        bind::import_manifest(state, &p, data).await?;
+        return Ok(false);
+    }
     if rel == ".collections.json" {
         let cols: Map<String, Value> = serde_json::from_slice(data).unwrap_or_default();
         for (path, v) in cols {
@@ -1982,7 +2558,7 @@ pub async fn import_entry(state: &State, account_id: i64, name: &str, data: &[u8
     } else if let Some(g) = mime_guess::from_path(rel).first() {
         ctype = g.to_string();
     }
-    let key = write_blob(state, p.id, section, data).await?;
+    let key = write_blob(state, p.id, section, rel, data).await?;
     let e = Map::new();
     let old = state.db.dav_node(p.id, rel).await?;
     state.db.dav_put(p.id, &NewNode { path: rel, collection: false, kind: "", blob: &key, size: data.len() as i64, etag: &etag_of(data), ctype: &ctype, props: &e, uid: &uid, comp: &comp, dtstart: ds, dtend: de }).await?;
@@ -2017,8 +2593,24 @@ pub async fn sweep_orphans(state: &State, grace: i64) -> Result<usize> {
             }
         }
     }
+    // Zero-access key notes (src/za.rs) of blobs no node refers to any more.
+    // One noted while its node is being written may go too: a reseal pass
+    // reads such a blob's header and notes it again.
+    let noted: Vec<String> = sqlx::query("SELECT blob FROM za_dav_keys").fetch_all(&state.db.pool).await?.iter().map(|r| r.get(0)).collect();
+    for k in noted.iter().filter(|k| !used.contains(*k)) {
+        let _g = state.db.wl().await;
+        let _ = sqlx::query("DELETE FROM za_dav_keys WHERE blob = $1").bind(k).execute(&state.db.pool).await;
+    }
     Ok(removed)
 }
+
+#[cfg(test)]
+#[path = "prefer_tests.rs"]
+mod prefer_tests;
+
+#[cfg(test)]
+#[path = "jmap_kinds_tests.rs"]
+mod jmap_kinds_tests;
 
 #[cfg(test)]
 mod tests {

@@ -77,6 +77,8 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
             UNIQUE (principal_id, path))"),
         s("CREATE INDEX IF NOT EXISTS dav_nodes_parent ON dav_nodes (principal_id, parent)"),
         s("CREATE INDEX IF NOT EXISTS dav_nodes_uid ON dav_nodes (principal_id, parent, uid)"),
+        // A collection's members a page at a time, in name order (src/jmap/za_dav.rs).
+        s("CREATE INDEX IF NOT EXISTS dav_nodes_parent_path ON dav_nodes (principal_id, parent, path)"),
         s("CREATE TABLE IF NOT EXISTS dav_changes (id {id}, collection_id {int} NOT NULL, name TEXT NOT NULL,
             deleted {int} NOT NULL DEFAULT 0, ts {int} NOT NULL)"),
         s("CREATE INDEX IF NOT EXISTS dav_changes_coll ON dav_changes (collection_id, id)"),
@@ -121,10 +123,40 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         // ---- zero-access folder key records (src/jmap/za_rest.rs)
         s("CREATE TABLE IF NOT EXISTS za_folders (account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, folder TEXT NOT NULL,
             version {int} NOT NULL, record TEXT NOT NULL, created_at {int} NOT NULL, PRIMARY KEY (account_id, folder, version))"),
+        // ---- the key each sealed DAV blob is sealed to (src/za.rs, `KeyRef`), so
+        // reseal passes find what isn't sealed to its collection's key in SQL
+        s("CREATE TABLE IF NOT EXISTS za_dav_keys (blob TEXT PRIMARY KEY, key_ref TEXT NOT NULL)"),
+        // ---- zero-access Web Push (src/jmap/za_events.rs); the code is kept as its SHA-256
+        s("CREATE TABLE IF NOT EXISTS za_push_subscriptions (id {id}, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            device_client_id TEXT NOT NULL, url TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, expires_at {int} NOT NULL,
+            verification_code TEXT NOT NULL, verified {int} NOT NULL DEFAULT 0, last_state TEXT NOT NULL DEFAULT '', baseline TEXT NOT NULL DEFAULT '',
+            created_at {int} NOT NULL)"),
+        s("CREATE INDEX IF NOT EXISTS za_push_subscriptions_acc ON za_push_subscriptions (account_id, device_client_id)"),
+        s("CREATE INDEX IF NOT EXISTS za_push_subscriptions_expires ON za_push_subscriptions (expires_at)"),
         // ---- DAV sharing (src/dav/share.rs)
         s("CREATE TABLE IF NOT EXISTS dav_acl (node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
             grantee_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, access TEXT NOT NULL, PRIMARY KEY (node_id, grantee_id))"),
         s("CREATE INDEX IF NOT EXISTS dav_acl_grantee ON dav_acl (grantee_id)"),
+        // ---- what each person chose for a collection they see (JMAP
+        // isSubscribed/isVisible): read a principal at a time, by the key.
+        s("CREATE TABLE IF NOT EXISTS dav_user_props (principal_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
+            node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE, props TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (principal_id, node_id))"),
+        // Changes only one person sees in an account shared with them (their
+        // own color, isSubscribed, ...): its JMAP /changes there read these
+        // besides the owner's (src/jmap/shared.rs), by this index.
+        s("CREATE TABLE IF NOT EXISTS shared_changes (id {id}, viewer_id {int} NOT NULL, owner_id {int} NOT NULL, kind TEXT NOT NULL,
+            obj_id {int} NOT NULL, ts {int} NOT NULL)"),
+        s("CREATE INDEX IF NOT EXISTS shared_changes_view ON shared_changes (viewer_id, owner_id, kind, id)"),
+        // ---- public read-only file links (src/dav/links.rs): a link is to a
+        // resource (it follows MOVEs and overwrites, not COPYs); only the
+        // token's SHA-256 is kept. The unique key answers every download;
+        // the owner index lists and cleans up a principal's links; the
+        // expiry index serves the daily prune.
+        s("CREATE TABLE IF NOT EXISTS dav_links (id {id}, principal_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
+            resource_id {int} NOT NULL, token_hash TEXT NOT NULL UNIQUE, prefix TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
+            created_at {int} NOT NULL, expires_at {int} NOT NULL)"),
+        s("CREATE INDEX IF NOT EXISTS dav_links_owner ON dav_links (principal_id, resource_id)"),
+        s("CREATE INDEX IF NOT EXISTS dav_links_expires ON dav_links (expires_at)"),
         // ---- JMAP notifications and masked addresses
         s("CREATE TABLE IF NOT EXISTS jmap_notifications (id {id}, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
             kind TEXT NOT NULL, data TEXT NOT NULL, created_at {int} NOT NULL)"),
@@ -135,6 +167,14 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         // ---- IMAP ANNOTATE (RFC 5257): owner 0 = shared value
         s("CREATE TABLE IF NOT EXISTS annotations (message_id {int} NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
             owner_id {int} NOT NULL, entry TEXT NOT NULL, value {blob} NOT NULL, PRIMARY KEY (message_id, owner_id, entry))"),
+        // ---- Send As / Send on Behalf grants (src/delegation.rs): the account
+        // may send as the mailbox at `address`. The unique key answers the
+        // check at every submission; the address index, the mailbox's
+        // delegates and its removal.
+        s("CREATE TABLE IF NOT EXISTS send_delegations (id {id}, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            address TEXT NOT NULL, kind TEXT NOT NULL, created_at {int} NOT NULL, copy_to_sent {int} NOT NULL DEFAULT 0,
+            UNIQUE (account_id, address))"),
+        s("CREATE INDEX IF NOT EXISTS send_delegations_address ON send_delegations (address)"),
     ]
 }
 
@@ -161,8 +201,26 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
     let _ = sqlx::query(&format!("ALTER TABLE mailboxes ADD COLUMN retention_days {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
     // Directory changes: the change that made the person visible (created vs updated in JMAP).
     let _ = sqlx::query(&format!("ALTER TABLE directory_changes ADD COLUMN added {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
+    // Send As / on Behalf grants: file a copy in the mailbox's Sent.
+    let _ = sqlx::query(&format!("ALTER TABLE send_delegations ADD COLUMN copy_to_sent {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
     // Uploads: when the blob was created (sweep).
     let _ = sqlx::query(&format!("ALTER TABLE blob_refs ADD COLUMN created_at {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
+    // DAV bindings (RFC 5842, src/dav/bind.rs): each node row is a binding to
+    // a resource; the rows of one resource share its id (the id of the row
+    // that first held it). Rows from before are each a resource of their own.
+    let _ = sqlx::query(&format!("ALTER TABLE dav_nodes ADD COLUMN resource_id {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
+    // Zero-access folder keys (src/za.rs): the record's public key, and
+    // whether the app proved the service key when registering it (and under
+    // which service key version). Only proven keys are sealed to; records
+    // from before stay unproven until registered again with a proof.
+    for col in ["public_key TEXT NOT NULL DEFAULT ''".to_string(), format!("verified {int} NOT NULL DEFAULT 0"), format!("service_version {int} NOT NULL DEFAULT 0")] {
+        let _ = sqlx::query(&format!("ALTER TABLE za_folders ADD COLUMN {col}")).execute(&db.pool).await;
+    }
+    // Zero-access push subscriptions (src/jmap/za_events.rs): the mailboxes
+    // as each last heard of them.
+    let _ = sqlx::query("ALTER TABLE za_push_subscriptions ADD COLUMN baseline TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
+    sqlx::query("CREATE INDEX IF NOT EXISTS dav_nodes_resource ON dav_nodes (resource_id)").execute(&db.pool).await?;
+    sqlx::query("UPDATE dav_nodes SET resource_id = id WHERE resource_id = 0").execute(&db.pool).await?;
     if full_text {
         if let Err(e) = full_text_index(db).await {
             tracing::warn!("full-text index unavailable, searches will scan: {e:#}");
@@ -306,6 +364,65 @@ pub async fn fts_candidates(db: &Db, mailbox_id: i64, key: &crate::imap::search:
                 "SELECT m.uid FROM messages m LEFT JOIN message_fts f ON f.id = m.id WHERE m.mailbox_id = $1 AND (f.id IS NULL OR f.text ILIKE $2)",
             )
             .bind(mailbox_id)
+            .bind(like)
+            .fetch_all(&db.pool)
+            .await
+        }
+    };
+    match rows {
+        Ok(r) => Some(r.iter().map(|x| x.get::<i64, _>(0)).collect()),
+        Err(e) => {
+            tracing::debug!("fts query: {e}");
+            None
+        }
+    }
+}
+
+/// Ids of an account's messages that might contain `term` (lowercase) in
+/// their headers or body text: the indexed ones that do, and every one not
+/// indexed yet. None when the index can't answer (off, or the query failed);
+/// the caller then has to look at every message. Zero-access messages are
+/// never indexed, so they're always candidates.
+///
+/// On SQLite, terms shorter than a trigram can't use the FTS5 index; they
+/// scan the indexed text instead (stored lowercased, so `instr` matches as
+/// case-insensitively as the search), which still spares reading and
+/// parsing every message.
+pub async fn fts_account_candidates(db: &Db, account_id: i64, term: &str) -> Option<std::collections::HashSet<i64>> {
+    use sqlx::Row;
+    if !db.fts.load(std::sync::atomic::Ordering::Relaxed) || term.is_empty() {
+        return None;
+    }
+    let rows = match db.kind {
+        DatabaseKind::Sqlite if term.chars().count() < 3 => {
+            sqlx::query(
+                "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id LEFT JOIN message_fts f ON f.rowid = m.id
+                 WHERE b.account_id = $1 AND (f.rowid IS NULL OR instr(f.text, $2) > 0)",
+            )
+            .bind(account_id)
+            .bind(term)
+            .fetch_all(&db.pool)
+            .await
+        }
+        DatabaseKind::Sqlite => {
+            let phrase = format!("\"{}\"", term.replace('"', "\"\""));
+            sqlx::query(
+                "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id WHERE b.account_id = $1
+                 AND (m.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH $2)
+                      OR NOT EXISTS (SELECT 1 FROM message_fts f WHERE f.rowid = m.id))",
+            )
+            .bind(account_id)
+            .bind(phrase)
+            .fetch_all(&db.pool)
+            .await
+        }
+        DatabaseKind::Postgres => {
+            let like = format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            sqlx::query(
+                "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id LEFT JOIN message_fts f ON f.id = m.id
+                 WHERE b.account_id = $1 AND (f.id IS NULL OR f.text ILIKE $2)",
+            )
+            .bind(account_id)
             .bind(like)
             .fetch_all(&db.pool)
             .await

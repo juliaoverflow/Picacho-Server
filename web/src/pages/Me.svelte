@@ -112,6 +112,30 @@
       toast.error(err);
     }
   }
+
+  let profileBusy = $state(false);
+  // Bumped to reload the app password list after a profile made one.
+  let appPasswordsVersion = $state(0);
+  // The profile carries a new app password, so it's made on POST and saved
+  // from memory rather than linked.
+  async function downloadProfile() {
+    profileBusy = true;
+    try {
+      const r = await post('/me/apple-profile');
+      const url = URL.createObjectURL(new Blob([r.profile], { type: 'application/x-apple-aspen-config' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = r.filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      appPasswordsVersion++;
+      toast.ok('Profile downloaded. It includes a new app password.');
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      profileBusy = false;
+    }
+  }
 </script>
 
 <div class="me">
@@ -188,7 +212,7 @@
       <div class="card">
         <h3>App passwords</h3>
         <p class="sub">Give each mail, calendar or contacts app its own password you can revoke any time.{servers?.jmap ? ' JMAP clients connect at ' : ''}{#if servers?.jmap}<code>{servers.jmap}</code>.{/if}</p>
-        <AppPasswords />
+        {#key appPasswordsVersion}<AppPasswords />{/key}
       </div>
       {#if ui.status?.auth?.provider}
         <div class="card row">
@@ -198,8 +222,8 @@
       {/if}
       {#if servers?.apple_profile}
         <div class="card row">
-          <div style="flex:1"><h3>Apple devices</h3><p class="sub" style="margin:0">Install a profile that sets up Mail, Calendar and Contacts on iPhone, iPad or Mac.</p></div>
-          <a class="btn" href={servers.apple_profile}><Icon name="download" size={16} /> Download profile</a>
+          <div style="flex:1"><h3>Apple devices</h3><p class="sub" style="margin:0">Install a profile that sets up Mail, Calendar and Contacts on iPhone, iPad or Mac. It includes a new app password, which you can revoke above.</p></div>
+          <button class="btn" disabled={profileBusy} onclick={downloadProfile}><Icon name="download" size={16} /> Download profile</button>
         </div>
       {/if}
     {:else if tab === 'dav'}

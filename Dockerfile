@@ -8,6 +8,9 @@ RUN npm run build
 
 FROM rust:1-bookworm AS build
 WORKDIR /src
+# Patched crates ([patch.crates-io] in Cargo.toml) from ../Picacho-Patches:
+#   docker build --build-context patches=../Picacho-Patches .
+COPY --from=patches mail-auth /Picacho-Patches/mail-auth
 COPY . .
 COPY --from=web /web/dist web/dist
 RUN cargo build --release --locked

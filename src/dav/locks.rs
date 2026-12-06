@@ -1,6 +1,10 @@
 //! WebDAV locking (RFC 4918 sections 6-7, 9.10-9.11, 10.4): exclusive and
 //! shared write locks, depth 0/infinity, lock-null (unmapped URL) locks,
 //! refresh, and evaluation of the If header.
+//!
+//! A lock is rooted at the URL it was taken on, and locks the resource
+//! there: through its other bindings (RFC 5842) too, which show it in
+//! their lockdiscovery and need its token to change the resource.
 use super::*;
 use crate::xml::Writer;
 
@@ -39,9 +43,15 @@ fn covers(l: &Lock, path: &str) -> bool {
     l.path == path || (l.depth_infinite && path.starts_with(&format!("{}/", l.path)))
 }
 
-/// Locks that apply to `path` (its own and inherited ones).
+/// Locks that apply to `path` (its own and inherited ones), and to its
+/// resource through its other bindings.
 pub async fn active_for(st: &State, principal: i64, path: &str) -> Vec<Lock> {
-    all_locks(st, principal).await.into_iter().filter(|l| covers(l, path)).collect()
+    let locks = all_locks(st, principal).await;
+    if locks.is_empty() {
+        return locks;
+    }
+    let aliases = st.db.dav_aliases(principal, path).await.unwrap_or_default();
+    locks.into_iter().filter(|l| covers(l, path) || aliases.iter().any(|a| covers(l, a))).collect()
 }
 
 pub async fn drop_locks(st: &State, principal: i64, path: &str) {
@@ -73,7 +83,7 @@ pub fn write_activelock(w: &mut Writer, l: &Lock, user: &str) {
     w.text_el(DAV, "href", &l.token);
     w.close(DAV, "locktoken");
     w.open(DAV, "lockroot");
-    w.text_el(DAV, "href", &href_node(user, &l.path, true).trim_end_matches('/').to_string());
+    w.text_el(DAV, "href", href_node(user, &l.path, true).trim_end_matches('/'));
     w.close(DAV, "lockroot");
     w.close(DAV, "activelock");
 }
@@ -177,11 +187,16 @@ async fn eval_if(ctx: &Ctx, user: &str, path: &str, lists: &[List]) -> bool {
     for (p, ls) in groups {
         let node = if p == "\0foreign" { None } else { st.db.dav_node(ctx.principal.id, &p).await.ok().flatten() };
         let etag = node.as_ref().map(|n| n.etag.clone()).unwrap_or_default();
+        // A lock taken through another binding of the resource is on it too.
+        let aliases = match &node {
+            Some(n) if !n.collection && !locks.is_empty() => st.db.dav_aliases(ctx.principal.id, &p).await.unwrap_or_default(),
+            _ => vec![],
+        };
         let mut any = false;
         for l in ls {
             let ok = l.conds.iter().all(|(not, c)| {
                 let v = match c {
-                    Cond::Token(t) => locks.iter().any(|lk| &lk.token == t && covers(lk, &p)),
+                    Cond::Token(t) => locks.iter().any(|lk| &lk.token == t && (covers(lk, &p) || aliases.iter().any(|a| covers(lk, a)))),
                     Cond::Etag(e) => node.is_some() && !etag.is_empty() && *e == etag,
                 };
                 v != *not
@@ -227,6 +242,37 @@ pub async fn check_write(ctx: &Ctx, user: &str, path: &str, h: &HeaderMap, subtr
             blocking.push(l.clone());
         }
     }
+    if blocking.is_empty() {
+        return Ok(None);
+    }
+    let mut w = Writer::new().prefix("D", DAV);
+    w.open(DAV, "error");
+    w.open(DAV, "lock-token-submitted");
+    for l in blocking {
+        w.text_el(DAV, "href", &href_node(user, &l.path, false));
+    }
+    w.close(DAV, "lock-token-submitted");
+    w.close(DAV, "error");
+    Ok(Some(xml_response(StatusCode::LOCKED, w.finish())))
+}
+
+/// Locks on `n`'s resource taken through its other bindings (RFC 5842):
+/// a change to its content or properties through any binding needs their
+/// tokens. Some(423) when one wasn't submitted.
+pub async fn check_resource(ctx: &Ctx, user: &str, n: &Node, h: &HeaderMap) -> Result<Option<Response>> {
+    if n.collection {
+        return Ok(None);
+    }
+    let locks = all_locks(&ctx.state, ctx.principal.id).await;
+    if locks.is_empty() {
+        return Ok(None);
+    }
+    let aliases = ctx.state.db.dav_aliases(ctx.principal.id, &n.path).await?;
+    if aliases.is_empty() {
+        return Ok(None);
+    }
+    let tokens = h.get("if").and_then(|v| v.to_str().ok()).and_then(parse_if).map(|l| submitted(&l)).unwrap_or_default();
+    let blocking: Vec<&Lock> = locks.iter().filter(|l| !tokens.contains(&l.token) && aliases.iter().any(|a| covers(l, a))).collect();
     if blocking.is_empty() {
         return Ok(None);
     }
@@ -304,9 +350,11 @@ pub async fn lock(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Result<R
         return Ok(empty(StatusCode::BAD_REQUEST));
     }
     let infinite = depth == "infinity";
-    // Conflicts with existing locks.
+    // Conflicts with existing locks, also those on the resource through its
+    // other bindings.
+    let aliases = st.db.dav_aliases(pid, path).await?;
     for l in all_locks(st, pid).await {
-        let overlap = covers(&l, path) || (infinite && l.path.starts_with(&format!("{path}/")));
+        let overlap = covers(&l, path) || aliases.iter().any(|a| covers(&l, a)) || (infinite && l.path.starts_with(&format!("{path}/")));
         if overlap && (l.exclusive || exclusive) {
             let mut w = Writer::new().prefix("D", DAV);
             w.open(DAV, "error");

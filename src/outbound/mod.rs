@@ -162,7 +162,8 @@ fn webpki_roots() -> Arc<rustls::RootCertStore> {
 }
 
 fn client_config(tls: &HostTls) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Post-quantum first; what remote MX hosts offer decides (src/tls.rs).
+    let provider = Arc::new(crate::tls::provider(crate::tls::Policy::Standard));
     let b = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .expect("tls versions");

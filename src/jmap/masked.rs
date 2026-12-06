@@ -67,6 +67,7 @@ impl Db {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn masked_insert(&self, account_id: i64, alias_id: i64, state: &str, for_domain: &str, description: &str, created_by: &str, url: &str) -> Result<i64> {
         let _g = self.wl().await;
         let r = sqlx::query(

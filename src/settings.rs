@@ -203,6 +203,7 @@ impl Default for GreylistSettings {
 /// DMARC aggregate and SMTP TLS reports.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+#[derive(Default)]
 pub struct ReportSettings {
     /// Send DMARC aggregate reports to domains that ask for them (rua).
     pub send_dmarc: bool,
@@ -217,11 +218,6 @@ pub struct ReportSettings {
     pub contact: Option<String>,
 }
 
-impl Default for ReportSettings {
-    fn default() -> Self {
-        Self { send_dmarc: false, send_tls: false, ingest_addresses: vec![], org_name: None, contact: None }
-    }
-}
 
 /// Automatic clean-up.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -256,6 +252,7 @@ pub struct RetentionRule {
 /// Picacho-to-Picacho relaying over HTTPS, for servers that cannot use port 25.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+#[derive(Default)]
 pub struct RelaySettings {
     /// Downstream side: connect to an upstream Picacho server.
     pub upstream: Option<UpstreamRelay>,
@@ -265,11 +262,6 @@ pub struct RelaySettings {
     pub cloudflare_inbound: CloudflareInbound,
 }
 
-impl Default for RelaySettings {
-    fn default() -> Self {
-        Self { upstream: None, accept_downstream: false, cloudflare_inbound: CloudflareInbound::default() }
-    }
-}
 
 /// Receiving through Cloudflare Email Routing and an Email Worker.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -310,7 +302,9 @@ pub struct DavSettings {
     /// Create a default calendar and address book for new principals.
     pub create_defaults: bool,
     /// Let calendar apps look up when other people on this server are busy
-    /// (RFC 6638 free/busy; times only, never what the events are).
+    /// (RFC 6638 free/busy and JMAP Principal/getAvailability; times only,
+    /// never what the events are). Off, people can still look up those who
+    /// shared a calendar with them.
     pub free_busy_lookup: bool,
     /// Send invitations, updates, cancellations and answers when people
     /// save events (RFC 6638 implicit scheduling): to mailboxes here
@@ -319,11 +313,47 @@ pub struct DavSettings {
     /// Let people share their calendars and address books with each other
     /// (WebDAV ACL, RFC 3744; JMAP shareWith).
     pub sharing: bool,
+    /// Let people make public, read-only, expiring links to their WebDAV
+    /// files (`/s/<token>`, made through the Nextcloud-compatible OCS share
+    /// API; src/dav/links.rs). Off by default: links reach files without
+    /// signing in. Turning it off stops every existing link at once.
+    pub public_links: bool,
+    /// Days a link works when its maker doesn't say.
+    pub link_default_days: u32,
+    /// The most days ahead a link may expire (every link expires).
+    pub link_max_days: u32,
 }
 
 impl Default for DavSettings {
     fn default() -> Self {
-        Self { enabled: true, mail_accounts: true, default_quota_mb: 10 * 1024, max_resource_bytes: 1024 * 1024 * 1024, create_defaults: true, free_busy_lookup: true, server_scheduling: false, sharing: true }
+        Self {
+            enabled: true,
+            mail_accounts: true,
+            default_quota_mb: 10 * 1024,
+            max_resource_bytes: 1024 * 1024 * 1024,
+            create_defaults: true,
+            free_busy_lookup: true,
+            server_scheduling: false,
+            sharing: true,
+            public_links: false,
+            link_default_days: 7,
+            link_max_days: 30,
+        }
+    }
+}
+
+impl DavSettings {
+    /// The longest a link may be set to last.
+    pub const LINK_DAYS_LIMIT: u32 = 3650;
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.link_max_days == 0 || self.link_max_days > Self::LINK_DAYS_LIMIT {
+            return Err(format!("The longest a file link may last must be 1 to {} days.", Self::LINK_DAYS_LIMIT));
+        }
+        if self.link_default_days == 0 || self.link_default_days > self.link_max_days {
+            return Err("How long file links last by default must be at least 1 day and no more than the longest allowed.".into());
+        }
+        Ok(())
     }
 }
 
@@ -658,7 +688,8 @@ pub struct SecuritySettings {
     pub max_auth_failures: u32,
     pub auth_failure_window_secs: u64,
     pub ban_secs: u64,
-    /// Authenticated users may only send from their own addresses/aliases.
+    /// Authenticated users may only send from their own addresses/aliases
+    /// (and Send As / on Behalf mailboxes): the envelope, From and Sender.
     pub enforce_sender_ownership: bool,
     pub password_min_length: usize,
     /// Check SPF, DKIM and DMARC on inbound mail and record the results.
@@ -966,6 +997,7 @@ impl LiveSettings {
             return Err("minimum password length must be at least 8".into());
         }
         self.branding.validate()?;
+        self.dav.validate()?;
         let o = &self.auth.oidc;
         if o.enabled {
             if !(o.issuer.starts_with("https://") || is_local_http(&o.issuer)) {

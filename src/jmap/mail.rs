@@ -4,11 +4,13 @@
 //! identities `i<n>`; blobs `b<hex>` (whole message), `p<email>_<part>`
 //! (decoded body part) and `u<n>` (upload). Each Email lives in exactly one
 //! mailbox (`maxMailboxesPerEmail` = 1).
-use super::{account_id, Ctx, MethodError, MAX_OBJECTS};
+use super::mailbox_query::{self, query_state, Query, Tree, TreeFlags};
+use super::{account_id, search, Ctx, MethodError, MAX_OBJECTS};
 use crate::db::{Account, Mailbox, MessageRow};
 use crate::mime::{self, EmailAddr, Meta, Part};
 use crate::state::State;
 use base64::Engine;
+use futures::StreamExt;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -47,9 +49,16 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     };
     if let Some(cap) = dav_cap {
         need(cap)?;
-        ctx.check_account(args)?;
+        // Another's account sharing calendars or address books (shared.rs).
+        let shared = if super::shared::is_dav_method(name) { super::shared::resolve(ctx, args).await? } else { None };
+        if shared.is_none() {
+            ctx.check_account(args)?;
+        }
         if ctx.read_only && (name.ends_with("/set") || name.ends_with("/copy")) {
             return Err(MethodError("forbidden", "This token has read-only access.".into()));
+        }
+        if let Some((owner, view)) = shared {
+            return super::shared::call(ctx, owner, view, name, args).await;
         }
         return super::dav::call(ctx, name, args).await;
     }
@@ -61,15 +70,24 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         | "EmailSubmission/changes" => need(super::SUBMISSION)?,
         "Quota/get" | "Quota/changes" => need(super::QUOTA)?,
         "Blob/upload" | "Blob/get" | "Blob/lookup" => need(super::BLOB)?,
-        "Email/parse" | "Email/copy" | "Blob/copy" => need(super::MAIL)?,
+        "Email/parse" | "Email/copy" => need(super::MAIL)?,
+        // A core method (RFC 8620 6.3), also asked for alongside mail or blobs.
+        "Blob/copy" => need(super::CORE).or_else(|_| need(super::MAIL)).or_else(|_| need(super::BLOB))?,
         "MDN/send" | "MDN/parse" => need(super::MDN)?,
         "Quota/query" => need(super::QUOTA)?,
         "EmailSubmission/queryChanges" => need(super::SUBMISSION)?,
         _ => return Err(MethodError("unknownMethod", format!("Unknown method {name}"))),
     }
-    ctx.check_account(args)?;
-    if ctx.read_only && matches!(name, "Mailbox/set" | "Email/set" | "Email/import" | "EmailSubmission/set" | "Identity/set" | "Blob/upload" | "MDN/send") {
+    // Another's account shared with this sign-in (shared.rs), or its own.
+    let shared = super::shared::resolve(ctx, args).await?;
+    if shared.is_none() {
+        ctx.check_account(args)?;
+    }
+    if ctx.read_only && matches!(name, "Mailbox/set" | "Email/set" | "Email/import" | "Email/copy" | "EmailSubmission/set" | "Identity/set" | "Blob/upload" | "Blob/copy" | "MDN/send") {
         return Err(MethodError("forbidden", "This token has read-only access.".into()));
+    }
+    if let Some((owner, view)) = shared {
+        return super::shared::call(ctx, owner, view, name, args).await;
     }
     let one = |v: Value| Ok(vec![(name.to_string(), v)]);
     match name {
@@ -107,15 +125,70 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
             let ids: Vec<&str> = if types.is_empty() || types.iter().any(|t| t == "Email" || t == "Mail") { vec!["q0"] } else { vec![] };
             one(json!({"accountId": account_id(&ctx.account), "queryState": state_str(ctx).await?, "canCalculateChanges": false, "position": 0, "ids": ids, "total": ids.len()}))
         }
-        // One account per sign-in: there's nowhere else to copy from.
-        "Email/copy" | "Blob/copy" => Err(MethodError("fromAccountNotFound", "This sign-in reaches only its own account.".into())),
-        "Mailbox/queryChanges" | "EmailSubmission/queryChanges" => Err(MethodError("cannotCalculateChanges", "Run the query again.".into())),
+        "Email/copy" => super::copy::email_copy(ctx, args).await,
+        "Blob/copy" => one(super::copy::blob_copy(ctx, args).await?),
+        "Mailbox/queryChanges" => one(mailbox_query_changes(ctx, args).await?),
+        "EmailSubmission/queryChanges" => one(super::submission::submission_query_changes(ctx, args).await?),
         "Email/parse" => one(super::blob::email_parse(ctx, args).await?),
         "MDN/send" => super::blob::mdn_send(ctx, args).await,
         "Quota/get" => one(quota_get(ctx, args).await?),
         "Email/queryChanges" => one(email_query_changes(ctx, args).await?),
         _ => unreachable!(),
     }
+}
+
+/// The reading methods a shared account offers (shared.rs); `ctx.view`
+/// limits each to what the sign-in may see.
+pub(super) async fn read_call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
+    let v = match name {
+        "Mailbox/get" => mailbox_get(ctx, args).await?,
+        "Mailbox/query" => mailbox_query(ctx, args).await?,
+        "Mailbox/changes" => changes(ctx, args, "Mailbox").await?,
+        "Email/get" => email_get(ctx, args).await?,
+        "Email/query" => email_query(ctx, args).await?,
+        "Email/changes" => changes(ctx, args, "Email").await?,
+        "Thread/get" => thread_get(ctx, args).await?,
+        "Thread/changes" => changes(ctx, args, "Thread").await?,
+        "SearchSnippet/get" => snippets(ctx, args).await?,
+        _ => return Err(MethodError("accountNotSupportedByMethod", format!("{name} isn't offered in shared accounts."))),
+    };
+    Ok(vec![(name.to_string(), v)])
+}
+
+/// The account's mailboxes the request may see: all, or in a shared
+/// account those shared with the sign-in.
+async fn listed_mailboxes(ctx: &Ctx) -> Result<Vec<Mailbox>, MethodError> {
+    let mut all = ctx.state.db.list_mailboxes(ctx.account.id).await?;
+    if let Some(v) = &ctx.view {
+        all.retain(|m| v.lists(m.id));
+    }
+    Ok(all)
+}
+
+/// Names of the subscribed mailboxes: the sign-in's own subscriptions, to
+/// `Shared/<owner>/<name>` in a shared account.
+async fn subscribed(ctx: &Ctx) -> Result<HashSet<String>, MethodError> {
+    Ok(match &ctx.view {
+        None => ctx.state.db.subscriptions(ctx.account.id).await?.into_iter().collect(),
+        Some(v) => ctx.state.db.subscriptions(v.me).await?.into_iter().filter_map(|s| s.strip_prefix(&v.prefix).map(String::from)).collect(),
+    })
+}
+
+/// The account's messages the request may read.
+async fn readable_messages(ctx: &Ctx) -> Result<Vec<MessageRow>, MethodError> {
+    Ok(match &ctx.view {
+        None => ctx.state.db.account_messages(ctx.account.id).await?,
+        Some(v) => ctx.state.db.messages_in_mailboxes(&v.readable()).await?,
+    })
+}
+
+/// These messages of the account, of those the request may read.
+async fn readable_by_ids(ctx: &Ctx, ids: &[i64]) -> Result<Vec<MessageRow>, MethodError> {
+    let mut rows = ctx.state.db.messages_by_ids(ctx.account.id, ids).await?;
+    if let Some(v) = &ctx.view {
+        rows.retain(|r| v.can_read(r.mailbox_id));
+    }
+    Ok(rows)
 }
 
 pub(super) async fn state_str(ctx: &Ctx) -> Result<String, MethodError> {
@@ -131,7 +204,7 @@ pub(super) fn utc(ts: i64) -> String {
     chrono::Utc.timestamp_opt(ts, 0).single().unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn parse_utc(s: &str) -> Option<i64> {
+pub(super) fn parse_utc(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp())
 }
 
@@ -206,7 +279,7 @@ fn has_keyword(flags: &str, kw: &str) -> bool {
 
 // ---------------------------------------------------------------- mailboxes
 
-fn role_of(m: &Mailbox) -> Option<&'static str> {
+pub(super) fn role_of(m: &Mailbox) -> Option<&'static str> {
     if m.name == "INBOX" {
         return Some("inbox");
     }
@@ -235,7 +308,7 @@ fn special_of(role: &str) -> Option<&'static str> {
     })
 }
 
-fn sort_order(m: &Mailbox) -> i64 {
+pub(super) fn sort_order(m: &Mailbox) -> i64 {
     match role_of(m) {
         Some("inbox") => 1,
         Some("drafts") => 2,
@@ -248,19 +321,36 @@ fn sort_order(m: &Mailbox) -> i64 {
     }
 }
 
-fn parent_name(name: &str) -> Option<&str> {
+pub(super) fn parent_name(name: &str) -> Option<&str> {
     name.rsplit_once('/').map(|(p, _)| p)
 }
 
+/// A mailbox's JMAP `name`: the last level of its full name, and "Inbox"
+/// for INBOX.
+pub(super) fn display_name(m: &Mailbox) -> &str {
+    if m.name == "INBOX" {
+        "Inbox"
+    } else {
+        m.name.rsplit('/').next().unwrap_or(&m.name)
+    }
+}
+
 async fn mailbox_json(ctx: &Ctx, m: &Mailbox, all: &[Mailbox], subs: &HashSet<String>) -> Result<Map<String, Value>, MethodError> {
-    let (total, unread, _) = ctx.state.db.mailbox_counts(m.id).await?;
-    let (threads, unread_threads) = ctx.state.db.thread_counts(m.id).await?;
+    // Listed but not readable in a shared account: nothing to count.
+    let (total, unread, threads, unread_threads) = if ctx.view.as_ref().is_some_and(|v| !v.can_read(m.id)) {
+        (0, 0, 0, 0)
+    } else {
+        let (total, unread, _) = ctx.state.db.mailbox_counts(m.id).await?;
+        let (threads, unread_threads) = ctx.state.db.thread_counts(m.id).await?;
+        (total, unread, threads, unread_threads)
+    };
+    // `all` holds only what the request may see, so a parent that isn't
+    // shared with a shared account's sign-in leaves this one at the top.
     let parent = parent_name(&m.name).and_then(|p| all.iter().find(|x| x.name == p)).map(|p| format!("m{}", p.id));
-    let leaf = m.name.rsplit('/').next().unwrap_or(&m.name).to_string();
     let inbox = m.name == "INBOX";
     let mut o = Map::new();
     o.insert("id".into(), json!(format!("m{}", m.id)));
-    o.insert("name".into(), json!(if inbox { "Inbox".to_string() } else { leaf }));
+    o.insert("name".into(), json!(display_name(m)));
     o.insert("parentId".into(), json!(parent));
     o.insert("role".into(), json!(role_of(m)));
     o.insert("sortOrder".into(), json!(sort_order(m)));
@@ -268,18 +358,19 @@ async fn mailbox_json(ctx: &Ctx, m: &Mailbox, all: &[Mailbox], subs: &HashSet<St
     o.insert("unreadEmails".into(), json!(unread));
     o.insert("totalThreads".into(), json!(threads));
     o.insert("unreadThreads".into(), json!(unread_threads));
-    o.insert(
-        "myRights".into(),
-        json!({"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "maySetSeen": true,
+    let rights = match &ctx.view {
+        Some(v) => v.my_rights(m.id),
+        None => json!({"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "maySetSeen": true,
                "maySetKeywords": true, "mayCreateChild": true, "mayRename": !inbox, "mayDelete": !inbox, "maySubmit": true}),
-    );
+    };
+    o.insert("myRights".into(), rights);
     o.insert("isSubscribed".into(), json!(subs.contains(&m.name)));
     Ok(o)
 }
 
 async fn mailbox_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
-    let all = ctx.state.db.list_mailboxes(ctx.account.id).await?;
-    let subs: HashSet<String> = ctx.state.db.subscriptions(ctx.account.id).await?.into_iter().collect();
+    let all = listed_mailboxes(ctx).await?;
+    let subs = subscribed(ctx).await?;
     let props = props_arg(
         args,
         &["id", "name", "parentId", "role", "sortOrder", "totalEmails", "unreadEmails", "totalThreads", "unreadThreads", "myRights", "isSubscribed"],
@@ -328,8 +419,8 @@ async fn changes(ctx: &mut Ctx, args: &Value, kind: &str) -> Result<Value, Metho
     let mut last_op: HashMap<i64, String> = HashMap::new();
     let mut order = vec![];
     for (id, op) in rows {
-        if !first_op.contains_key(&id) {
-            first_op.insert(id, op.clone());
+        if let std::collections::hash_map::Entry::Vacant(e) = first_op.entry(id) {
+            e.insert(op.clone());
             order.push(id);
         }
         last_op.insert(id, op);
@@ -337,7 +428,12 @@ async fn changes(ctx: &mut Ctx, args: &Value, kind: &str) -> Result<Value, Metho
     let (mut created, mut updated, mut destroyed) = (vec![], vec![], vec![]);
     for id in order {
         let (f, l) = (first_op[&id].as_str(), last_op[&id].as_str());
-        let sid = builtin.get(&id).cloned().unwrap_or_else(|| format!("{prefix}{id}"));
+        // Send As / on Behalf grants are logged under their id negated.
+        let sid = match builtin.get(&id) {
+            Some(b) => b.clone(),
+            None if kind == "Identity" && id < 0 => crate::delegation::identity_id(ctx.account.id, -id),
+            None => format!("{prefix}{id}"),
+        };
         // A built-in identity existed before its settings row did.
         let f = if f == "c" && builtin.contains_key(&id) { "u" } else { f };
         match (f, l) {
@@ -346,6 +442,23 @@ async fn changes(ctx: &mut Ctx, args: &Value, kind: &str) -> Result<Value, Metho
             (_, "d") => destroyed.push(sid),
             _ => updated.push(sid),
         }
+    }
+    if let Some(v) = ctx.view.clone() {
+        // A shared account: only what the sign-in may see now.
+        let visible: HashSet<String> = match kind {
+            "Mailbox" => listed_mailboxes(ctx).await?.into_iter().map(|m| format!("m{}", m.id)).collect(),
+            "Email" | "Thread" => {
+                let ids: Vec<i64> = [&created, &updated].into_iter().flatten().filter_map(|s| num_id(s, prefix.chars().next().unwrap_or('e'))).collect();
+                if kind == "Email" {
+                    readable_by_ids(ctx, &ids).await?.into_iter().map(|r| format!("e{}", r.id)).collect()
+                } else {
+                    let wanted: HashSet<i64> = ids.into_iter().collect();
+                    ctx.state.db.messages_in_mailboxes(&v.readable()).await?.into_iter().filter(|r| wanted.contains(&r.thread_id)).map(|r| format!("t{}", r.thread_id)).collect()
+                }
+            }
+            _ => HashSet::new(),
+        };
+        (created, updated, destroyed) = super::shared::filter_changes(created, updated, destroyed, &|id| visible.contains(id));
     }
     let mut out = json!({
         "accountId": account_id(&ctx.account), "oldState": since_s, "newState": new_state.to_string(),
@@ -358,56 +471,103 @@ async fn changes(ctx: &mut Ctx, args: &Value, kind: &str) -> Result<Value, Metho
 }
 
 async fn mailbox_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
-    let all = ctx.state.db.list_mailboxes(ctx.account.id).await?;
-    let subs: HashSet<String> = ctx.state.db.subscriptions(ctx.account.id).await?.into_iter().collect();
-    let filter = args.get("filter").cloned().unwrap_or(Value::Null);
-    let parent_of = |m: &Mailbox| parent_name(&m.name).and_then(|p| all.iter().find(|x| x.name == p)).map(|p| format!("m{}", p.id));
-    let matches = |m: &Mailbox| -> bool {
-        let f = &filter;
-        if let Some(p) = f.get("parentId") {
-            let want = p.as_str().map(|s| ctx.id(s));
-            if parent_of(m) != want {
-                return false;
-            }
-        }
-        if let Some(r) = f.get("role") {
-            if role_of(m) != r.as_str() {
-                return false;
-            }
-        }
-        if let Some(h) = f.get("hasAnyRole").and_then(|v| v.as_bool()) {
-            if role_of(m).is_some() != h {
-                return false;
-            }
-        }
-        if let Some(s) = f.get("isSubscribed").and_then(|v| v.as_bool()) {
-            if subs.contains(&m.name) != s {
-                return false;
-            }
-        }
-        if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-            if !m.name.to_lowercase().contains(&n.to_lowercase()) {
-                return false;
-            }
-        }
-        true
-    };
-    let mut list: Vec<&Mailbox> = all.iter().filter(|m| matches(m)).collect();
-    let by_name = args
-        .get("sort")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|c| c.get("property"))
-        .and_then(|p| p.as_str())
-        == Some("name");
-    if by_name {
-        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    } else {
-        list.sort_by_key(|m| (sort_order(m), m.name.to_lowercase()));
+    let flags = TreeFlags::from_args(args)?;
+    let q = Query::parse(args, flags)?;
+    let (ids, state, _) = mailbox_query_ids(ctx, &q).await?;
+    // The window (RFC 8620 5.5), over the results in their (tree) order.
+    let total = ids.len() as i64;
+    let mut position = args.get("position").and_then(|v| v.as_i64()).unwrap_or(0);
+    if let Some(anchor) = args.get("anchor").and_then(|v| v.as_str()) {
+        let a = ctx.id(anchor);
+        let idx = ids.iter().position(|x| *x == a).ok_or(MethodError("anchorNotFound", "Anchor not in results.".into()))? as i64;
+        position = (idx + args.get("anchorOffset").and_then(|v| v.as_i64()).unwrap_or(0)).max(0);
+    } else if position < 0 {
+        position = (total + position).max(0);
     }
-    let ids: Vec<String> = list.iter().map(|m| format!("m{}", m.id)).collect();
-    Ok(json!({"accountId": account_id(&ctx.account), "queryState": state_str(ctx).await?, "canCalculateChanges": false,
-        "position": 0, "ids": ids, "total": list.len()}))
+    let limit = args.get("limit").and_then(|v| v.as_i64()).map(|l| l.max(0));
+    let page: Vec<&String> = ids.iter().skip(usize::try_from(position).unwrap_or(usize::MAX)).take(limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX))).collect();
+    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": query_state(state, flags), "canCalculateChanges": true,
+        "position": position, "ids": page, "total": total});
+    if let Some(l) = limit {
+        out["limit"] = json!(l);
+    }
+    Ok(out)
+}
+
+/// A Mailbox/query's ids as they are now, the JMAP state they're at and
+/// the account's mailboxes.
+async fn mailbox_query_ids(ctx: &Ctx, q: &Query<'_>) -> Result<(Vec<String>, i64, Vec<Mailbox>), MethodError> {
+    // The state first: a change landing between it and the read is
+    // reported again by the next queryChanges rather than missed.
+    let state = ctx.state.db.jmap_state(ctx.account.id).await?;
+    let all = listed_mailboxes(ctx).await?;
+    let subs = subscribed(ctx).await?;
+    let ids = mailbox_query::run(&Tree::new(&all), &subs, q, &|s| ctx.id(s));
+    Ok((ids.into_iter().map(|id| format!("m{id}")).collect(), state, all))
+}
+
+/// Mailbox/queryChanges (RFC 8620 §5.6): every mailbox changed since the
+/// state is removed, and added back at its index where it's still in the
+/// results. Tree-shaped queries also report what's inside a changed
+/// mailbox, whose place or inclusion follows its parent's.
+async fn mailbox_query_changes(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
+    let since_s = args.get("sinceQueryState").and_then(|v| v.as_str()).ok_or_else(|| MethodError::invalid("sinceQueryState is required"))?;
+    let (since, state_flags) = mailbox_query::parse_query_state(since_s).ok_or_else(|| MethodError("cannotCalculateChanges", "Unknown query state.".into()))?;
+    let flags = state_flags.overridden_by(args)?;
+    let max = max_changes(args)?;
+    let q = Query::parse(args, flags)?;
+    // State and results before the log: every change up to the new state
+    // is among those read.
+    let (ids, state, all) = mailbox_query_ids(ctx, &q).await?;
+    let Some((rows, _, more)) = ctx.state.db.changes_since(ctx.account.id, "Mailbox", since, QUERY_CHANGES_SCAN).await? else {
+        return Err(MethodError("cannotCalculateChanges", "State too old; run the query again.".into()));
+    };
+    if more {
+        return Err(MethodError("cannotCalculateChanges", "Too many changes; run the query again.".into()));
+    }
+    let mut changed: HashSet<i64> = rows.into_iter().map(|(id, _)| id).collect();
+    if flags.sort || flags.filter {
+        changed.extend(Tree::new(&all).descendants(&changed));
+    }
+    let mut changed: Vec<String> = changed.into_iter().map(|id| format!("m{id}")).collect();
+    changed.sort();
+    let (removed, added) = query_changes(changed, &ids, max)?;
+    let mut out = json!({"accountId": account_id(&ctx.account), "oldQueryState": since_s, "newQueryState": query_state(state, flags),
+        "removed": removed, "added": added});
+    if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out["total"] = json!(ids.len());
+    }
+    Ok(out)
+}
+
+/// Changes a /queryChanges reads from the log at most before it gives up
+/// with cannotCalculateChanges.
+pub(super) const QUERY_CHANGES_SCAN: i64 = 50_000;
+
+/// A /queryChanges `maxChanges`: a positive number, or none.
+pub(super) fn max_changes(args: &Value) -> Result<Option<usize>, MethodError> {
+    match args.get("maxChanges") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n > 0 => Ok(Some(usize::try_from(n).unwrap_or(usize::MAX))),
+            _ => Err(MethodError::invalid("maxChanges must be a positive integer")),
+        },
+    }
+}
+
+/// The `removed` and `added` of a /queryChanges (RFC 8620 §5.6) whose
+/// properties may all change: each changed id is removed, and those in the
+/// results now are added at their index. Ids that were in neither the old
+/// nor the new results are allowed among the removed, and clients ignore
+/// them. `upToId` is only for queries on immutable properties, so it isn't
+/// read. Errors with tooManyChanges past `max`.
+pub(super) fn query_changes(changed: Vec<String>, ids: &[String], max: Option<usize>) -> Result<(Vec<String>, Vec<Value>), MethodError> {
+    let set: HashSet<&str> = changed.iter().map(String::as_str).collect();
+    let added: Vec<Value> = ids.iter().enumerate().filter(|(_, id)| set.contains(id.as_str())).map(|(index, id)| json!({"id": id, "index": index})).collect();
+    if max.is_some_and(|m| changed.len() + added.len() > m) {
+        return Err(MethodError("tooManyChanges", "More changes than maxChanges.".into()));
+    }
+    Ok((changed, added))
 }
 
 pub(super) fn set_error(kind: &str, desc: impl Into<String>) -> Value {
@@ -435,6 +595,16 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
                 not_created.insert(cid.clone(), set_error("invalidProperties", "name must be non-empty and not contain '/'"));
                 continue;
             }
+            let subscribed = match obj.get("isSubscribed") {
+                None => true,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => {
+                        not_created.insert(cid.clone(), set_error("invalidProperties", "isSubscribed must be true or false"));
+                        continue;
+                    }
+                },
+            };
             let parent = match obj.get("parentId").and_then(|v| v.as_str()) {
                 Some(p) => match num_id(&ctx.id(p), 'm').and_then(|n| all.iter().find(|m| m.id == n)) {
                     Some(m) => Some(m.name.clone()),
@@ -455,8 +625,12 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
             }
             let special = obj.get("role").and_then(|v| v.as_str()).and_then(special_of).unwrap_or("");
             let id = db.create_mailbox(acc, &full, special).await?;
-            if obj.get("isSubscribed").and_then(|v| v.as_bool()).unwrap_or(true) {
+            // isSubscribed is the new mailbox's own: an IMAP subscription
+            // left at that name from before doesn't overrule `false`.
+            if subscribed {
                 db.subscribe(acc, &full).await?;
+            } else {
+                db.unsubscribe(acc, &full).await?;
             }
             let sid = format!("m{id}");
             ctx.created.insert(cid.clone(), sid.clone());
@@ -474,6 +648,10 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
             };
             let mut new_name = m.name.clone();
             let mut err = None;
+            if patch.get("isSubscribed").is_some_and(|v| !v.is_boolean()) {
+                not_updated.insert(id.clone(), set_error("invalidProperties", "isSubscribed must be true or false"));
+                continue;
+            }
             if let Some(n) = patch.get("name").and_then(|v| v.as_str()) {
                 if n.is_empty() || n.contains('/') {
                     err = Some("invalid name");
@@ -503,9 +681,8 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
                 } else if all.iter().any(|x| x.name.eq_ignore_ascii_case(&new_name)) {
                     err = Some("a mailbox with that name exists");
                 } else {
-                    db.rename_mailbox(acc, &m.name, &new_name, '/').await?;
-                    db.unsubscribe(acc, &m.name).await?;
-                    db.subscribe(acc, &new_name).await?;
+                    // The mailbox and those inside it keep their subscriptions.
+                    db.rename_mailbox_keep_subscriptions(acc, &m.name, &new_name, '/').await?;
                     ctx.state.hub.notify(m.id);
                 }
             }
@@ -522,13 +699,7 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
             }
             if let Some(r) = patch.get("role") {
                 let special = r.as_str().and_then(special_of).unwrap_or("");
-                let _g = ();
-                sqlx::query("UPDATE mailboxes SET special_use = $1 WHERE id = $2")
-                    .bind(special)
-                    .bind(m.id)
-                    .execute(&db.pool)
-                    .await
-                    .map_err(anyhow::Error::from)?;
+                db.set_special_use(acc, m.id, special).await?;
             }
             updated.insert(id.clone(), Value::Null);
         }
@@ -789,7 +960,7 @@ fn header_value(data: &[u8], root: &Part, spec: &str) -> Option<Value> {
         .fields
         .iter()
         .filter(|f| f.name.eq_ignore_ascii_case(name))
-        .map(|f| convert(&data[f.value_start..f.end].strip_suffix(b"\r\n").unwrap_or(&data[f.value_start..f.end])))
+        .map(|f| convert(data[f.value_start..f.end].strip_suffix(b"\r\n").unwrap_or(&data[f.value_start..f.end])))
         .collect();
     Some(if all { json!(values) } else { values.last().cloned().unwrap_or(Value::Null) })
 }
@@ -800,7 +971,7 @@ async fn email_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let ids = match ids_arg(ctx, args)? {
         Some(i) => i,
         None => {
-            let rows = ctx.state.db.account_messages(ctx.account.id).await?;
+            let rows = readable_messages(ctx).await?;
             if rows.len() > MAX_OBJECTS {
                 return Err(MethodError("requestTooLarge", "Use Email/query to select emails.".into()));
             }
@@ -808,7 +979,7 @@ async fn email_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
         }
     };
     let nums: Vec<i64> = ids.iter().filter_map(|s| num_id(s, 'e')).collect();
-    let rows: HashMap<i64, MessageRow> = ctx.state.db.messages_by_ids(ctx.account.id, &nums).await?.into_iter().map(|r| (r.id, r)).collect();
+    let rows: HashMap<i64, MessageRow> = readable_by_ids(ctx, &nums).await?.into_iter().map(|r| (r.id, r)).collect();
     let needs_body = props.iter().any(|p| BODY_PROPS.contains(&p.as_str()) || p.starts_with("header:"));
     let mut list = vec![];
     let mut not_found = vec![];
@@ -970,7 +1141,6 @@ pub(super) fn body_into(o: &mut Map<String, Value>, data: &[u8], props: &[String
     }
     }
 
-/// Evaluate an Email/query filter against a message.
 /// (status now, status at delivery) of a message's S/MIME signature.
 type SmimeInfo = (Option<crate::smime::Status>, Option<crate::smime::Status>);
 
@@ -998,104 +1168,176 @@ async fn smime_of(ctx: &Ctx, row: &MessageRow) -> SmimeInfo {
     (now, at)
 }
 
-fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, thread_flags: &HashMap<i64, Vec<String>>, smime: &HashMap<i64, SmimeInfo>) -> Result<bool, MethodError> {
+/// What evaluating an Email/query filter needs besides the message itself.
+struct FilterEnv<'a> {
+    /// Each thread's messages' flags.
+    thread_flags: &'a HashMap<i64, Vec<String>>,
+    /// S/MIME status of the messages that have a signature.
+    smime: &'a HashMap<i64, SmimeInfo>,
+    /// For `body`/`text` terms (lowercase) the full-text index could answer:
+    /// the messages that may contain them. A message not in the set doesn't.
+    fts: &'a HashMap<String, HashSet<i64>>,
+}
+
+/// The filter conditions Email/query knows (RFC 8621 §4.4.1, RFC 9219).
+const FILTER_KEYS: [&str; 23] = [
+    "inMailbox", "inMailboxOtherThan", "before", "after", "minSize", "maxSize", "hasKeyword", "notKeyword",
+    "allInThreadHaveKeyword", "someInThreadHaveKeyword", "noneInThreadHaveKeyword", "hasAttachment", "hasSmime",
+    "hasVerifiedSmime", "hasVerifiedSmimeAtDelivery", "from", "to", "cc", "bcc", "subject", "body", "text", "header",
+];
+
+/// Check a filter for operators and conditions Email/query doesn't know
+/// (`unsupportedFilter`), without evaluating it.
+fn check_filter(f: &Value) -> Result<(), MethodError> {
+    let Some(o) = f.as_object() else { return Ok(()) };
+    if let Some(op) = o.get("operator") {
+        let op = op.as_str().unwrap_or("");
+        if !["AND", "OR", "NOT"].contains(&op) {
+            return Err(MethodError("unsupportedFilter", format!("Unknown operator {op}")));
+        }
+        for c in o.get("conditions").and_then(|v| v.as_array()).into_iter().flatten() {
+            check_filter(c)?;
+        }
+        return Ok(());
+    }
+    match o.keys().find(|k| !FILTER_KEYS.contains(&k.as_str())) {
+        Some(k) => Err(MethodError("unsupportedFilter", format!("Unsupported filter {k}"))),
+        None => Ok(()),
+    }
+}
+
+/// Evaluate an Email/query filter against a message. `body` is the
+/// message's body text, lowercased, where it has been read; without it,
+/// `body` and `text` conditions the full-text index can't settle are
+/// unknown, and so may be the result: `Ok(None)` means "read the body and
+/// ask again". Operators combine unknowns as three-valued logic does, so a
+/// body is read only when the answer depends on it.
+fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, env: &FilterEnv, body: Option<&str>) -> Result<Option<bool>, MethodError> {
     if let Some(op) = f.get("operator").and_then(|v| v.as_str()) {
-    let conds = f.get("conditions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let mut results = vec![];
-    for c in &conds {
-        results.push(email_matches(ctx, c, row, m, thread_flags, smime)?);
+        let conds = f.get("conditions").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
+        let (mut any_true, mut any_false, mut any_unknown) = (false, false, false);
+        for c in conds {
+            match email_matches(ctx, c, row, m, env, body)? {
+                Some(true) => any_true = true,
+                Some(false) => any_false = true,
+                None => any_unknown = true,
+            }
+        }
+        let settled = |decided: bool, then: bool| if decided { Ok(Some(then)) } else if any_unknown { Ok(None) } else { Ok(Some(!then)) };
+        return match op {
+            "AND" => settled(any_false, false),
+            "OR" => settled(any_true, true),
+            "NOT" => settled(any_true, false),
+            _ => Err(MethodError("unsupportedFilter", format!("Unknown operator {op}"))),
+        };
     }
-    return match op {
-        "AND" => Ok(results.iter().all(|x| *x)),
-        "OR" => Ok(results.iter().any(|x| *x)),
-        "NOT" => Ok(!results.iter().any(|x| *x)),
-        _ => Err(MethodError("unsupportedFilter", format!("Unknown operator {op}"))),
-    };
-    }
-    let Some(obj) = f.as_object() else { return Ok(true) };
+    let Some(obj) = f.as_object() else { return Ok(Some(true)) };
     let text_in = |hay: &str, needle: &str| hay.to_lowercase().contains(&needle.to_lowercase());
     let addr_text = |a: &[EmailAddr]| a.iter().map(|x| format!("{} {}", x.name.clone().unwrap_or_default(), x.email)).collect::<Vec<_>>().join(" ");
-    for (k, v) in obj {
-    let ok = match k.as_str() {
-        "inMailbox" => v.as_str().map(|s| num_id(&ctx.id(s), 'm') == Some(row.mailbox_id)).unwrap_or(false),
-        "inMailboxOtherThan" => !v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).any(|s| num_id(&ctx.id(s), 'm') == Some(row.mailbox_id))).unwrap_or(false),
-        "before" => v.as_str().and_then(parse_utc).map(|t| row.internal_date < t).unwrap_or(false),
-        "after" => v.as_str().and_then(parse_utc).map(|t| row.internal_date >= t).unwrap_or(false),
-        "minSize" => v.as_i64().map(|n| row.size >= n).unwrap_or(false),
-        "maxSize" => v.as_i64().map(|n| row.size < n).unwrap_or(false),
-        "hasKeyword" => v.as_str().map(|k| has_keyword(&row.flags, k)).unwrap_or(false),
-        "notKeyword" => v.as_str().map(|k| !has_keyword(&row.flags, k)).unwrap_or(false),
-        "allInThreadHaveKeyword" | "someInThreadHaveKeyword" | "noneInThreadHaveKeyword" => {
-            let kw = v.as_str().unwrap_or("");
-            let flags = thread_flags.get(&row.thread_id).cloned().unwrap_or_default();
-            let n = flags.iter().filter(|f| has_keyword(f, kw)).count();
-            match k.as_str() {
-                "allInThreadHaveKeyword" => n == flags.len() && n > 0,
-                "someInThreadHaveKeyword" => n > 0,
-                _ => n == 0,
-            }
+    // A term in the body: known from the body text, or ruled out by the index.
+    let in_body = |needle: &str| -> Option<bool> {
+        let needle = needle.to_lowercase();
+        match body {
+            Some(b) => Some(b.contains(&needle)),
+            None if env.fts.get(&needle).is_some_and(|c| !c.contains(&row.id)) => Some(false),
+            None => None,
         }
-        "hasAttachment" => v.as_bool().map(|b| m.has_attachment == b).unwrap_or(false),
-        "hasSmime" | "hasVerifiedSmime" | "hasVerifiedSmimeAtDelivery" => {
-            let (now, at) = smime.get(&row.id).cloned().unwrap_or((None, None));
-            let found = match k.as_str() {
-                "hasSmime" => now.is_some(),
-                "hasVerifiedSmime" => now.is_some_and(|s| s.status.ends_with("/verified")),
-                _ => at.is_some_and(|s| s.status.ends_with("/verified")),
-            };
-            v.as_bool().map(|b| found == b).unwrap_or(false)
-        }
-        "from" => v.as_str().map(|s| text_in(&addr_text(&m.from), s)).unwrap_or(false),
-        "to" => v.as_str().map(|s| text_in(&addr_text(&m.to), s)).unwrap_or(false),
-        "cc" => v.as_str().map(|s| text_in(&addr_text(&m.cc), s)).unwrap_or(false),
-        "bcc" => v.as_str().map(|s| text_in(&addr_text(&m.bcc), s)).unwrap_or(false),
-        "subject" => v.as_str().map(|s| text_in(&m.subject, s)).unwrap_or(false),
-        "body" => v.as_str().map(|s| text_in(&m.preview, s)).unwrap_or(false),
-        "text" => v
-            .as_str()
-            .map(|s| {
-                text_in(&m.subject, s)
-                    || text_in(&m.preview, s)
-                    || text_in(&addr_text(&m.from), s)
-                    || text_in(&addr_text(&m.to), s)
-                    || text_in(&addr_text(&m.cc), s)
-            })
-            .unwrap_or(false),
-        "header" => {
-            let arr = v.as_array().cloned().unwrap_or_default();
-            let name = arr.first().and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
-            let val = arr.get(1).and_then(|x| x.as_str());
-            let hv = match name.as_str() {
-                "subject" => Some(m.subject.clone()),
-                "from" => Some(addr_text(&m.from)),
-                "to" => Some(addr_text(&m.to)),
-                "cc" => Some(addr_text(&m.cc)),
-                "message-id" => m.msgid.clone(),
-                _ => None,
-            };
-            match (hv, val) {
-                (Some(h), Some(v)) => text_in(&h, v),
-                (Some(_), None) => true,
-                (None, _) => false,
-            }
-        }
-        _ => return Err(MethodError("unsupportedFilter", format!("Unsupported filter {k}"))),
     };
-    if !ok {
-        return Ok(false);
+    let mut unknown = false;
+    for (k, v) in obj {
+        let ok = match k.as_str() {
+            "inMailbox" => v.as_str().map(|s| num_id(&ctx.id(s), 'm') == Some(row.mailbox_id)).unwrap_or(false),
+            "inMailboxOtherThan" => !v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).any(|s| num_id(&ctx.id(s), 'm') == Some(row.mailbox_id))).unwrap_or(false),
+            "before" => v.as_str().and_then(parse_utc).map(|t| row.internal_date < t).unwrap_or(false),
+            "after" => v.as_str().and_then(parse_utc).map(|t| row.internal_date >= t).unwrap_or(false),
+            "minSize" => v.as_i64().map(|n| row.size >= n).unwrap_or(false),
+            "maxSize" => v.as_i64().map(|n| row.size < n).unwrap_or(false),
+            "hasKeyword" => v.as_str().map(|k| has_keyword(&row.flags, k)).unwrap_or(false),
+            "notKeyword" => v.as_str().map(|k| !has_keyword(&row.flags, k)).unwrap_or(false),
+            "allInThreadHaveKeyword" | "someInThreadHaveKeyword" | "noneInThreadHaveKeyword" => {
+                let kw = v.as_str().unwrap_or("");
+                let flags = env.thread_flags.get(&row.thread_id).cloned().unwrap_or_default();
+                let n = flags.iter().filter(|f| has_keyword(f, kw)).count();
+                match k.as_str() {
+                    "allInThreadHaveKeyword" => n == flags.len() && n > 0,
+                    "someInThreadHaveKeyword" => n > 0,
+                    _ => n == 0,
+                }
+            }
+            "hasAttachment" => v.as_bool().map(|b| m.has_attachment == b).unwrap_or(false),
+            "hasSmime" | "hasVerifiedSmime" | "hasVerifiedSmimeAtDelivery" => {
+                let (now, at) = env.smime.get(&row.id).cloned().unwrap_or((None, None));
+                let found = match k.as_str() {
+                    "hasSmime" => now.is_some(),
+                    "hasVerifiedSmime" => now.is_some_and(|s| s.status.ends_with("/verified")),
+                    _ => at.is_some_and(|s| s.status.ends_with("/verified")),
+                };
+                v.as_bool().map(|b| found == b).unwrap_or(false)
+            }
+            "from" => v.as_str().map(|s| text_in(&addr_text(&m.from), s)).unwrap_or(false),
+            "to" => v.as_str().map(|s| text_in(&addr_text(&m.to), s)).unwrap_or(false),
+            "cc" => v.as_str().map(|s| text_in(&addr_text(&m.cc), s)).unwrap_or(false),
+            "bcc" => v.as_str().map(|s| text_in(&addr_text(&m.bcc), s)).unwrap_or(false),
+            "subject" => v.as_str().map(|s| text_in(&m.subject, s)).unwrap_or(false),
+            // RFC 8621: the text of the body parts, all of it.
+            "body" => match v.as_str() {
+                Some(s) => match in_body(s) {
+                    Some(b) => b,
+                    None => {
+                        unknown = true;
+                        continue;
+                    }
+                },
+                None => false,
+            },
+            // RFC 8621: From, To, Cc, Bcc and Subject, and the body.
+            "text" => match v.as_str() {
+                Some(s) if text_in(&m.subject, s) || [&m.from, &m.to, &m.cc, &m.bcc].iter().any(|a| text_in(&addr_text(a), s)) => true,
+                Some(s) => match in_body(s) {
+                    Some(b) => b,
+                    None => {
+                        unknown = true;
+                        continue;
+                    }
+                },
+                None => false,
+            },
+            "header" => {
+                let arr = v.as_array().cloned().unwrap_or_default();
+                let name = arr.first().and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                let val = arr.get(1).and_then(|x| x.as_str());
+                let hv = match name.as_str() {
+                    "subject" => Some(m.subject.clone()),
+                    "from" => Some(addr_text(&m.from)),
+                    "to" => Some(addr_text(&m.to)),
+                    "cc" => Some(addr_text(&m.cc)),
+                    "message-id" => m.msgid.clone(),
+                    _ => None,
+                };
+                match (hv, val) {
+                    (Some(h), Some(v)) => text_in(&h, v),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                }
+            }
+            _ => return Err(MethodError("unsupportedFilter", format!("Unsupported filter {k}"))),
+        };
+        if !ok {
+            return Ok(Some(false));
+        }
     }
-    }
-    Ok(true)
+    Ok(if unknown { None } else { Some(true) })
 }
 
 async fn email_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
-    let rows = ctx.state.db.account_messages(ctx.account.id).await?;
+    let rows = readable_messages(ctx).await?;
     let metas: HashMap<i64, Meta> = rows.iter().map(|r| (r.id, meta_of(r))).collect();
     let mut thread_flags: HashMap<i64, Vec<String>> = HashMap::new();
     for r in &rows {
         thread_flags.entry(r.thread_id).or_default().push(r.flags.clone());
     }
     let filter = args.get("filter").cloned().unwrap_or(Value::Null);
+    check_filter(&filter)?;
     let mut smime: HashMap<i64, SmimeInfo> = HashMap::new();
     if filter.to_string().contains("Smime") {
         for r in &rows {
@@ -1105,9 +1347,56 @@ async fn email_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
             }
         }
     }
+    let no_index = HashMap::new();
+    let mut env = FilterEnv { thread_flags: &thread_flags, smime: &smime, fts: &no_index };
     let mut hits: Vec<&MessageRow> = vec![];
-    for r in &rows {
-        if filter.is_null() || email_matches(ctx, &filter, r, &metas[&r.id], &thread_flags, &smime)? {
+    // Messages the filter can't settle without their bodies.
+    let mut unsettled: Vec<usize> = vec![];
+    for (i, r) in rows.iter().enumerate() {
+        if filter.is_null() {
+            hits.push(r);
+            continue;
+        }
+        // Zero-access bodies are ciphertext: there's no text to search.
+        let body = r.blob.starts_with("z/").then_some("");
+        match email_matches(ctx, &filter, r, &metas[&r.id], &env, body)? {
+            Some(true) => hits.push(r),
+            Some(false) => {}
+            None => unsettled.push(i),
+        }
+    }
+    // The full-text index rules out messages that don't contain a body or
+    // text term, so fewer bodies have to be read.
+    let mut fts: HashMap<String, HashSet<i64>> = HashMap::new();
+    if !unsettled.is_empty() {
+        for t in search::body_terms(&filter).into_iter().take(search::MAX_INDEX_TERMS) {
+            if let Some(c) = crate::dbx::fts_account_candidates(&ctx.state.db, ctx.account.id, &t).await {
+                fts.insert(t, c);
+            }
+        }
+    }
+    env.fts = &fts;
+    // (index in rows, blob) of messages whose bodies decide.
+    let mut to_read: Vec<(usize, String)> = vec![];
+    for i in unsettled {
+        let r = &rows[i];
+        match if fts.is_empty() { None } else { email_matches(ctx, &filter, r, &metas[&r.id], &env, None)? } {
+            Some(true) => hits.push(r),
+            Some(false) => {}
+            None => to_read.push((i, r.blob.clone())),
+        }
+    }
+    // The rest depend on their bodies: read a few at a time.
+    let state = ctx.state.clone();
+    let mut bodies = futures::stream::iter(to_read)
+        .map(move |(i, blob)| {
+            let state = state.clone();
+            async move { (i, search_body(&state, &blob).await) }
+        })
+        .buffer_unordered(BODY_READS);
+    while let Some((i, body)) = bodies.next().await {
+        let r = &rows[i];
+        if email_matches(ctx, &filter, r, &metas[&r.id], &env, Some(&body))?.unwrap_or(false) {
             hits.push(r);
         }
     }
@@ -1225,7 +1514,7 @@ async fn email_query_changes(ctx: &mut Ctx, args: &Value) -> Result<Value, Metho
 }
 
 async fn thread_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
-    let rows = ctx.state.db.account_messages(ctx.account.id).await?;
+    let rows = readable_messages(ctx).await?;
     let mut threads: HashMap<i64, Vec<&MessageRow>> = HashMap::new();
     for r in &rows {
         threads.entry(r.thread_id).or_default().push(r);
@@ -1245,15 +1534,83 @@ async fn thread_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     Ok(json!({"accountId": account_id(&ctx.account), "state": state_str(ctx).await?, "list": list, "notFound": not_found}))
 }
 
+/// Bodies read at once when a search or its snippets need them.
+const BODY_READS: usize = 8;
+
+/// A message's body text, lowercased, as `body` and `text` filters search
+/// it; empty where there's none to read (zero-access, missing blob).
+async fn search_body(state: &State, blob: &str) -> String {
+    if blob.starts_with("z/") {
+        return String::new();
+    }
+    match state.blobs.get(blob).await {
+        Ok(raw) => tokio::task::spawn_blocking(move || search::body_text(&raw).to_lowercase()).await.unwrap_or_default(),
+        Err(e) => {
+            tracing::debug!("search: can't read {blob}: {e:#}");
+            String::new()
+        }
+    }
+}
+
+/// The marked part of a message's body that `terms` match, if any.
+async fn snippet_preview(state: &State, blob: &str, terms: Vec<String>) -> Option<String> {
+    if terms.is_empty() || blob.starts_with("z/") {
+        return None;
+    }
+    let raw = match state.blobs.get(blob).await {
+        Ok(raw) => raw,
+        Err(e) => {
+            tracing::debug!("snippet: can't read {blob}: {e:#}");
+            return None;
+        }
+    };
+    tokio::task::spawn_blocking(move || search::preview(&search::body_text(&raw), &terms)).await.ok().flatten()
+}
+
+/// SearchSnippet/get (RFC 8621 §5.1): for each email, its subject and the
+/// part of its body that the filter's text matched, HTML-escaped with the
+/// matches in `<mark>` tags; null where nothing matched.
 async fn snippets(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
-    let ids: Vec<String> = args.get("emailIds").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| ctx.id(s))).collect()).unwrap_or_default();
+    let ids: Vec<String> = match args.get("emailIds") {
+        Some(Value::Array(a)) => {
+            if a.len() > MAX_OBJECTS {
+                return Err(MethodError("requestTooLarge", "Too many emailIds.".into()));
+            }
+            a.iter()
+                .map(|x| x.as_str().map(|s| ctx.id(s)).ok_or_else(|| MethodError::invalid("emailIds must be ids")))
+                .collect::<Result<_, _>>()?
+        }
+        _ => return Err(MethodError::invalid("emailIds is required")),
+    };
+    let filter = args.get("filter").cloned().unwrap_or(Value::Null);
+    check_filter(&filter)?;
+    let (subject_terms, body_terms) = search::snippet_terms(&filter);
     let nums: Vec<i64> = ids.iter().filter_map(|s| num_id(s, 'e')).collect();
-    let rows: HashMap<i64, MessageRow> = ctx.state.db.messages_by_ids(ctx.account.id, &nums).await?.into_iter().map(|r| (r.id, r)).collect();
+    let rows: HashMap<i64, MessageRow> = readable_by_ids(ctx, &nums).await?.into_iter().map(|r| (r.id, r)).collect();
+    let found: Vec<Option<&MessageRow>> = ids.iter().map(|id| num_id(id, 'e').and_then(|n| rows.get(&n))).collect();
+    let blobs: Vec<Option<String>> = found.iter().map(|r| r.map(|r| r.blob.clone())).collect();
+    let state = ctx.state.clone();
+    let previews: Vec<Option<String>> = futures::stream::iter(blobs)
+        .map(move |blob| {
+            let (state, terms) = (state.clone(), body_terms.clone());
+            async move {
+                match blob {
+                    Some(b) => snippet_preview(&state, &b, terms).await,
+                    None => None,
+                }
+            }
+        })
+        .buffered(BODY_READS)
+        .collect()
+        .await;
     let mut list = vec![];
     let mut not_found = vec![];
-    for id in ids {
-        match num_id(&id, 'e').and_then(|n| rows.get(&n)) {
-            Some(_) => list.push(json!({"emailId": id, "subject": Value::Null, "preview": Value::Null})),
+    for ((id, row), preview) in ids.into_iter().zip(found).zip(previews) {
+        match row {
+            Some(r) => {
+                let subject = search::highlight(&meta_of(r).subject, &subject_terms);
+                list.push(json!({"emailId": id, "subject": subject, "preview": preview}));
+            }
             None => not_found.push(id),
         }
     }
@@ -1392,6 +1749,8 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
                 crate::filter::bayes::learn_blob(&ctx.state, ctx.account.id, row.blob.clone(), dst_junk);
             }
             uid = db.move_message(row.id, mailbox_id).await?.unwrap_or(uid);
+            // Zero-access, Open mode: resealed to the new mailbox's key.
+            crate::za::reseal_soon(&ctx.state, ctx.account.id, crate::za::Scope::Mailbox(mailbox_id));
             ctx.state.hub.notify(row.mailbox_id);
             ctx.state.hub.notify(mailbox_id);
         }
@@ -1435,7 +1794,7 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
     Ok(None)
 }
 
-async fn destroy_email(ctx: &Ctx, row: &MessageRow) -> anyhow::Result<()> {
+pub(super) async fn destroy_email(ctx: &Ctx, row: &MessageRow) -> anyhow::Result<()> {
     let (_, blobs, freed) = ctx.state.db.expunge(row.mailbox_id, &[row.uid]).await?;
     ctx.state.db.add_usage(ctx.account.id, -freed).await?;
     ctx.state.hub.notify(row.mailbox_id);
@@ -1473,9 +1832,7 @@ fn qp_encode(s: &str) -> String {
         let bytes = line.as_bytes();
         for (i, &b) in bytes.iter().enumerate() {
             let last = i + 1 == bytes.len();
-            let enc = if (b == b' ' || b == b'\t') && last {
-                format!("={b:02X}")
-            } else if b == b'=' || b >= 0x7f || (b < 0x20 && b != b'\t') {
+            let enc = if ((b == b' ' || b == b'\t') && last) || b == b'=' || b >= 0x7f || (b < 0x20 && b != b'\t') {
                 format!("={b:02X}")
             } else {
                 (b as char).to_string()

@@ -2,7 +2,9 @@
 //! docs/SYNCHRONIZATION.md): IMAP OBJECTID, SAVEDATE, PREVIEW, APPENDLIMIT,
 //! SEARCHRES and REPLACE; SMTP FUTURERELEASE and LIMITS; JMAP submissions,
 //! identities, blobs, Email/parse and MDN/send; Pinal Mail's encryption at
-//! rest; and the Web Key Directory the app looks keys up in.
+//! rest; the Web Key Directory the app looks keys up in; CalDAV free/busy
+//! with working hours (VAVAILABILITY); full-body JMAP search; and JMAP
+//! mailbox subscriptions and trees.
 use picacho_server::config::Config;
 use picacho_server::server::{spawn_listener, Proto};
 use picacho_server::state::{AppState, State};
@@ -27,9 +29,20 @@ pub async fn server() -> Srv {
 /// A server whose configuration `tweak` adjusts first.
 pub async fn server_with(tweak: impl FnOnce(&mut Config)) -> Srv {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::default();
-    cfg.hostname = Some("mx.example.test".into());
+    let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
+    // `PICACHO_TEST_POSTGRES=postgres://user@host:port` runs these tests on
+    // PostgreSQL instead of SQLite, each in a database of its own.
+    if let Ok(admin) = std::env::var("PICACHO_TEST_POSTGRES") {
+        use sqlx::Connection;
+        let admin = admin.trim_end_matches('/');
+        let name = format!("picacho_test_{}", uuid::Uuid::new_v4().simple());
+        let mut conn = sqlx::PgConnection::connect(&format!("{admin}/postgres")).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&mut conn).await.unwrap();
+        cfg.storage.database.kind = picacho_server::config::DatabaseKind::Postgres;
+        cfg.storage.database.url = Some(format!("{admin}/{name}"));
+        cfg.storage.database.max_connections = 4;
+    }
     tweak(&mut cfg);
     let state = AppState::new(cfg).await.unwrap();
     let mut s = (*state.settings()).clone();
@@ -106,6 +119,11 @@ impl Imap {
 
 fn msg(subject: &str, body: &str) -> String {
     format!("From: Amy <amy@example.test>\r\nTo: bob@example.test\r\nSubject: {subject}\r\nMessage-ID: <{subject}@example.test>\r\n\r\n{body}\r\n")
+}
+
+/// A message Bob wrote, to Amy (what Bob may submit: his own From).
+fn bob_msg(subject: &str, body: &str) -> String {
+    format!("From: Bob <bob@example.test>\r\nTo: amy@example.test\r\nSubject: {subject}\r\nMessage-ID: <{subject}@example.test>\r\n\r\n{body}\r\n")
 }
 
 fn tagged_ok(r: &str) -> bool {
@@ -296,7 +314,7 @@ async fn smtp_futurerelease_and_limits() {
     assert!(r.starts_with("501"), "too far ahead: {r}");
     assert!(c.cmd("MAIL FROM:<bob@example.test> HOLDFOR=2").await.starts_with("250"));
     assert!(c.cmd("RCPT TO:<amy@example.test>").await.starts_with("250"));
-    let r = c.data(&msg("later", "Sent later")).await;
+    let r = c.data(&bob_msg("later", "Sent later")).await;
     assert!(r.starts_with("250") && r.contains("held until"), "{r}");
     // Held: not delivered yet, even to a local mailbox.
     assert_eq!(inbox_count(&s, "amy@example.test").await, 0);
@@ -318,7 +336,7 @@ async fn smtp_futurerelease_and_limits() {
     let until = (chrono::Utc::now() + chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
     assert!(c.cmd(&format!("MAIL FROM:<bob@example.test> HOLDUNTIL={until}")).await.starts_with("250"));
     assert!(c.cmd("RCPT TO:<amy@example.test>").await.starts_with("250"));
-    assert!(c.data(&msg("never", "Canceled")).await.starts_with("250"));
+    assert!(c.data(&bob_msg("never", "Canceled")).await.starts_with("250"));
     let held = s.state.db.submissions(bob.id).await.unwrap().into_iter().find(|x| x.undo_status == "pending").unwrap();
     assert!(picacho_server::submit::cancel(&s.state, held.id).await.unwrap());
     assert!(!picacho_server::submit::cancel(&s.state, held.id).await.unwrap(), "only once");
@@ -424,11 +442,28 @@ async fn jmap_held_submissions_undo_and_delivery_status() {
         .await;
     let sid = r["created"]["s1"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
     assert_eq!(r["created"]["s1"]["undoStatus"], "pending");
-    let q = bob.one("EmailSubmission/query", json!({"filter": {"undoStatus": "pending"}, "sort": [{"property": "sendAt", "isAscending": false}]})).await;
+    let pending = json!({"filter": {"undoStatus": "pending"}, "sort": [{"property": "sendAt", "isAscending": false}]});
+    let q = bob.one("EmailSubmission/query", pending.clone()).await;
     assert_eq!(q["ids"], json!([sid]));
+    assert_eq!(q["canCalculateChanges"], true);
     let state = bob.one("EmailSubmission/get", json!({"ids": [sid]})).await["state"].clone();
     let r = bob.one("EmailSubmission/set", json!({"update": {&sid: {"undoStatus": "canceled"}}})).await;
     assert!(r["updated"].get(&sid).is_some(), "{r}");
+    // Followed by EmailSubmission/queryChanges, as the app does: the
+    // canceled submission leaves the pending list.
+    let mut since = pending.clone();
+    since["sinceQueryState"] = q["queryState"].clone();
+    since["calculateTotal"] = json!(true);
+    let ch = bob.one("EmailSubmission/queryChanges", since).await;
+    assert_eq!(ch["removed"], json!([sid]), "{ch}");
+    assert_eq!(ch["added"], json!([]), "{ch}");
+    assert_eq!(ch["total"], 0);
+    let mut stale = pending.clone();
+    stale["sinceQueryState"] = json!("not-a-state");
+    stale["accountId"] = json!(bob.account);
+    let r = bob.call(json!([["EmailSubmission/queryChanges", stale, "0"]])).await;
+    assert_eq!(r[0][0], "error");
+    assert_eq!(r[0][1]["type"], "cannotCalculateChanges");
     let r = bob.one("EmailSubmission/set", json!({"update": {&sid: {"undoStatus": "canceled"}}})).await;
     assert_eq!(r["notUpdated"][&sid]["type"], "cannotUnsend");
     let g = bob.one("EmailSubmission/get", json!({"ids": [sid], "properties": ["undoStatus", "emailId"]})).await;
@@ -469,6 +504,357 @@ async fn jmap_held_submissions_undo_and_delivery_status() {
         .await;
     assert_eq!(r["notCreated"]["s3"]["type"], "invalidRecipients", "{r}");
     assert_eq!(inbox_count(&s, "amy@example.test").await, 1);
+}
+
+#[tokio::test]
+async fn plus_addressed_aliases_and_jmap_mail_from() {
+    use picacho_server::submit::owns_address;
+    use serde_json::json;
+    let s = server().await;
+    let sales = s.state.db.create_alias("sales@example.test", "bob@example.test").await.unwrap();
+    // A tagged source of its own decides for itself, as at delivery.
+    s.state.db.create_alias("sales+amy@example.test", "amy@example.test").await.unwrap();
+    let off = s.state.db.create_alias("old@example.test", "bob@example.test").await.unwrap();
+    s.state.db.update_alias(off, "bob@example.test", false).await.unwrap();
+    // Chains: an alias to an alias reaches its mailbox, as at delivery,
+    // unless a link in it is inactive.
+    s.state.db.create_alias("team@example.test", "sales@example.test").await.unwrap();
+    s.state.db.create_alias("via-old@example.test", "old@example.test").await.unwrap();
+    s.state.db.create_alias("loop-a@example.test", "loop-b@example.test").await.unwrap();
+    s.state.db.create_alias("loop-b@example.test", "loop-a@example.test").await.unwrap();
+    let bob_acc = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap();
+    let amy_acc = s.state.db.account_by_email("amy@example.test").await.unwrap().unwrap();
+    for (addr, bob_owns, amy_owns) in [
+        ("bob@example.test", true, false),
+        ("bob+news@example.test", true, false),
+        ("sales@example.test", true, false),
+        ("sales+eu@example.test", true, false),
+        ("SALES+EU@example.test", true, false),
+        ("sales+amy@example.test", false, true),
+        ("old@example.test", false, false),
+        ("old+x@example.test", false, false),
+        ("nobody+sales@example.test", false, false),
+        ("sales+eu@other.test", false, false),
+        ("team@example.test", true, false),
+        ("team+eu@example.test", true, false),
+        ("via-old@example.test", false, false),
+        ("loop-a@example.test", false, false),
+    ] {
+        assert_eq!(owns_address(&s.state, &bob_acc, addr).await, bob_owns, "bob: {addr}");
+        assert_eq!(owns_address(&s.state, &amy_acc, addr).await, amy_owns, "amy: {addr}");
+    }
+
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let list = bob.one("Identity/get", json!({})).await["list"].as_array().unwrap().clone();
+    let ident = |email: &str| list.iter().find(|i| i["email"] == email).unwrap_or_else(|| panic!("{email}: {list:?}"))["id"].as_str().unwrap().to_string();
+    let (own, alias) = (ident("bob@example.test"), ident("sales@example.test"));
+    let team = ident("team@example.test");
+    assert!(!list.iter().any(|i| i["email"] == "via-old@example.test" || i["email"] == "loop-a@example.test"), "{list:?}");
+    // The app's list of addresses to send from agrees.
+    let (token, h, p) = picacho_server::auth::generate_token();
+    s.state.db.create_token(bob_acc.id, "addresses", &h, &p, "account", None).await.unwrap();
+    let r: serde_json::Value =
+        reqwest::Client::new().get(format!("http://{}/api/v1/me/addresses", s.web)).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    let mut from: Vec<&str> = r["aliases"].as_array().unwrap_or_else(|| panic!("{r}")).iter().filter_map(|v| v.as_str()).collect();
+    from.sort();
+    assert_eq!(from, ["sales@example.test", "team@example.test"], "{r}");
+    let raw = "From: Bob <sales+eu@example.test>\r\nTo: amy@example.test\r\nSubject: tagged\r\nMessage-ID: <tagged@example.test>\r\n\r\nHi\r\n";
+    let (draft, _) = bob.import("drafts", raw, json!({"$draft": true})).await;
+    let send = |identity: String, from: &str| {
+        json!({"create": {"s": {"identityId": identity, "emailId": draft,
+            "envelope": {"mailFrom": {"email": from}, "rcptTo": [{"email": "amy@example.test"}]}}}})
+    };
+
+    // Replying from alias+tag@domain, and from the account's own +tag.
+    for (identity, from) in [(&alias, "sales+eu@example.test"), (&alias, "Sales+EU@example.test"), (&own, "bob+news@example.test"), (&alias, "sales@example.test"), (&team, "team+eu@example.test")] {
+        let r = bob.one("EmailSubmission/set", send(identity.clone(), from)).await;
+        let sid = r["created"]["s"]["id"].as_str().unwrap_or_else(|| panic!("{from}: {r}")).to_string();
+        let g = bob.one("EmailSubmission/get", json!({"ids": [sid], "properties": ["envelope"]})).await;
+        assert_eq!(g["list"][0]["envelope"]["mailFrom"]["email"], from.to_ascii_lowercase(), "{g}");
+    }
+    assert_eq!(inbox_count(&s, "amy@example.test").await, 5);
+
+    // The envelope sender must be the identity's address or a tag of it,
+    // and the account's own.
+    for (identity, from) in [
+        (&own, "sales+eu@example.test"),
+        (&alias, "bob+news@example.test"),
+        (&own, "amy+x@example.test"),
+        (&alias, "sales+amy@example.test"),
+        (&own, "bobby@example.test"),
+        (&own, ""),
+    ] {
+        let r = bob.one("EmailSubmission/set", send(identity.clone(), from)).await;
+        assert_eq!(r["notCreated"]["s"]["type"], "forbiddenMailFrom", "{from}: {r}");
+    }
+    // Not an address at all (no smuggling commands into MAIL FROM).
+    for from in ["bob+x\r\nRCPT TO:<eve@evil.test>@example.test", "bob+x", "bob+<x>@example.test"] {
+        let r = bob.one("EmailSubmission/set", send(own.clone(), from)).await;
+        assert_eq!(r["notCreated"]["s"]["type"], "invalidProperties", "{from}: {r}");
+    }
+    assert_eq!(inbox_count(&s, "amy@example.test").await, 5);
+
+    // An identity on a tagged alias address can be made; once the alias
+    // is gone, it no longer sends.
+    let r = bob.one("Identity/set", json!({"create": {"n": {"email": "sales+news@example.test", "name": "Sales News"}}})).await;
+    let news = r["created"]["n"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let r = bob.one("EmailSubmission/set", send(news.clone(), "sales+news@example.test")).await;
+    assert!(r["created"]["s"]["id"].is_string(), "{r}");
+    s.state.db.delete_alias(sales).await.unwrap();
+    let r = bob.one("EmailSubmission/set", send(news, "sales+news@example.test")).await;
+    assert_eq!(r["notCreated"]["s"]["type"], "forbiddenMailFrom", "{r}");
+    // The chain through it is broken too: its identity is gone.
+    let r = bob.one("EmailSubmission/set", send(team, "team@example.test")).await;
+    assert_eq!(r["notCreated"]["s"]["description"], "identityId not found", "{r}");
+    assert!(!owns_address(&s.state, &bob_acc, "team@example.test").await);
+    assert_eq!(inbox_count(&s, "amy@example.test").await, 6);
+}
+
+/// Send As and Send on Behalf: grants through the admin API, honored by
+/// SMTP submission (MAIL FROM, From and Sender), JMAP Identity/get and
+/// EmailSubmission/set, and gone with the mailbox.
+#[tokio::test]
+async fn send_as_and_send_on_behalf_delegation() {
+    use picacho_server::submit::{authority, owns_address, Authority};
+    use serde_json::{json, Value};
+    let s = server().await;
+    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap().id;
+    let hash = picacho_server::auth::hash_password("Correct-Horse-9").unwrap();
+    let boss_id = s.state.db.create_account("boss@example.test", d, &hash, "The Boss", "user", 0).await.unwrap();
+    let root = s.state.db.create_account("root@example.test", d, &hash, "Root", "admin", 0).await.unwrap();
+    s.state.db.create_alias("team@example.test", "amy@example.test").await.unwrap();
+    let (token, h, p) = picacho_server::auth::generate_token();
+    s.state.db.create_token(root, "test", &h, &p, "admin", None).await.unwrap();
+    let http = reqwest::Client::new();
+    let api = |method: reqwest::Method, path: &str, body: Option<Value>| {
+        let mut r = http.request(method, format!("http://{}/api/v1{path}", s.web)).bearer_auth(&token).header("X-Picacho", "1");
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        async move {
+            let r = r.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+
+    // Granting: only mailboxes here, not the account's own, known kinds.
+    for (body, why) in [
+        (json!({"address": "nobody@example.test", "kind": "send_as"}), "no such mailbox"),
+        (json!({"address": "bob+x@example.test", "kind": "send_as"}), "its own"),
+        (json!({"address": "boss@example.test", "kind": "full_access"}), "unknown kind"),
+        (json!({"address": "@example.test", "kind": "send_as"}), "not an address"),
+    ] {
+        let (st, r) = api(reqwest::Method::POST, "/accounts/bob@example.test/delegations", Some(body)).await;
+        assert_eq!(st, 400, "{why}: {r}");
+    }
+    // An alias has no Sent folder to keep copies in.
+    let (st, r) = api(reqwest::Method::POST, "/accounts/bob@example.test/delegations", Some(json!({"address": "team@example.test", "kind": "send_as", "copy_to_sent": true}))).await;
+    assert_eq!(st, 400, "{r}");
+    let (st, r) = api(reqwest::Method::POST, "/accounts/bob@example.test/delegations", Some(json!({"address": "Team@Example.test", "kind": "send_as"}))).await;
+    assert_eq!(st, 200, "{r}");
+    let (st, r) = api(reqwest::Method::POST, "/accounts/bob@example.test/delegations", Some(json!({"address": "boss@example.test", "kind": "send_on_behalf", "copy_to_sent": true}))).await;
+    assert_eq!(st, 200, "{r}");
+    let grants = r["grants"].as_array().unwrap().clone();
+    assert_eq!(grants.len(), 2, "{r}");
+    let grant = |addr: &str| grants.iter().find(|g| g["address"] == addr).unwrap_or_else(|| panic!("{addr}: {grants:?}")).clone();
+    assert_eq!(grant("team@example.test")["kind"], "send_as");
+    assert_eq!((grant("boss@example.test")["kind"].clone(), grant("boss@example.test")["name"].clone()), (json!("send_on_behalf"), json!("The Boss")));
+    assert_eq!((grant("boss@example.test")["copy_to_sent"].clone(), grant("team@example.test")["copy_to_sent"].clone()), (json!(true), json!(false)));
+    assert_eq!(grant("team@example.test")["mailbox_account"], Value::Null);
+    let (_, r) = api(reqwest::Method::GET, &format!("/accounts/{boss_id}/delegations"), None).await;
+    assert_eq!(r["delegates"][0]["delegate"], "bob@example.test", "{r}");
+
+    let bob_acc = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap();
+    let amy_acc = s.state.db.account_by_email("amy@example.test").await.unwrap().unwrap();
+    for (addr, bob, amy) in [
+        ("team@example.test", Some(Authority::SendAs), Some(Authority::Own)),
+        ("team+eu@example.test", Some(Authority::SendAs), Some(Authority::Own)),
+        ("boss@example.test", Some(Authority::OnBehalf), None),
+        ("BOSS+x@example.test", Some(Authority::OnBehalf), None),
+        ("bossy@example.test", None, None),
+    ] {
+        assert_eq!(authority(&s.state, &bob_acc, addr).await, bob, "bob: {addr}");
+        assert_eq!(authority(&s.state, &amy_acc, addr).await, amy, "amy: {addr}");
+    }
+    // Send on Behalf doesn't make the mailbox the account's envelope sender.
+    assert!(owns_address(&s.state, &bob_acc, "team@example.test").await);
+    assert!(!owns_address(&s.state, &bob_acc, "boss@example.test").await);
+
+    // SMTP submission.
+    let mut c = Smtp::connect(s.submission).await;
+    c.cmd("EHLO client.test").await;
+    c.login("bob@example.test").await;
+    /// One transaction to Amy; the reply that ended it (RSET after).
+    async fn send_one(c: &mut Smtp, mail_from: &str, headers: &str) -> String {
+        let mut r = c.cmd(&format!("MAIL FROM:<{mail_from}>")).await;
+        if r.starts_with("250") {
+            assert!(c.cmd("RCPT TO:<amy@example.test>").await.starts_with("250"));
+            r = c.data(&format!("{headers}To: amy@example.test\r\nSubject: delegated\r\n\r\nHi\r\n")).await;
+        }
+        c.cmd("RSET").await;
+        r
+    }
+    let before = inbox_count(&s, "amy@example.test").await;
+    // Send As: the mailbox in the envelope and in From.
+    let r = send_one(&mut c, "team@example.test", "From: Team <team@example.test>\r\n").await;
+    assert!(r.starts_with("250"), "{r}");
+    // On behalf: From the mailbox, Sender and the envelope the account.
+    let r = send_one(&mut c, "bob@example.test", "From: The Boss <boss@example.test>\r\nSender: Bob <bob@example.test>\r\n").await;
+    assert!(r.starts_with("250"), "{r}");
+    // Also on behalf with Send As's mailbox naming itself as Sender.
+    let r = send_one(&mut c, "team@example.test", "From: Team <team@example.test>\r\nSender: bob+out@example.test\r\n").await;
+    assert!(r.starts_with("250"), "{r}");
+    assert_eq!(inbox_count(&s, "amy@example.test").await, before + 3);
+    for (mail_from, headers, code, says) in [
+        ("boss@example.test", "From: boss@example.test\r\nSender: bob@example.test\r\n", "553", "not owned"),
+        ("bob@example.test", "From: The Boss <boss@example.test>\r\n", "550", "SendOnBehalfDenied"),
+        ("bob@example.test", "From: boss@example.test\r\nSender: team@example.test\r\n", "550", "SendOnBehalfDenied"),
+        ("bob@example.test", "From: Amy <amy@example.test>\r\n", "550", "SendAsDenied"),
+        ("bob@example.test", "From: bob@example.test\r\nSender: amy@example.test\r\n", "550", "SendAsDenied"),
+        ("bob@example.test", "From: bob@example.test\r\nFrom: amy@example.test\r\n", "550", "not allowed to send as amy@example.test"),
+        ("bob@example.test", "From: bob@example.test, boss@example.test\r\n", "550", "SendOnBehalfDenied"),
+        ("bob@example.test", "From: undisclosed-recipients:;\r\n", "550", "SendAsDenied"),
+    ] {
+        let r = send_one(&mut c, mail_from, headers).await;
+        assert!(r.starts_with(code) && r.contains(says), "{mail_from} / {headers}: {r}");
+    }
+    // Resent (RFC 5322 3.6.6): whoever resends is the author checked, and
+    // a message from someone else must be one the account holds.
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    bob.import("inbox", "From: Amy <amy@example.test>\r\nTo: bob@example.test\r\nSubject: fwd me\r\nMessage-ID: <fromamy@example.test>\r\n\r\nHi\r\n", json!({})).await;
+    let r = send_one(&mut c, "bob@example.test", "Resent-From: bob@example.test\r\nFrom: Amy <amy@example.test>\r\nMessage-ID: <fromamy@example.test>\r\n").await;
+    assert!(r.starts_with("250"), "a real redirect: {r}");
+    for headers in [
+        "Resent-From: bob@example.test\r\nFrom: Amy <amy@example.test>\r\n",
+        "Resent-From: bob@example.test\r\nFrom: Amy <amy@example.test>\r\nMessage-ID: <forged@example.test>\r\n",
+        "Resent-From: bob@example.test\r\nFrom: eve@evil.test\r\nMessage-ID: <fromamy@example.test>\r\n",
+        "Resent-From: bob@example.test\r\nFrom: Amy <amy@example.test>\r\nSender: eve@evil.test\r\nMessage-ID: <fromamy@example.test>\r\n",
+    ] {
+        let r = send_one(&mut c, "bob@example.test", headers).await;
+        assert!(r.starts_with("550") && r.contains("SendAsDenied"), "{headers}: {r}");
+    }
+    // Resending its own (or a delegated mailbox's) mail needs nothing held.
+    let r = send_one(&mut c, "bob@example.test", "Resent-From: bob@example.test\r\nFrom: The Boss <boss@example.test>\r\n").await;
+    assert!(r.starts_with("250"), "{r}");
+    assert_eq!(inbox_count(&s, "amy@example.test").await, before + 5);
+
+    // JMAP: the grants are identities, saying how.
+    let g = bob.one("Identity/get", json!({})).await;
+    let state = g["state"].clone();
+    let list = g["list"].as_array().unwrap().clone();
+    let ident = |email: &str| list.iter().find(|i| i["email"] == email).unwrap_or_else(|| panic!("{email}: {list:?}")).clone();
+    let (own, team, boss) = (ident("bob@example.test"), ident("team@example.test"), ident("boss@example.test"));
+    assert_eq!(own["pinal.tech:delegation"], Value::Null);
+    assert_eq!(team["pinal.tech:delegation"], "sendAs");
+    assert_eq!((boss["pinal.tech:delegation"].clone(), boss["name"].clone(), boss["mayDelete"].clone()), (json!("onBehalf"), json!("The Boss"), json!(false)));
+    let (team_id, boss_id_j) = (team["id"].as_str().unwrap().to_string(), boss["id"].as_str().unwrap().to_string());
+    let r = bob.one("Identity/set", json!({"destroy": [&boss_id_j]})).await;
+    assert_eq!(r["notDestroyed"][&boss_id_j]["type"], "forbidden", "{r}");
+    let r = bob.one("Identity/get", json!({"ids": [&boss_id_j], "properties": ["pinal.tech:delegation"]})).await;
+    assert_eq!(r["list"][0], json!({"id": boss_id_j, "pinal.tech:delegation": "onBehalf"}));
+
+    let draft = |from: &str, sender: &str, id: &str| {
+        let sender = if sender.is_empty() { String::new() } else { format!("Sender: {sender}\r\n") };
+        format!("From: {from}\r\n{sender}To: amy@example.test\r\nSubject: jmap delegated\r\nMessage-ID: <{id}@example.test>\r\n\r\nHi\r\n")
+    };
+    let (on_behalf, _) = bob.import("drafts", &draft("The Boss <boss@example.test>", "Bob <bob@example.test>", "ob"), json!({"$draft": true})).await;
+    let (no_sender, _) = bob.import("drafts", &draft("The Boss <boss@example.test>", "", "ns"), json!({"$draft": true})).await;
+    let (as_team, _) = bob.import("drafts", &draft("Team <team@example.test>", "", "tm"), json!({"$draft": true})).await;
+    let submit = |identity: &str, email: &str, mail_from: Option<&str>| {
+        let mut c = json!({"identityId": identity, "emailId": email});
+        if let Some(m) = mail_from {
+            c["envelope"] = json!({"mailFrom": {"email": m}, "rcptTo": [{"email": "amy@example.test"}]});
+        }
+        json!({"create": {"s": c}})
+    };
+    // On behalf, without an envelope: mailFrom is the account's own address.
+    let r = bob.one("EmailSubmission/set", submit(&boss_id_j, &on_behalf, None)).await;
+    let sid = r["created"]["s"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let g = bob.one("EmailSubmission/get", json!({"ids": [sid], "properties": ["envelope", "identityId"]})).await;
+    assert_eq!(g["list"][0]["envelope"]["mailFrom"]["email"], "bob@example.test", "{g}");
+    assert_eq!(g["list"][0]["identityId"], json!(boss_id_j));
+    // ... or one of the account's own given explicitly.
+    let r = bob.one("EmailSubmission/set", submit(&boss_id_j, &on_behalf, Some("bob+boss@example.test"))).await;
+    assert!(r["created"]["s"]["id"].is_string(), "{r}");
+    // Never the mailbox itself, nor someone else's.
+    for m in ["boss@example.test", "amy@example.test", "team@example.test"] {
+        let r = bob.one("EmailSubmission/set", submit(&boss_id_j, &on_behalf, Some(m))).await;
+        assert_eq!(r["notCreated"]["s"]["type"], "forbiddenMailFrom", "{m}: {r}");
+    }
+    // Without Sender naming the account, it isn't sent on behalf.
+    let r = bob.one("EmailSubmission/set", submit(&boss_id_j, &no_sender, None)).await;
+    assert_eq!(r["notCreated"]["s"]["type"], "forbiddenFrom", "{r}");
+    assert!(r["notCreated"]["s"]["description"].as_str().unwrap().contains("SendOnBehalfDenied"), "{r}");
+    // Send As: the mailbox in the envelope (the default) and From.
+    let r = bob.one("EmailSubmission/set", submit(&team_id, &as_team, None)).await;
+    let sid = r["created"]["s"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let g = bob.one("EmailSubmission/get", json!({"ids": [sid], "properties": ["envelope"]})).await;
+    assert_eq!(g["list"][0]["envelope"]["mailFrom"]["email"], "team@example.test", "{g}");
+    // Bob's own identity can't carry a From that isn't his.
+    let r = bob.one("EmailSubmission/set", submit(own["id"].as_str().unwrap(), &no_sender, None)).await;
+    assert_eq!(r["notCreated"]["s"]["type"], "forbiddenFrom", "{r}");
+    assert_eq!(inbox_count(&s, "amy@example.test").await, before + 8);
+    // The message Amy got names Bob as Sender, on behalf of the Boss.
+    let amy_inbox = s.state.db.mailbox(amy_acc.id, "INBOX").await.unwrap().unwrap();
+    let rows = s.state.db.messages_by_uids(amy_inbox.id, 1, 1_000_000).await.unwrap();
+    let mut seen = false;
+    for row in rows {
+        let raw = String::from_utf8_lossy(&s.state.blobs.get(&row.blob).await.unwrap()).into_owned();
+        if raw.contains("Message-ID: <ob@example.test>") {
+            assert!(raw.contains("From: The Boss <boss@example.test>") && raw.contains("Sender: Bob <bob@example.test>"), "{raw}");
+            seen = true;
+        }
+    }
+    assert!(seen);
+    // What Bob sent on behalf of the Boss is in the Boss's Sent, read
+    // (SMTP once, JMAP twice); what he sent as Team (an alias) isn't kept.
+    let boss_sent = s.state.db.list_mailboxes(boss_id).await.unwrap().into_iter().find(|m| m.special_use.contains("\\Sent")).expect("a Sent folder");
+    let rows = s.state.db.messages_by_uids(boss_sent.id, 1, 1_000_000).await.unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r.flags.contains("\\Seen")), "{rows:?}");
+    for row in &rows {
+        let raw = String::from_utf8_lossy(&s.state.blobs.get(&row.blob).await.unwrap()).into_owned();
+        assert!(raw.contains("boss@example.test") && raw.contains("Sender: Bob <bob@example.test>"), "{raw}");
+    }
+
+    // Changing a grant's kind and revoking it show in Identity/changes.
+    let team_grant = grant("team@example.test")["id"].as_i64().unwrap();
+    let (st, _) = api(reqwest::Method::DELETE, &format!("/accounts/bob@example.test/delegations/{team_grant}"), None).await;
+    assert_eq!(st, 200);
+    let (st, _) = api(reqwest::Method::DELETE, &format!("/accounts/bob@example.test/delegations/{team_grant}"), None).await;
+    assert_eq!(st, 404, "only once");
+    let (st, _) = api(reqwest::Method::POST, "/accounts/bob@example.test/delegations", Some(json!({"address": "boss@example.test", "kind": "send_as"}))).await;
+    assert_eq!(st, 200);
+    let ch = bob.one("Identity/changes", json!({"sinceState": state})).await;
+    assert!(ch["destroyed"].as_array().unwrap().contains(&json!(team_id)), "{ch}");
+    assert!(ch["updated"].as_array().unwrap().contains(&json!(boss_id_j)), "{ch}");
+    let list = bob.one("Identity/get", json!({})).await["list"].as_array().unwrap().clone();
+    assert!(!list.iter().any(|i| i["email"] == "team@example.test"), "{list:?}");
+    assert_eq!(list.iter().find(|i| i["id"] == json!(boss_id_j)).unwrap()["pinal.tech:delegation"], "sendAs");
+    assert!(!owns_address(&s.state, &bob_acc, "team@example.test").await);
+    assert!(owns_address(&s.state, &bob_acc, "boss@example.test").await);
+    let r = send_one(&mut c, "team@example.test", "From: team@example.test\r\n").await;
+    assert!(r.starts_with("553"), "{r}");
+
+    // A disabled mailbox grants nothing until it's enabled again.
+    let mut boss_acc = s.state.db.get_account(boss_id).await.unwrap().unwrap();
+    boss_acc.active = false;
+    s.state.db.update_account(&boss_acc).await.unwrap();
+    assert_eq!(authority(&s.state, &bob_acc, "boss@example.test").await, None);
+    assert!(!bob.one("Identity/get", json!({})).await["list"].as_array().unwrap().iter().any(|i| i["email"] == "boss@example.test"));
+    boss_acc.active = true;
+    s.state.db.update_account(&boss_acc).await.unwrap();
+    assert_eq!(authority(&s.state, &bob_acc, "boss@example.test").await, Some(Authority::SendAs));
+
+    // The grant goes with the mailbox: whoever gets the address next
+    // comes without delegates.
+    s.state.db.delete_account(boss_id).await.unwrap();
+    assert!(s.state.db.delegations_of(bob_acc.id).await.unwrap().is_empty());
+    s.state.db.create_account("boss@example.test", d, &hash, "New Boss", "user", 0).await.unwrap();
+    assert_eq!(authority(&s.state, &bob_acc, "boss@example.test").await, None);
+    let ch = bob.one("Identity/changes", json!({"sinceState": state})).await;
+    assert!(ch["destroyed"].as_array().unwrap().contains(&json!(boss_id_j)), "{ch}");
 }
 
 #[tokio::test]
@@ -860,6 +1246,219 @@ async fn caldav_free_busy_through_the_scheduling_outbox() {
     assert!(!body.contains("2.0;Success"), "{body}");
 }
 
+/// The outbox takes jCal and xCal requests too, and answers in the form
+/// Accept prefers, else the request's own.
+#[tokio::test]
+async fn caldav_scheduling_outbox_jcal_and_xcal() {
+    let s = server().await;
+    let amy = "amy@example.test";
+    let (st, _) = dav(&s, amy, "PROPFIND", "/dav/", "application/xml", "<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>").await;
+    assert_eq!(st, 207);
+    let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261201T100000Z\r\nDTEND:20261201T110000Z\r\nSUMMARY:Private\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let (st, body) = dav(&s, amy, "PUT", &format!("/dav/calendars/{amy}/default/a.ics"), "text/calendar", event).await;
+    assert!(st == 201 || st == 204, "{st} {body}");
+
+    let outbox = "/dav/calendars/bob@example.test/outbox/";
+    let post = |ctype: &'static str, accept: Option<&'static str>, body: String| {
+        let mut r = reqwest::Client::new()
+            .post(format!("http://{}{outbox}", s.web))
+            .basic_auth("bob@example.test", Some("Correct-Horse-9"))
+            .header("content-type", ctype)
+            .body(body);
+        if let Some(a) = accept {
+            r = r.header("accept", a);
+        }
+        async move {
+            let r = r.send().await.unwrap();
+            let vary = r.headers().get("vary").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            (r.status().as_u16(), vary, r.text().await.unwrap())
+        }
+    };
+    let jcal = r#"["vcalendar",[["version",{},"text","2.0"],["prodid",{},"text","-//test//EN"],["method",{},"text","REQUEST"]],[["vfreebusy",[["uid",{},"text","fb-j"],["dtstamp",{},"date-time","2026-11-22T00:00:00Z"],["dtstart",{},"date-time","2026-12-01T00:00:00Z"],["dtend",{},"date-time","2026-12-02T00:00:00Z"],["organizer",{},"cal-address","mailto:bob@example.test"],["attendee",{},"cal-address","mailto:amy@example.test"]],[]]]]"#;
+    let xcal = "<?xml version=\"1.0\" encoding=\"utf-8\"?><icalendar xmlns=\"urn:ietf:params:xml:ns:icalendar-2.0\"><vcalendar><properties><version><text>2.0</text></version><prodid><text>-//test//EN</text></prodid><method><text>REQUEST</text></method></properties><components><vfreebusy><properties><uid><text>fb-x</text></uid><dtstamp><date-time>2026-11-22T00:00:00Z</date-time></dtstamp><dtstart><date-time>2026-12-01T00:00:00Z</date-time></dtstart><dtend><date-time>2026-12-02T00:00:00Z</date-time></dtend><organizer><cal-address>mailto:bob@example.test</cal-address></organizer><attendee><cal-address>mailto:amy@example.test</cal-address></attendee></properties></vfreebusy></components></vcalendar></icalendar>";
+
+    // jCal in, no calendar type in Accept: jCal out, marked as such.
+    let (st, vary, body) = post("application/calendar+json", Some("application/xml"), jcal.to_string()).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(vary, "Accept");
+    assert!(body.contains("2.0;Success"), "{body}");
+    assert!(body.contains("content-type=\"application/calendar+json\""), "{body}");
+    assert!(body.contains("2026-12-01T10:00:00Z/2026-12-01T11:00:00Z") && body.contains("fb-j"), "{body}");
+    assert!(!body.contains("Private"), "only times are shared: {body}");
+
+    // xCal in: xCal out, with RFC 6321 periods.
+    let (st, _, body) = post("application/calendar+xml; charset=utf-8", None, xcal.to_string()).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("content-type=\"application/calendar+xml\"") && body.contains("fb-x"), "{body}");
+    assert!(body.contains("start&gt;2026-12-01T10:00:00Z") && body.contains("end&gt;2026-12-01T11:00:00Z"), "{body}");
+
+    // Accept wins over the request's form, both ways.
+    let (_, _, body) = post("application/calendar+json", Some("text/calendar"), jcal.to_string()).await;
+    assert!(body.contains("FREEBUSY:20261201T100000Z/20261201T110000Z") && !body.contains("content-type="), "{body}");
+    let request = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:fb-i\r\nDTSTAMP:20261122T000000Z\r\nDTSTART:20261201T000000Z\r\nDTEND:20261202T000000Z\r\nORGANIZER:mailto:bob@example.test\r\nATTENDEE:mailto:amy@example.test\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    let (_, _, body) = post("text/calendar", Some("application/calendar+json, text/calendar;q=0.5"), request.to_string()).await;
+    assert!(body.contains("content-type=\"application/calendar+json\"") && body.contains("fb-i"), "{body}");
+
+    // The same rules for every form: forged organizers, broken bodies, other types.
+    let (st, _, _) = post("application/calendar+json", None, jcal.replace("mailto:bob@", "mailto:amy@")).await;
+    assert_eq!(st, 403);
+    let (st, _, body) = post("application/calendar+json", None, "[\"vcalendar\"".into()).await;
+    assert_eq!(st, 400);
+    assert!(body.contains("valid-calendar-data"), "{body}");
+    let (st, _, _) = post("application/calendar+xml", None, "<icalendar>".into()).await;
+    assert_eq!(st, 400);
+    let (st, _, _) = post("application/json", None, jcal.to_string()).await;
+    assert_eq!(st, 415);
+    let (st, _, body) = post("application/calendar+json", None, " ".repeat(2 * 1024 * 1024)).await;
+    assert_eq!(st, 403);
+    assert!(body.contains("max-resource-size"), "{body}");
+}
+
+#[tokio::test]
+async fn caldav_free_busy_query_working_hours_floating_and_transparent() {
+    let s = server().await;
+    let amy = "amy@example.test";
+    let home = format!("/dav/calendars/{amy}/");
+    let (st, _) = dav(&s, amy, "PROPFIND", "/dav/", "application/xml", "<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>").await;
+    assert_eq!(st, 207);
+    let event = |uid: &str, start: &str, end: &str| {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:{start}\r\nDTEND:{end}\r\nSUMMARY:Secret\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    };
+    // The default calendar is in New York: a floating 09:00 is 14:00 UTC.
+    let pp = "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop><C:calendar-timezone-id>America/New_York</C:calendar-timezone-id></D:prop></D:set></D:propertyupdate>";
+    let (st, b) = dav(&s, amy, "PROPPATCH", &format!("{home}default/"), "application/xml", pp).await;
+    assert!(st == 207 && b.contains("200 OK"), "{b}");
+    let (st, _) = dav(&s, amy, "PUT", &format!("{home}default/f.ics"), "text/calendar", &event("f", "20261201T090000", "20261201T100000")).await;
+    assert_eq!(st, 201);
+    // A calendar marked transparent: its events don't make Amy busy.
+    let (st, _) = dav(&s, amy, "MKCALENDAR", &format!("{home}side/"), "", "").await;
+    assert_eq!(st, 201);
+    let pp = "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop><C:schedule-calendar-transp><C:transparent/></C:schedule-calendar-transp></D:prop></D:set></D:propertyupdate>";
+    let (st, b) = dav(&s, amy, "PROPPATCH", &format!("{home}side/"), "application/xml", pp).await;
+    assert!(st == 207 && b.contains("200 OK"), "{b}");
+    let (_, b) = dav(&s, amy, "PROPFIND", &format!("{home}side/"), "application/xml", "<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><C:schedule-calendar-transp/></D:prop></D:propfind>").await;
+    assert!(b.contains("transparent/>"), "{b}");
+    // Only <C:opaque/> or <C:transparent/> (RFC 6638 9.1).
+    let bad = pp.replace("<C:transparent/>", "<C:invisible/>");
+    let (_, b) = dav(&s, amy, "PROPPATCH", &format!("{home}side/"), "application/xml", &bad).await;
+    assert!(b.contains("403"), "{b}");
+    let (st, _) = dav(&s, amy, "PUT", &format!("{home}side/t.ics"), "text/calendar", &event("t", "20261201T160000Z", "20261201T170000Z")).await;
+    assert_eq!(st, 201);
+    // Working hours on the scheduling inbox: weekdays 13:00-22:00 UTC.
+    let avail = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VAVAILABILITY\r\nUID:a1\r\nDTSTAMP:20261101T000000Z\r\nBEGIN:AVAILABLE\r\nUID:a2\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261130T130000Z\r\nDTEND:20261130T220000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\nEND:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n";
+    let pp = format!("<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop><C:calendar-availability>{}</C:calendar-availability></D:prop></D:set></D:propertyupdate>", avail.replace('\r', "&#13;"));
+    let (st, b) = dav(&s, amy, "PROPPATCH", &format!("{home}inbox/"), "application/xml", &pp).await;
+    assert!(st == 207 && b.contains("200 OK"), "{b}");
+
+    // What the app's Find a Time sends to each calendar (sync/caldav.rs `own_free_busy`).
+    let fbq = "<?xml version=\"1.0\" encoding=\"utf-8\"?><c:free-busy-query xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><c:time-range start=\"20261201T000000Z\" end=\"20261202T000000Z\"/></c:free-busy-query>";
+    let (st, b) = dav(&s, amy, "REPORT", &format!("{home}default/"), "application/xml", fbq).await;
+    assert_eq!(st, 200, "{b}");
+    assert!(b.contains("FREEBUSY:20261201T140000Z/20261201T150000Z"), "floating time in the calendar's zone: {b}");
+    assert!(b.contains("FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261201T000000Z/20261201T130000Z"), "before working hours: {b}");
+    assert!(b.contains("FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261201T220000Z/20261202T000000Z"), "after working hours: {b}");
+    assert!(!b.contains("Secret"), "{b}");
+
+    // The home: transparent calendars left out, working hours in.
+    let (st, b) = dav(&s, amy, "REPORT", &home, "application/xml", fbq).await;
+    assert_eq!(st, 200, "{b}");
+    assert!(b.contains("FREEBUSY:20261201T140000Z/20261201T150000Z"), "{b}");
+    assert!(!b.contains("20261201T160000Z"), "transparent calendar: {b}");
+    assert!(b.contains("FBTYPE=BUSY-UNAVAILABLE:20261201T000000Z/20261201T130000Z"), "{b}");
+
+    // Asked directly, a transparent calendar still answers for its own events.
+    let (_, b) = dav(&s, amy, "REPORT", &format!("{home}side/"), "application/xml", fbq).await;
+    assert!(b.contains("FREEBUSY:20261201T160000Z/20261201T170000Z"), "{b}");
+
+    // One event: its own busy time, still in its calendar's zone, no working hours.
+    let (st, b) = dav(&s, amy, "REPORT", &format!("{home}default/f.ics"), "application/xml", fbq).await;
+    assert_eq!(st, 200, "{b}");
+    assert!(b.contains("FREEBUSY:20261201T140000Z/20261201T150000Z") && !b.contains("BUSY-UNAVAILABLE"), "{b}");
+
+    // Not a calendar.
+    let (st, _) = dav(&s, amy, "REPORT", &format!("{home}inbox/"), "application/xml", fbq).await;
+    assert_eq!(st, 403);
+}
+
+/// VAVAILABILITY as the app writes it (RFC 7953): weekly hours in the
+/// person's own zone, and a trip with a stronger PRIORITY and BUSYTYPE:BUSY
+/// that overrides them (§4). The free-busy-query REPORT, the scheduling
+/// outbox and JMAP Principal/getAvailability give the same answer, also for
+/// a range that starts in the middle of a working day.
+#[tokio::test]
+async fn caldav_free_busy_query_vavailability_priorities_zones_and_mid_day_ranges() {
+    use serde_json::json;
+    let s = server().await;
+    let amy = "amy@example.test";
+    let home = format!("/dav/calendars/{amy}/");
+    let (st, _) = dav(&s, amy, "PROPFIND", "/dav/", "application/xml", "<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>").await;
+    assert_eq!(st, 207);
+    let ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:m\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261201T130000Z\r\nDTEND:20261201T140000Z\r\nSUMMARY:Secret\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    assert_eq!(dav(&s, amy, "PUT", &format!("{home}default/m.ics"), "text/calendar", ev).await.0, 201);
+    // Weekdays 09:00-17:00 in Berlin (08:00-16:00 UTC in December), and a
+    // trip on Wednesday 2 December that takes the whole day.
+    let avail = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\n\
+        BEGIN:VAVAILABILITY\r\nUID:hours\r\nDTSTAMP:20261101T000000Z\r\nBEGIN:AVAILABLE\r\nUID:h1\r\nDTSTAMP:20261101T000000Z\r\n\
+        DTSTART;TZID=Europe/Berlin:20261130T090000\r\nDTEND;TZID=Europe/Berlin:20261130T170000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\nEND:AVAILABLE\r\nEND:VAVAILABILITY\r\n\
+        BEGIN:VAVAILABILITY\r\nUID:trip\r\nDTSTAMP:20261101T000000Z\r\nPRIORITY:1\r\nBUSYTYPE:BUSY\r\nDTSTART:20261202T000000Z\r\nDTEND:20261203T000000Z\r\nSUMMARY:Trip\r\nEND:VAVAILABILITY\r\n\
+        END:VCALENDAR\r\n";
+    let pp = format!("<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop><C:calendar-availability>{}</C:calendar-availability></D:prop></D:set></D:propertyupdate>", avail.replace('\r', "&#13;"));
+    let (st, b) = dav(&s, amy, "PROPPATCH", &format!("{home}inbox/"), "application/xml", &pp).await;
+    assert!(st == 207 && b.contains("200 OK"), "{b}");
+
+    // From 12:00 UTC on Tuesday: the rest of Tuesday's working hours are free.
+    let fbq = "<c:free-busy-query xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><c:time-range start=\"20261201T120000Z\" end=\"20261203T120000Z\"/></c:free-busy-query>";
+    let want = [
+        "FREEBUSY:20261201T130000Z/20261201T140000Z",
+        "FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261201T160000Z/20261202T000000Z",
+        "FREEBUSY:20261202T000000Z/20261203T000000Z",
+        "FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261203T000000Z/20261203T080000Z",
+    ];
+    let lines = |b: &str| b.lines().map(|l| l.trim_end().to_string()).filter(|l| l.starts_with("FREEBUSY")).collect::<Vec<_>>();
+    for path in [format!("{home}default/"), home.clone()] {
+        let (st, b) = dav(&s, amy, "REPORT", &path, "application/xml", fbq).await;
+        assert_eq!(st, 200, "{b}");
+        assert_eq!(lines(&b), want, "{path}: {b}");
+        assert!(!b.contains("Trip") && !b.contains("Secret"), "{b}");
+    }
+
+    // Bob, with read-free-busy on Amy's calendar, sees her hours too.
+    assert_eq!(dav(&s, "bob@example.test", "PROPFIND", "/dav/", "application/xml", "<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>").await.0, 207);
+    let acl = "<D:acl xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:ace><D:principal><D:href>/dav/principals/bob@example.test/</D:href></D:principal><D:grant><D:privilege><C:read-free-busy/></D:privilege></D:grant></D:ace></D:acl>";
+    assert_eq!(dav(&s, amy, "ACL", &format!("{home}default/"), "application/xml", acl).await.0, 200);
+    let (st, b) = dav(&s, "bob@example.test", "REPORT", &format!("{home}default/"), "application/xml", fbq).await;
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(lines(&b), want, "{b}");
+
+    // The scheduling outbox answers the same.
+    let request = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:fb-v\r\nDTSTAMP:20261122T000000Z\r\nDTSTART:20261201T120000Z\r\nDTEND:20261203T120000Z\r\nORGANIZER:mailto:bob@example.test\r\nATTENDEE:mailto:amy@example.test\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    let (st, b) = dav(&s, "bob@example.test", "POST", "/dav/calendars/bob@example.test/outbox/", "text/calendar", request).await;
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(lines(&b), want, "{b}");
+
+    // JMAP: the trip is confirmed busy time, the rest of the hours unavailable.
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let amy_id = s.state.db.account_by_email(amy).await.unwrap().unwrap().id;
+    let a = bob.one("Principal/getAvailability", json!({"id": format!("P{amy_id}"), "utcStart": "2026-12-01T12:00:00Z", "utcEnd": "2026-12-03T12:00:00Z"})).await;
+    let got: Vec<(String, String, String)> = a["list"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{a}"))
+        .iter()
+        .map(|x| (x["utcStart"].as_str().unwrap().into(), x["utcEnd"].as_str().unwrap().into(), x["busyStatus"].as_str().unwrap().into()))
+        .collect();
+    let p = |a: &str, b: &str, k: &str| (a.to_string(), b.to_string(), k.to_string());
+    assert_eq!(
+        got,
+        [
+            p("2026-12-01T13:00:00Z", "2026-12-01T14:00:00Z", "confirmed"),
+            p("2026-12-01T16:00:00Z", "2026-12-02T00:00:00Z", "unavailable"),
+            p("2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z", "confirmed"),
+            p("2026-12-03T00:00:00Z", "2026-12-03T08:00:00Z", "unavailable"),
+        ],
+        "{a}"
+    );
+}
+
 #[tokio::test]
 async fn caldav_managed_attachments() {
     let s = server().await;
@@ -1109,6 +1708,15 @@ async fn cloudflare_email_worker_delivers_inbound_mail() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.json::<serde_json::Value>().await.unwrap()["action"], "accept");
     assert_eq!(inbox_count(&s, "bob@example.test").await, 1);
+    // A sender's BIMI-Location and BIMI-Indicator don't reach the mailbox.
+    let with_bimi = msg.replace("Subject: Via Cloudflare", "BIMI-Location: v=BIMI1; l=https://elsewhere.test/fake.svg\r\nBIMI-Indicator: PHN2Zy8+\r\nSubject: Via Cloudflare").replace("cf-1@", "cf-b@");
+    assert_eq!(post(&secret, "bob@example.test", &with_bimi).await.unwrap().status(), 200);
+    let bob = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap();
+    let mb = s.state.db.mailbox(bob.id, "INBOX").await.unwrap().unwrap();
+    let rows = s.state.db.messages_by_uids(mb.id, 1, 1_000_000).await.unwrap();
+    let stored = String::from_utf8_lossy(&s.state.blobs.get(&rows.last().unwrap().blob).await.unwrap()).into_owned();
+    assert!(stored.contains("Message-ID: <cf-b@") && !stored.contains("BIMI-Location") && !stored.contains("BIMI-Indicator"), "{stored}");
+    assert_eq!(inbox_count(&s, "bob@example.test").await, 2);
     // Wrong secret, stale or tampered: refused, nothing delivered.
     assert_eq!(post("not-the-secret-at-all", "bob@example.test", msg).await.unwrap().status(), 401);
     let ts = (chrono::Utc::now().timestamp() - 3600).to_string();
@@ -1121,14 +1729,14 @@ async fn cloudflare_email_worker_delivers_inbound_mail() {
         assert_eq!(r.status(), 200);
         assert_eq!(r.json::<serde_json::Value>().await.unwrap()["action"], "reject", "{to}");
     }
-    assert_eq!(inbox_count(&s, "bob@example.test").await, 1);
+    assert_eq!(inbox_count(&s, "bob@example.test").await, 2);
     // A DMARC failure Cloudflare reports goes to Junk (when quarantining).
     let mut set = (*s.state.settings()).clone();
     set.security.quarantine_to_junk = true;
     s.state.save_settings(set).await.unwrap();
     let failing = msg.replace("dmarc=pass", "dmarc=fail").replace("cf-1@", "cf-2@");
     assert_eq!(post(&secret, "bob@example.test", &failing).await.unwrap().status(), 200);
-    assert_eq!(inbox_count(&s, "bob@example.test").await, 1, "not in the inbox");
+    assert_eq!(inbox_count(&s, "bob@example.test").await, 2, "not in the inbox");
 }
 
 #[test]
@@ -1343,7 +1951,7 @@ async fn imap_partial_and_notify() {
 async fn urlauth_and_burl_send_from_the_mailbox() {
     let s = server().await;
     let mut c = Imap::login(s.imap, "bob@example.test").await;
-    let body = msg("by-reference", "A large attachment, sent once");
+    let body = bob_msg("by-reference", "A large attachment, sent once");
     assert!(tagged_ok(&c.append("APPEND Sent", &body).await));
     let r = c.cmd("SELECT Sent").await;
     let validity: String = r.split("UIDVALIDITY ").nth(1).unwrap().split(']').next().unwrap().to_string();
@@ -1373,7 +1981,10 @@ async fn urlauth_and_burl_send_from_the_mailbox() {
     assert!(ehlo.contains("BURL imap") && ehlo.contains("BINARYMIME"), "{ehlo}");
     assert!(sm.cmd("MAIL FROM:<bob@example.test>").await.starts_with("250"));
     assert!(sm.cmd("RCPT TO:<amy@example.test>").await.starts_with("250"));
-    let tampered = format!("{}0", &authorized[..authorized.len() - 1]);
+    // A different last character (a token already ending in 0 must not
+    // stay the same).
+    let last = if authorized.ends_with('0') { '1' } else { '0' };
+    let tampered = format!("{}{last}", &authorized[..authorized.len() - 1]);
     assert!(sm.cmd(&format!("BURL {tampered} LAST")).await.starts_with("554"), "a changed token is refused");
     let r = sm.cmd(&format!("BURL {authorized} LAST")).await;
     assert!(r.starts_with("250"), "{r}");
@@ -1480,6 +2091,484 @@ async fn jmap_query_changes_and_websocket_push() {
     let push = recv(&mut r).await;
     assert_eq!(push["@type"], "StateChange", "{push}");
     assert!(push["changed"][&bob.account]["Email"].is_string(), "{push}");
+
+    // Only the types asked for are pushed (RFC 8887 4.3.5 dataTypes): a
+    // calendar change isn't, until every type is asked for (null).
+    send(&mut w, &json!({"@type": "WebSocketPushEnable", "dataTypes": null}).to_string()).await;
+    // Amy shares a calendar with Bob and adds to it: Bob hears of it under
+    // her account (shared accounts are looked at every few seconds).
+    let (amy, _) = Jmap::new(&s, "amy@example.test").await;
+    let pb = format!("P{}", s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id);
+    let made = amy.one("Calendar/set", json!({"create": {"t": {"name": "Team", "shareWith": {&pb: {"mayReadFreeBusy": true, "mayReadItems": true}}}}})).await;
+    let team = made["created"]["t"]["id"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+    amy.one("CalendarEvent/set", json!({"create": {"e": {"@type": "Event", "title": "Standup", "start": "2026-12-03T09:00:00", "duration": "PT15M", "calendarIds": {&team: true}}}})).await;
+    let mut resume = None;
+    for _ in 0..4 {
+        let push = recv(&mut r).await;
+        if push["changed"][&amy.account]["CalendarEvent"].is_string() {
+            resume = push["pushState"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let resume = resume.expect("no StateChange for Amy's shared account");
+    assert!(resume.contains('~'), "the pushState covers the shared account: {resume}");
+
+    // Coming back with that pushState: what moved in Amy's account
+    // meanwhile is told at once (RFC 8887 4.3.5).
+    send(&mut w, &json!({"@type": "WebSocketPushDisable"}).to_string()).await;
+    drop((r, w));
+    amy.one("CalendarEvent/set", json!({"create": {"e": {"@type": "Event", "title": "Retro", "start": "2026-12-04T09:00:00", "duration": "PT30M", "calendarIds": {&team: true}}}})).await;
+    let tcp = TcpStream::connect(host).await.unwrap();
+    let (r2, mut w) = tcp.into_split();
+    let mut r = BufReader::new(r2);
+    w.write_all(req.as_bytes()).await.unwrap();
+    loop {
+        let mut l = String::new();
+        r.read_line(&mut l).await.unwrap();
+        if l == "\r\n" {
+            break;
+        }
+    }
+    send(&mut w, &json!({"@type": "WebSocketPushEnable", "pushState": resume}).to_string()).await;
+    let push = recv(&mut r).await;
+    assert!(push["changed"][&amy.account]["CalendarEvent"].is_string(), "{push}");
+}
+
+// ------------------------------------------------------------ JMAP full-body search and SearchSnippet
+
+#[tokio::test]
+async fn jmap_mailbox_subscriptions_trees_and_query_changes() {
+    use serde_json::json;
+    let s = server().await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let r = bob
+        .one(
+            "Mailbox/set",
+            json!({"create": {"p": {"name": "Projects"}, "l": {"name": "Loose", "isSubscribed": false}}}),
+        )
+        .await;
+    let id = |r: &serde_json::Value, k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let (projects, loose) = (id(&r, "p"), id(&r, "l"));
+    let r = bob
+        .one(
+            "Mailbox/set",
+            json!({"create": {"a": {"name": "Alpha", "parentId": projects}, "b": {"name": "Beta", "parentId": projects, "isSubscribed": false}}}),
+        )
+        .await;
+    let (alpha, beta) = (id(&r, "a"), id(&r, "b"));
+    let inbox = bob.mailbox("inbox").await;
+
+    // The app's subscribed-folder query: subscribed only, as a tree.
+    let filter = json!({"isSubscribed": true});
+    let sort = json!([{"property": "sortOrder"}, {"property": "name"}]);
+    let q = bob.one("Mailbox/query", json!({"filter": filter, "sort": sort, "sortAsTree": true})).await;
+    assert_eq!(q["canCalculateChanges"], true);
+    let ids: Vec<&str> = q["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(ids[0], inbox, "{q}");
+    let (p_at, a_at) = (ids.iter().position(|i| *i == projects).unwrap(), ids.iter().position(|i| *i == alpha).unwrap());
+    assert_eq!(a_at, p_at + 1, "Alpha comes right after its parent: {q}");
+    assert!(!ids.contains(&beta.as_str()) && !ids.contains(&loose.as_str()), "{q}");
+    let query_state = q["queryState"].as_str().unwrap().to_string();
+    let state = bob.one("Mailbox/get", json!({"ids": []})).await["state"].as_str().unwrap().to_string();
+
+    // Subscribing is a change Mailbox/changes reports.
+    let r = bob.one("Mailbox/set", json!({"update": {&beta: {"isSubscribed": true}}})).await;
+    assert!(r["updated"].get(&beta).is_some(), "{r}");
+    let ch = bob.one("Mailbox/changes", json!({"sinceState": state})).await;
+    assert_eq!(ch["updated"], json!([beta]), "{ch}");
+
+    // Mailbox/queryChanges without sortAsTree, as the app asks it: the
+    // query state remembers the tree order.
+    let ch = bob.one("Mailbox/queryChanges", json!({"filter": filter, "sort": sort, "sinceQueryState": query_state, "calculateTotal": true})).await;
+    assert_eq!(ch["removed"], json!([beta]), "{ch}");
+    assert_eq!(ch["added"], json!([{"id": beta, "index": a_at + 1}]), "Beta goes in after Alpha: {ch}");
+    assert_eq!(ch["total"], ids.len() + 1);
+    let now = bob.one("Mailbox/query", json!({"filter": filter, "sort": sort, "sortAsTree": true})).await;
+    assert_eq!(now["queryState"], ch["newQueryState"]);
+    assert_eq!(now["ids"].as_array().unwrap()[a_at + 1], json!(beta));
+    let r = bob.call(json!([["Mailbox/queryChanges", {"accountId": bob.account, "filter": filter, "sinceQueryState": query_state, "maxChanges": 1}, "0"]])).await;
+    assert_eq!(r[0][1]["type"], "tooManyChanges", "{r:?}");
+    let r = bob.call(json!([["Mailbox/queryChanges", {"accountId": bob.account, "filter": filter, "sinceQueryState": "x1"}, "0"]])).await;
+    assert_eq!(r[0][1]["type"], "cannotCalculateChanges", "{r:?}");
+    let r = bob.call(json!([["Mailbox/query", {"accountId": bob.account, "sort": [{"property": "totalEmails"}]}, "0"]])).await;
+    assert_eq!(r[0][1]["type"], "unsupportedSort", "{r:?}");
+
+    // filterAsTree: unsubscribing Projects takes what's inside it out too.
+    let state = bob.one("Mailbox/get", json!({"ids": []})).await["state"].as_str().unwrap().to_string();
+    let tree_q = bob.one("Mailbox/query", json!({"filter": filter, "sort": sort, "sortAsTree": true, "filterAsTree": true})).await;
+    bob.one("Mailbox/set", json!({"update": {&projects: {"isSubscribed": false}}})).await;
+    let ch = bob.one("Mailbox/queryChanges", json!({"filter": filter, "sort": sort, "sinceQueryState": tree_q["queryState"]})).await;
+    let removed = ch["removed"].as_array().unwrap();
+    for m in [&projects, &alpha, &beta] {
+        assert!(removed.contains(&json!(m)), "{m} leaves: {ch}");
+    }
+    assert_eq!(ch["added"], json!([]), "{ch}");
+
+    // Renames and moves keep each mailbox's subscription, children's too.
+    bob.one("Mailbox/set", json!({"update": {&alpha: {"isSubscribed": false}}})).await;
+    let r = bob.one("Mailbox/set", json!({"update": {&projects: {"name": "Work"}, &loose: {"parentId": inbox}}})).await;
+    assert!(r["updated"].get(&projects).is_some() && r["updated"].get(&loose).is_some(), "{r}");
+    let g = bob.one("Mailbox/get", json!({"ids": [&projects, &alpha, &beta, &loose], "properties": ["isSubscribed", "parentId"]})).await;
+    let sub = |m: &str| g["list"].as_array().unwrap().iter().find(|x| x["id"] == m).unwrap()["isSubscribed"].clone();
+    assert_eq!(sub(&projects), false, "{g}");
+    assert_eq!(sub(&alpha), false, "{g}");
+    assert_eq!(sub(&beta), true, "{g}");
+    assert_eq!(sub(&loose), false, "a moved mailbox that wasn't subscribed still isn't: {g}");
+    let subs = s.state.db.subscriptions(s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id).await.unwrap();
+    assert!(subs.contains(&"Work/Beta".to_string()) && !subs.iter().any(|n| n.starts_with("Projects")), "{subs:?}");
+    let ch = bob.one("Mailbox/changes", json!({"sinceState": state})).await;
+    for m in [&projects, &alpha, &beta, &loose] {
+        assert!(ch["updated"].as_array().unwrap().contains(&json!(m)), "{m}: {ch}");
+    }
+
+    // IMAP SUBSCRIBE and UNSUBSCRIBE are Mailbox changes too.
+    let state = bob.one("Mailbox/get", json!({"ids": []})).await["state"].as_str().unwrap().to_string();
+    let mut imap = Imap::login(s.imap, "bob@example.test").await;
+    assert!(tagged_ok(&imap.cmd("SUBSCRIBE Work/Alpha").await));
+    let ch = bob.one("Mailbox/changes", json!({"sinceState": state})).await;
+    assert_eq!(ch["updated"], json!([alpha]), "{ch}");
+    let state = ch["newState"].as_str().unwrap().to_string();
+    assert!(tagged_ok(&imap.cmd("SUBSCRIBE Work/Alpha").await));
+    assert!(tagged_ok(&imap.cmd("SUBSCRIBE Nowhere").await));
+    let ch = bob.one("Mailbox/changes", json!({"sinceState": state})).await;
+    assert_eq!(ch["updated"], json!([]), "no change when nothing changed: {ch}");
+    assert!(tagged_ok(&imap.cmd("UNSUBSCRIBE Work/Alpha").await));
+    let ch = bob.one("Mailbox/changes", json!({"sinceState": state})).await;
+    assert_eq!(ch["updated"], json!([alpha]), "{ch}");
+}
+
+/// The edges of JMAP mailbox subscriptions: `isSubscribed` on create
+/// wins over an IMAP subscription left at that name, is a boolean or
+/// refused, and a destroyed mailbox takes its subscription along (a change
+/// Mailbox/changes and Mailbox/queryChanges report). sortAsTree pages with
+/// position, anchor and limit over the tree order.
+#[tokio::test]
+async fn jmap_mailbox_subscription_edges_and_paged_trees() {
+    use serde_json::json;
+    let s = server().await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let acc = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id;
+    let mut imap = Imap::login(s.imap, "bob@example.test").await;
+    assert!(tagged_ok(&imap.cmd("SUBSCRIBE Later").await));
+    assert!(tagged_ok(&imap.cmd("SUBSCRIBE Soon").await));
+    let r = bob.one("Mailbox/set", json!({"create": {"l": {"name": "Later", "isSubscribed": false}, "s": {"name": "Soon"}, "x": {"name": "Bad", "isSubscribed": "yes"}}})).await;
+    let id = |k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let (later, soon) = (id("l"), id("s"));
+    assert_eq!(r["notCreated"]["x"]["type"], "invalidProperties", "{r}");
+    let g = bob.one("Mailbox/get", json!({"ids": [&later, &soon], "properties": ["isSubscribed"]})).await;
+    let sub = |m: &str| g["list"].as_array().unwrap().iter().find(|x| x["id"] == m).unwrap()["isSubscribed"].clone();
+    assert_eq!(sub(&later), false, "asked for false, though IMAP had subscribed the name: {g}");
+    assert_eq!(sub(&soon), true, "{g}");
+    let subs = s.state.db.subscriptions(acc).await.unwrap();
+    assert!(!subs.contains(&"Later".to_string()) && subs.contains(&"Soon".to_string()) && !subs.contains(&"Bad".to_string()), "{subs:?}");
+    let r = bob.one("Mailbox/set", json!({"update": {&later: {"isSubscribed": 1, "name": "Renamed"}}})).await;
+    assert_eq!(r["notUpdated"][&later]["type"], "invalidProperties", "{r}");
+    let g = bob.one("Mailbox/get", json!({"ids": [&later], "properties": ["name", "isSubscribed"]})).await;
+    assert_eq!((g["list"][0]["name"].clone(), g["list"][0]["isSubscribed"].clone()), (json!("Later"), json!(false)), "nothing applied: {g}");
+
+    // Destroyed: the subscription goes with it, and the query says so.
+    let filter = json!({"isSubscribed": true});
+    let q = bob.one("Mailbox/query", json!({"filter": filter, "sortAsTree": true})).await;
+    assert!(q["ids"].as_array().unwrap().contains(&json!(soon)), "{q}");
+    let state = bob.one("Mailbox/get", json!({"ids": []})).await["state"].as_str().unwrap().to_string();
+    let r = bob.one("Mailbox/set", json!({"destroy": [&soon]})).await;
+    assert_eq!(r["destroyed"], json!([soon]), "{r}");
+    assert!(!s.state.db.subscriptions(acc).await.unwrap().contains(&"Soon".to_string()));
+    let ch = bob.one("Mailbox/changes", json!({"sinceState": state})).await;
+    assert_eq!(ch["destroyed"], json!([soon]), "{ch}");
+    let qc = bob.one("Mailbox/queryChanges", json!({"filter": filter, "sinceQueryState": q["queryState"]})).await;
+    assert_eq!(qc["removed"], json!([soon]), "{qc}");
+    assert_eq!(qc["added"], json!([]), "{qc}");
+    // A mailbox made again under that name starts unsubscribed when asked.
+    let r = bob.one("Mailbox/set", json!({"create": {"s": {"name": "Soon", "isSubscribed": false}}})).await;
+    let again = r["created"]["s"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    assert_ne!(again, soon);
+    let g = bob.one("Mailbox/get", json!({"ids": [&again], "properties": ["isSubscribed"]})).await;
+    assert_eq!(g["list"][0]["isSubscribed"], false, "{g}");
+
+    // Paging through the tree: a parent, its children, then the next.
+    let r = bob.one("Mailbox/set", json!({"create": {"p": {"name": "Projects"}}})).await;
+    let projects = r["created"]["p"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let r = bob.one("Mailbox/set", json!({"create": {"a": {"name": "Alpha", "parentId": &projects}, "b": {"name": "Beta", "parentId": &projects}}})).await;
+    let (alpha, beta) = (r["created"]["a"]["id"].as_str().unwrap().to_string(), r["created"]["b"]["id"].as_str().unwrap().to_string());
+    let sort = json!([{"property": "name"}]);
+    let all = bob.one("Mailbox/query", json!({"sort": sort, "sortAsTree": true, "calculateTotal": true})).await;
+    let ids: Vec<String> = all["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let at = ids.iter().position(|i| *i == projects).unwrap();
+    assert_eq!(&ids[at + 1..at + 3], &[alpha.clone(), beta.clone()], "{all}");
+    assert_eq!(all["total"], ids.len());
+    let page = bob.one("Mailbox/query", json!({"sort": sort, "sortAsTree": true, "position": at, "limit": 2})).await;
+    assert_eq!(page["ids"], json!([projects, alpha]), "{page}");
+    assert_eq!(page["position"], at);
+    let page = bob.one("Mailbox/query", json!({"sort": sort, "sortAsTree": true, "anchor": &alpha, "anchorOffset": 0, "limit": 2})).await;
+    assert_eq!(page["ids"], json!([alpha, beta]), "{page}");
+    assert_eq!(page["position"], at + 1);
+    assert_eq!(page["queryState"], all["queryState"]);
+    let page = bob.one("Mailbox/query", json!({"sort": sort, "sortAsTree": true, "position": -1})).await;
+    assert_eq!(page["ids"], json!([ids.last().unwrap()]), "{page}");
+    let r = bob.call(json!([["Mailbox/query", {"accountId": bob.account, "anchor": "m999999"}, "0"]])).await;
+    assert_eq!(r[0][1]["type"], "anchorNotFound", "{r:?}");
+}
+
+#[tokio::test]
+async fn jmap_body_search_and_search_snippets() {
+    use serde_json::json;
+    let s = server().await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    // The match is far past the 256-character preview.
+    let filler = "Notes about the weekend and other things. ".repeat(20);
+    let (hike, _) = bob.import("inbox", &msg("Hike plans", &format!("{filler}\r\nThe Trail Map is attached & <ready>.\r\n")), json!({})).await;
+    let (lunch, _) = bob.import("inbox", &msg("Lunch", "Nothing about hiking."), json!({})).await;
+    let (news, _) = bob.import("inbox", &msg("Trail news", "Short."), json!({})).await;
+    let ids = |q: &serde_json::Value| -> Vec<String> {
+        let mut v: Vec<String> = q["ids"].as_array().unwrap_or_else(|| panic!("{q}")).iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        v.sort();
+        v
+    };
+    let sorted = |mut v: Vec<&String>| {
+        v.sort();
+        v.into_iter().cloned().collect::<Vec<_>>()
+    };
+    let queries = [
+        (json!({"body": "trail map"}), vec![&hike]),
+        (json!({"text": "TRAIL MAP"}), vec![&hike]),
+        // Subject for one, body for the other.
+        (json!({"text": "trail"}), vec![&hike, &news]),
+        (json!({"operator": "NOT", "conditions": [{"body": "trail map"}]}), vec![&lunch, &news]),
+        (json!({"operator": "OR", "conditions": [{"body": "attached"}, {"subject": "lunch"}]}), vec![&hike, &lunch]),
+        (json!({"operator": "AND", "conditions": [{"subject": "hike"}, {"body": "missing words"}]}), vec![]),
+        // Terms shorter than a trigram: the index scans its text instead.
+        (json!({"body": "& "}), vec![&hike]),
+        (json!({"body": "ik"}), vec![&lunch]),
+        (json!({"text": "IK"}), vec![&hike, &lunch]),
+        // Bcc and the rest of the headers count for text, not body.
+        (json!({"body": "amy@example.test"}), vec![]),
+        (json!({"text": "amy@example.test"}), vec![&hike, &lunch, &news]),
+    ];
+    for (f, want) in &queries {
+        let q = bob.one("Email/query", json!({"filter": f})).await;
+        assert_eq!(ids(&q), sorted(want.clone()), "{f}: {q}");
+    }
+    let r = bob.call(json!([["Email/query", {"accountId": bob.account, "filter": {"bodyish": "x"}}, "0"]])).await;
+    assert_eq!((r[0][0].clone(), r[0][1]["type"].clone()), (json!("error"), json!("unsupportedFilter")), "{r:?}");
+
+    // Snippets: the part of the body that matched, marked and escaped.
+    let sn = bob.one("SearchSnippet/get", json!({"filter": {"text": "trail map"}, "emailIds": [&hike, &lunch, "e999999"]})).await;
+    let list = sn["list"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{sn}");
+    assert_eq!(list[0]["emailId"], json!(hike));
+    assert_eq!(list[0]["subject"], serde_json::Value::Null);
+    let preview = list[0]["preview"].as_str().unwrap_or_else(|| panic!("{sn}"));
+    assert!(preview.contains("The <mark>Trail Map</mark> is attached &amp; &lt;ready&gt;."), "{preview}");
+    assert!(preview.len() <= 255, "{preview}");
+    assert_eq!((list[1]["subject"].clone(), list[1]["preview"].clone()), (serde_json::Value::Null, serde_json::Value::Null));
+    assert_eq!(sn["notFound"], json!(["e999999"]));
+    let sn = bob.one("SearchSnippet/get", json!({"filter": {"operator": "AND", "conditions": [{"text": "trail"}, {"operator": "NOT", "conditions": [{"text": "short"}]}]}, "emailIds": [&news]})).await;
+    assert_eq!(sn["list"][0]["subject"], json!("<mark>Trail</mark> news"), "{sn}");
+    assert_eq!(sn["list"][0]["preview"], serde_json::Value::Null, "negated terms aren't marked: {sn}");
+    let too_many: Vec<String> = (0..1001).map(|i| format!("e{i}")).collect();
+    let r = bob.call(json!([["SearchSnippet/get", {"accountId": bob.account, "filter": {"text": "x"}, "emailIds": too_many}, "0"]])).await;
+    assert_eq!(r[0][1]["type"], "requestTooLarge", "{r:?}");
+    let r = bob.call(json!([["SearchSnippet/get", {"accountId": bob.account, "filter": {"text": "x"}}, "0"]])).await;
+    assert_eq!(r[0][1]["type"], "invalidArguments", "{r:?}");
+
+    // Once indexed, the index rules messages out and results stay the same.
+    picacho_server::dbx::spawn_indexer(s.state.clone());
+    for _ in 0..200 {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_fts").fetch_one(&s.state.db.pool).await.unwrap();
+        if n >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let acc = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id;
+    let c = picacho_server::dbx::fts_account_candidates(&s.state.db, acc, "trail map").await.expect("index answers");
+    let num = |id: &str| id[1..].parse::<i64>().unwrap();
+    assert!(c.contains(&num(&hike)) && !c.contains(&num(&lunch)) && !c.contains(&num(&news)), "{c:?}");
+    // Short terms are answered from the indexed text too ("ik": Hike's
+    // subject, Lunch's "hiking").
+    let c = picacho_server::dbx::fts_account_candidates(&s.state.db, acc, "ik").await.expect("index answers short terms");
+    assert!(c.contains(&num(&hike)) && c.contains(&num(&lunch)) && !c.contains(&num(&news)), "{c:?}");
+    let c = picacho_server::dbx::fts_account_candidates(&s.state.db, acc, "&").await.expect("index answers short terms");
+    assert!(c.contains(&num(&hike)) && !c.contains(&num(&lunch)) && !c.contains(&num(&news)), "{c:?}");
+    for (f, want) in &queries {
+        let q = bob.one("Email/query", json!({"filter": f})).await;
+        assert_eq!(ids(&q), sorted(want.clone()), "indexed, {f}: {q}");
+    }
+}
+
+/// Email/query `body` and `text` search the decoded text of the body, as
+/// IMAP SEARCH BODY does: base64 and quoted-printable (a soft line break
+/// inside a word included), other charsets, HTML-only messages without
+/// their markup, and the text part of multipart/alternative, but not the
+/// names or contents of attachments. Results are the same once indexed.
+#[tokio::test]
+async fn jmap_body_search_decodes_transfer_encodings_charsets_and_html() {
+    use base64::Engine;
+    use serde_json::json;
+    let s = server().await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let head = |subject: &str, rest: &str| format!("From: Amy <amy@example.test>\r\nTo: bob@example.test\r\nSubject: {subject}\r\nMessage-ID: <{subject}@example.test>\r\nMIME-Version: 1.0\r\n{rest}");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{}\r\nThe launch code is periwinkle.\r\n", "padding text ".repeat(40)));
+    let wrapped: String = b64.as_bytes().chunks(76).map(|c| format!("{}\r\n", std::str::from_utf8(c).unwrap())).collect();
+    let (base64_id, _) = bob.import("inbox", &head("b64", &format!("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{wrapped}")), json!({})).await;
+    let (qp_id, _) = bob
+        .import("inbox", &head("qp", "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nMeet at the caf=C3=A9 by the aque=\r\nduct at noon.\r\n"), json!({}))
+        .await;
+    let (latin_id, _) = bob.import("inbox", &head("latin", "Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nGr=FC=DFe aus K=F6ln\r\n"), json!({})).await;
+    let (html_id, _) = bob
+        .import("inbox", &head("html", "Content-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>Quarterly <b>numbers</b> attached</p><div class=\"marmalade\"></div></body></html>\r\n"), json!({}))
+        .await;
+    let alt = "Content-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n--a\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlain words: tangerine\r\n--a\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Plain words: <i>tangerine</i></p>\r\n--a--\r\n--m\r\nContent-Type: application/octet-stream; name=\"pomegranate.bin\"\r\nContent-Disposition: attachment; filename=\"pomegranate.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\nc2VjcmV0IGtpd2k=\r\n--m--\r\n";
+    let (alt_id, _) = bob.import("inbox", &head("alt", alt), json!({})).await;
+    let ids = |q: &serde_json::Value| -> Vec<String> {
+        let mut v: Vec<String> = q["ids"].as_array().unwrap_or_else(|| panic!("{q}")).iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        v.sort();
+        v
+    };
+    let one = |id: &String| vec![id.clone()];
+    let queries: Vec<(serde_json::Value, Vec<String>)> = vec![
+        // Past the preview, inside base64.
+        (json!({"body": "PERIWINKLE"}), one(&base64_id)),
+        // Decoded quoted-printable, across a soft line break.
+        (json!({"body": "café by the aqueduct"}), one(&qp_id)),
+        (json!({"body": "=C3=A9"}), vec![]),
+        // Latin-1 read as such.
+        (json!({"text": "grüße aus köln"}), one(&latin_id)),
+        // HTML as text: words across tags, but not the markup.
+        (json!({"body": "quarterly numbers attached"}), one(&html_id)),
+        (json!({"body": "marmalade"}), vec![]),
+        // multipart/alternative: the text once; attachments aren't body text.
+        (json!({"body": "tangerine"}), one(&alt_id)),
+        (json!({"body": "pomegranate"}), vec![]),
+        (json!({"body": "secret kiwi"}), vec![]),
+    ];
+    for (f, want) in &queries {
+        let q = bob.one("Email/query", json!({"filter": f})).await;
+        assert_eq!(&ids(&q), want, "{f}: {q}");
+    }
+    // The snippet is cut from the decoded text.
+    let sn = bob.one("SearchSnippet/get", json!({"filter": {"body": "aqueduct"}, "emailIds": [&qp_id]})).await;
+    let preview = sn["list"][0]["preview"].as_str().unwrap_or_else(|| panic!("{sn}"));
+    assert!(preview.contains("café by the <mark>aqueduct</mark> at noon"), "{preview}");
+
+    picacho_server::dbx::spawn_indexer(s.state.clone());
+    for _ in 0..200 {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_fts").fetch_one(&s.state.db.pool).await.unwrap();
+        if n >= 5 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let indexed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_fts").fetch_one(&s.state.db.pool).await.unwrap();
+    assert!(indexed >= 5, "{indexed} messages indexed");
+    for (f, want) in &queries {
+        let q = bob.one("Email/query", json!({"filter": f})).await;
+        assert_eq!(&ids(&q), want, "indexed, {f}: {q}");
+    }
+}
+
+/// RFC 7953 7: VAVAILABILITY kept in calendars, as well as on the inbox.
+/// The server says so (DAV: calendar-availability, the component set of
+/// new calendars), checks what's stored, finds it with time-range queries,
+/// and counts it with the inbox's in every free/busy answer, combined by
+/// PRIORITY; JMAP doesn't take it for an event.
+#[tokio::test]
+async fn caldav_vavailability_in_calendars() {
+    use serde_json::json;
+    let s = server().await;
+    let amy = "amy@example.test";
+    let home = format!("/dav/calendars/{amy}/");
+    assert_eq!(dav(&s, amy, "PROPFIND", "/dav/", "application/xml", "<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>").await.0, 207);
+    assert_eq!(dav(&s, "bob@example.test", "PROPFIND", "/dav/", "application/xml", "<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>").await.0, 207);
+    // 7.2.1: advertised.
+    let r = reqwest::Client::new().request(reqwest::Method::OPTIONS, format!("http://{}{home}", s.web)).send().await.unwrap();
+    assert!(r.headers()["dav"].to_str().unwrap().split(',').any(|c| c.trim() == "calendar-availability"));
+    // 7.1: a new calendar takes VAVAILABILITY and says so.
+    assert_eq!(dav(&s, amy, "MKCALENDAR", &format!("{home}hours/"), "", "").await.0, 201);
+    let (_, b) = dav(&s, amy, "PROPFIND", &format!("{home}hours/"), "application/xml", "<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><C:supported-calendar-component-set/></D:prop></D:propfind>").await;
+    assert!(b.contains("name=\"VAVAILABILITY\""), "{b}");
+
+    // Base hours (weekdays 08:00-16:00 UTC) in a calendar...
+    let hours = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VAVAILABILITY\r\nUID:hours\r\nDTSTAMP:20261101T000000Z\r\nSUMMARY:Office\r\nBEGIN:AVAILABLE\r\nUID:h1\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261130T080000Z\r\nDTEND:20261130T160000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR\r\nEND:AVAILABLE\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n";
+    let (st, b) = dav(&s, amy, "PUT", &format!("{home}hours/hours.ics"), "text/calendar", hours).await;
+    assert_eq!(st, 201, "{b}");
+    // ...and checked as it's stored.
+    let bad = hours.replace("DTSTART:20261130T080000Z", "DTSTART;VALUE=DATE:20261130").replace("UID:hours", "UID:bad");
+    let (st, b) = dav(&s, amy, "PUT", &format!("{home}hours/bad.ics"), "text/calendar", &bad).await;
+    assert!(st == 403 && b.contains("valid-calendar-data"), "{st} {b}");
+    let free = hours.replace("SUMMARY:Office", "BUSYTYPE:FREE").replace("UID:hours", "UID:free");
+    assert_eq!(dav(&s, amy, "PUT", &format!("{home}hours/free.ics"), "text/calendar", &free).await.0, 403);
+    // ...not in a calendar that doesn't take it.
+    let mk = "<C:mkcalendar xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop><C:supported-calendar-component-set><C:comp name=\"VEVENT\"/></C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>";
+    assert_eq!(dav(&s, amy, "MKCALENDAR", &format!("{home}events/"), "application/xml", mk).await.0, 201);
+    let (st, b) = dav(&s, amy, "PUT", &format!("{home}events/hours.ics"), "text/calendar", &hours.replace("UID:hours", "UID:h2")).await;
+    assert!(st == 403 && b.contains("supported-calendar-component"), "{b}");
+
+    // A trip on Wednesday (PRIORITY 1, BUSY) on the inbox overrides them.
+    let trip = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VAVAILABILITY\r\nUID:trip\r\nDTSTAMP:20261101T000000Z\r\nPRIORITY:1\r\nBUSYTYPE:BUSY\r\nDTSTART:20261202T000000Z\r\nDTEND:20261203T000000Z\r\nEND:VAVAILABILITY\r\nEND:VCALENDAR\r\n";
+    let pp = |text: &str| format!("<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop><C:calendar-availability>{}</C:calendar-availability></D:prop></D:set></D:propertyupdate>", text.replace('\r', "&#13;"));
+    let (st, b) = dav(&s, amy, "PROPPATCH", &format!("{home}inbox/"), "application/xml", &pp(trip)).await;
+    assert!(st == 207 && b.contains("200 OK"), "{b}");
+    // The property is checked the same way.
+    let (_, b) = dav(&s, amy, "PROPPATCH", &format!("{home}inbox/"), "application/xml", &pp(&trip.replace("PRIORITY:1", "PRIORITY:11"))).await;
+    assert!(b.contains("403"), "{b}");
+    let (_, b) = dav(&s, amy, "PROPPATCH", &format!("{home}inbox/"), "application/xml", &pp(&trip.replace("DTSTART:20261202T000000Z", "DURATION:P1D").replace("DTEND:20261203T000000Z\r\n", ""))).await;
+    assert!(b.contains("403"), "{b}");
+
+    let want = [
+        "FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261201T000000Z/20261201T080000Z",
+        "FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261201T160000Z/20261202T000000Z",
+        "FREEBUSY:20261202T000000Z/20261203T000000Z",
+        "FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261203T000000Z/20261203T080000Z",
+        "FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261203T160000Z/20261204T000000Z",
+    ];
+    let lines = |b: &str| b.lines().map(|l| l.trim_end().to_string()).filter(|l| l.starts_with("FREEBUSY")).collect::<Vec<_>>();
+    let fbq = "<c:free-busy-query xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><c:time-range start=\"20261201T000000Z\" end=\"20261204T000000Z\"/></c:free-busy-query>";
+    for path in [format!("{home}hours/"), home.clone()] {
+        let (st, b) = dav(&s, amy, "REPORT", &path, "application/xml", fbq).await;
+        assert_eq!(st, 200, "{b}");
+        assert_eq!(lines(&b), want, "{path}: {b}");
+        assert!(!b.contains("Office"), "no properties leak into free/busy (RFC 7953 9): {b}");
+    }
+    // On the object alone: only its own availability.
+    let (_, b) = dav(&s, amy, "REPORT", &format!("{home}hours/hours.ics"), "application/xml", fbq).await;
+    assert!(lines(&b).contains(&"FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20261202T160000Z/20261203T080000Z".to_string()), "{b}");
+    // The scheduling outbox and JMAP agree.
+    let request = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:fb-c\r\nDTSTAMP:20261122T000000Z\r\nDTSTART:20261201T000000Z\r\nDTEND:20261204T000000Z\r\nORGANIZER:mailto:bob@example.test\r\nATTENDEE:mailto:amy@example.test\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    let (st, b) = dav(&s, "bob@example.test", "POST", "/dav/calendars/bob@example.test/outbox/", "text/calendar", request).await;
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(lines(&b), want, "{b}");
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let amy_id = s.state.db.account_by_email(amy).await.unwrap().unwrap().id;
+    let a = bob.one("Principal/getAvailability", json!({"id": format!("P{amy_id}"), "utcStart": "2026-12-01T00:00:00Z", "utcEnd": "2026-12-04T00:00:00Z"})).await;
+    let statuses: Vec<(String, String)> = a["list"].as_array().unwrap_or_else(|| panic!("{a}")).iter().map(|x| (x["utcStart"].as_str().unwrap().into(), x["busyStatus"].as_str().unwrap().into())).collect();
+    assert_eq!(statuses.len(), 5, "{a}");
+    assert_eq!(statuses[2], ("2026-12-02T00:00:00Z".to_string(), "confirmed".to_string()), "{a}");
+    // A transparent calendar's availability doesn't count on the home.
+    let transp = "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop><C:schedule-calendar-transp><C:transparent/></C:schedule-calendar-transp></D:prop></D:set></D:propertyupdate>";
+    assert_eq!(dav(&s, amy, "PROPPATCH", &format!("{home}hours/"), "application/xml", transp).await.0, 207);
+    let (_, b) = dav(&s, amy, "REPORT", &home, "application/xml", fbq).await;
+    assert_eq!(lines(&b), ["FREEBUSY:20261202T000000Z/20261203T000000Z"], "{b}");
+
+    // 7.2.2: time-range queries on VAVAILABILITY and AVAILABLE.
+    let q = |comp: &str, start: &str, end: &str| format!("<C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VAVAILABILITY\">{comp}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>").replace("{s}", start).replace("{e}", end);
+    let (_, b) = dav(&s, amy, "REPORT", &format!("{home}hours/"), "application/xml", &q("<C:time-range start=\"{s}\" end=\"{e}\"/>", "20300101T000000Z", "20300102T000000Z")).await;
+    assert!(b.contains("hours.ics"), "unbounded: {b}");
+    let avail_q = |start: &str, end: &str| q("<C:comp-filter name=\"AVAILABLE\"><C:time-range start=\"{s}\" end=\"{e}\"/></C:comp-filter>", start, end);
+    let (_, b) = dav(&s, amy, "REPORT", &format!("{home}hours/"), "application/xml", &avail_q("20261202T090000Z", "20261202T100000Z")).await;
+    assert!(b.contains("hours.ics"), "a weekday's hours: {b}");
+    let (_, b) = dav(&s, amy, "REPORT", &format!("{home}hours/"), "application/xml", &avail_q("20261205T090000Z", "20261205T100000Z")).await;
+    assert!(!b.contains("hours.ics"), "Saturday: {b}");
+
+    // JMAP: availability isn't an event, and writing it logs none.
+    let (amy_j, _) = Jmap::new(&s, amy).await;
+    let evs = amy_j.one("CalendarEvent/get", json!({})).await;
+    assert!(evs["list"].as_array().unwrap().is_empty(), "{evs}");
+    let st = evs["state"].as_str().unwrap().to_string();
+    assert_eq!(dav(&s, amy, "PUT", &format!("{home}hours/hours.ics"), "text/calendar", &hours.replace("Office", "Desk")).await.0, 204);
+    let ch = amy_j.one("CalendarEvent/changes", json!({"sinceState": st})).await;
+    assert_eq!((ch["created"].clone(), ch["updated"].clone()), (json!([]), json!([])), "{ch}");
 }
 
 // ------------------------------------------------------------ JMAP Calendars and Contacts
@@ -1582,4 +2671,87 @@ async fn jmap_calendars_and_contacts_share_the_dav_store() {
     assert!(vcf.contains("FN:Amy Lee") && vcf.contains("EMAIL:amy@example.test") && vcf.contains("BDAY:--0405"), "{vcf}");
     let r = bob.one("ContactCard/set", json!({"destroy": [&kid]})).await;
     assert_eq!(r["destroyed"], json!([kid]));
+}
+
+/// vCard PHONETIC (RFC 9554 4.6) and DERIVED=TRUE (4.4) through JMAP for
+/// Contacts (RFC 9555): a card a CardDAV app wrote reads with phonetic name
+/// components and no derived full name, and a JMAP edit keeps both lines.
+#[tokio::test]
+async fn jmap_contacts_phonetic_and_derived() {
+    use serde_json::json;
+    let s = server().await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let books = bob.one("AddressBook/get", json!({"ids": null})).await;
+    let book = books["list"][0]["id"].as_str().unwrap().to_string();
+    let vcf = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:phon-1\r\nFN;DERIVED=TRUE:Taro Yamada\r\nN;ALTID=1;PHONETIC=script;SCRIPT=Kana:やまだ;たろう;;;\r\nN;ALTID=1:Yamada;Taro;;;\r\nTEL:+81 3 0000\r\nEND:VCARD\r\n";
+    let href = "/dav/addressbooks/bob@example.test/contacts/phon-1.vcf";
+    let (st, _) = dav(&s, "bob@example.test", "PUT", href, "text/vcard", vcf).await;
+    assert!(st == 201 || st == 204, "{st}");
+    let q = bob.one("ContactCard/query", json!({})).await;
+    let id = q["ids"][0].as_str().unwrap().to_string();
+    let g = bob.one("ContactCard/get", json!({"ids": [&id]})).await;
+    let name = &g["list"][0]["name"];
+    assert!(name.get("full").is_none(), "{name}");
+    assert_eq!(name["phoneticScript"], "Kana", "{name}");
+    assert_eq!(name["components"][0], json!({"kind": "given", "value": "Taro", "phonetic": "たろう"}));
+    assert_eq!(name["components"][1], json!({"kind": "surname", "value": "Yamada", "phonetic": "やまだ"}));
+    // An edit elsewhere keeps the derived full name and the pronunciation.
+    let r = bob.one("ContactCard/set", json!({"update": {&id: {"phones/t1/number": "+81 3 1111"}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    let (_, out) = dav(&s, "bob@example.test", "GET", href, "", "").await;
+    assert!(out.contains("FN;DERIVED=TRUE:Taro Yamada") && out.contains("PHONETIC=script;SCRIPT=Kana:やまだ;たろう") && out.contains("TEL:+81 3 1111"), "{out}");
+    // A new card with phonetics is written as vCard 4.0 with them.
+    let card = json!({"@type": "Card", "uid": "phon-2", "addressBookIds": {&book: true},
+        "name": {"@type": "Name", "components": [{"kind": "given", "value": "Ana", "phonetic": "ˈana"}], "phoneticSystem": "ipa"}});
+    let r = bob.one("ContactCard/set", json!({"create": {"k": card}})).await;
+    let kid = r["created"]["k"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let g = bob.one("ContactCard/get", json!({"ids": [&kid]})).await;
+    assert_eq!(g["list"][0]["name"]["phoneticSystem"], "ipa", "{g}");
+    assert_eq!(g["list"][0]["name"]["components"][0]["phonetic"], "ˈana", "{g}");
+
+    // A vCard 3.0 card: Apple's organization pronunciation is a vendor
+    // property, and a JMAP edit of it writes X-PHONETIC-ORG back.
+    let vcf3 = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:phon-3\r\nFN:Ikea Store\r\nN:Store;Ikea;;;\r\nORG:Ikea\r\nX-PHONETIC-ORG:ee-KAY-uh\r\nEND:VCARD\r\n";
+    let href3 = "/dav/addressbooks/bob@example.test/contacts/phon-3.vcf";
+    let (st, _) = dav(&s, "bob@example.test", "PUT", href3, "text/vcard", vcf3).await;
+    assert!(st == 201 || st == 204, "{st}");
+    let q = bob.one("ContactCard/query", json!({"filter": {"text": "Ikea"}})).await;
+    let id3 = q["ids"].as_array().unwrap().iter().filter_map(|v| v.as_str()).find(|i| *i != id && *i != kid).unwrap().to_string();
+    let g = bob.one("ContactCard/get", json!({"ids": [&id3]})).await;
+    assert_eq!(g["list"][0]["organizations"]["o1"]["pinal.tech:phonetic"], "ee-KAY-uh", "{g}");
+    let r = bob.one("ContactCard/set", json!({"update": {&id3: {"organizations/o1/pinal.tech:phonetic": "ih-KEE-uh"}}})).await;
+    assert!(r["updated"].get(&id3).is_some(), "{r}");
+    let (_, out) = dav(&s, "bob@example.test", "GET", href3, "", "").await;
+    assert!(out.contains("ORG:Ikea") && out.contains("X-PHONETIC-ORG:ih-KEE-uh"), "{out}");
+
+    // Other languages' names over JMAP, on the 4.0 card.
+    let r = bob.one("ContactCard/set", json!({"update": {&id: {"localizations": {"en": {"name/full": "Taro Yamada (en)"}}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    let (_, out) = dav(&s, "bob@example.test", "GET", href, "", "").await;
+    assert!(out.contains("FN;ALTID=1;LANGUAGE=en:Taro Yamada (en)") && out.contains("FN;ALTID=1;DERIVED=TRUE:Taro Yamada"), "{out}");
+    let g = bob.one("ContactCard/get", json!({"ids": [&id]})).await;
+    assert_eq!(g["list"][0]["localizations"]["en"]["name/full"], "Taro Yamada (en)", "{g}");
+    assert!(g["list"][0]["name"].get("full").is_none(), "{g}");
+
+    // An Apple card's grouped lines and labels, and a title with its French
+    // version (RFC 9553 2.7.1's example), as the app patches them.
+    let vcf4 = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:phon-4\r\nFN:Sophie Chen\r\nitem1.EMAIL:sophie@example.test\r\nitem1.X-ABLabel:Lab\r\nTITLE:Researcher\r\nEND:VCARD\r\n";
+    let href4 = "/dav/addressbooks/bob@example.test/contacts/phon-4.vcf";
+    let (st, _) = dav(&s, "bob@example.test", "PUT", href4, "text/vcard", vcf4).await;
+    assert!(st == 201 || st == 204, "{st}");
+    let q = bob.one("ContactCard/query", json!({"filter": {"email": "sophie@"}})).await;
+    let id4 = q["ids"][0].as_str().unwrap().to_string();
+    let g = bob.one("ContactCard/get", json!({"ids": [&id4]})).await;
+    let c4 = &g["list"][0];
+    assert_eq!(c4["emails"]["e1"]["label"], "Lab", "{c4}");
+    assert_eq!(c4["titles"]["t1"]["name"], "Researcher", "{c4}");
+    let r = bob.one("ContactCard/set", json!({"update": {&id4: {"localizations": {"fr": {"titles/t1/name": "Chercheuse"}}}}})).await;
+    assert!(r["updated"].get(&id4).is_some(), "{r}");
+    let (_, out) = dav(&s, "bob@example.test", "GET", href4, "", "").await;
+    assert!(out.contains("TITLE;ALTID=1:Researcher") && out.contains("TITLE;ALTID=1;LANGUAGE=fr:Chercheuse"), "{out}");
+    // The address and its label keep their group (names are case-insensitive).
+    assert!(out.contains("item1.EMAIL:sophie@example.test") && out.to_ascii_lowercase().contains("item1.x-ablabel:lab"), "{out}");
+    let g = bob.one("ContactCard/get", json!({"ids": [&id4]})).await;
+    assert_eq!(g["list"][0]["localizations"]["fr"]["titles/t1/name"], "Chercheuse", "{g}");
+    assert_eq!(g["list"][0]["titles"]["t1"]["name"], "Researcher", "{g}");
 }

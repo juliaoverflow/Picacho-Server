@@ -77,7 +77,8 @@ impl Access {
             Err("not-supported-privilege")
         }
     }
-    fn jmap_rights(self, calendar: bool) -> Value {
+    /// JMAP `myRights` of a calendar (`calendar`) or address book a grant gives.
+    pub fn jmap_rights(self, calendar: bool) -> Value {
         let w = self == Access::ReadWrite;
         let r = self >= Access::Read;
         if calendar {
@@ -110,6 +111,27 @@ impl crate::db::Db {
         }
         Ok(())
     }
+    /// The calendars and address books shared with a principal at Read or
+    /// more, by active owners: (node id, owner's JMAP account, access; see
+    /// `jmap_account_of`). One query, by the grantee index; for JMAP shared
+    /// accounts.
+    pub async fn dav_shared_collections(&self, grantee: i64) -> Result<Vec<(i64, i64, Access)>> {
+        let rows = sqlx::query(
+            "SELECT a.node_id, p.id, p.account_id, a.access FROM dav_acl a JOIN dav_nodes n ON n.id = a.node_id JOIN dav_principals p ON p.id = n.principal_id \
+             WHERE a.grantee_id = $1 AND n.collection = 1 AND n.kind IN ('calendar', 'addressbook') AND a.access IN ('read', 'readwrite') \
+             AND p.active = 1 ORDER BY a.node_id",
+        )
+        .bind(grantee)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| {
+                let owner = r.try_get::<Option<i64>, _>(2).ok().flatten().unwrap_or(-r.get::<i64, _>(1));
+                Some((r.get::<i64, _>(0), owner, Access::parse(&r.get::<String, _>(3))?))
+            })
+            .collect())
+    }
     /// What's shared with a principal: (collection node, its owner, access).
     pub async fn dav_shared_with(&self, grantee: i64) -> Result<Vec<(Node, i64, Access)>> {
         let rows = sqlx::query("SELECT node_id, access FROM dav_acl WHERE grantee_id = $1").bind(grantee).fetch_all(&self.pool).await?;
@@ -125,6 +147,18 @@ impl crate::db::Db {
             }
         }
         Ok(out)
+    }
+    /// The owners (principal ids) who shared at least one calendar with a
+    /// principal, at any access: one indexed query (`dav_acl_grantee`).
+    pub async fn dav_calendar_sharers(&self, grantee: i64) -> Result<Vec<i64>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT n.principal_id FROM dav_acl a JOIN dav_nodes n ON n.id = a.node_id \
+             WHERE a.grantee_id = $1 AND n.kind = 'calendar' AND a.access IN ('freebusy', 'read', 'readwrite')",
+        )
+        .bind(grantee)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| r.get::<i64, _>(0)).collect())
     }
     /// Grants made by an owner (anything shared by them).
     pub async fn dav_grants_by(&self, owner: i64) -> Result<Vec<(i64, i64, Access)>> {
@@ -222,9 +256,21 @@ pub async fn shares_with(state: &State, me: &Principal, other: &Principal) -> bo
     state.db.dav_grants_by(me.id).await.unwrap_or_default().iter().any(|(_, g, _)| *g == other.id) || state.db.dav_shared_with(me.id).await.unwrap_or_default().iter().any(|(_, o, _)| *o == other.id)
 }
 
-/// Whether `me` may ask `owner`'s free/busy (outbox lookups): any grant.
+/// Whether `me` may ask `owner`'s free/busy (outbox lookups and JMAP
+/// Principal/getAvailability) while lookups between people are off: any
+/// grant on one of the owner's calendars, while sharing is on. Errors
+/// count as no.
 pub async fn may_query_free_busy(state: &State, me: i64, owner: i64) -> bool {
-    state.db.dav_shared_with(me).await.unwrap_or_default().iter().any(|(n, o, _)| *o == owner && n.is_calendar())
+    free_busy_owners(state, me).await.contains(&owner)
+}
+
+/// The principals `me` may ask free/busy of because they shared a calendar
+/// with `me` (see `may_query_free_busy`).
+pub async fn free_busy_owners(state: &State, me: i64) -> Vec<i64> {
+    if !state.settings().dav.sharing {
+        return vec![];
+    }
+    state.db.dav_calendar_sharers(me).await.unwrap_or_default()
 }
 
 /// The ACL method (RFC 3744 8.1) on one's own calendar or address book.
@@ -325,20 +371,26 @@ pub async fn announce_share(state: &State, owner: &Principal, n: &Node, grantee:
 /// updated or destroyed.
 pub async fn announce_change(ctx: &Ctx, path: &str, kind: &str, text: &str) {
     let Some(me) = &ctx.me else { return };
-    let Some(acc) = ctx.principal.account_id else { return };
+    announce_change_by(&ctx.state, &ctx.principal, me, path, kind, text).await;
+}
+
+/// `announce_change` for a change `me` made to `owner`'s `path` (over
+/// CalDAV, or JMAP in a shared account).
+pub async fn announce_change_by(state: &State, owner: &Principal, me: &Principal, path: &str, kind: &str, text: &str) {
+    let Some(acc) = owner.account_id else { return };
     if !path.starts_with("calendars/") {
         return;
     }
     let Ok(cal) = ical::parse(text) else { return };
     let todo = cal.comps.iter().any(|c| c.name == "VTODO");
-    let node = ctx.state.db.dav_node(ctx.principal.id, path).await.ok().flatten();
+    let node = state.db.dav_node(owner.id, path).await.ok().flatten();
     let mut o = Map::new();
     o.insert("changedBy".into(), crate::jmap::notify::changed_by(&me.display_name, &me.email, me.account_id));
     o.insert("type".into(), json!(kind));
     o.insert("isDraft".into(), json!(false));
-    o.insert(if todo { "taskId" } else { "calendarEventId" }.into(), node.map(|n| json!(format!("{}{}", if todo { 'x' } else { 'v' }, n.id))).unwrap_or(Value::Null));
+    o.insert(if todo { "taskId" } else { "calendarEventId" }.into(), node.map(|n| json!(format!("{}{}", if todo { 'x' } else { 'v' }, n.resource_id))).unwrap_or(Value::Null));
     o.insert(if todo { "task" } else { "event" }.into(), jscal::to_jscalendar(&cal).map(Value::Object).unwrap_or(Value::Null));
-    crate::jmap::notify::add(&ctx.state, acc, if todo { "TaskNotification" } else { "CalendarEventNotification" }, Value::Object(o)).await;
+    crate::jmap::notify::add(state, acc, if todo { "TaskNotification" } else { "CalendarEventNotification" }, Value::Object(o)).await;
 }
 
 /// The DAV:acl property of a shared collection, as its owner sees it.
@@ -424,41 +476,353 @@ pub async fn share_with_json(state: &State, n: &Node) -> Value {
     Value::Object(m)
 }
 
-/// Set a collection's grants from JMAP `shareWith` (principal id -> rights).
-pub async fn set_share_with(state: &State, owner: &Principal, n: &Node, v: &Value) -> Result<std::result::Result<(), String>> {
-    let mut want: Vec<(i64, Access)> = vec![];
-    for (pid, rights) in v.as_object().into_iter().flatten() {
-        let Some(acc) = pid.strip_prefix('P').and_then(|x| x.parse::<i64>().ok()) else { return Ok(Err(format!("Unknown principal {pid}"))) };
-        let Some(a) = state.db.get_account(acc).await?.filter(|a| a.active) else { return Ok(Err(format!("Unknown principal {pid}"))) };
-        let Some(p) = principal_for_account(state, &a).await? else { return Ok(Err(format!("{pid} has no calendars or contacts"))) };
-        if p.id == owner.id {
+/// Most `shareWith` entries one update may name (each costs lookups).
+pub const MAX_SHARE_ENTRIES: usize = 1000;
+
+/// A `Calendar/set`, `TaskList/set` or `AddressBook/set` error: (JMAP
+/// SetError type, description).
+pub type SetErr = (&'static str, String);
+
+/// What an update's patch does to `shareWith` (RFC 8620 5.3 PatchObject).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShareEdit {
+    /// `shareWith` itself: the whole map (null: shared with no one).
+    Replace(Map<String, Value>),
+    /// `shareWith/<principal>` and `shareWith/<principal>/<right>`
+    /// pointers, by unescaped principal id.
+    Entries(Vec<(String, EntryEdit)>),
+}
+
+/// A change to one principal's entry in `shareWith`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EntryEdit {
+    /// `shareWith/<id>`: an object, their rights now.
+    Set(Map<String, Value>),
+    /// `shareWith/<id>`: null, no longer shared with them.
+    Remove,
+    /// `shareWith/<id>/<right>`: one right (null takes it away), applied
+    /// in order.
+    Rights(Vec<(String, Option<bool>)>),
+}
+
+/// One reference token of a JSON Pointer (RFC 6901 4): `~1` is `/` and
+/// `~0` is `~`; any other `~` makes it invalid.
+pub fn unescape_pointer(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '~' {
+            out.push(c);
             continue;
         }
-        let r = |k: &str| rights.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
-        let access = if r("mayWriteAll") || r("mayWrite") || r("mayWriteOwn") {
-            Access::ReadWrite
-        } else if r("mayReadItems") || r("mayRead") {
-            Access::Read
-        } else if r("mayReadFreeBusy") && n.is_calendar() {
-            Access::FreeBusy
-        } else {
-            continue;
+        match it.next() {
+            Some('0') => out.push('~'),
+            Some('1') => out.push('/'),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The `shareWith` part of a collection's PatchObject, checked: values of
+/// the right type, valid pointers, no pointer the prefix of another (RFC
+/// 8620 5.3). `None` where the patch leaves `shareWith` alone.
+pub fn parse_share_patch(patch: &Map<String, Value>) -> std::result::Result<Option<ShareEdit>, SetErr> {
+    let mut whole: Option<Map<String, Value>> = None;
+    let mut entries: Vec<(String, EntryEdit)> = vec![];
+    for (key, v) in patch {
+        let rest = match key.strip_prefix("shareWith") {
+            Some("") => {
+                whole = Some(match v {
+                    Value::Null => Map::new(),
+                    Value::Object(m) => m.clone(),
+                    _ => return Err(("invalidProperties", "shareWith must be an object or null".into())),
+                });
+                continue;
+            }
+            Some(r) => match r.strip_prefix('/') {
+                Some(r) => r,
+                // e.g. "shareWithX": not shareWith.
+                None => continue,
+            },
+            None => continue,
         };
-        want.push((p.id, access));
-    }
-    let old = state.db.dav_grants(n.id).await?;
-    for (g, a) in &old {
-        if !want.iter().any(|(p, _)| p == g) {
-            state.db.dav_set_grant(n.id, *g, None).await?;
-            announce_share(state, owner, n, *g, Some(*a), None).await;
+        if entries.len() >= MAX_SHARE_ENTRIES {
+            return Err(("invalidProperties", format!("At most {MAX_SHARE_ENTRIES} shareWith entries")));
+        }
+        let mut tokens = rest.splitn(3, '/');
+        let who = tokens.next().and_then(unescape_pointer).ok_or_else(|| ("invalidPatch", format!("Invalid pointer {key}")))?;
+        let right = match tokens.next() {
+            Some(t) => Some(unescape_pointer(t).ok_or_else(|| ("invalidPatch", format!("Invalid pointer {key}")))?),
+            None => None,
+        };
+        if tokens.next().is_some() {
+            return Err(("invalidPatch", format!("{key}: rights are booleans, nothing is inside them")));
+        }
+        let at = entries.iter().position(|(p, _)| *p == who);
+        match right {
+            None => {
+                let edit = match v {
+                    Value::Null => EntryEdit::Remove,
+                    Value::Object(m) => EntryEdit::Set(m.clone()),
+                    _ => return Err(("invalidProperties", format!("{key} must be an object or null"))),
+                };
+                if at.is_some() {
+                    return Err(("invalidPatch", format!("{key} overlaps another patch of the same entry")));
+                }
+                entries.push((who, edit));
+            }
+            Some(right) => {
+                let val = match v {
+                    Value::Null => None,
+                    Value::Bool(b) => Some(*b),
+                    _ => return Err(("invalidProperties", format!("{key} must be a boolean or null"))),
+                };
+                match at.map(|i| &mut entries[i].1) {
+                    Some(EntryEdit::Rights(list)) => list.push((right, val)),
+                    Some(_) => return Err(("invalidPatch", format!("{key} overlaps another patch of the same entry"))),
+                    None => entries.push((who, EntryEdit::Rights(vec![(right, val)]))),
+                }
+            }
         }
     }
-    for (p, a) in &want {
-        let before = old.iter().find(|(g, _)| g == p).map(|x| x.1);
-        if before != Some(*a) {
-            state.db.dav_set_grant(n.id, *p, Some(*a)).await?;
-            announce_share(state, owner, n, *p, before, Some(*a)).await;
+    match (whole, entries.is_empty()) {
+        (Some(_), false) => Err(("invalidPatch", "shareWith and a pointer inside it in the same patch".into())),
+        (Some(m), true) if m.len() > MAX_SHARE_ENTRIES => Err(("invalidProperties", format!("At most {MAX_SHARE_ENTRIES} shareWith entries"))),
+        (Some(m), true) => Ok(Some(ShareEdit::Replace(m))),
+        (None, false) => Ok(Some(ShareEdit::Entries(entries))),
+        (None, true) => Ok(None),
+    }
+}
+
+/// The access JMAP rights amount to on a collection (`calendar`: a
+/// calendar or task list), if any. Grants here are free/busy, read or
+/// read-write (DAV:read-free-busy, DAV:read, DAV:write), so only rights
+/// that give one of those whole count: mayWriteOwn or mayRSVP alone don't
+/// give write access (`unsupported_right` refuses them).
+pub fn access_of_rights(rights: &Map<String, Value>, calendar: bool) -> Option<Access> {
+    let r = |k: &str| rights.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+    if r("mayWriteAll") || r("mayWrite") {
+        Some(Access::ReadWrite)
+    } else if r("mayReadItems") || r("mayRead") {
+        Some(Access::Read)
+    } else if r("mayReadFreeBusy") && calendar {
+        Some(Access::FreeBusy)
+    } else {
+        None
+    }
+}
+
+/// A right asked for in `shareWith` that grants here can't give as asked,
+/// so the change is refused rather than granting more or less: writing
+/// one's own events or only replying (mayWriteOwn, mayRSVP) without
+/// writing all of them, resharing (mayShare, mayAdmin) and deleting the
+/// collection (mayDelete), which stay the owner's. mayUpdatePrivate is
+/// taken and changes nothing (no per-user properties are kept); a right
+/// that isn't a boolean is refused too. Rights not named are ignored.
+pub fn unsupported_right(rights: &Map<String, Value>, calendar: bool) -> Option<String> {
+    if let Some((k, _)) = rights.iter().find(|(_, v)| !v.is_boolean()) {
+        return Some(format!("{} must be true or false", k.chars().take(64).collect::<String>()));
+    }
+    let r = |k: &str| rights.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+    if let Some(k) = ["mayShare", "mayAdmin", "mayDelete"].into_iter().find(|k| r(k)) {
+        return Some(format!("{k} isn't given to others here: only the owner shares or deletes a collection"));
+    }
+    let writes = r("mayWriteAll") || (!calendar && r("mayWrite"));
+    if let Some(k) = ["mayWriteOwn", "mayRSVP"].into_iter().find(|k| calendar && r(k) && !writes) {
+        return Some(format!("{k} is only given with mayWriteAll: grants here are free/busy, read or read-write"));
+    }
+    None
+}
+
+/// The principal (`P<account id>`) a grant may go to: an active account
+/// with calendars and contacts.
+async fn grantee_for(state: &State, pid: &str) -> Result<std::result::Result<i64, SetErr>> {
+    let unknown = || ("invalidProperties", format!("Unknown principal {}", pid.chars().take(64).collect::<String>()));
+    let Some(acc) = pid.strip_prefix('P').filter(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())).and_then(|x| x.parse::<i64>().ok()) else { return Ok(Err(unknown())) };
+    let Some(a) = state.db.get_account(acc).await?.filter(|a| a.active) else { return Ok(Err(unknown())) };
+    let Some(p) = principal_for_account(state, &a).await? else { return Ok(Err(("invalidProperties", format!("{pid} has no calendars or contacts")))) };
+    Ok(Ok(p.id))
+}
+
+/// Note a wanted grant; a later one for the same person (`P1` and `P01`
+/// name the same account) wins.
+fn want_grant(want: &mut Vec<(i64, Option<Access>)>, g: i64, a: Option<Access>) {
+    match want.iter_mut().find(|(p, _)| *p == g) {
+        Some(w) => w.1 = a,
+        None => want.push((g, a)),
+    }
+}
+
+/// Make a collection's grants `want` (grantee, access; None: no grant),
+/// telling each person whose grant changes.
+async fn apply_grants(state: &State, owner: &Principal, n: &Node, old: &[(i64, Access)], want: &[(i64, Option<Access>)]) -> Result<()> {
+    for (g, a) in want {
+        let before = old.iter().find(|(o, _)| o == g).map(|x| x.1);
+        if before != *a {
+            state.db.dav_set_grant(n.id, *g, *a).await?;
+            announce_share(state, owner, n, *g, before, *a).await;
+        }
+    }
+    Ok(())
+}
+
+/// Check the `shareWith` a JMAP /set create gives (an object or null),
+/// before the collection is made: each entry's rights an object, for a
+/// principal grants may go to, while sharing is on. Pointers
+/// (`shareWith/<id>`) only patch existing collections.
+pub async fn check_new_share_with(state: &State, o: &Map<String, Value>, calendar: bool) -> Result<std::result::Result<(), SetErr>> {
+    if o.keys().any(|k| k.starts_with("shareWith/")) {
+        return Ok(Err(("invalidProperties", "shareWith/<id> patches an existing collection; give shareWith whole".into())));
+    }
+    let m = match o.get("shareWith") {
+        None | Some(Value::Null) => return Ok(Ok(())),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Ok(Err(("invalidProperties", "shareWith must be an object or null".into()))),
+    };
+    if m.is_empty() {
+        return Ok(Ok(()));
+    }
+    if !state.settings().dav.sharing {
+        return Ok(Err(("forbidden", "Sharing is off on this server".into())));
+    }
+    if m.len() > MAX_SHARE_ENTRIES {
+        return Ok(Err(("invalidProperties", format!("At most {MAX_SHARE_ENTRIES} shareWith entries"))));
+    }
+    for (pid, rights) in m {
+        let Some(r) = rights.as_object() else {
+            return Ok(Err(("invalidProperties", format!("The rights of {} are an object", pid.chars().take(64).collect::<String>()))));
+        };
+        if let Some(e) = unsupported_right(r, calendar) {
+            return Ok(Err(("invalidProperties", e)));
+        }
+        if let Err(e) = grantee_for(state, pid).await? {
+            return Ok(Err(e));
         }
     }
     Ok(Ok(()))
 }
+
+/// Set a collection's grants from JMAP `shareWith` (principal id -> rights).
+pub async fn set_share_with(state: &State, owner: &Principal, n: &Node, v: &Value) -> Result<std::result::Result<(), String>> {
+    let mut want: Vec<(i64, Option<Access>)> = vec![];
+    for (pid, rights) in v.as_object().into_iter().flatten() {
+        let g = match grantee_for(state, pid).await? {
+            Ok(g) => g,
+            Err((_, e)) => return Ok(Err(e)),
+        };
+        if g == owner.id {
+            continue;
+        }
+        let Some(r) = rights.as_object() else { return Ok(Err(format!("The rights of {} are an object", pid.chars().take(64).collect::<String>()))) };
+        if let Some(e) = unsupported_right(r, n.is_calendar()) {
+            return Ok(Err(e));
+        }
+        let Some(access) = access_of_rights(r, n.is_calendar()) else { continue };
+        want_grant(&mut want, g, Some(access));
+    }
+    let old = state.db.dav_grants(n.id).await?;
+    for (g, _) in &old {
+        if !want.iter().any(|(p, _)| p == g) {
+            want.push((*g, None));
+        }
+    }
+    apply_grants(state, owner, n, &old, &want).await?;
+    Ok(Ok(()))
+}
+
+/// Apply the `shareWith` part of a JMAP collection update: the whole map,
+/// or `shareWith/<principal>` (an object or null) and
+/// `shareWith/<principal>/<right>` pointers (RFC 8620 5.3), which add,
+/// change or take away one person's grant and leave the others as they
+/// are. Nothing changes unless the whole patch is valid.
+pub async fn patch_share_with(state: &State, owner: &Principal, n: &Node, patch: &Map<String, Value>) -> Result<std::result::Result<(), SetErr>> {
+    let edit = match parse_share_patch(patch) {
+        Ok(Some(e)) => e,
+        Ok(None) => return Ok(Ok(())),
+        Err(e) => return Ok(Err(e)),
+    };
+    if !state.settings().dav.sharing {
+        return Ok(Err(("forbidden", "Sharing is off on this server".into())));
+    }
+    let entries = match edit {
+        ShareEdit::Replace(m) => {
+            return Ok(set_share_with(state, owner, n, &Value::Object(m)).await?.map_err(|e| ("invalidProperties", e)));
+        }
+        ShareEdit::Entries(e) => e,
+    };
+    let calendar = n.is_calendar();
+    let old = state.db.dav_grants(n.id).await?;
+    // RFC 8620 5.3: the parts before the last must exist; shared with no
+    // one, shareWith is null.
+    if old.is_empty() {
+        return Ok(Err(("invalidPatch", "shareWith is null: set the whole of it".into())));
+    }
+    // The current entries as shareWith names them.
+    let mut current: Vec<(String, i64, Access)> = Vec::with_capacity(old.len());
+    for (g, a) in &old {
+        if let Some(acc) = state.db.dav_principal_by_id(*g).await?.and_then(|p| p.account_id) {
+            current.push((format!("P{acc}"), *g, *a));
+        }
+    }
+    let mut want: Vec<(i64, Option<Access>)> = vec![];
+    for (pid, edit) in entries {
+        let had = current.iter().find(|(p, _, _)| *p == pid);
+        let change = match edit {
+            EntryEdit::Remove => had.map(|(_, g, _)| (*g, None)),
+            EntryEdit::Set(rights) => {
+                let g = match had {
+                    Some((_, g, _)) => *g,
+                    None => match grantee_for(state, &pid).await? {
+                        Ok(g) => g,
+                        Err(e) => return Ok(Err(e)),
+                    },
+                };
+                if let Some(e) = unsupported_right(&rights, calendar) {
+                    return Ok(Err(("invalidProperties", e)));
+                }
+                (g != owner.id).then(|| (g, access_of_rights(&rights, calendar)))
+            }
+            EntryEdit::Rights(list) => {
+                let Some((_, g, a)) = had else { return Ok(Err(("invalidPatch", format!("shareWith has no entry for {pid}")))) };
+                let mut rights = match a.jmap_rights(calendar) {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                for (k, v) in list {
+                    let on = v.unwrap_or(false);
+                    // A grant is free/busy, read or read-write: taking away
+                    // one right of a level takes that level (and those above
+                    // it) away, or the others of the level would keep it.
+                    if !on {
+                        let cleared: &[&str] = match k.as_str() {
+                            "mayReadFreeBusy" => &["mayReadFreeBusy", "mayReadItems", "mayRead", "mayWriteAll", "mayWriteOwn", "mayWrite", "mayUpdatePrivate", "mayRSVP"],
+                            "mayReadItems" | "mayRead" => &["mayReadItems", "mayRead", "mayWriteAll", "mayWriteOwn", "mayWrite", "mayUpdatePrivate", "mayRSVP"],
+                            "mayWriteAll" | "mayWriteOwn" | "mayWrite" | "mayUpdatePrivate" | "mayRSVP" => &["mayWriteAll", "mayWriteOwn", "mayWrite", "mayUpdatePrivate", "mayRSVP"],
+                            _ => &[],
+                        };
+                        for c in cleared {
+                            if rights.contains_key(*c) {
+                                rights.insert((*c).to_string(), Value::Bool(false));
+                            }
+                        }
+                    }
+                    rights.insert(k, Value::Bool(on));
+                }
+                if let Some(e) = unsupported_right(&rights, calendar) {
+                    return Ok(Err(("invalidProperties", e)));
+                }
+                Some((*g, access_of_rights(&rights, calendar)))
+            }
+        };
+        if let Some((g, a)) = change {
+            want_grant(&mut want, g, a);
+        }
+    }
+    apply_grants(state, owner, n, &old, &want).await?;
+    Ok(Ok(()))
+}
+
+#[cfg(test)]
+#[path = "share_tests.rs"]
+mod tests;

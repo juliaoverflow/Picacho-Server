@@ -14,10 +14,11 @@ use std::time::Duration;
 pub async fn upgrade(
     AxState(state): AxState<State>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    cert: crate::external::PeerCert,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let (account, level) = match authenticate_access(&state, &headers, peer, false).await {
+    let (account, level) = match authenticate_access(&state, &headers, peer, &cert, false).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -40,6 +41,13 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
     // The contact directory changes when other people do; look every few seconds.
     let mut dir_seen: Option<i64> = None;
     let mut ticks: u64 = 0;
+    // Accounts shared with the sign-in, at their states when last looked
+    // at (or as a pushState given back had them), and whether to look at
+    // them on the next tick rather than in a few seconds.
+    let mut shared_seen = serde_json::Map::new();
+    let mut look_shared_now = false;
+    // RFC 8887 4.3.5 `dataTypes`: the types pushed (None: all).
+    let mut data_types: Option<Vec<String>> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let shutdown = state.shutdown.clone();
     let started = std::time::Instant::now();
@@ -90,10 +98,17 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
                         }
                     }
                     Some("WebSocketPushEnable") => {
+                        data_types = v.get("dataTypes").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(64).collect());
                         push = Some(state.db.jmap_state(account.id).await.unwrap_or(0));
-                        // pushState given: send the current state at once if it differs.
-                        if let Some(old) = v.get("pushState").and_then(|p| p.as_str()).and_then(|p| p.parse::<i64>().ok()) {
-                            push = Some(old);
+                        shared_seen = super::shared::push_states(&state, &account, data_types.as_deref()).await;
+                        // pushState given: send at once what moved since, in
+                        // the sign-in's account and in those shared with it.
+                        if let Some((own, shared)) = v.get("pushState").and_then(|p| p.as_str()).and_then(super::shared::push_state_of) {
+                            push = Some(own);
+                            if let Some(shared) = shared {
+                                shared_seen = shared;
+                                look_shared_now = true;
+                            }
                         }
                         continue;
                     }
@@ -119,10 +134,26 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
                 if dir_seen.is_none() {
                     dir_seen = dir_now;
                 }
-                if Some(now) != push || dir_moved {
+                // Accounts shared with the sign-in (shared.rs), every few seconds.
+                let mut shared_moved = serde_json::Map::new();
+                if look_shared_now || ticks.is_multiple_of(super::SHARED_EVERY) {
+                    look_shared_now = false;
+                    let fresh = super::shared::push_states(&state, &account, data_types.as_deref()).await;
+                    shared_moved = super::shared::moved(&shared_seen, &fresh);
+                    shared_seen = fresh;
+                }
+                if Some(now) != push || dir_moved || !shared_moved.is_empty() {
+                    let mut changed = shared_moved;
+                    let own = super::push_types(now, dir_now.filter(|_| dir_on), data_types.as_deref());
+                    if (Some(now) != push || dir_moved) && !own.is_empty() {
+                        changed.insert(super::account_id(&account), Value::Object(own));
+                    }
                     push = Some(now);
                     dir_seen = dir_now;
-                    let ev = json!({"@type": "StateChange", "changed": {super::account_id(&account): super::push_types(now, dir_now.filter(|_| dir_on), None)}, "pushState": now.to_string()});
+                    if changed.is_empty() {
+                        continue;
+                    }
+                    let ev = json!({"@type": "StateChange", "changed": changed, "pushState": super::shared::push_state_text(now, &shared_seen)});
                     if socket.send(Message::Text(ev.to_string().into())).await.is_err() {
                         return;
                     }

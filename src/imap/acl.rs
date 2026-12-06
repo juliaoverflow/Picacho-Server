@@ -4,6 +4,12 @@
 //! rights through ACL entries for their address, `authenticated` (any
 //! signed-in user) or `anyone`, and see shared folders as
 //! `Shared/<owner>/<folder>` (the "other users" namespace).
+//!
+//! Negative entries (RFC 4314 §2) are stored like positive ones, under the
+//! identifier with a leading `-` (`-anyone`, `-bob@example.test`). A
+//! user's effective rights are the union of the positive entries that
+//! apply to them minus the union of the negative ones. They never restrict
+//! a mailbox's owner, who always has every right.
 use crate::db::{Db, Mailbox};
 use anyhow::Result;
 use sqlx::Row;
@@ -35,6 +41,32 @@ pub fn normalize(r: &str) -> Option<String> {
     Some(ALL_RIGHTS.chars().filter(|c| set.contains(c)).collect())
 }
 
+/// Whether `ident` names a negative entry (`-identifier`).
+pub fn is_negative(ident: &str) -> bool {
+    ident.starts_with('-')
+}
+
+/// The identifier an entry is about, without a negative entry's `-`.
+pub fn subject(ident: &str) -> &str {
+    ident.strip_prefix('-').unwrap_or(ident)
+}
+
+/// Effective rights from the `(identifier, rights)` entries that apply to
+/// one user: the union of the positive ones minus the union of the
+/// negative ones (RFC 4314 §2), in canonical order.
+pub fn effective<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let (mut grant, mut deny) = (String::new(), String::new());
+    for (ident, rights) in entries {
+        if is_negative(ident) { &mut deny } else { &mut grant }.push_str(rights);
+    }
+    let deny = normalize(&deny).unwrap_or_default();
+    normalize(&grant).unwrap_or_default().chars().filter(|c| !deny.contains(*c)).collect()
+}
+
+/// Rows of the `acl` table that may apply to `$1` (an address); `$2` is the
+/// same address with a leading `-`.
+const APPLIES_TO: &str = "acl.identifier IN ($1, $2, 'anyone', 'authenticated', '-anyone', '-authenticated')";
+
 impl Db {
     pub async fn acl(&self, mailbox_id: i64) -> Result<Vec<(String, String)>> {
         let rows = sqlx::query("SELECT identifier, rights FROM acl WHERE mailbox_id = $1 ORDER BY identifier").bind(mailbox_id).fetch_all(&self.pool).await?;
@@ -58,30 +90,38 @@ impl Db {
 
     /// Rights `email` has on a mailbox it doesn't own.
     pub async fn rights_for(&self, mailbox_id: i64, email: &str) -> Result<String> {
-        let rows = sqlx::query("SELECT rights FROM acl WHERE mailbox_id = $1 AND identifier IN ($2, 'anyone', 'authenticated')")
+        let email = email.to_ascii_lowercase();
+        let rows = sqlx::query(&format!("SELECT acl.identifier, acl.rights FROM acl WHERE {APPLIES_TO} AND acl.mailbox_id = $3"))
+            .bind(&email)
+            .bind(format!("-{email}"))
             .bind(mailbox_id)
-            .bind(email.to_ascii_lowercase())
             .fetch_all(&self.pool)
             .await?;
-        let all: String = rows.iter().map(|r| r.get::<String, _>(0)).collect();
-        Ok(normalize(&all).unwrap_or_default())
+        let rows: Vec<(String, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        Ok(effective(rows.iter().map(|(i, r)| (i.as_str(), r.as_str()))))
     }
 
     /// Mailboxes shared with `email`: (owner address, mailbox, rights).
+    /// One query reads every entry that applies, negative ones included.
     pub async fn shared_with(&self, email: &str, own_id: i64) -> Result<Vec<(String, Mailbox, String)>> {
-        let rows = sqlx::query(
-            "SELECT DISTINCT acl.mailbox_id, a.email FROM acl JOIN mailboxes m ON m.id = acl.mailbox_id JOIN accounts a ON a.id = m.account_id
-             WHERE acl.identifier IN ($1, 'anyone', 'authenticated') AND m.account_id <> $2",
-        )
-        .bind(email.to_ascii_lowercase())
+        let email = email.to_ascii_lowercase();
+        let rows = sqlx::query(&format!(
+            "SELECT acl.mailbox_id, a.email, acl.identifier, acl.rights FROM acl JOIN mailboxes m ON m.id = acl.mailbox_id JOIN accounts a ON a.id = m.account_id
+             WHERE {APPLIES_TO} AND m.account_id <> $3"
+        ))
+        .bind(&email)
+        .bind(format!("-{email}"))
         .bind(own_id)
         .fetch_all(&self.pool)
         .await?;
-        let mut out = vec![];
+        let mut by_mailbox: std::collections::BTreeMap<i64, (String, Vec<(String, String)>)> = Default::default();
         for r in rows {
-            let id: i64 = r.get(0);
-            let owner: String = r.get(1);
-            let rights = self.rights_for(id, email).await?;
+            let e = by_mailbox.entry(r.get(0)).or_insert_with(|| (r.get(1), vec![]));
+            e.1.push((r.get(2), r.get(3)));
+        }
+        let mut out = vec![];
+        for (id, (owner, entries)) in by_mailbox {
+            let rights = effective(entries.iter().map(|(i, r)| (i.as_str(), r.as_str())));
             if !rights.contains('l') {
                 continue;
             }
@@ -146,16 +186,5 @@ pub fn valid_entry(name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rights() {
-        assert_eq!(normalize("rl").as_deref(), Some("lr"));
-        assert_eq!(normalize("c").as_deref(), Some("kx"));
-        assert_eq!(normalize("lrd").as_deref(), Some("lrte"));
-        assert!(normalize("lrQ").is_none());
-        assert!(valid_entry("/private/comment"));
-        assert!(!valid_entry("/other/x"));
-        assert!(!valid_entry("/shared/a//b"));
-    }
-}
+#[path = "acl_tests.rs"]
+mod acl_tests;

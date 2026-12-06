@@ -34,7 +34,8 @@ pub async fn ensure_inbox(state: &State, principal: i64) -> Result<()> {
 }
 
 /// The calendar invitations go into: `schedule-default-calendar` if set
-/// and still there, else the first calendar taking events.
+/// and still there, else the built-in `calendars/default` or the first
+/// calendar taking events (as JMAP's `isDefault` calendar).
 pub async fn default_calendar(state: &State, principal: i64) -> Result<Option<Node>> {
     let cals: Vec<Node> = state.db.dav_children(principal, "calendars").await?.into_iter().filter(|c| c.collection && c.is_calendar()).collect();
     let inbox = state.db.dav_node(principal, INBOX).await?;
@@ -43,8 +44,8 @@ pub async fn default_calendar(state: &State, principal: i64) -> Result<Option<No
             return Ok(Some(c.clone()));
         }
     }
-    let takes_events = |c: &&Node| c.prop_str("components").map(|x| x.to_ascii_uppercase().contains("VEVENT")).unwrap_or(true);
-    Ok(cals.iter().find(takes_events).cloned())
+    let takes_events: Vec<Node> = cals.into_iter().filter(|c| c.prop_str("components").map(|x| x.to_ascii_uppercase().contains("VEVENT")).unwrap_or(true)).collect();
+    Ok(super::pick_default(&takes_events, None, "calendars/default").cloned())
 }
 
 pub fn address(v: &str) -> String {
@@ -233,7 +234,7 @@ async fn deliver_local(state: &State, p: &Principal, to: &str, msg: &Comp) -> Re
     ensure_inbox(state, p.id).await?;
     let text = ical::serialize(msg);
     let name = format!("{INBOX}/{}.ics", uuid::Uuid::new_v4().simple());
-    let key = write_blob(state, p.id, "calendars", text.as_bytes()).await?;
+    let key = write_blob(state, p.id, "calendars", &name, text.as_bytes()).await?;
     let uid = events(msg).find_map(|c| c.prop("UID")).map(|u| u.value.clone()).unwrap_or_default();
     let comp = events(msg).next().map(|c| c.name.clone()).unwrap_or_default();
     let (ds, de) = ical::bounds(msg);

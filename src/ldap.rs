@@ -90,7 +90,7 @@ pub fn in_groups(groups: &[String], wanted: &[String]) -> bool {
 }
 
 fn tls_config(cfg: &LdapSettings) -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::provider(crate::tls::Policy::Standard));
     let b = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?;

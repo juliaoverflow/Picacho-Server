@@ -1,0 +1,20 @@
+{
+  "private": "EOofYv7dkcuxymqaSrXPp3gfIesc_rx9uGEmCQuEvMc",
+  "version": 3,
+  "account": 42,
+  "record": {
+    "v": 1,
+    "service": "mail",
+    "folder": "m7",
+    "version": 2,
+    "pub": "j2yfeimqSP6O-F25_foaBQnID5E-3iAitUrcrn6-nxg",
+    "sealed": "ceGiFVNseHQJOXxuEyuKX-AOy-L_T-c91HKRBT9F-G-mAM1cBw5rwa5l3BPpOcyJZIrUXQIdrUlNIXVTIbPgCwNLMrHIla3mxiM1keGAAnw",
+    "created": 1800000000,
+    "mac": "q9oxK7CFMxTfxuHrGF_7vLMDNrwegD9BJct9zat0KEE"
+  },
+  "blobId": "0123456789abcdef0123456789abcdef",
+  "ek": "RZa8BQlzmzdTy_RCa2LbuwUYwZtf_Aq9VArBFfddfH1Hv3IyMuOlTsdjy97dRyjaUj0zlvQnIf8Gdu0d-v9niOFcYLI03QSa95tgT1e2zQM",
+  "idx": "AZ5kBC5drd0Wl8gRjufek3YKl5081EMtjKyXPYwiedy3HQakUH4Spyb-Nmd9Zvqo5z8zWcCzQfVOMoVkEE5c7DdlGxG59yWLOJe8eJ7o71n7CilYFjkKhba85Jl1BBjOZNrKsEHlSrnNNsfoxY2Nd3PO0U9duCdwNKasP1Rtm-BEDRUw3GIgRn624fQTXCLK9gEg_ovtOUAKDLwdVwv6Fk4pecHiD5TGYWYmKAKnuvCcRhO-Dq8Ibhc",
+  "file": "UFpBMQEOj2nnfGvZAAEAAKkcIPoEdlwB4R3fk5P-OfZkrRtnEgM38cWdpk1EaBA_Ix7DRiwlLJAVFeOruw2jS19l493KKSKzlspwXU4iLbjR0ONOA48TwJIfUX-1lWeF4odaCTz3KeZALYF9NTGlkltccF12YJtkcq2LBACsFARwzn1SE3AbuaY",
+  "dav": "UFpEMgAAAAICbTdOgsM8DS-1j1dG490UKr6UAFCjkb3yqkZ4j6jM9vYjPY0S8d0yYW9UcdfY7XlEnD06bZcNV7kCYkVYOoiSHJah06WHIhYSTywNA-83uL5DrifaOJmAwxVI11ThA5C8CS5_flBaQTEBp_Pe7PyE0QABAAAQpc11obaG1KluWbUk-Y4aTOC3boieK_qoFWOfkftJliPukMyfDfxw_SslHHcDakDNzl-SnRZ5ASYpQ0-kDszkTTV1SbWNOYaoH6vsSqTwh98-VpK3LSyFbmpscXCmOO5Ea-nI9xvpVrNgTKP4oVRSvSqsHseVAtOrw5SuTzA"
+}

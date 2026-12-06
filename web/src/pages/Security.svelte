@@ -79,7 +79,7 @@
     </div>
     <div class="card">
       <h3>Sending</h3>
-      <Toggle bind:checked={sec.enforce_sender_ownership} label="Users may only send as their own addresses" hint="Envelope sender must be the account or one of its aliases. Admins are exempt." />
+      <Toggle bind:checked={sec.enforce_sender_ownership} label="Users may only send as their own addresses" hint="The envelope sender, From and Sender must be the account, one of its aliases, or a mailbox it may send as or on behalf of. Admins are exempt." />
     </div>
     <div class="card">
       <h3>Incoming mail checks</h3>

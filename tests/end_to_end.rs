@@ -50,8 +50,7 @@ impl Client {
 
 async fn server() -> (picacho_server::state::State, SocketAddr, SocketAddr, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::default();
-    cfg.hostname = Some("mx.test".into());
+    let mut cfg = Config { hostname: Some("mx.test".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
     cfg.storage.encrypt = true;
     cfg.storage.attachments = Some(Default::default());

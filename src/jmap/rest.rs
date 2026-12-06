@@ -6,10 +6,14 @@
 //! identity provider (its capability scopes are checked per operation) or a
 //! local API token (`jmap` covers every operation, `jmap:read` reading, and
 //! `smtp`/`mail` sending). No cookies, so it is safe to call cross-origin.
+//! Over HTTPS with `[tls] client_ca`, a verified TLS client certificate
+//! signs in too (src/external.rs), never on requests from other sites.
 //!
 //! Labels are folders: a message has exactly one folder label (`inbox`,
 //! `sent`, `drafts`, `trash`, `junk`, `archive`, or a custom folder's id),
 //! plus `starred` when it is flagged.
+// Errors are axum responses, returned as they are.
+#![allow(clippy::result_large_err)]
 use super::{account_id, mail, Ctx, CORE, MAIL, SUBMISSION};
 use crate::state::State;
 use axum::body::Body;
@@ -36,6 +40,18 @@ pub fn routes(state: State) -> Router {
         .with_state(state)
 }
 
+/// Methods the REST routes answer, for CORS preflights: the ciphertext
+/// routes (`/v1/mail/za/*`, `/v1/dav/za/*`) also store with PUT and remove
+/// with DELETE.
+pub(super) const CORS_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+/// Request headers apps may send: `If-Match` / `If-None-Match` for
+/// optimistic concurrency, `Range` for partial blob reads, `Last-Event-ID`
+/// to resume the zero-access event stream, `ZA-Proof` to register a
+/// zero-access folder key.
+pub(super) const CORS_REQUEST_HEADERS: &str = "Authorization, Content-Type, If-Match, If-None-Match, Range, Last-Event-ID, ZA-Proof";
+/// Response headers apps may read: entity tags and byte ranges.
+pub(super) const CORS_EXPOSED_HEADERS: &str = "WWW-Authenticate, ETag, Content-Range, Accept-Ranges";
+
 /// Bearer-only, so any origin may call it.
 pub(super) async fn cors(req: Request<Body>, next: Next) -> Response {
     let preflight = req.method() == Method::OPTIONS;
@@ -51,16 +67,16 @@ pub(super) async fn cors(req: Request<Body>, next: Next) -> Response {
     );
     h.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("WWW-Authenticate"),
+        HeaderValue::from_static(CORS_EXPOSED_HEADERS),
     );
     if preflight {
         h.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, PATCH, OPTIONS"),
+            HeaderValue::from_static(CORS_METHODS),
         );
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Authorization, Content-Type"),
+            HeaderValue::from_static(CORS_REQUEST_HEADERS),
         );
         h.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -146,6 +162,7 @@ pub(super) async fn caller(state: &State, headers: &HeaderMap, any_of: &[&str]) 
             created: HashMap::new(),
             using: vec![CORE.into(), MAIL.into(), SUBMISSION.into()],
             read_only: false,
+            view: None,
         },
         scopes: p.scopes,
         external: p.external,
@@ -158,6 +175,34 @@ pub(super) async fn caller(state: &State, headers: &HeaderMap, any_of: &[&str]) 
         ));
     }
     Ok(c)
+}
+
+/// `caller`, or the account a verified TLS client certificate names
+/// (src/external.rs: no `Authorization` header, or Basic with the address
+/// and an empty password), which may do everything, as a password may on
+/// JMAP. Requests other sites make never sign in with the certificate.
+async fn signed_in(state: &State, headers: &HeaderMap, cert: &crate::external::PeerCert, any_of: &[&str]) -> Result<Caller, Response> {
+    use crate::auth::AuthError;
+    let Some(r) = crate::external::http_login(state, cert, headers, crate::auth::Service::Jmap).await else {
+        return caller(state, headers, any_of).await;
+    };
+    let account = r.map_err(|e| match e {
+        AuthError::ZeroAccess => err(StatusCode::FORBIDDEN, "zero_access", "This mailbox is zero-access: use the Picacho app or an app password."),
+        AuthError::NotPermitted => err(StatusCode::FORBIDDEN, "access_denied", "This client certificate can't sign in here."),
+        _ => err(StatusCode::UNAUTHORIZED, "invalid_client", "This client certificate doesn't name a mailbox here."),
+    })?;
+    Ok(Caller {
+        ctx: Ctx {
+            state: state.clone(),
+            account,
+            created: HashMap::new(),
+            using: vec![CORE.into(), MAIL.into(), SUBMISSION.into()],
+            read_only: false,
+            view: None,
+        },
+        scopes: "jmap".into(),
+        external: false,
+    })
 }
 
 /// Run one JMAP method and return its response arguments.
@@ -248,10 +293,11 @@ impl Folders {
     }
 }
 
-async fn labels(AxState(state): AxState<State>, headers: HeaderMap) -> Res {
-    let mut c = caller(
+async fn labels(AxState(state): AxState<State>, cert: crate::external::PeerCert, headers: HeaderMap) -> Res {
+    let mut c = signed_in(
         &state,
         &headers,
+        &cert,
         &["mail.labels", "mail.metadata", "mail.read"],
     )
     .await?;
@@ -481,10 +527,11 @@ fn decode_cursor(c: &str) -> Option<i64> {
 
 async fn list(
     AxState(state): AxState<State>,
+    cert: crate::external::PeerCert,
     headers: HeaderMap,
     Query(q): Query<ListQuery>,
 ) -> Res {
-    let mut c = caller(&state, &headers, &["mail.metadata", "mail.read"]).await?;
+    let mut c = signed_in(&state, &headers, &cert, &["mail.metadata", "mail.read"]).await?;
     let folders = Folders::load(&mut c.ctx).await?;
     let limit = q.limit.unwrap_or(25);
     if !(1..=100).contains(&limit) {
@@ -541,10 +588,11 @@ async fn list(
 
 async fn get_one(
     AxState(state): AxState<State>,
+    cert: crate::external::PeerCert,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Res {
-    let mut c = caller(&state, &headers, &["mail.read"]).await?;
+    let mut c = signed_in(&state, &headers, &cert, &["mail.read"]).await?;
     let folders = Folders::load(&mut c.ctx).await?;
     let e = fetch(&mut c, std::slice::from_ref(&id), true).await?;
     let e = e
@@ -564,11 +612,12 @@ struct Patch {
 
 async fn patch(
     AxState(state): AxState<State>,
+    cert: crate::external::PeerCert,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(b): Json<Patch>,
 ) -> Res {
-    let mut c = caller(&state, &headers, &["mail.labels"]).await?;
+    let mut c = signed_in(&state, &headers, &cert, &["mail.labels"]).await?;
     let folders = Folders::load(&mut c.ctx).await?;
     let cur = fetch(&mut c, std::slice::from_ref(&id), false).await?;
     let cur = cur
@@ -764,8 +813,8 @@ async fn create_email(c: &mut Caller, e: Value) -> Result<String, Response> {
         })
 }
 
-async fn send(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<Outgoing>) -> Res {
-    let mut c = caller(&state, &headers, &["mail.send"]).await?;
+async fn send(AxState(state): AxState<State>, cert: crate::external::PeerCert, headers: HeaderMap, Json(b): Json<Outgoing>) -> Res {
+    let mut c = signed_in(&state, &headers, &cert, &["mail.send"]).await?;
     if b.to.is_empty() {
         return Err(bad("Add at least one recipient in to."));
     }
@@ -792,8 +841,8 @@ async fn send(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<
         .into_response())
 }
 
-async fn draft(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<Outgoing>) -> Res {
-    let mut c = caller(&state, &headers, &["mail.compose"]).await?;
+async fn draft(AxState(state): AxState<State>, cert: crate::external::PeerCert, headers: HeaderMap, Json(b): Json<Outgoing>) -> Res {
+    let mut c = signed_in(&state, &headers, &cert, &["mail.compose"]).await?;
     let folders = Folders::load(&mut c.ctx).await?;
     let drafts = folder(&folders, "drafts")?;
     let e = compose(&mut c, &b, &drafts, json!({"$draft": true, "$seen": true})).await?;

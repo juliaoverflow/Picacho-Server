@@ -9,6 +9,10 @@
 //!   profiles (.mobileconfig) with IMAP, SMTP, CalDAV and CardDAV.
 //! - `/healthz` (liveness), `/readyz` (database reachable, not shutting down).
 //! - `/metrics` (Prometheus), for allowed addresses or a bearer token.
+//! - `/.well-known/oauth-protected-resource` (RFC 9728) and, on the HTTPS
+//!   listener only, the identity provider's authorization server metadata
+//!   at `/.well-known/oauth-authorization-server` (RFC 8414) and
+//!   `/.well-known/openid-configuration`, when its access tokens are accepted.
 use crate::state::State;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, State as AxState};
@@ -37,6 +41,16 @@ pub fn routes(state: State) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
+        .with_state(state)
+}
+
+/// The identity provider's authorization server metadata, served on the
+/// HTTPS listener only: OAuth metadata over plain HTTP could be altered on
+/// the way, so on port 80 these paths redirect to HTTPS like any other.
+pub fn oauth_metadata_routes(state: State) -> Router {
+    Router::new()
+        .route("/.well-known/oauth-authorization-server", get(authorization_server))
+        .route("/.well-known/openid-configuration", get(authorization_server))
         .with_state(state)
 }
 
@@ -256,15 +270,52 @@ async fn protected_resource(AxState(state): AxState<State>) -> Response {
     }
 }
 
+/// RFC 8414 / OpenID Connect Discovery: the identity provider's metadata,
+/// served here (not redirected: apps such as Picacho don't follow
+/// redirects for OAuth metadata) for apps that look for it on the server
+/// they sync with, when its access tokens are accepted. The document is the
+/// provider's own, issuer included (see `oidc::published_metadata`).
+async fn authorization_server(AxState(state): AxState<State>) -> Response {
+    let o = state.settings().auth.oidc.clone();
+    if !o.access_tokens {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match crate::oidc::published_metadata(&o.issuer).await {
+        Ok(doc) => (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "public, max-age=3600"),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            ],
+            doc,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "60"), (header::CACHE_CONTROL, "no-store")]).into_response(),
+    }
+}
+
 /// The provider's authorize and token endpoints, for mail-app autoconfig.
+/// A failed discovery is remembered for a minute, so unauthenticated
+/// autoconfig requests can't make this server fetch the provider's metadata
+/// (up to 15 s each) on every hit while it is unreachable.
 async fn oauth_endpoints(state: &State) -> Option<(String, String, String)> {
+    static FAILED: parking_lot::Mutex<Option<(String, std::time::Instant)>> = parking_lot::Mutex::new(None);
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(60);
     let o = state.settings().auth.oidc.clone();
     if !o.access_tokens {
         return None;
     }
-    let d = crate::oidc::discover(&o.issuer).await.ok()?;
-    let host = url::Url::parse(&d.issuer).ok()?.host_str()?.to_string();
-    Some((host, d.authorization_endpoint, d.token_endpoint))
+    if FAILED.lock().as_ref().is_some_and(|(issuer, at)| *issuer == o.issuer && at.elapsed() < RETRY) {
+        return None;
+    }
+    let found = async {
+        let d = crate::oidc::discover(&o.issuer).await.ok()?;
+        let host = url::Url::parse(&d.issuer).ok()?.host_str()?.to_string();
+        Some((host, d.authorization_endpoint, d.token_endpoint))
+    }
+    .await;
+    *FAILED.lock() = if found.is_none() { Some((o.issuer.clone(), std::time::Instant::now())) } else { None };
+    found
 }
 
 /// Machine-readable discovery for apps and the identity provider.
@@ -276,57 +327,118 @@ async fn discovery(AxState(state): AxState<State>, headers: HeaderMap, Query(q):
     axum::Json(v).into_response()
 }
 
-async fn autoconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    let email = q.get("emailaddress").cloned().unwrap_or_default();
-    let domain = if email.contains('@') { crate::util::domain_of(&email).to_string() } else { host_of(&headers).trim_start_matches("autoconfig.").to_string() };
-    let e = endpoints(&state, &headers, &email).await;
+/// The `<authentication>` lines autoconfig lists for a server, each at
+/// `indent`. `password` is the password method's name: `password-cleartext`
+/// for mail servers, `http-basic` for CalDAV and CardDAV.
+///
+/// The password method (first, so apps that take the first entry keep
+/// password sign-in) when apps can sign in with a password: the account's
+/// own (`mail_password_login`) or its directory password (`ldap.mail_login`).
+/// `OAuth2` on every entry, TLS from the start and STARTTLS alike, when the
+/// identity provider's access tokens are accepted (IMAP, POP3, SMTP and DAV
+/// all take them as bearer tokens). A server listed with `OAuth2` only is
+/// what sets single sign-on up in the Picacho app. With neither, the password
+/// method stays: app passwords and API tokens still go in the password
+/// field, and an entry with no method is unusable.
+fn authentication(indent: &str, password: &str, password_login: bool, oauth: bool) -> String {
+    let mut out = String::new();
+    if password_login || !oauth {
+        out.push_str(&format!("{indent}<authentication>{password}</authentication>\n"));
+    }
+    if oauth {
+        out.push_str(&format!("{indent}<authentication>OAuth2</authentication>\n"));
+    }
+    out
+}
+
+/// Whether mail, calendar and contacts apps can sign in with a password:
+/// the account's own or its directory password (as `auth::login_service`).
+fn password_login(state: &State) -> bool {
+    let a = &state.settings().auth;
+    a.mail_password_login || a.ldap_mail()
+}
+
+/// What a Thunderbird autoconfig document says, apart from the request.
+struct AutoconfigInput<'a> {
+    domain: &'a str,
+    brand: &'a str,
+    /// From `endpoints`.
+    endpoints: &'a serde_json::Value,
+    /// POP3 is offered with TLS from the start (else STARTTLS).
+    pop3_ssl: bool,
+    /// Apps may sign in with a password (account or directory).
+    password_login: bool,
+    /// The identity provider's host, authorize and token endpoints.
+    oauth: Option<&'a (String, String, String)>,
+}
+
+fn render_autoconfig(i: &AutoconfigInput) -> String {
     let x = crate::xml::escape;
-    let brand = state.settings().branding.name.clone().unwrap_or_else(|| "Picacho Server".into());
+    let e = i.endpoints;
     let mut body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<clientConfig version=\"1.1\">\n  <emailProvider id=\"{d}\">\n    <domain>{d}</domain>\n    <displayName>{b}</displayName>\n    <displayShortName>{b}</displayShortName>\n",
-        d = x(&domain),
-        b = x(&brand)
+        d = x(i.domain),
+        b = x(i.brand)
     );
     let host = x(e["imap"]["host"].as_str().unwrap_or(""));
-    let oauth = oauth_endpoints(&state).await;
-    let oauth_auth = if oauth.is_some() { "      <authentication>OAuth2</authentication>\n" } else { "" };
+    let auth = authentication("      ", "password-cleartext", i.password_login, i.oauth.is_some());
+    let dav_auth = authentication("    ", "http-basic", i.password_login, i.oauth.is_some());
     body.push_str(&format!(
-        "    <incomingServer type=\"imap\">\n      <hostname>{host}</hostname>\n      <port>{}</port>\n      <socketType>SSL</socketType>\n      <authentication>password-cleartext</authentication>\n{oauth_auth}      <username>%EMAILADDRESS%</username>\n    </incomingServer>\n",
+        "    <incomingServer type=\"imap\">\n      <hostname>{host}</hostname>\n      <port>{}</port>\n      <socketType>SSL</socketType>\n{auth}      <username>%EMAILADDRESS%</username>\n    </incomingServer>\n",
         e["imap"]["port"]
     ));
     body.push_str(&format!(
-        "    <incomingServer type=\"imap\">\n      <hostname>{host}</hostname>\n      <port>{}</port>\n      <socketType>STARTTLS</socketType>\n      <authentication>password-cleartext</authentication>\n      <username>%EMAILADDRESS%</username>\n    </incomingServer>\n",
+        "    <incomingServer type=\"imap\">\n      <hostname>{host}</hostname>\n      <port>{}</port>\n      <socketType>STARTTLS</socketType>\n{auth}      <username>%EMAILADDRESS%</username>\n    </incomingServer>\n",
         e["imap"]["starttls_port"]
     ));
     // POP3 after IMAP, so apps that pick the first entry still choose IMAP.
     if e["pop3"]["enabled"] == true {
-        let (port, socket) = if state.config.listen.pop3s.is_empty() { (&e["pop3"]["starttls_port"], "STARTTLS") } else { (&e["pop3"]["port"], "SSL") };
+        let (port, socket) = if i.pop3_ssl { (&e["pop3"]["port"], "SSL") } else { (&e["pop3"]["starttls_port"], "STARTTLS") };
         body.push_str(&format!(
-            "    <incomingServer type=\"pop3\">\n      <hostname>{host}</hostname>\n      <port>{port}</port>\n      <socketType>{socket}</socketType>\n      <authentication>password-cleartext</authentication>\n{oauth_auth}      <username>%EMAILADDRESS%</username>\n      <pop3>\n        <leaveMessagesOnServer>true</leaveMessagesOnServer>\n      </pop3>\n    </incomingServer>\n"
+            "    <incomingServer type=\"pop3\">\n      <hostname>{host}</hostname>\n      <port>{port}</port>\n      <socketType>{socket}</socketType>\n{auth}      <username>%EMAILADDRESS%</username>\n      <pop3>\n        <leaveMessagesOnServer>true</leaveMessagesOnServer>\n      </pop3>\n    </incomingServer>\n"
         ));
     }
     body.push_str(&format!(
-        "    <outgoingServer type=\"smtp\">\n      <hostname>{host}</hostname>\n      <port>{}</port>\n      <socketType>SSL</socketType>\n      <authentication>password-cleartext</authentication>\n{oauth_auth}      <username>%EMAILADDRESS%</username>\n    </outgoingServer>\n",
+        "    <outgoingServer type=\"smtp\">\n      <hostname>{host}</hostname>\n      <port>{}</port>\n      <socketType>SSL</socketType>\n{auth}      <username>%EMAILADDRESS%</username>\n    </outgoingServer>\n",
         e["smtp"]["port"]
     ));
     body.push_str(&format!(
-        "    <outgoingServer type=\"smtp\">\n      <hostname>{host}</hostname>\n      <port>{}</port>\n      <socketType>STARTTLS</socketType>\n      <authentication>password-cleartext</authentication>\n      <username>%EMAILADDRESS%</username>\n    </outgoingServer>\n  </emailProvider>\n",
+        "    <outgoingServer type=\"smtp\">\n      <hostname>{host}</hostname>\n      <port>{}</port>\n      <socketType>STARTTLS</socketType>\n{auth}      <username>%EMAILADDRESS%</username>\n    </outgoingServer>\n  </emailProvider>\n",
         e["smtp"]["starttls_port"]
     ));
     body.push_str(&format!(
-        "  <addressBook type=\"carddav\">\n    <username>%EMAILADDRESS%</username>\n    <authentication>http-basic</authentication>\n    <serverURL>{}</serverURL>\n  </addressBook>\n  <calendar type=\"caldav\">\n    <username>%EMAILADDRESS%</username>\n    <authentication>http-basic</authentication>\n    <serverURL>{}</serverURL>\n  </calendar>\n",
+        "  <addressBook type=\"carddav\">\n    <username>%EMAILADDRESS%</username>\n{dav_auth}    <serverURL>{}</serverURL>\n  </addressBook>\n  <calendar type=\"caldav\">\n    <username>%EMAILADDRESS%</username>\n{dav_auth}    <serverURL>{}</serverURL>\n  </calendar>\n",
         x(e["carddav"].as_str().unwrap_or("")),
         x(e["caldav"].as_str().unwrap_or(""))
     ));
-    if let Some((issuer, auth, token)) = oauth {
+    if let Some((issuer, auth, token)) = i.oauth {
         body.push_str(&format!(
             "  <oAuth2>\n    <issuer>{}</issuer>\n    <scope>openid email offline_access mail.read mail.labels mail.compose mail.send calendar.write contacts.write</scope>\n    <authURL>{}</authURL>\n    <tokenURL>{}</tokenURL>\n  </oAuth2>\n",
-            x(&issuer),
-            x(&auth),
-            x(&token)
+            x(issuer),
+            x(auth),
+            x(token)
         ));
     }
     body.push_str("</clientConfig>\n");
+    body
+}
+
+async fn autoconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let email = q.get("emailaddress").cloned().unwrap_or_default();
+    let domain = if email.contains('@') { crate::util::domain_of(&email).to_string() } else { host_of(&headers).trim_start_matches("autoconfig.").to_string() };
+    let e = endpoints(&state, &headers, &email).await;
+    let settings = state.settings();
+    let brand = settings.branding.name.clone().unwrap_or_else(|| "Picacho Server".into());
+    let password_login = password_login(&state);
+    let oauth = oauth_endpoints(&state).await;
+    let body = render_autoconfig(&AutoconfigInput {
+        domain: &domain,
+        brand: &brand,
+        endpoints: &e,
+        pop3_ssl: !state.config.listen.pop3s.is_empty(),
+        password_login,
+        oauth: oauth.as_ref(),
+    });
     text("application/xml", body)
 }
 
@@ -345,23 +457,42 @@ async fn autodiscover(AxState(state): AxState<State>, headers: HeaderMap, body: 
     text("application/xml", out)
 }
 
-async fn mobileconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
-    let Some(email) = q.get("email").and_then(|e| crate::util::normalize_address(e)) else {
-        return (StatusCode::BAD_REQUEST, "email is required").into_response();
-    };
-    let e = endpoints(&state, &headers, &email).await;
+/// What an Apple configuration profile says, apart from the request.
+struct MobileconfigInput<'a> {
+    brand: &'a str,
+    email: &'a str,
+    /// This server's host name (also the payload identifiers' prefix).
+    hostname: &'a str,
+    imap_port: &'a serde_json::Value,
+    smtp_port: &'a serde_json::Value,
+    dav_host: &'a str,
+    dav_port: u16,
+    /// An app password to install with the profile (made for it when a
+    /// signed-in user downloads it). Without one, the device asks.
+    password: Option<&'a str>,
+    /// Apps may sign in with the account's (or directory) password.
+    password_login: bool,
+}
+
+/// An Apple configuration profile (.mobileconfig) with Mail (IMAP, SMTP),
+/// CalDAV and CardDAV. Apple's mail, CalDAV and CardDAV payloads have no
+/// OAuth sign-in (only Exchange's has), so where account passwords don't
+/// work in mail apps the profile carries an app password, or tells the
+/// person to enter one.
+fn render_mobileconfig(i: &MobileconfigInput) -> String {
     let x = crate::xml::escape;
-    let brand = state.settings().branding.name.clone().unwrap_or_else(|| "Picacho Server".into());
-    let host = state.hostname();
-    let id = |s: &str| format!("{}.{}", host.split('.').rev().collect::<Vec<_>>().join("."), s);
+    let id = |s: &str| format!("{}.{}", i.hostname.split('.').rev().collect::<Vec<_>>().join("."), s);
     let uuid = || uuid::Uuid::new_v4().to_string().to_uppercase();
-    let dav_host = crate::jmap::base_url(&state, &headers);
-    let dav_host = dav_host.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(&host).to_string();
-    let (dh, dp) = match dav_host.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
-        None => (dav_host.clone(), 443),
+    let (em, brand) = (x(i.email), x(i.brand));
+    let secret = |key: &str| i.password.map(|p| format!("<key>{key}</key><string>{}</string>\n", x(p))).unwrap_or_default();
+    let description = if i.password.is_some() {
+        format!("Sets up Mail, Calendar and Contacts for {em} with an app password made for this profile. Revoke it under App passwords on your account page to remove the access.")
+    } else if !i.password_login {
+        format!("Sets up Mail, Calendar and Contacts for {em}. Your account password doesn't work in mail apps here: when asked for a password, enter an app password from your account page.")
+    } else {
+        format!("Sets up Mail, Calendar and Contacts for {em}.")
     };
-    let body = format!(
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -376,12 +507,12 @@ async fn mobileconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(
 <key>IncomingMailServerPortNumber</key><integer>{ip}</integer>
 <key>IncomingMailServerUseSSL</key><true/>
 <key>IncomingMailServerUsername</key><string>{em}</string>
-<key>OutgoingMailServerAuthentication</key><string>EmailAuthPassword</string>
+{incoming_pw}<key>OutgoingMailServerAuthentication</key><string>EmailAuthPassword</string>
 <key>OutgoingMailServerHostName</key><string>{h}</string>
 <key>OutgoingMailServerPortNumber</key><integer>{sp}</integer>
 <key>OutgoingMailServerUseSSL</key><true/>
 <key>OutgoingMailServerUsername</key><string>{em}</string>
-<key>OutgoingPasswordSameAsIncomingPassword</key><true/>
+{outgoing_pw}<key>OutgoingPasswordSameAsIncomingPassword</key><true/>
 <key>PayloadDisplayName</key><string>{brand} Mail</string>
 <key>PayloadIdentifier</key><string>{i1}</string>
 <key>PayloadType</key><string>com.apple.mail.managed</string>
@@ -391,7 +522,7 @@ async fn mobileconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(
 <dict>
 <key>CalDAVAccountDescription</key><string>{brand} Calendar</string>
 <key>CalDAVHostName</key><string>{dh}</string>
-<key>CalDAVPort</key><integer>{dp}</integer>
+{caldav_pw}<key>CalDAVPort</key><integer>{dp}</integer>
 <key>CalDAVPrincipalURL</key><string>/dav/principals/{em}/</string>
 <key>CalDAVUseSSL</key><true/>
 <key>CalDAVUsername</key><string>{em}</string>
@@ -404,7 +535,7 @@ async fn mobileconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(
 <dict>
 <key>CardDAVAccountDescription</key><string>{brand} Contacts</string>
 <key>CardDAVHostName</key><string>{dh}</string>
-<key>CardDAVPort</key><integer>{dp}</integer>
+{carddav_pw}<key>CardDAVPort</key><integer>{dp}</integer>
 <key>CardDAVPrincipalURL</key><string>/dav/principals/{em}/</string>
 <key>CardDAVUseSSL</key><true/>
 <key>CardDAVUsername</key><string>{em}</string>
@@ -415,6 +546,7 @@ async fn mobileconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(
 <key>PayloadVersion</key><integer>1</integer>
 </dict>
 </array>
+<key>PayloadDescription</key><string>{description}</string>
 <key>PayloadDisplayName</key><string>{brand} ({em})</string>
 <key>PayloadIdentifier</key><string>{i0}</string>
 <key>PayloadRemovalDisallowed</key><false/>
@@ -423,12 +555,15 @@ async fn mobileconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(
 <key>PayloadVersion</key><integer>1</integer>
 </dict></plist>
 "#,
-        brand = x(&brand),
-        em = x(&email),
-        h = x(e["imap"]["host"].as_str().unwrap_or("")),
-        ip = e["imap"]["port"],
-        sp = e["smtp"]["port"],
-        dh = x(&dh),
+        h = x(i.hostname),
+        ip = i.imap_port,
+        sp = i.smtp_port,
+        dh = x(i.dav_host),
+        dp = i.dav_port,
+        incoming_pw = secret("IncomingPassword"),
+        outgoing_pw = secret("OutgoingPassword"),
+        caldav_pw = secret("CalDAVPassword"),
+        carddav_pw = secret("CardDAVPassword"),
         i0 = id("profile"),
         i1 = id("mail"),
         i2 = id("caldav"),
@@ -437,11 +572,48 @@ async fn mobileconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(
         u1 = uuid(),
         u2 = uuid(),
         u3 = uuid(),
-    );
+    )
+}
+
+/// The profile for `email` (a normalized address), with `password` (an app
+/// password) installed when given.
+pub(crate) async fn mobileconfig_profile(state: &State, headers: &HeaderMap, email: &str, password: Option<&str>) -> String {
+    let e = endpoints(state, headers, email).await;
+    let brand = state.settings().branding.name.clone().unwrap_or_else(|| "Picacho Server".into());
+    let host = state.hostname();
+    let dav_host = crate::jmap::base_url(state, headers);
+    let dav_host = dav_host.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(&host).to_string();
+    let (dh, dp) = match dav_host.split_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(443)),
+        None => (dav_host.clone(), 443),
+    };
+    render_mobileconfig(&MobileconfigInput {
+        brand: &brand,
+        email,
+        hostname: e["imap"]["host"].as_str().unwrap_or(&host),
+        imap_port: &e["imap"]["port"],
+        smtp_port: &e["smtp"]["port"],
+        dav_host: &dh,
+        dav_port: dp,
+        password,
+        password_login: password_login(state),
+    })
+}
+
+/// The file name a profile for `email` is saved as.
+pub(crate) fn mobileconfig_filename(email: &str) -> String {
+    format!("{}.mobileconfig", email.replace('@', "_at_").replace(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')), "_"))
+}
+
+async fn mobileconfig(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let Some(email) = q.get("email").and_then(|e| crate::util::normalize_address(e)) else {
+        return (StatusCode::BAD_REQUEST, "email is required").into_response();
+    };
+    let body = mobileconfig_profile(&state, &headers, &email, None).await;
     (
         [
             (header::CONTENT_TYPE, "application/x-apple-aspen-config".to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}.mobileconfig\"", email.replace('@', "_at_"))),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", mobileconfig_filename(&email))),
         ],
         body,
     )
@@ -494,3 +666,7 @@ mod tests {
         assert_eq!(wkd_hash("joe.doe"), wkd_hash("JOE.DOE"));
     }
 }
+
+#[cfg(test)]
+#[path = "wellknown_tests.rs"]
+mod wellknown_tests;

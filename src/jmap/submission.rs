@@ -4,11 +4,18 @@
 //! later (HOLDUNTIL/HOLDFOR, or SMTP FUTURERELEASE) and cancelable with
 //! `undoStatus: canceled`; `final` once sent, with each recipient's
 //! `deliveryStatus`. Ids: submissions `s<n>`; identities `i<account>` (the
-//! account's own address), `i<account>x<alias>` (an alias delivering to it)
-//! and `j<n>` (created with Identity/set).
+//! account's own address), `i<account>x<alias>` (an alias delivering to it),
+//! `i<account>d<grant>` (a mailbox it was granted Send As or Send on Behalf
+//! for, `crate::delegation`) and `j<n>` (created with Identity/set).
+//!
+//! A delegated identity says how in `pinal.tech:delegation` (`sendAs` or
+//! `onBehalf`; null for the account's own addresses). Sent on behalf of a
+//! mailbox, a message's Sender names the account and its envelope
+//! (`mailFrom`, by default) is the account's own address.
 use super::mail::{email_set, ids_arg, meta_of_row, num_id, pick, props_arg, set_error, state_str, strip_bcc, utc};
 use super::{account_id, Ctx, MethodError};
 use crate::db::{IdentityRow, Submission};
+use crate::delegation::Kind;
 use serde_json::{json, Map, Value};
 
 type R = Result<Vec<(String, Value)>, MethodError>;
@@ -19,23 +26,65 @@ pub struct Identity {
     pub email: String,
     pub builtin: bool,
     pub row: Option<IdentityRow>,
+    /// Granted Send As or Send on Behalf, rather than the account's own.
+    pub delegation: Option<Kind>,
+    /// Its name until one is set: the account's, or the delegated mailbox's.
+    pub default_name: String,
 }
 
-/// Built-in identities (the account's address and aliases to it), with any
-/// stored settings, then the ones the account created.
+impl Identity {
+    /// The name its messages are sent with.
+    pub fn name(&self) -> String {
+        self.row.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| self.default_name.clone())
+    }
+}
+
+/// Built-in identities (the account's address, aliases to it and mailboxes
+/// it may send as or on behalf of), with any stored settings, then the
+/// ones the account created.
 pub async fn identities(ctx: &Ctx) -> anyhow::Result<Vec<Identity>> {
     let rows = ctx.state.db.identities(ctx.account.id).await?;
-    let mut out = vec![Identity { id: format!("i{}", ctx.account.id), email: ctx.account.email.clone(), builtin: true, row: None }];
-    for a in ctx.state.db.list_aliases().await? {
-        if a.active && !a.source.starts_with('@') && a.destination.split([',', ' ']).any(|d| d.trim().eq_ignore_ascii_case(&ctx.account.email)) {
-            out.push(Identity { id: format!("i{}x{}", ctx.account.id, a.id), email: a.source.clone(), builtin: true, row: None });
+    let own = |id: String, email: String| Identity { id, email, builtin: true, row: None, delegation: None, default_name: ctx.account.display_name.clone() };
+    let mut out = vec![own(format!("i{}", ctx.account.id), ctx.account.email.clone())];
+    // Aliases that deliver to the account, directly or through other
+    // aliases: one listing, followed in memory rather than a query per hop.
+    let aliases = ctx.state.db.list_aliases().await?;
+    let by_source: std::collections::HashMap<&str, &crate::db::Alias> = aliases.iter().map(|a| (a.source.as_str(), a)).collect();
+    for a in aliases.iter().filter(|a| a.active && !a.source.starts_with('@')) {
+        let lookup = |s: String| std::future::ready(Ok(by_source.get(s.as_str()).map(|x| (*x).clone())));
+        if crate::submit::delivers_to(&a.destination, &ctx.account.email, lookup).await {
+            out.push(own(format!("i{}x{}", ctx.account.id, a.id), a.source.clone()));
+        }
+    }
+    // Grants count while their mailbox is live; an address already the
+    // account's own stays its own.
+    let grants: Vec<_> = ctx.state.db.delegations_of(ctx.account.id).await?.into_iter().filter(|g| g.live).collect();
+    for g in &grants {
+        if !out.iter().any(|i| i.email.eq_ignore_ascii_case(&g.address)) {
+            out.push(Identity {
+                id: crate::delegation::identity_id(ctx.account.id, g.id),
+                email: g.address.clone(),
+                builtin: true,
+                row: None,
+                delegation: Some(g.kind),
+                default_name: g.name.clone(),
+            });
         }
     }
     for i in out.iter_mut() {
         i.row = rows.iter().find(|r| r.builtin == i.id).cloned();
     }
     for r in rows.into_iter().filter(|r| r.builtin.is_empty()) {
-        out.push(Identity { id: format!("j{}", r.id), email: r.email.clone(), builtin: false, row: Some(r) });
+        // One made on a delegated mailbox (or a +tag of it) is sent as that.
+        let g = grants.iter().find(|g| crate::submit::matches_identity(&r.email, &g.address));
+        out.push(Identity {
+            id: format!("j{}", r.id),
+            email: r.email.clone(),
+            builtin: false,
+            delegation: g.map(|g| g.kind),
+            default_name: g.map(|g| g.name.clone()).unwrap_or_else(|| ctx.account.display_name.clone()),
+            row: Some(r),
+        });
     }
     Ok(out)
 }
@@ -44,29 +93,33 @@ fn addresses(s: &str) -> Value {
     serde_json::from_str::<Value>(s).ok().filter(|v| v.is_array()).unwrap_or(Value::Null)
 }
 
-fn identity_json(ctx: &Ctx, i: &Identity) -> Map<String, Value> {
+/// The JMAP property saying how a delegated identity is sent.
+pub const DELEGATION_PROP: &str = "pinal.tech:delegation";
+
+fn identity_json(i: &Identity) -> Map<String, Value> {
     let r = i.row.clone().unwrap_or_default();
     let mut o = Map::new();
     o.insert("id".into(), json!(i.id));
-    o.insert("name".into(), json!(if i.row.is_some() { r.name.clone() } else { ctx.account.display_name.clone() }));
+    o.insert("name".into(), json!(i.name()));
     o.insert("email".into(), json!(i.email));
     o.insert("replyTo".into(), addresses(&r.reply_to));
     o.insert("bcc".into(), addresses(&r.bcc));
     o.insert("textSignature".into(), json!(r.text_signature));
     o.insert("htmlSignature".into(), json!(r.html_signature));
     o.insert("mayDelete".into(), json!(!i.builtin));
+    o.insert(DELEGATION_PROP.into(), i.delegation.map(|k| json!(k.jmap())).unwrap_or(Value::Null));
     o
 }
 
 pub async fn identity_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let all = identities(ctx).await?;
-    let props = props_arg(args, &["id", "name", "email", "replyTo", "bcc", "textSignature", "htmlSignature", "mayDelete"]);
+    let props = props_arg(args, &["id", "name", "email", "replyTo", "bcc", "textSignature", "htmlSignature", "mayDelete", DELEGATION_PROP]);
     let ids = ids_arg(ctx, args)?;
     let wanted: Vec<String> = ids.unwrap_or_else(|| all.iter().map(|x| x.id.clone()).collect());
     let (mut list, mut not_found) = (vec![], vec![]);
     for id in wanted {
         match all.iter().find(|x| x.id == id) {
-            Some(i) => list.push(pick(identity_json(ctx, i), &props)),
+            Some(i) => list.push(pick(identity_json(i), &props)),
             None => not_found.push(id),
         }
     }
@@ -100,7 +153,7 @@ fn apply_identity(r: &mut IdentityRow, obj: &Map<String, Value>) -> Result<(), S
             "bcc" => r.bcc = address_list(Some(v)).map_err(|e| format!("bcc {e}"))?.unwrap_or_default(),
             "textSignature" => r.text_signature = v.as_str().ok_or("textSignature must be a string")?.chars().take(10_000).collect(),
             "htmlSignature" => r.html_signature = v.as_str().ok_or("htmlSignature must be a string")?.chars().take(50_000).collect(),
-            "id" | "mayDelete" | "email" => {}
+            "id" | "mayDelete" | "email" | DELEGATION_PROP => {}
             other => return Err(format!("unknown property {other}")),
         }
     }
@@ -122,8 +175,9 @@ pub async fn identity_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodEr
                 not_created.insert(cid.clone(), set_error("invalidProperties", "email is required"));
                 continue;
             };
-            if !crate::submit::owns_address(&ctx.state, &ctx.account, &email).await {
-                not_created.insert(cid.clone(), set_error("forbiddenFrom", "You may only add your own addresses"));
+            // Its own addresses, and mailboxes it may send as or on behalf of.
+            if crate::submit::authority(&ctx.state, &ctx.account, &email).await.is_none() {
+                not_created.insert(cid.clone(), set_error("forbiddenFrom", "You may only add your own addresses, or ones you may send as"));
                 continue;
             }
             let mut r = IdentityRow { email: email.clone(), name: ctx.account.display_name.clone(), ..Default::default() };
@@ -151,7 +205,7 @@ pub async fn identity_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodEr
             let mut r = i.row.clone().unwrap_or(IdentityRow {
                 builtin: if i.builtin { i.id.clone() } else { String::new() },
                 email: i.email.clone(),
-                name: ctx.account.display_name.clone(),
+                name: i.default_name.clone(),
                 ..Default::default()
             });
             if let Err(e) = apply_identity(&mut r, p) {
@@ -166,6 +220,9 @@ pub async fn identity_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodEr
         for id in d.iter().filter_map(|v| v.as_str()).map(|s| ctx.id(s)) {
             match num_id(&id, 'j') {
                 Some(n) if ctx.state.db.delete_identity(ctx.account.id, n).await? => destroyed.push(id),
+                _ if id.starts_with('i') && id.contains('d') => {
+                    not_destroyed.insert(id, set_error("forbidden", "An administrator lets you send as this address; only they can remove it"));
+                }
                 _ if id.starts_with('i') => {
                     not_destroyed.insert(id, set_error("forbidden", "This address comes from your account and can't be removed"));
                 }
@@ -236,6 +293,53 @@ pub async fn submission_get(ctx: &mut Ctx, args: &Value) -> Result<Value, Method
 }
 
 pub async fn submission_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
+    let (all, state) = submission_ids(ctx, args).await?;
+    let total = all.len();
+    let position = args.get("position").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(super::MAX_OBJECTS as u64) as usize;
+    let ids: Vec<String> = all.into_iter().skip(position).take(limit).collect();
+    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": state.to_string(), "canCalculateChanges": true,
+        "position": position, "ids": ids});
+    if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out["total"] = json!(total);
+    }
+    Ok(out)
+}
+
+/// EmailSubmission/queryChanges (RFC 8620 §5.6): every submission changed
+/// since the state is removed, and added back at its index where the query
+/// still finds it (undoStatus and deliveryStatus change, so `upToId`
+/// doesn't apply).
+pub async fn submission_query_changes(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
+    let since_s = args.get("sinceQueryState").and_then(|v| v.as_str()).ok_or_else(|| MethodError::invalid("sinceQueryState is required"))?;
+    let since: i64 = since_s.parse().map_err(|_| MethodError("cannotCalculateChanges", "Unknown query state.".into()))?;
+    let max = super::mail::max_changes(args)?;
+    // State and results before the log: every change up to the new state
+    // is among those read.
+    let (ids, state) = submission_ids(ctx, args).await?;
+    let Some((rows, _, more)) = ctx.state.db.changes_since(ctx.account.id, "EmailSubmission", since, super::mail::QUERY_CHANGES_SCAN).await? else {
+        return Err(MethodError("cannotCalculateChanges", "State too old; run the query again.".into()));
+    };
+    if more {
+        return Err(MethodError("cannotCalculateChanges", "Too many changes; run the query again.".into()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let changed: Vec<String> = rows.into_iter().filter(|(id, _)| seen.insert(*id)).map(|(id, _)| format!("s{id}")).collect();
+    let (removed, added) = super::mail::query_changes(changed, &ids, max)?;
+    let mut out = json!({"accountId": account_id(&ctx.account), "oldQueryState": since_s, "newQueryState": state.to_string(),
+        "removed": removed, "added": added});
+    if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out["total"] = json!(ids.len());
+    }
+    Ok(out)
+}
+
+/// Every submission an EmailSubmission/query finds, in its order, and the
+/// JMAP state they're at.
+async fn submission_ids(ctx: &Ctx, args: &Value) -> Result<(Vec<String>, i64), MethodError> {
+    // The state first: a change landing before the read is reported again
+    // by the next queryChanges rather than missed.
+    let state = ctx.state.db.jmap_state(ctx.account.id).await?;
     let mut all = ctx.state.db.submissions(ctx.account.id).await?;
     let f = args.get("filter").cloned().unwrap_or(Value::Null);
     if f.get("operator").is_some() {
@@ -278,16 +382,7 @@ pub async fn submission_query(ctx: &mut Ctx, args: &Value) -> Result<Value, Meth
             all.reverse();
         }
     }
-    let total = all.len();
-    let position = args.get("position").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
-    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(super::MAX_OBJECTS as u64) as usize;
-    let ids: Vec<String> = all.iter().skip(position).take(limit).map(|s| format!("s{}", s.id)).collect();
-    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": state_str(ctx).await?, "canCalculateChanges": false,
-        "position": position, "ids": ids});
-    if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
-        out["total"] = json!(total);
-    }
-    Ok(out)
+    Ok((all.iter().map(|s| format!("s{}", s.id)).collect(), state))
 }
 
 /// What a create may ask for in the envelope.
@@ -303,7 +398,13 @@ fn envelope(ctx: &Ctx, env: &Value, default_from: &str) -> Result<Envelope, Valu
     let mut e = Envelope { mail_from: default_from.into(), rcpts: vec![], dsn: Default::default(), requiretls: false, hold: None };
     if let Some(mf) = env.get("mailFrom") {
         if let Some(m) = mf.get("email").and_then(|v| v.as_str()) {
-            e.mail_from = m.to_string();
+            // Empty is the null reverse-path; anything else must be a
+            // well-formed address, since it goes into MAIL FROM.
+            e.mail_from = if m.trim().is_empty() {
+                String::new()
+            } else {
+                crate::util::normalize_address(m).ok_or_else(|| set_error("invalidProperties", "Invalid mailFrom address"))?
+            };
         }
         if let Some(p) = mf.get("parameters").and_then(|v| v.as_object()) {
             for (k, v) in p {
@@ -385,14 +486,28 @@ pub async fn submission_set(ctx: &mut Ctx, args: &Value) -> R {
                 not_created.insert(cid.clone(), set_error("invalidProperties", "emailId not found"));
                 continue;
             };
-            let mut env = match envelope(ctx, obj.get("envelope").unwrap_or(&Value::Null), &ident.email) {
+            // Sent on behalf of a mailbox, the envelope is the account's own
+            // (bounces come back to it); otherwise the identity's address.
+            let on_behalf = ident.delegation.is_some()
+                && crate::submit::authority(&ctx.state, &ctx.account, &ident.email).await == Some(crate::submit::Authority::OnBehalf);
+            let default_from = if on_behalf { &ctx.account.email } else { &ident.email };
+            let mut env = match envelope(ctx, obj.get("envelope").unwrap_or(&Value::Null), default_from) {
                 Ok(e) => e,
                 Err(e) => {
                     not_created.insert(cid.clone(), e);
                     continue;
                 }
             };
-            if !env.mail_from.eq_ignore_ascii_case(&ident.email) && !ctx.account.is_admin() {
+            // The identity's address or a +tag of it, still the account's
+            // own or a Send As mailbox (an alias or grant behind an identity
+            // may since have gone); on behalf of a mailbox, the account's
+            // own address instead.
+            let allowed = ctx.account.is_admin()
+                || (crate::submit::matches_identity(&env.mail_from, &ident.email) && crate::submit::owns_address(&ctx.state, &ctx.account, &env.mail_from).await)
+                || (on_behalf
+                    && !env.mail_from.is_empty()
+                    && crate::submit::authority(&ctx.state, &ctx.account, &env.mail_from).await == Some(crate::submit::Authority::Own));
+            if !allowed {
                 not_created.insert(cid.clone(), set_error("forbiddenMailFrom", "You may only send from your own addresses"));
                 continue;
             }
@@ -415,11 +530,20 @@ pub async fn submission_set(ctx: &mut Ctx, args: &Value) -> R {
                 not_created.insert(cid.clone(), json!({"type": "invalidRecipients", "description": e, "invalidRecipients": bad}));
                 continue;
             }
+            let raw = ctx.state.blobs.get(&row.blob).await?;
+            // From and Sender, as SMTP submission checks them: the
+            // account's own or Send As addresses, and on behalf of a
+            // mailbox only with Sender naming the account.
+            if ctx.state.settings().security.enforce_sender_ownership && !ctx.account.is_admin() {
+                if let Err(e) = crate::submit::check_authors(&ctx.state, &ctx.account, &crate::submit::authors(&raw)).await {
+                    not_created.insert(cid.clone(), set_error("forbiddenFrom", e));
+                    continue;
+                }
+            }
             if limits.send_rate_per_hour > 0 && ctx.state.db.record_send(ctx.account.id).await? > limits.send_rate_per_hour as i64 {
                 not_created.insert(cid.clone(), set_error("rateLimit", "Hourly sending limit reached"));
                 continue;
             }
-            let raw = ctx.state.blobs.get(&row.blob).await?;
             let o = crate::submit::Outgoing {
                 identity: ident.id.clone(),
                 email_id: row.id,

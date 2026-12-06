@@ -14,6 +14,7 @@
   import VacationEditor from '../lib/VacationEditor.svelte';
   import DataTools from '../lib/DataTools.svelte';
   import DirectoryCard from '../lib/DirectoryCard.svelte';
+  import DelegationCard from '../lib/DelegationCard.svelte';
 
   let { onChanged } = $props();
   let accounts = $state([]);
@@ -254,6 +255,8 @@
             <ul class="plain">{#each detail.aliases as al}<li><span class="mono">{al.source}</span> {#if !al.active}<span class="chip">off</span>{/if}</li>{/each}</ul>
           {:else}<p class="sub">No aliases deliver to this account.</p>{/if}
         </div>
+
+        {#key detail.id}<DelegationCard id={detail.id} />{/key}
 
         <div class="card">
           <h3>Recent deliveries</h3>

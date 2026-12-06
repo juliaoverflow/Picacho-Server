@@ -12,12 +12,15 @@
 //! - `web`      postmaster console and JSON API
 pub mod acme;
 pub mod auth;
+pub mod bimi;
 pub mod blob;
+pub mod client_cert;
 pub mod cloudflare;
 pub mod config;
 pub mod dav;
 pub mod db;
 pub mod dbx;
+pub mod delegation;
 pub mod directory;
 pub mod encryption;
 pub mod events;

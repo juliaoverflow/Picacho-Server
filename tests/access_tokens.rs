@@ -82,8 +82,7 @@ struct Srv {
 
 async fn start(idp: &Idp) -> Srv {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::default();
-    cfg.hostname = Some("mx.sonoran.exchange".into());
+    let mut cfg = Config { hostname: Some("mx.sonoran.exchange".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
     let state = AppState::new(cfg).await.unwrap();
     let mut s = (*state.settings()).clone();
@@ -260,14 +259,27 @@ async fn provisioning_and_protocol_access() {
         .unwrap();
     assert_eq!(m["resource"], RESOURCE);
     assert_eq!(m["authorization_servers"][0], idp.issuer.as_str());
-    // Picacho's own authorization server is gone.
-    // (Unknown paths fall through to the console page, never to token metadata.)
-    let r = http
-        .get(format!("{}/.well-known/oauth-authorization-server", s.base))
-        .send()
-        .await
-        .unwrap();
-    assert!(!r.text().await.unwrap().contains("token_endpoint"));
+    // RFC 8414 and OpenID Connect Discovery on this host serve the
+    // provider's own metadata (not a redirect, and never rewritten): this
+    // server issues no tokens of its own.
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+    ] {
+        let r = http
+            .get(format!("{}{path}", s.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.headers()["content-type"], "application/json");
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+        let m: Value = r.json().await.unwrap();
+        assert_eq!(m["issuer"], idp.issuer.as_str(), "{path}");
+        assert_eq!(m["authorization_endpoint"], format!("{}/authorize", idp.issuer));
+        assert_eq!(m["token_endpoint"], format!("{}/token", idp.issuer));
+        assert_eq!(m["jwks_uri"], format!("{}/jwks", idp.issuer));
+    }
     let r = http
         .post(format!("{}/oauth/token", s.base))
         .form(&[("grant_type", "client_credentials")])
@@ -804,4 +816,180 @@ async fn token_claims_sync_the_directory() {
     s.state.db.set_account_groups(sam.id, "oidc", &["family".into()]).await.unwrap();
     use_token(token("pinal-mail", json!({}))).await;
     assert_eq!(groups().await, vec!["family"]);
+}
+
+/// Thunderbird autoconfig lists OAuth2 on every mail server (TLS and
+/// STARTTLS) when the provider's tokens are accepted, and drops
+/// password-cleartext once mail apps can't sign in with a password, so the
+/// Picacho app sets single sign-on up from it.
+#[tokio::test]
+async fn autoconfig_for_oidc_only_deployments() {
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    let fetch = || {
+        let url = format!("{}/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress=sam@sonoran.exchange", s.base);
+        async move {
+            let r = reqwest::get(url).await.unwrap();
+            assert!(r.status().is_success());
+            r.text().await.unwrap()
+        }
+    };
+    let methods = |xml: &str| -> Vec<Vec<String>> {
+        let doc = picacho_server::xml::parse(xml.as_bytes()).unwrap();
+        doc.find("emailProvider")
+            .unwrap()
+            .elements()
+            .filter(|e| e.name == "incomingServer" || e.name == "outgoingServer")
+            .map(|e| e.children_named("", "authentication").map(|a| a.text().trim().to_string()).collect())
+            .collect()
+    };
+
+    let xml = fetch().await;
+    let m = methods(&xml);
+    assert_eq!(m.len(), 4, "{xml}");
+    assert!(m.iter().all(|a| a == &["password-cleartext", "OAuth2"]), "{xml}");
+    let doc = picacho_server::xml::parse(xml.as_bytes()).unwrap();
+    assert_eq!(doc.find_text("oAuth2/authURL"), format!("{}/authorize", idp.issuer));
+    assert_eq!(doc.find_text("oAuth2/tokenURL"), format!("{}/token", idp.issuer));
+
+    let mut set = (*s.state.settings()).clone();
+    set.auth.mail_password_login = false;
+    s.state.save_settings(set).await.unwrap();
+    let xml = fetch().await;
+    let m = methods(&xml);
+    assert_eq!(m.len(), 4, "{xml}");
+    assert!(m.iter().all(|a| a == &["OAuth2"]), "{xml}");
+    assert!(!xml.contains("password-cleartext"), "{xml}");
+    let doc = picacho_server::xml::parse(xml.as_bytes()).unwrap();
+    for dav in ["addressBook", "calendar"] {
+        let m: Vec<String> = doc.find(dav).unwrap().children_named("", "authentication").map(|a| a.text().trim().to_string()).collect();
+        assert_eq!(m, ["OAuth2"], "{xml}");
+    }
+
+    // Without the provider's tokens there is no OAuth2 to offer, and app
+    // passwords still go in the password field.
+    let mut set = (*s.state.settings()).clone();
+    set.auth.oidc.access_tokens = false;
+    s.state.save_settings(set).await.unwrap();
+    let xml = fetch().await;
+    assert!(methods(&xml).iter().all(|a| a == &["password-cleartext"]), "{xml}");
+    assert!(!xml.contains("<oAuth2>"), "{xml}");
+}
+
+/// RFC 8414 / OpenID Connect Discovery on this host: only while the
+/// provider's access tokens are accepted, and an unreachable or untrusted
+/// provider is a 503 to retry later, never a document of our own making.
+#[tokio::test]
+async fn authorization_server_metadata_follows_the_settings() {
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    let fetch = |path: &'static str| {
+        let url = format!("{}{path}", s.base);
+        async move { reqwest::get(url).await.unwrap() }
+    };
+    let r = fetch("/.well-known/oauth-authorization-server").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["cache-control"], "public, max-age=3600");
+
+    // A provider that can't be reached: 503, retry in a minute.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_issuer = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let mut set = (*s.state.settings()).clone();
+    set.auth.oidc.issuer = dead_issuer;
+    s.state.save_settings(set).await.unwrap();
+    for path in ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"] {
+        let r = fetch(path).await;
+        assert_eq!(r.status(), 503, "{path}");
+        assert_eq!(r.headers()["retry-after"], "60");
+        assert!(!r.text().await.unwrap().contains("token_endpoint"));
+    }
+
+    // A provider whose document names another issuer isn't passed on.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let liar = format!("http://{}", l.local_addr().unwrap());
+    let other = idp.issuer.clone();
+    let app = Router::new().route(
+        "/.well-known/openid-configuration",
+        get(move || async move {
+            Json(json!({"issuer": other, "authorization_endpoint": format!("{other}/authorize"), "token_endpoint": format!("{other}/token")}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut set = (*s.state.settings()).clone();
+    set.auth.oidc.issuer = liar;
+    s.state.save_settings(set).await.unwrap();
+    assert_eq!(fetch("/.well-known/oauth-authorization-server").await.status(), 503);
+
+    // Without the provider's tokens these paths aren't served.
+    let mut set = (*s.state.settings()).clone();
+    set.auth.oidc.issuer = idp.issuer.clone();
+    set.auth.oidc.access_tokens = false;
+    s.state.save_settings(set).await.unwrap();
+    for path in ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"] {
+        assert_eq!(fetch(path).await.status(), 404, "{path}");
+    }
+}
+
+/// Apple profiles can't sign in with OAuth, so a signed-in user's profile
+/// carries a new app password, which works in mail apps with account
+/// passwords off and shows up (revocable) among the app passwords.
+#[tokio::test]
+async fn apple_profile_carries_an_app_password() {
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    let mut set = (*s.state.settings()).clone();
+    set.auth.mail_password_login = false;
+    s.state.save_settings(set).await.unwrap();
+    let http = reqwest::Client::new();
+
+    // The unauthenticated profile has no password and says to use an app password.
+    let open = http.get(format!("{}/.well-known/picacho/mobileconfig?email=postmaster@sonoran.exchange", s.base)).send().await.unwrap().text().await.unwrap();
+    assert!(!open.contains("<key>IncomingPassword</key>"), "{open}");
+    assert!(open.contains("enter an app password"), "{open}");
+
+    // A GET doesn't make one (it holds a secret).
+    let r = http.get(format!("{}/api/v1/me/apple-profile", s.base)).bearer_auth(&s.admin).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 405);
+
+    let r = http.post(format!("{}/api/v1/me/apple-profile", s.base)).bearer_auth(&s.admin).header("x-picacho", "1").send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert_eq!(r.headers().get("cache-control").unwrap(), "no-store");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["filename"], "postmaster_at_sonoran.exchange.mobileconfig");
+    let profile = v["profile"].as_str().unwrap();
+    let doc = picacho_server::xml::parse(profile.as_bytes()).unwrap();
+    // The value after each password key, all the same app password.
+    let mut passwords = Vec::new();
+    fn walk(e: &picacho_server::xml::Element, out: &mut Vec<String>) {
+        let kids: Vec<_> = e.elements().collect();
+        for (i, k) in kids.iter().enumerate() {
+            if k.name == "key" && k.text().ends_with("Password") && !k.text().contains("SameAs") {
+                out.push(kids[i + 1].text());
+            }
+            walk(k, out);
+        }
+    }
+    walk(&doc, &mut passwords);
+    assert_eq!(passwords.len(), 4, "{profile}");
+    assert!(passwords.iter().all(|p| p == &passwords[0] && p.starts_with("pmk_")), "{passwords:?}");
+
+    // It signs in to IMAP although account passwords are off.
+    let (rd, mut w) = tokio::net::TcpStream::connect(s.imap).await.unwrap().into_split();
+    let mut rd = BufReader::new(rd);
+    let mut greet = String::new();
+    rd.read_line(&mut greet).await.unwrap();
+    let r = imap_cmd(&mut rd, &mut w, "a", &format!("LOGIN postmaster@sonoran.exchange {}", passwords[0])).await;
+    assert!(r.contains("a OK"), "{r}");
+    let r = imap_cmd(&mut rd, &mut w, "b", "LOGIN postmaster@sonoran.exchange Correct-Horse-9").await;
+    assert!(!r.contains("b OK"), "{r}");
+
+    // It is listed with the other app passwords, so it can be revoked.
+    let list: Value = http.get(format!("{}/api/v1/me/app-passwords", s.base)).bearer_auth(&s.admin).send().await.unwrap().json().await.unwrap();
+    assert!(list.as_array().unwrap().iter().any(|t| t["id"] == v["id"] && t["name"].as_str().unwrap().starts_with("Apple profile")), "{list}");
+
+    // The provider's tokens (apps) can't mint one.
+    let app = idp.token("user-nobody", "mail.read");
+    let r = http.post(format!("{}/api/v1/me/apple-profile", s.base)).bearer_auth(app).header("x-picacho", "1").send().await.unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
 }

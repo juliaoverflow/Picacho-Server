@@ -225,8 +225,11 @@ fn parse_header(data: &[u8], start: usize, end: usize) -> (Vec<HeaderField>, usi
     (fields, end)
 }
 
+/// A content type: (type, subtype, parameters).
+pub type ContentType = (String, String, Vec<(String, String)>);
+
 /// Parse `type/subtype; k=v; ...`.
-pub fn parse_content_type(v: &[u8]) -> Option<(String, String, Vec<(String, String)>)> {
+pub fn parse_content_type(v: &[u8]) -> Option<ContentType> {
     let s = String::from_utf8_lossy(v);
     let mut t = Tokens::new(&s);
     let ty = t.token()?;

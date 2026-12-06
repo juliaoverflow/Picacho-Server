@@ -53,6 +53,9 @@ fn init_logging(cfg: &Config) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Post-quantum TLS for every connection, also in commands that don't
+    // start the server (src/tls.rs).
+    picacho_server::tls::install_default_provider();
     let cli = Cli::parse();
     let cfg = Config::load(&cli.config)?;
     match cli.command.unwrap_or(Command::Serve) {
@@ -186,6 +189,7 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
     picacho_server::relay::spawn_puller(state.clone());
     picacho_server::ops::spawn_maintenance(state.clone());
     picacho_server::acme::spawn(state.clone());
+    picacho_server::client_cert::spawn(state.clone());
     picacho_server::dbx::spawn_indexer(state.clone());
     // Zero-access mail: re-check app passwords, drop idle keys (src/za.rs).
     tokio::spawn(picacho_server::za::keeper(state.clone()));
