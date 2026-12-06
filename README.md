@@ -60,10 +60,9 @@ Picacho Server is a mail server written in Rust: IMAP, JMAP, SMTP (MX and submis
 
 ## Quick start
 
-A few crates are built with small patches from [Picacho-Patches](https://github.com/pinaltech/Picacho-Patches) (`[patch.crates-io]` in `Cargo.toml`); check it out next to this repository:
+A few crates are built with small patches from [Picacho-Patches](https://github.com/pinaltech/Picacho-Patches) (`[patch.crates-io]` in `Cargo.toml`, fetched by Cargo from the `vendor-split-dev` branch).
 
 ```bash
-git clone https://github.com/pinaltech/Picacho-Patches ../Picacho-Patches
 cd web && npm ci && npm run build && cd ..
 ```
 
@@ -455,6 +454,6 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 
 ## Deploying
 
-A [Dockerfile](Dockerfile) builds the console and server into one image (`docker build --build-context patches=../Picacho-Patches .`, for the patched crates). Mount a volume at `/var/lib/picacho`, put `config.toml` at `/etc/picacho/config.toml` (optional), and publish 25, 465, 587, 143, 993, 4190 and 8080 (and 80 for ACME; 1038 for message tracking, 366 if ODMR is on). Run `docker logs` once to read the access key.
+A [Dockerfile](Dockerfile) builds the console and server into one image (`docker build .`). Mount a volume at `/var/lib/picacho`, put `config.toml` at `/etc/picacho/config.toml` (optional), and publish 25, 465, 587, 143, 993, 4190 and 8080 (and 80 for ACME; 1038 for message tracking, 366 if ODMR is on). Run `docker logs` once to read the access key.
 
 It has a commented-out PostgreSQL service for those who'd rather not use SQLite.

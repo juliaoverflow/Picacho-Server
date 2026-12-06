@@ -92,11 +92,10 @@ p256 = { version = "0.13", features = ["ecdh"] }
 
 [patch.crates-io]
 # Patched crates, one folder each with its patches and README:
-# https://github.com/pinaltech/Picacho-Patches, checked out next to this
-# repository (CI and the Dockerfile do the same).
+# https://github.com/pinaltech/Picacho-Patches (branch vendor-split-dev).
 # Authentication-Results entries for methods mail-auth doesn't build
 # (`with_raw_result`), so BIMI's `bimi=` is in the header and in ARC seals.
-mail-auth = { path = "../Picacho-Patches/mail-auth/crate" }
+mail-auth = { git = "https://github.com/pinaltech/Picacho-Patches", branch = "vendor-split-dev" }
 
 [profile.release]
 lto = "thin"
