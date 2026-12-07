@@ -456,4 +456,4 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 
 A [Dockerfile](Dockerfile) builds the console and server into one image (`docker build .`). Mount a volume at `/var/lib/picacho`, put `config.toml` at `/etc/picacho/config.toml` (optional), and publish 25, 465, 587, 143, 993, 4190 and 8080 (and 80 for ACME; 1038 for message tracking, 366 if ODMR is on). Run `docker logs` once to read the access key.
 
-It has a commented-out PostgreSQL service for those who'd rather not use SQLite.
+[docker-compose.yml](docker-compose.yml) does all of this: set `hostname`, run `docker compose up -d`, and read the key with `docker compose logs picacho`. It has a commented-out PostgreSQL service for those who'd rather not use SQLite.

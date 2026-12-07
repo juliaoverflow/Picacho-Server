@@ -1,0 +1,57 @@
+# Picacho mail server. Start with `docker compose up -d`, then read the
+# access key once with `docker compose logs picacho`.
+services:
+  picacho:
+    build: .
+    image: picacho-server
+    # Used as the server's hostname unless config.toml sets one; it should
+    # match the MX record and the TLS certificate.
+    hostname: mail.example.com
+    restart: unless-stopped
+    ports:
+      - "25:25"       # SMTP (inbound, MX)
+      - "465:465"     # submissions (implicit TLS)
+      - "587:587"     # submission (STARTTLS)
+      - "143:143"     # IMAP (STARTTLS)
+      - "993:993"     # IMAPS
+      - "4190:4190"   # ManageSieve
+      - "8080:8080"   # web console, JMAP, CalDAV/CardDAV
+      - "80:80"       # ACME HTTP-01, MTA-STS, autoconfig
+      # - "1038:1038" # message tracking (MTQP)
+      # - "366:366"   # ODMR, if [listen] odmr is set
+      # - "110:110"   # POP3, if [listen] pop3 is set
+      # - "995:995"   # POP3S, if [listen] pop3s is set
+    volumes:
+      - picacho-data:/var/lib/picacho
+      # Optional: without it the defaults are used. Create the file first
+      # (see config.example.toml), or Docker will make a directory here.
+      # - ./config.toml:/etc/picacho/config.toml:ro
+    # environment:
+    #   PICACHO_LOG: info
+    # depends_on:
+    #   db:
+    #     condition: service_healthy
+
+  # PostgreSQL instead of SQLite: uncomment this service, the depends_on
+  # above and the volume below, and in config.toml set
+  #   [storage.database]
+  #   kind = "postgres"
+  #   url = "postgres://picacho:change-me@db/picacho"
+  # db:
+  #   image: postgres:17-alpine
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_USER: picacho
+  #     POSTGRES_PASSWORD: change-me
+  #     POSTGRES_DB: picacho
+  #   volumes:
+  #     - picacho-db:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U picacho -d picacho"]
+  #     interval: 5s
+  #     timeout: 5s
+  #     retries: 10
+
+volumes:
+  picacho-data:
+  # picacho-db:
