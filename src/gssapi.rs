@@ -120,7 +120,7 @@ fn load() -> Result<Library> {
     let mut last = None;
     for name in CANDIDATES {
         // SAFETY: loading the system's GSS-API library runs only its own initializers.
-        match unsafe { libloading::Library::new(name) } {
+        match unsafe { libloading::Library::new(*name) } {
             Ok(library) => return bind(library),
             Err(e) => last = Some(e),
         }

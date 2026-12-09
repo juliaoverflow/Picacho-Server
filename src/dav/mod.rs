@@ -162,19 +162,19 @@ fn principal_from(r: &sqlx::any::AnyRow) -> Result<Principal> {
 
 impl crate::db::Db {
     pub async fn dav_principals(&self) -> Result<Vec<Principal>> {
-        let rows = sqlx::query(&format!("SELECT {P_COLS} FROM dav_principals ORDER BY username")).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {P_COLS} FROM dav_principals ORDER BY username"))).fetch_all(&self.pool).await?;
         rows.iter().map(principal_from).collect()
     }
     pub async fn dav_principal(&self, username: &str) -> Result<Option<Principal>> {
-        let r = sqlx::query(&format!("SELECT {P_COLS} FROM dav_principals WHERE username = $1")).bind(username.to_ascii_lowercase()).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {P_COLS} FROM dav_principals WHERE username = $1"))).bind(username.to_ascii_lowercase()).fetch_optional(&self.pool).await?;
         r.as_ref().map(principal_from).transpose()
     }
     pub async fn dav_principal_by_id(&self, id: i64) -> Result<Option<Principal>> {
-        let r = sqlx::query(&format!("SELECT {P_COLS} FROM dav_principals WHERE id = $1")).bind(id).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {P_COLS} FROM dav_principals WHERE id = $1"))).bind(id).fetch_optional(&self.pool).await?;
         r.as_ref().map(principal_from).transpose()
     }
     pub async fn dav_principal_for_account(&self, account_id: i64) -> Result<Option<Principal>> {
-        let r = sqlx::query(&format!("SELECT {P_COLS} FROM dav_principals WHERE account_id = $1")).bind(account_id).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {P_COLS} FROM dav_principals WHERE account_id = $1"))).bind(account_id).fetch_optional(&self.pool).await?;
         r.as_ref().map(principal_from).transpose()
     }
     pub async fn create_dav_principal(&self, username: &str, account_id: Option<i64>, password_hash: &str, display: &str, email: &str, quota: i64) -> Result<i64> {
@@ -375,21 +375,21 @@ pub struct NewNode<'a> {
 
 impl crate::db::Db {
     pub async fn dav_node(&self, principal: i64, path: &str) -> Result<Option<Node>> {
-        let r = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND path = $2")).bind(principal).bind(path).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND path = $2"))).bind(principal).bind(path).fetch_optional(&self.pool).await?;
         r.as_ref().map(node_from).transpose()
     }
     pub async fn dav_node_by_id(&self, principal: i64, id: i64) -> Result<Option<Node>> {
-        let r = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND id = $2")).bind(principal).bind(id).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND id = $2"))).bind(principal).bind(id).fetch_optional(&self.pool).await?;
         r.as_ref().map(node_from).transpose()
     }
     pub async fn dav_children(&self, principal: i64, parent: &str) -> Result<Vec<Node>> {
-        let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 ORDER BY path")).bind(principal).bind(parent).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 ORDER BY path"))).bind(principal).bind(parent).fetch_all(&self.pool).await?;
         rows.iter().map(node_from).collect()
     }
     /// Up to `limit` children of `parent` whose paths sort after `after`,
     /// in path order (a page of a collection's members).
     pub async fn dav_children_page(&self, principal: i64, parent: &str, after: &str, limit: i64) -> Result<Vec<Node>> {
-        let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 AND path > $3 ORDER BY path LIMIT $4"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 AND path > $3 ORDER BY path LIMIT $4")))
             .bind(principal)
             .bind(parent)
             .bind(after)
@@ -400,7 +400,7 @@ impl crate::db::Db {
     }
     /// The node and everything below it.
     pub async fn dav_subtree(&self, principal: i64, path: &str) -> Result<Vec<Node>> {
-        let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND (path = $2 OR path LIKE $3 ESCAPE '\\') ORDER BY path"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND (path = $2 OR path LIKE $3 ESCAPE '\\') ORDER BY path")))
             .bind(principal)
             .bind(path)
             .bind(format!("{}/%", like_escape(path)))
@@ -410,7 +410,7 @@ impl crate::db::Db {
     }
     pub async fn dav_by_uid(&self, principal: i64, parent: &str, uid: &str) -> Result<Option<Node>> {
         let uid = self.dav_uid_key(principal, uid).await?;
-        let r = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 AND uid = $3")).bind(principal).bind(parent).bind(uid).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND parent = $2 AND uid = $3"))).bind(principal).bind(parent).bind(uid).fetch_optional(&self.pool).await?;
         r.as_ref().map(node_from).transpose()
     }
     /// The zero-access account a principal belongs to, if it is one.
@@ -584,7 +584,7 @@ impl crate::db::Db {
         for chunk in resources.chunks(500) {
             let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("${i}")).collect();
             let sql = format!("SELECT id, resource_id FROM dav_nodes WHERE resource_id IN ({})", marks.join(","));
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
             for r in chunk {
                 q = q.bind(*r);
             }
@@ -1459,7 +1459,7 @@ pub(crate) async fn read_stored_blob(state: &State, n: &Node) -> Result<Vec<u8>>
 /// Seal a principal's existing objects to a zero-access key (migration):
 /// each to its collection's folder key, if one is registered already.
 pub async fn seal_existing(state: &State, p: &Principal, key: &crate::za::MailKey) -> Result<usize> {
-    let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND collection = 0 AND blob <> ''")).bind(p.id).fetch_all(&state.db.pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND collection = 0 AND blob <> ''"))).bind(p.id).fetch_all(&state.db.pool).await?;
     let mut n = 0;
     // Once per resource: its bindings share the object.
     let mut done = std::collections::HashSet::new();
@@ -2468,7 +2468,7 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
 pub async fn export_into<W: std::io::Write + std::io::Seek>(state: &State, account_id: i64, z: &mut zip::ZipWriter<W>, opt: zip::write::SimpleFileOptions) -> Result<()> {
     use std::io::Write;
     let Some(p) = state.db.dav_principal_for_account(account_id).await? else { return Ok(()) };
-    let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 ORDER BY path")).bind(p.id).fetch_all(&state.db.pool).await?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 ORDER BY path"))).bind(p.id).fetch_all(&state.db.pool).await?;
     let mut collections = serde_json::Map::new();
     // Resources bound more than once (RFC 5842): every binding is a file of
     // its own (any importer gets them all), and `.bindings.json` says which

@@ -102,9 +102,9 @@ fn link_from(r: &sqlx::any::AnyRow) -> Result<Link> {
 impl crate::db::Db {
     pub async fn dav_link_insert(&self, principal: i64, resource: i64, token_hash: &str, prefix: &str, label: &str, expires_at: i64) -> Result<Link> {
         let _g = self.wl().await;
-        let r = sqlx::query(&format!(
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO dav_links (principal_id, resource_id, token_hash, prefix, label, created_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING {L_COLS}"
-        ))
+        )))
         .bind(principal)
         .bind(resource)
         .bind(token_hash)
@@ -118,7 +118,7 @@ impl crate::db::Db {
     }
     /// The link a token's SHA-256 names (expired or not).
     pub async fn dav_link_by_hash(&self, token_hash: &str) -> Result<Option<Link>> {
-        let r = sqlx::query(&format!("SELECT {L_COLS} FROM dav_links WHERE token_hash = $1")).bind(token_hash).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {L_COLS} FROM dav_links WHERE token_hash = $1"))).bind(token_hash).fetch_optional(&self.pool).await?;
         r.as_ref().map(link_from).transpose()
     }
     /// One of a principal's links that hasn't expired, with its file.
@@ -143,7 +143,7 @@ impl crate::db::Db {
              GROUP BY l.id, l.principal_id, l.resource_id, l.prefix, l.label, l.created_at, l.expires_at
              ORDER BY l.id LIMIT {MAX_LINKS}"
         );
-        let mut q = sqlx::query(&sql).bind(principal).bind(now());
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(principal).bind(now());
         if let Some(i) = int {
             q = q.bind(i);
         }
@@ -182,7 +182,7 @@ impl crate::db::Db {
         for chunk in resources.chunks(500) {
             let marks: Vec<String> = (2..chunk.len() + 2).map(|i| format!("${i}")).collect();
             let sql = format!("DELETE FROM dav_links WHERE principal_id = $1 AND resource_id IN ({})", marks.join(","));
-            let mut q = sqlx::query(&sql).bind(principal);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(principal);
             for r in chunk {
                 q = q.bind(*r);
             }
@@ -197,16 +197,16 @@ impl crate::db::Db {
         let gone = "(expires_at <= $1 OR NOT EXISTS (SELECT 1 FROM dav_nodes n WHERE n.resource_id = dav_links.resource_id AND n.principal_id = dav_links.principal_id AND n.collection = 0))";
         let _g = self.wl().await;
         let r = match principal {
-            Some(p) => sqlx::query(&format!("DELETE FROM dav_links WHERE principal_id = $2 AND {gone}")).bind(now()).bind(p).execute(&self.pool).await?,
-            None => sqlx::query(&format!("DELETE FROM dav_links WHERE {gone}")).bind(now()).execute(&self.pool).await?,
+            Some(p) => sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM dav_links WHERE principal_id = $2 AND {gone}"))).bind(now()).bind(p).execute(&self.pool).await?,
+            None => sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM dav_links WHERE {gone}"))).bind(now()).execute(&self.pool).await?,
         };
         Ok(r.rows_affected())
     }
     /// The file a link is to: the resource's first binding in `files`.
     pub async fn dav_link_file(&self, principal: i64, resource: i64) -> Result<Option<Node>> {
-        let r = sqlx::query(&format!(
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {N_COLS} FROM dav_nodes WHERE resource_id = $1 AND principal_id = $2 AND collection = 0 AND path LIKE 'files/%' ORDER BY path LIMIT 1"
-        ))
+        )))
         .bind(resource)
         .bind(principal)
         .fetch_optional(&self.pool)

@@ -98,7 +98,7 @@ impl Db {
             for a in accounts {
                 let placeholders: Vec<String> = (0..chunk.len()).map(|i| format!("${}", i + 2)).collect();
                 let q = format!("SELECT token, spam, ham FROM bayes_tokens WHERE account_id = $1 AND token IN ({})", placeholders.join(","));
-                let mut query = sqlx::query(&q).bind(a);
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(&*q)).bind(a);
                 for t in chunk {
                     query = query.bind(t);
                 }
@@ -117,11 +117,11 @@ impl Db {
         let mut tx = self.begin().await?;
         let col = if spam { "spam" } else { "ham" };
         for t in tokens {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO bayes_tokens (account_id, token, {col}, updated_at) VALUES ($1, $2, $3, $4)
                  ON CONFLICT (account_id, token) DO UPDATE SET {col} = CASE WHEN bayes_tokens.{col} + $3 < 0 THEN 0 ELSE bayes_tokens.{col} + $3 END,
                  updated_at = $4"
-            ))
+            )))
             .bind(account)
             .bind(t)
             .bind(sign.max(0))
@@ -129,17 +129,17 @@ impl Db {
             .execute(&mut *tx.tx)
             .await?;
             if sign < 0 {
-                sqlx::query(&format!("UPDATE bayes_tokens SET {col} = CASE WHEN {col} > 0 THEN {col} - 1 ELSE 0 END WHERE account_id = $1 AND token = $2"))
+                sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE bayes_tokens SET {col} = CASE WHEN {col} > 0 THEN {col} - 1 ELSE 0 END WHERE account_id = $1 AND token = $2")))
                     .bind(account)
                     .bind(t)
                     .execute(&mut *tx.tx)
                     .await?;
             }
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO bayes_totals (account_id, {col}) VALUES ($1, $2)
              ON CONFLICT (account_id) DO UPDATE SET {col} = CASE WHEN bayes_totals.{col} + $2 < 0 THEN 0 ELSE bayes_totals.{col} + $2 END"
-        ))
+        )))
         .bind(account)
         .bind(sign)
         .execute(&mut *tx.tx)

@@ -38,14 +38,14 @@ services:
   #   kind = "postgres"
   #   url = "postgres://picacho:change-me@db/picacho"
   # db:
-  #   image: postgres:17-alpine
+  #   image: postgres:19-alpine
   #   restart: unless-stopped
   #   environment:
   #     POSTGRES_USER: picacho
   #     POSTGRES_PASSWORD: change-me
   #     POSTGRES_DB: picacho
   #   volumes:
-  #     - picacho-db:/var/lib/postgresql/data
+  #     - picacho-db:/var/lib/postgresql
   #   healthcheck:
   #     test: ["CMD-SHELL", "pg_isready -U picacho -d picacho"]
   #     interval: 5s

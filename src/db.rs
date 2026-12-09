@@ -565,7 +565,7 @@ impl Db {
 
     async fn migrate(&self) -> Result<()> {
         for stmt in schema(&self.kind) {
-            sqlx::query(&stmt).execute(&self.pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&self.pool).await?;
         }
         // Columns added after the first release. ADD COLUMN fails when the
         // column exists (SQLite has no IF NOT EXISTS for it), which is fine.
@@ -577,11 +577,11 @@ impl Db {
             format!("thread_id {int} NOT NULL DEFAULT 0"),
             format!("saved_at {int} NOT NULL DEFAULT 0"),
         ] {
-            let _ = sqlx::query(&format!("ALTER TABLE messages ADD COLUMN {col}")).execute(&self.pool).await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE messages ADD COLUMN {col}"))).execute(&self.pool).await;
         }
-        let _ = sqlx::query(&format!("ALTER TABLE queue ADD COLUMN submission_id {int} NOT NULL DEFAULT 0")).execute(&self.pool).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE queue ADD COLUMN submission_id {int} NOT NULL DEFAULT 0"))).execute(&self.pool).await;
         for col in ["bimi_logo", "bimi_certificate"] {
-            let _ = sqlx::query(&format!("ALTER TABLE domains ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")).execute(&self.pool).await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE domains ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))).execute(&self.pool).await;
         }
         for idx in [
             "CREATE INDEX IF NOT EXISTS messages_msgid ON messages (msgid)",
@@ -638,14 +638,14 @@ impl Db {
 
     // ---------- domains ----------
     pub async fn list_domains(&self) -> Result<Vec<Domain>> {
-        let rows = sqlx::query(&format!("SELECT {DOMAIN_COLS} FROM domains ORDER BY name"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {DOMAIN_COLS} FROM domains ORDER BY name")))
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(domain_from).collect()
     }
 
     pub async fn get_domain(&self, id: i64) -> Result<Option<Domain>> {
-        let r = sqlx::query(&format!("SELECT {DOMAIN_COLS} FROM domains WHERE id = $1"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {DOMAIN_COLS} FROM domains WHERE id = $1")))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -653,7 +653,7 @@ impl Db {
     }
 
     pub async fn domain_by_name(&self, name: &str) -> Result<Option<Domain>> {
-        let r = sqlx::query(&format!("SELECT {DOMAIN_COLS} FROM domains WHERE name = $1"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {DOMAIN_COLS} FROM domains WHERE name = $1")))
             .bind(name.to_ascii_lowercase())
             .fetch_optional(&self.pool)
             .await?;
@@ -710,14 +710,14 @@ impl Db {
     }
 
     pub async fn list_accounts(&self) -> Result<Vec<Account>> {
-        let rows = sqlx::query(&format!("SELECT {ACCOUNT_COLS} FROM accounts ORDER BY email"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {ACCOUNT_COLS} FROM accounts ORDER BY email")))
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(account_from).collect()
     }
 
     pub async fn get_account(&self, id: i64) -> Result<Option<Account>> {
-        let r = sqlx::query(&format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE id = $1"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE id = $1")))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -725,7 +725,7 @@ impl Db {
     }
 
     pub async fn account_by_email(&self, email: &str) -> Result<Option<Account>> {
-        let r = sqlx::query(&format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE email = $1"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE email = $1")))
             .bind(email.to_ascii_lowercase())
             .fetch_optional(&self.pool)
             .await?;
@@ -942,7 +942,7 @@ impl Db {
 
     // ---------- mailboxes ----------
     pub async fn list_mailboxes(&self, account_id: i64) -> Result<Vec<Mailbox>> {
-        let rows = sqlx::query(&format!("SELECT {MAILBOX_COLS} FROM mailboxes WHERE account_id = $1 ORDER BY name"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {MAILBOX_COLS} FROM mailboxes WHERE account_id = $1 ORDER BY name")))
             .bind(account_id)
             .fetch_all(&self.pool)
             .await?;
@@ -950,7 +950,7 @@ impl Db {
     }
 
     pub async fn mailbox(&self, account_id: i64, name: &str) -> Result<Option<Mailbox>> {
-        let r = sqlx::query(&format!("SELECT {MAILBOX_COLS} FROM mailboxes WHERE account_id = $1 AND name = $2"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {MAILBOX_COLS} FROM mailboxes WHERE account_id = $1 AND name = $2")))
             .bind(account_id)
             .bind(name)
             .fetch_optional(&self.pool)
@@ -959,7 +959,7 @@ impl Db {
     }
 
     pub async fn mailbox_by_id(&self, id: i64) -> Result<Option<Mailbox>> {
-        let r = sqlx::query(&format!("SELECT {MAILBOX_COLS} FROM mailboxes WHERE id = $1"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {MAILBOX_COLS} FROM mailboxes WHERE id = $1")))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -967,9 +967,9 @@ impl Db {
     }
 
     pub async fn mailbox_by_special(&self, account_id: i64, special: &str) -> Result<Option<Mailbox>> {
-        let r = sqlx::query(&format!(
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MAILBOX_COLS} FROM mailboxes WHERE account_id = $1 AND special_use = $2 ORDER BY id LIMIT 1"
-        ))
+        )))
         .bind(account_id)
         .bind(special)
         .fetch_optional(&self.pool)
@@ -1217,9 +1217,9 @@ impl Db {
     }
 
     pub async fn messages_by_uids(&self, mailbox_id: i64, lo: i64, hi: i64) -> Result<Vec<MessageRow>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MESSAGE_COLS} FROM messages WHERE mailbox_id = $1 AND uid >= $2 AND uid <= $3 ORDER BY uid"
-        ))
+        )))
         .bind(mailbox_id)
         .bind(lo)
         .bind(hi)
@@ -1294,7 +1294,7 @@ impl Db {
                      WHERE b.account_id = $1 AND m.msgid IN ({}) AND m.thread_id > 0 LIMIT 1",
                     ph.join(",")
                 );
-                let mut query = sqlx::query(&q).bind(account_id);
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(&*q)).bind(account_id);
                 for r in chunk {
                     query = query.bind(r);
                 }
@@ -1366,11 +1366,11 @@ impl Db {
     async fn log_email_updates(tx: &mut WriteTx<'_>, mailbox_id: i64, uids: &[i64]) -> Result<()> {
         for chunk in uids.chunks(400) {
             let list = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO changes (account_id, kind, obj_id, op, ts)
                  SELECT b.account_id, 'Email', m.id, 'u', $2 FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
                  WHERE m.mailbox_id = $1 AND m.uid IN ({list})"
-            ))
+            )))
             .bind(mailbox_id)
             .bind(now())
             .execute(&mut *tx.tx)
@@ -1455,7 +1455,7 @@ impl Db {
         let mut changed = vec![];
         for chunk in uids.chunks(500) {
             let list = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-            let rows = sqlx::query(&format!("SELECT uid, flags, modseq FROM messages WHERE mailbox_id = $1 AND uid IN ({list})"))
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT uid, flags, modseq FROM messages WHERE mailbox_id = $1 AND uid IN ({list})")))
                 .bind(mailbox_id)
                 .fetch_all(&mut *tx.tx)
                 .await?;
@@ -1550,9 +1550,9 @@ impl Db {
         let mut freed = 0;
         for chunk in uids.chunks(200) {
             let list = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM messages WHERE mailbox_id = $1 AND uid IN ({list}) RETURNING uid, blob, size, id"
-            ))
+            )))
             .bind(mailbox_id)
             .fetch_all(&mut *tx.tx)
             .await?;
@@ -1747,10 +1747,10 @@ impl Db {
     }
 
     pub async fn due_queue(&self, limit: i64) -> Result<Vec<QueueItem>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {QUEUE_COLS} FROM queue WHERE status IN ('queued','deferred') AND next_attempt <= $1
              ORDER BY next_attempt LIMIT $2"
-        ))
+        )))
         .bind(now())
         .bind(limit)
         .fetch_all(&self.pool)
@@ -1774,14 +1774,14 @@ impl Db {
     }
 
     pub async fn list_queue(&self) -> Result<Vec<QueueItem>> {
-        let rows = sqlx::query(&format!("SELECT {QUEUE_COLS} FROM queue ORDER BY id DESC LIMIT 500"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {QUEUE_COLS} FROM queue ORDER BY id DESC LIMIT 500")))
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(queue_from).collect()
     }
 
     pub async fn get_queue(&self, id: i64) -> Result<Option<QueueItem>> {
-        let r = sqlx::query(&format!("SELECT {QUEUE_COLS} FROM queue WHERE id = $1"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {QUEUE_COLS} FROM queue WHERE id = $1")))
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
@@ -1956,9 +1956,9 @@ impl Db {
         for chunk in ids.chunks(400) {
             let list = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
             let cols = MESSAGE_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ");
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {cols} FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id WHERE b.account_id = $1 AND m.id IN ({list})"
-            ))
+            )))
             .bind(account_id)
             .fetch_all(&self.pool)
             .await?;
@@ -1971,9 +1971,9 @@ impl Db {
 
     pub async fn account_messages(&self, account_id: i64) -> Result<Vec<MessageRow>> {
         let cols = MESSAGE_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ");
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {cols} FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id WHERE b.account_id = $1"
-        ))
+        )))
         .bind(account_id)
         .fetch_all(&self.pool)
         .await?;
@@ -1985,7 +1985,7 @@ impl Db {
         let mut out = vec![];
         for chunk in mailboxes.chunks(400) {
             let list = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-            let rows = sqlx::query(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE mailbox_id IN ({list})")).fetch_all(&self.pool).await?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {MESSAGE_COLS} FROM messages WHERE mailbox_id IN ({list})"))).fetch_all(&self.pool).await?;
             for r in &rows {
                 out.push(message_from(r)?);
             }
@@ -2167,12 +2167,12 @@ impl Db {
     }
 
     pub async fn submission(&self, id: i64) -> Result<Option<Submission>> {
-        let r = sqlx::query(&format!("SELECT {SUBMISSION_COLS} FROM submissions WHERE id = $1")).bind(id).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {SUBMISSION_COLS} FROM submissions WHERE id = $1"))).bind(id).fetch_optional(&self.pool).await?;
         r.as_ref().map(submission_from).transpose()
     }
 
     pub async fn submissions(&self, account_id: i64) -> Result<Vec<Submission>> {
-        let rows = sqlx::query(&format!("SELECT {SUBMISSION_COLS} FROM submissions WHERE account_id = $1 ORDER BY send_at, id"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {SUBMISSION_COLS} FROM submissions WHERE account_id = $1 ORDER BY send_at, id")))
             .bind(account_id)
             .fetch_all(&self.pool)
             .await?;
@@ -2181,7 +2181,7 @@ impl Db {
 
     /// Pending submissions due by `at`.
     pub async fn due_submissions(&self, at: i64) -> Result<Vec<Submission>> {
-        let rows = sqlx::query(&format!("SELECT {SUBMISSION_COLS} FROM submissions WHERE undo_status = 'pending' AND send_at <= $1 ORDER BY send_at LIMIT 200"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {SUBMISSION_COLS} FROM submissions WHERE undo_status = 'pending' AND send_at <= $1 ORDER BY send_at LIMIT 200")))
             .bind(at)
             .fetch_all(&self.pool)
             .await?;
@@ -2532,8 +2532,8 @@ impl Db {
     pub async fn list_tokens(&self, account_id: Option<i64>) -> Result<Vec<ApiToken>> {
         let base = "SELECT id, account_id, name, prefix, scopes, created_at, last_used, expires_at FROM api_tokens";
         let rows = match account_id {
-            Some(a) => sqlx::query(&format!("{base} WHERE account_id = $1 ORDER BY id DESC")).bind(a).fetch_all(&self.pool).await?,
-            None => sqlx::query(&format!("{base} ORDER BY id DESC")).fetch_all(&self.pool).await?,
+            Some(a) => sqlx::query(sqlx::AssertSqlSafe(format!("{base} WHERE account_id = $1 ORDER BY id DESC"))).bind(a).fetch_all(&self.pool).await?,
+            None => sqlx::query(sqlx::AssertSqlSafe(format!("{base} ORDER BY id DESC"))).fetch_all(&self.pool).await?,
         };
         rows.iter().map(Self::token_from).collect()
     }
@@ -2598,7 +2598,7 @@ impl Db {
 
     // ---------- OIDC links ----------
     pub async fn account_by_oidc(&self, sub: &str) -> Result<Option<Account>> {
-        let r = sqlx::query(&format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE oidc_sub = $1 AND oidc_sub <> ''"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {ACCOUNT_COLS} FROM accounts WHERE oidc_sub = $1 AND oidc_sub <> ''")))
             .bind(sub)
             .fetch_optional(&self.pool)
             .await?;

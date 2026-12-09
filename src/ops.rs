@@ -42,7 +42,7 @@ pub async fn list_audit(state: &State, limit: i64, before: Option<i64>, actor: O
         q.push_str(if before.is_some() { " AND actor = $3" } else { " AND actor = $2" });
     }
     q.push_str(" ORDER BY id DESC LIMIT $1");
-    let mut query = sqlx::query(&q).bind(limit.clamp(1, 1000));
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(&*q)).bind(limit.clamp(1, 1000));
     if let Some(b) = before {
         query = query.bind(b);
     }
@@ -343,7 +343,7 @@ pub async fn import_account(state: &State, account_id: i64, data: Vec<u8>, defau
                 if f.is_dir() {
                     continue;
                 }
-                let name = f.name().to_string();
+                let name = f.name().map(|n| n.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(f.name_raw()).into_owned());
                 let mut buf = Vec::new();
                 (&mut f).take(200 * 1024 * 1024).read_to_end(&mut buf)?;
                 out.push((name, buf));
@@ -750,7 +750,7 @@ pub async fn backup(state: &State, dir: &Path) -> Result<Value> {
     std::fs::create_dir_all(dir.join("objects"))?;
     let mut counts = serde_json::Map::new();
     for t in TABLES {
-        let rows = match sqlx::query(&format!("SELECT * FROM {t}")).fetch_all(&state.db.pool).await {
+        let rows = match sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM {t}"))).fetch_all(&state.db.pool).await {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -800,14 +800,14 @@ pub async fn restore(state: &State, dir: &Path) -> Result<Value> {
         if !path.exists() {
             continue;
         }
-        sqlx::query(&format!("DELETE FROM {t}")).execute(&mut *tx.tx).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {t}"))).execute(&mut *tx.tx).await?;
         let text = std::fs::read_to_string(&path)?;
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let Value::Object(o) = serde_json::from_str::<Value>(line)? else { continue };
             let cols: Vec<&String> = o.keys().collect();
             let ph: Vec<String> = (1..=cols.len()).map(|i| format!("${i}")).collect();
             let sql = format!("INSERT INTO {t} ({}) VALUES ({})", cols.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "), ph.join(", "));
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
             for c in &cols {
                 q = match &o[*c] {
                     Value::Null => q.bind(None::<String>),
@@ -826,7 +826,7 @@ pub async fn restore(state: &State, dir: &Path) -> Result<Value> {
     if state.db.kind == crate::config::DatabaseKind::Postgres {
         // Move sequences past restored ids.
         for t in TABLES {
-            let _ = sqlx::query(&format!("SELECT setval(pg_get_serial_sequence('{t}', 'id'), COALESCE((SELECT MAX(id) FROM {t}), 1))")).execute(&state.db.pool).await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT setval(pg_get_serial_sequence('{t}', 'id'), COALESCE((SELECT MAX(id) FROM {t}), 1))"))).execute(&state.db.pool).await;
         }
     }
     let mut objects = 0;

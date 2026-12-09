@@ -120,7 +120,7 @@ fn reply(code: StatusCode, action: &str, msg: &str) -> Response {
 /// `sha256=<hex>` of `<timestamp>.<body>` with the shared secret (the same
 /// scheme outbound webhooks use).
 pub fn signature(secret: &str, ts: &str, body: &[u8]) -> String {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes()).expect("hmac key");
     m.update(ts.as_bytes());
     m.update(b".");
     m.update(body);

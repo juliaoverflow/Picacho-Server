@@ -200,7 +200,7 @@ impl Snapshot {
     /// with this server's secret, so it can't be checked against guesses.
     pub(super) fn state(&self, key: &[u8; 32], account: i64) -> String {
         use hmac::Mac;
-        let mut m = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("hmac");
+        let mut m = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(key).expect("hmac");
         m.update(b"pinal-za-events/v1");
         m.update(&account.to_be_bytes());
         for (id, e) in &self.boxes {
@@ -662,13 +662,13 @@ fn sub_from(r: &sqlx::any::AnyRow) -> Sub {
 
 impl Db {
     async fn za_push_subscriptions(&self, account: i64) -> Result<Vec<Sub>> {
-        let rows = sqlx::query(&format!("SELECT {COLS} FROM za_push_subscriptions WHERE account_id = $1 ORDER BY id")).bind(account).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM za_push_subscriptions WHERE account_id = $1 ORDER BY id"))).bind(account).fetch_all(&self.pool).await?;
         Ok(rows.iter().map(sub_from).collect())
     }
 
     /// Verified subscriptions that haven't expired, every account's.
     async fn za_push_verified(&self, now: i64) -> Result<Vec<Sub>> {
-        let rows = sqlx::query(&format!("SELECT {COLS} FROM za_push_subscriptions WHERE verified = 1 AND expires_at > $1 ORDER BY account_id, id")).bind(now).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM za_push_subscriptions WHERE verified = 1 AND expires_at > $1 ORDER BY account_id, id"))).bind(now).fetch_all(&self.pool).await?;
         Ok(rows.iter().map(sub_from).collect())
     }
 

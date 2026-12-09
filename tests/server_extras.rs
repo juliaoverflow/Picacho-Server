@@ -48,7 +48,7 @@ async fn server_with(tweak: impl FnOnce(&mut Config)) -> Srv {
         let admin = admin.trim_end_matches('/');
         let name = format!("picacho_test_{}", uuid::Uuid::new_v4().simple());
         let mut conn = sqlx::PgConnection::connect(&format!("{admin}/postgres")).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&mut conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut conn).await.unwrap();
         cfg.storage.database.kind = picacho_server::config::DatabaseKind::Postgres;
         cfg.storage.database.url = Some(format!("{admin}/{name}"));
         cfg.storage.database.max_connections = 4;
@@ -494,7 +494,7 @@ fn scram_final(client_first_bare: &str, server_first: &str, password: &str) -> (
         }
     }
     let hmac = |k: &[u8], d: &[u8]| -> Vec<u8> {
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(k).unwrap();
+        let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(k).unwrap();
         m.update(d);
         m.finalize().into_bytes().to_vec()
     };
@@ -855,7 +855,7 @@ fn decrypt_push(ua: ring::agreement::EphemeralPrivateKey, ua_pub: &[u8], auth: &
     use aes_gcm::aead::{Aead, KeyInit};
     use hmac::{Hmac, Mac};
     let hmac = |k: &[u8], parts: &[&[u8]]| -> Vec<u8> {
-        let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(k).unwrap();
+        let mut m = <Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(k).unwrap();
         for p in parts {
             m.update(p);
         }
@@ -871,7 +871,7 @@ fn decrypt_push(ua: ring::agreement::EphemeralPrivateKey, ua_pub: &[u8], auth: &
     let prk = hmac(salt, &[&ikm]);
     let cek = hmac(&prk, &[b"Content-Encoding: aes128gcm\0", &[1]]);
     let nonce = hmac(&prk, &[b"Content-Encoding: nonce\0", &[1]]);
-    let mut plain = aes_gcm::Aes128Gcm::new_from_slice(&cek[..16]).unwrap().decrypt(aes_gcm::Nonce::from_slice(&nonce[..12]), ct).unwrap();
+    let mut plain = aes_gcm::Aes128Gcm::new_from_slice(&cek[..16]).unwrap().decrypt(<&aes_gcm::Nonce<_>>::try_from(&nonce[..12]).unwrap(), ct).unwrap();
     assert_eq!(plain.pop(), Some(2));
     plain
 }
@@ -3533,7 +3533,7 @@ fn open_za_push(sk: &p256::SecretKey, ua_pub: &[u8], auth: &[u8], msg: &[u8]) ->
     use aes_gcm::aead::{Aead, KeyInit};
     use hmac::{Hmac, Mac};
     let hmac = |k: &[u8], parts: &[&[u8]]| -> Vec<u8> {
-        let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(k).unwrap();
+        let mut m = <Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(k).unwrap();
         for p in parts {
             m.update(p);
         }
@@ -3550,7 +3550,7 @@ fn open_za_push(sk: &p256::SecretKey, ua_pub: &[u8], auth: &[u8], msg: &[u8]) ->
     let prk = hmac(salt, &[&ikm]);
     let cek = hmac(&prk, &[b"Content-Encoding: aes128gcm\0", &[1]]);
     let nonce = hmac(&prk, &[b"Content-Encoding: nonce\0", &[1]]);
-    let mut plain = aes_gcm::Aes128Gcm::new_from_slice(&cek[..16]).unwrap().decrypt(aes_gcm::Nonce::from_slice(&nonce[..12]), ct).unwrap();
+    let mut plain = aes_gcm::Aes128Gcm::new_from_slice(&cek[..16]).unwrap().decrypt(<&aes_gcm::Nonce<_>>::try_from(&nonce[..12]).unwrap(), ct).unwrap();
     while plain.last() == Some(&0) {
         plain.pop();
     }
@@ -3561,7 +3561,7 @@ fn open_za_push(sk: &p256::SecretKey, ua_pub: &[u8], auth: &[u8], msg: &[u8]) ->
 #[tokio::test]
 async fn zero_access_web_push_is_encrypted_padded_and_verified() {
     let _za = ZA_SERIAL.lock().await;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     std::env::set_var("PICACHO_PUSH_ALLOW_PRIVATE", "1");
     let s = server().await;
     let (_, tok, _) = zero_access_bob(&s).await;
@@ -3596,7 +3596,7 @@ async fn zero_access_web_push_is_encrypted_padded_and_verified() {
     let port = l.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     let sk = p256::SecretKey::from_slice(&[0x42u8; 32]).unwrap();
-    let ua_pub = sk.public_key().to_encoded_point(false).as_bytes().to_vec();
+    let ua_pub = sk.public_key().to_sec1_point(false).as_bytes().to_vec();
     let auth = [6u8; 16];
     let u = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let keys = json!({"p256dh": u.encode(&ua_pub), "auth": u.encode(auth)});

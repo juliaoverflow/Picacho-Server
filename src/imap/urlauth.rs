@@ -109,7 +109,7 @@ async fn key(state: &State, account_id: i64) -> anyhow::Result<Vec<u8>> {
 }
 
 fn mac(key: &[u8], rump: &str) -> String {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap();
+    let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).unwrap();
     m.update(rump.as_bytes());
     hex::encode(m.finalize().into_bytes())
 }

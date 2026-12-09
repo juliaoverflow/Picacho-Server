@@ -60,17 +60,17 @@ const PEER_COLS: &str = "id, name, prefix, domains, active, created_at, last_see
 
 impl Db {
     pub async fn list_peers(&self) -> Result<Vec<Peer>> {
-        let rows = sqlx::query(&format!("SELECT {PEER_COLS} FROM relay_peers ORDER BY name")).fetch_all(&self.pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {PEER_COLS} FROM relay_peers ORDER BY name"))).fetch_all(&self.pool).await?;
         rows.iter().map(peer_from).collect()
     }
 
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<Peer>> {
-        let r = sqlx::query(&format!("SELECT {PEER_COLS} FROM relay_peers WHERE name = $1")).bind(name).fetch_optional(&self.pool).await?;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {PEER_COLS} FROM relay_peers WHERE name = $1"))).bind(name).fetch_optional(&self.pool).await?;
         r.as_ref().map(peer_from).transpose()
     }
 
     async fn peer_by_token(&self, hash: &str) -> Result<Option<Peer>> {
-        let r = sqlx::query(&format!("SELECT {PEER_COLS} FROM relay_peers WHERE token_hash = $1 AND active = 1"))
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {PEER_COLS} FROM relay_peers WHERE token_hash = $1 AND active = 1")))
             .bind(hash)
             .fetch_optional(&self.pool)
             .await?;

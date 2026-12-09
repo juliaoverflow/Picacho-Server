@@ -38,9 +38,9 @@ impl Db {
                 continue;
             }
             let list = chunk.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT message_id, owner_id, entry, value FROM annotations WHERE message_id IN ({list}) AND owner_id IN (0, $1) ORDER BY entry"
-            ))
+            )))
             .bind(me)
             .fetch_all(&self.pool)
             .await?;
@@ -153,7 +153,7 @@ impl Db {
         let modseq: i64 = r.get(0);
         for chunk in uids.chunks(500) {
             let list = chunk.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
-            sqlx::query(&format!("UPDATE messages SET modseq = $1 WHERE mailbox_id = $2 AND uid IN ({list})"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE messages SET modseq = $1 WHERE mailbox_id = $2 AND uid IN ({list})")))
                 .bind(modseq)
                 .bind(mailbox_id)
                 .execute(&mut *tx.tx)

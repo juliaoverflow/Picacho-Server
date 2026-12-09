@@ -431,7 +431,7 @@ async fn send_cloudflare(state: &State, t: &Transport, sender: &str, rcpts: &[St
 }
 
 fn sign(secret: &str, ts: &str, body: &[u8]) -> String {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
     m.update(ts.as_bytes());
     m.update(b".");
     m.update(body);

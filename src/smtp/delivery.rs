@@ -160,7 +160,7 @@ async fn srs_secret(state: &State) -> Vec<u8> {
 }
 
 fn srs_hash(secret: &[u8], ts: &str, domain: &str, local: &str) -> String {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret).unwrap();
+    let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(secret).unwrap();
     m.update(ts.as_bytes());
     m.update(domain.to_ascii_lowercase().as_bytes());
     m.update(local.as_bytes());

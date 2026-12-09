@@ -91,7 +91,7 @@ impl Db {
     /// Rights `email` has on a mailbox it doesn't own.
     pub async fn rights_for(&self, mailbox_id: i64, email: &str) -> Result<String> {
         let email = email.to_ascii_lowercase();
-        let rows = sqlx::query(&format!("SELECT acl.identifier, acl.rights FROM acl WHERE {APPLIES_TO} AND acl.mailbox_id = $3"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT acl.identifier, acl.rights FROM acl WHERE {APPLIES_TO} AND acl.mailbox_id = $3")))
             .bind(&email)
             .bind(format!("-{email}"))
             .bind(mailbox_id)
@@ -105,10 +105,10 @@ impl Db {
     /// One query reads every entry that applies, negative ones included.
     pub async fn shared_with(&self, email: &str, own_id: i64) -> Result<Vec<(String, Mailbox, String)>> {
         let email = email.to_ascii_lowercase();
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT acl.mailbox_id, a.email, acl.identifier, acl.rights FROM acl JOIN mailboxes m ON m.id = acl.mailbox_id JOIN accounts a ON a.id = m.account_id
              WHERE {APPLIES_TO} AND m.account_id <> $3"
-        ))
+        )))
         .bind(&email)
         .bind(format!("-{email}"))
         .bind(own_id)

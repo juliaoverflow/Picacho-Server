@@ -182,7 +182,7 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
 /// full-text index. Safe to run on every start.
 pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
     for stmt in tables(&db.kind) {
-        sqlx::query(&stmt).execute(&db.pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(&*stmt)).execute(&db.pool).await?;
     }
     let int = if db.kind == DatabaseKind::Sqlite { "INTEGER" } else { "BIGINT" };
     // Queue: DSN parameters, REQUIRETLS, delay notices.
@@ -192,29 +192,29 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
         format!("delay_notified {int} NOT NULL DEFAULT 0"),
         "peer TEXT NOT NULL DEFAULT ''".to_string(),
     ] {
-        let _ = sqlx::query(&format!("ALTER TABLE queue ADD COLUMN {col}")).execute(&db.pool).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE queue ADD COLUMN {col}"))).execute(&db.pool).await;
     }
     sqlx::query("CREATE INDEX IF NOT EXISTS queue_peer ON queue (peer, status)").execute(&db.pool).await?;
     // Accounts: spam preferences (JSON), DAV link mode.
     let _ = sqlx::query("ALTER TABLE accounts ADD COLUMN prefs TEXT NOT NULL DEFAULT '{}'").execute(&db.pool).await;
     // Mailboxes: per-folder retention override (days, 0 = server default).
-    let _ = sqlx::query(&format!("ALTER TABLE mailboxes ADD COLUMN retention_days {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE mailboxes ADD COLUMN retention_days {int} NOT NULL DEFAULT 0"))).execute(&db.pool).await;
     // Directory changes: the change that made the person visible (created vs updated in JMAP).
-    let _ = sqlx::query(&format!("ALTER TABLE directory_changes ADD COLUMN added {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE directory_changes ADD COLUMN added {int} NOT NULL DEFAULT 0"))).execute(&db.pool).await;
     // Send As / on Behalf grants: file a copy in the mailbox's Sent.
-    let _ = sqlx::query(&format!("ALTER TABLE send_delegations ADD COLUMN copy_to_sent {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE send_delegations ADD COLUMN copy_to_sent {int} NOT NULL DEFAULT 0"))).execute(&db.pool).await;
     // Uploads: when the blob was created (sweep).
-    let _ = sqlx::query(&format!("ALTER TABLE blob_refs ADD COLUMN created_at {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE blob_refs ADD COLUMN created_at {int} NOT NULL DEFAULT 0"))).execute(&db.pool).await;
     // DAV bindings (RFC 5842, src/dav/bind.rs): each node row is a binding to
     // a resource; the rows of one resource share its id (the id of the row
     // that first held it). Rows from before are each a resource of their own.
-    let _ = sqlx::query(&format!("ALTER TABLE dav_nodes ADD COLUMN resource_id {int} NOT NULL DEFAULT 0")).execute(&db.pool).await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE dav_nodes ADD COLUMN resource_id {int} NOT NULL DEFAULT 0"))).execute(&db.pool).await;
     // Zero-access folder keys (src/za.rs): the record's public key, and
     // whether the app proved the service key when registering it (and under
     // which service key version). Only proven keys are sealed to; records
     // from before stay unproven until registered again with a proof.
     for col in ["public_key TEXT NOT NULL DEFAULT ''".to_string(), format!("verified {int} NOT NULL DEFAULT 0"), format!("service_version {int} NOT NULL DEFAULT 0")] {
-        let _ = sqlx::query(&format!("ALTER TABLE za_folders ADD COLUMN {col}")).execute(&db.pool).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE za_folders ADD COLUMN {col}"))).execute(&db.pool).await;
     }
     // Zero-access push subscriptions (src/jmap/za_events.rs): the mailboxes
     // as each last heard of them.
@@ -274,7 +274,7 @@ pub fn spawn_indexer(state: crate::state::State) {
     tokio::spawn(async move {
         loop {
             let col = fts_id_col(&state.db);
-            let rows = sqlx::query(&format!("SELECT id, blob FROM messages WHERE id NOT IN (SELECT {col} FROM message_fts) AND blob NOT LIKE 'z/%' ORDER BY id DESC LIMIT 200"))
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id, blob FROM messages WHERE id NOT IN (SELECT {col} FROM message_fts) AND blob NOT LIKE 'z/%' ORDER BY id DESC LIMIT 200")))
                 .fetch_all(&state.db.pool)
                 .await
                 .unwrap_or_default();

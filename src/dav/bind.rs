@@ -51,7 +51,7 @@ impl crate::db::Db {
         for chunk in resources.chunks(500) {
             let marks: Vec<String> = (1..=chunk.len()).map(|i| format!("${i}")).collect();
             let sql = format!("SELECT id FROM dav_nodes WHERE resource_id IN ({}) ORDER BY id FOR UPDATE", marks.join(","));
-            let mut q = sqlx::query(&sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
             for r in chunk {
                 q = q.bind(*r);
             }
@@ -67,7 +67,7 @@ impl crate::db::Db {
         for chunk in resources.chunks(500) {
             let marks: Vec<String> = (2..=chunk.len() + 1).map(|i| format!("${i}")).collect();
             let sql = format!("SELECT resource_id, path FROM dav_nodes WHERE principal_id = $1 AND resource_id IN ({})", marks.join(","));
-            let mut q = sqlx::query(&sql).bind(principal);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(principal);
             for r in chunk {
                 q = q.bind(*r);
             }
@@ -83,7 +83,7 @@ impl crate::db::Db {
 
     /// The bindings of resource `resource` (RFC 5842), in path order.
     pub async fn dav_bindings(&self, principal: i64, resource: i64) -> Result<Vec<Node>> {
-        let rows = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE resource_id = $1 AND principal_id = $2 ORDER BY path LIMIT $3"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE resource_id = $1 AND principal_id = $2 ORDER BY path LIMIT $3")))
             .bind(resource)
             .bind(principal)
             .bind(2 * MAX_BINDINGS as i64)

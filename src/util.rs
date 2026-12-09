@@ -1,4 +1,4 @@
-use rand::RngCore;
+use rand::Rng;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 

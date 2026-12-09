@@ -109,11 +109,13 @@ fn random<const N: usize>() -> [u8; N] {
     crate::util::random_bytes::<N>()
 }
 fn gcm_seal(key: &[u8; 32], nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
-    Aes256Gcm::new(key.into()).encrypt(nonce.into(), Payload { msg: plaintext, aad }).expect("AES-GCM seal")
+    let nonce = <&aes_gcm::Nonce<_>>::try_from(nonce).expect("12-byte nonce");
+    Aes256Gcm::new(key.into()).encrypt(nonce, Payload { msg: plaintext, aad }).expect("AES-GCM seal")
 }
 fn gcm_open(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let nonce = <&aes_gcm::Nonce<_>>::try_from(nonce).map_err(|_| anyhow!("bad nonce"))?;
     Aes256Gcm::new(key.into())
-        .decrypt(nonce.into(), Payload { msg: ciphertext, aad })
+        .decrypt(nonce, Payload { msg: ciphertext, aad })
         .map_err(|_| anyhow!("can't be opened with these keys"))
 }
 
@@ -133,8 +135,7 @@ pub fn unwrap(key: &[u8; 32], wrapped: &[u8], aad: &str) -> Result<Zeroizing<Vec
 /// HPKE single-shot seal to a public key (base mode).
 pub fn seal(public: &[u8; 32], plaintext: &[u8], info: &str, aad: &str) -> Result<Vec<u8>> {
     let pk = PublicKey::from_bytes(public).map_err(|_| anyhow!("bad public key"))?;
-    let mut rng = rand_core::OsRng;
-    let (enc, ct) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, Kem, _>(&OpModeS::Base, &pk, info.as_bytes(), plaintext, aad.as_bytes(), &mut rng)
+    let (enc, ct) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, Kem>(&OpModeS::Base, &pk, info.as_bytes(), plaintext, aad.as_bytes())
         .map_err(|_| anyhow!("HPKE seal failed"))?;
     let mut out = enc.to_bytes().to_vec();
     out.extend(ct);
@@ -812,7 +813,7 @@ pub fn folder_mac(service: &[u8; 32], record: &serde_json::Value) -> Option<[u8;
     body.remove("mac");
     let text = canonical(&serde_json::Value::Object(body))?;
     let key = hkdf(service, "pinal-za/v1 folder-mac");
-    let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(key.as_ref()).ok()?;
+    let mut mac = <hmac::Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key.as_ref()).ok()?;
     mac.update(text.as_bytes());
     Some(mac.finalize().into_bytes().into())
 }
@@ -959,7 +960,7 @@ pub async fn migrate(state: &State, account: &crate::db::Account) -> Result<()> 
             // Its plaintext search index goes too (sealed rows are never indexed).
             if state.db.fts.load(std::sync::atomic::Ordering::Relaxed) {
                 let col = crate::dbx::fts_id_col(&state.db);
-                let _ = sqlx::query(&format!("DELETE FROM message_fts WHERE {col} = $1")).bind(id).execute(&state.db.pool).await;
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM message_fts WHERE {col} = $1"))).bind(id).execute(&state.db.pool).await;
             }
             if state.db.release_blob(&old).await.unwrap_or(false) {
                 let _ = state.blobs.delete(&old).await;
@@ -1552,7 +1553,7 @@ pub async fn reseal_account(state: &State, account_id: i64, mailboxes: Option<&[
             if !is_unlocked(account_id) {
                 return Ok(done);
             }
-            let rows = sqlx::query(&sql).bind(mailbox).bind(after).bind(&prefix).bind(RESEAL_PAGE).fetch_all(&state.db.pool).await?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(mailbox).bind(after).bind(&prefix).bind(RESEAL_PAGE).fetch_all(&state.db.pool).await?;
             for r in &rows {
                 let (id, blob, envelope): (i64, String, String) = (r.get(0), r.get(2), r.get(3));
                 match reseal_message(state, account_id, id, &blob, &envelope, &to).await {
@@ -1749,7 +1750,7 @@ pub fn forget_all() {
 /// Tests that open keys for account 42 (what the fixtures are bound to) in
 /// the process-wide key map run one at a time.
 #[cfg(test)]
-static ACCOUNT_42: Mutex<()> = parking_lot::const_mutex(());
+static ACCOUNT_42: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {

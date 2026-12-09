@@ -109,21 +109,21 @@ pub fn parse(input: &[u8]) -> Result<Element, String> {
                     return Err("XML nested too deeply".into());
                 }
                 let ns = match ns {
-                    ResolveResult::Bound(n) => String::from_utf8_lossy(n.as_ref()).to_string(),
+                    ResolveResult::Bound(n) => n.as_ref().to_string(),
                     _ => String::new(),
                 };
-                let name = String::from_utf8_lossy(s.local_name().as_ref()).to_string();
+                let name = s.local_name().as_ref().to_string();
                 let mut attrs = vec![];
                 for a in s.attributes().flatten() {
-                    let k = String::from_utf8_lossy(a.key.local_name().as_ref()).to_string();
-                    if a.key.as_ref().starts_with(b"xmlns:") && a.value.is_empty() {
+                    let k = a.key.local_name().as_ref().to_string();
+                    if a.key.as_ref().starts_with("xmlns:") && a.value.is_empty() {
                         // Namespaces in XML 1.0: a prefix can't be bound to "".
                         return Err("empty namespace for a prefix".into());
                     }
-                    if a.key.as_ref().starts_with(b"xmlns") {
+                    if a.key.as_ref().starts_with("xmlns") {
                         continue;
                     }
-                    let v = a.unescape_value().map(|v| v.to_string()).unwrap_or_default();
+                    let v = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.to_string()).unwrap_or_default();
                     attrs.push((k, v));
                 }
                 stack.push(Element { ns, name, attrs, children: vec![] });
@@ -138,13 +138,32 @@ pub fn parse(input: &[u8]) -> Result<Element, String> {
             }
             Ok((_, Event::Text(t))) => {
                 if let Some(p) = stack.last_mut() {
-                    let s = t.unescape().map(|s| s.to_string()).unwrap_or_else(|_| String::from_utf8_lossy(&t).to_string());
-                    p.children.push(Node::Text(s));
+                    push_text(p, &t);
+                }
+            }
+            // The reader reports `&amp;` and `&#65;` apart from the text
+            // around them; they join that text (unknown entities stay as
+            // written).
+            Ok((_, Event::GeneralRef(r))) => {
+                if let Some(p) = stack.last_mut() {
+                    let mut c = [0u8; 4];
+                    let text = match r.resolve_char_ref() {
+                        Ok(Some(ch)) => &*ch.encode_utf8(&mut c),
+                        _ => match quick_xml::escape::resolve_predefined_entity(&r) {
+                            Some(s) => s,
+                            None => {
+                                push_text(p, &format!("&{};", &*r));
+                                buf.clear();
+                                continue;
+                            }
+                        },
+                    };
+                    push_text(p, text);
                 }
             }
             Ok((_, Event::CData(t))) => {
                 if let Some(p) = stack.last_mut() {
-                    p.children.push(Node::Text(String::from_utf8_lossy(&t).to_string()));
+                    push_text(p, &t);
                 }
             }
             Ok((_, Event::Eof)) => break,
@@ -153,6 +172,15 @@ pub fn parse(input: &[u8]) -> Result<Element, String> {
         buf.clear();
     }
     root.ok_or_else(|| "empty XML document".into())
+}
+
+/// Appends text to an element, joining the text node it ends with (text,
+/// references and CDATA sections are separate events).
+fn push_text(e: &mut Element, s: &str) {
+    match e.children.last_mut() {
+        Some(Node::Text(t)) => t.push_str(s),
+        _ => e.children.push(Node::Text(s.to_string())),
+    }
 }
 
 pub fn escape(s: &str) -> String {

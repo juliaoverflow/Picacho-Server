@@ -531,7 +531,7 @@ async fn messages(AxState(state): AxState<State>, headers: HeaderMap, Path(id): 
         // UNIQUE (mailbox_id, uid) index).
         if let Some(before) = q.get("before") {
             let before: i64 = before.parse().map_err(|_| bad("before is a UID."))?;
-            let rows: Vec<Listed> = sqlx::query(&format!("{LISTED} WHERE mailbox_id = $1 AND uid < $2 ORDER BY uid DESC LIMIT $3"))
+            let rows: Vec<Listed> = sqlx::query(sqlx::AssertSqlSafe(format!("{LISTED} WHERE mailbox_id = $1 AND uid < $2 ORDER BY uid DESC LIMIT $3")))
                 .bind(mb.id)
                 .bind(before)
                 .bind(limit + 1)
@@ -560,7 +560,7 @@ async fn messages(AxState(state): AxState<State>, headers: HeaderMap, Path(id): 
             Some(_) => format!("{LISTED} WHERE mailbox_id = $1 AND modseq > $2 AND (modseq > $3 OR (modseq = $3 AND uid > $4)) ORDER BY modseq, uid LIMIT $5"),
             None => format!("{LISTED} WHERE mailbox_id = $1 AND modseq > $2 ORDER BY modseq, uid LIMIT $3"),
         };
-        let mut sql = sqlx::query(&query).bind(mb.id).bind(since);
+        let mut sql = sqlx::query(sqlx::AssertSqlSafe(&*query)).bind(mb.id).bind(since);
         if let Some((m, u)) = cursor {
             sql = sql.bind(m).bind(u);
         }

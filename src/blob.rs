@@ -10,7 +10,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{anyhow, bail, Context, Result};
 use hmac::{Hmac, Mac};
-use object_store::{path::Path as ObjPath, ObjectStore, PutPayload};
+use object_store::{path::Path as ObjPath, ObjectStore, ObjectStoreExt, PutPayload};
 use parking_lot::Mutex;
 use sha2::Sha256;
 use std::collections::{HashMap, VecDeque};
@@ -321,7 +321,7 @@ impl BlobStore {
         };
         let (cipher, name_key) = match key {
             Some(k) => {
-                let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&k).unwrap();
+                let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&k).unwrap();
                 m.update(b"picacho-blob-names");
                 let nk: [u8; 32] = m.finalize().into_bytes().into();
                 (Some(Aes256Gcm::new_from_slice(&k).unwrap()), Some(nk))
@@ -371,7 +371,7 @@ impl BlobStore {
     fn name(&self, data: &[u8]) -> String {
         match &self.name_key {
             Some(k) => {
-                let mut m = <Hmac<Sha256> as Mac>::new_from_slice(k).unwrap();
+                let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(k).unwrap();
                 m.update(data);
                 hex::encode(m.finalize().into_bytes())
             }
@@ -383,7 +383,7 @@ impl BlobStore {
         match &self.cipher {
             Some(c) => {
                 let nonce = crate::util::random_bytes::<12>();
-                let ct = c.encrypt(Nonce::from_slice(&nonce), data).expect("encrypt");
+                let ct = c.encrypt((&nonce).into(), data).expect("encrypt");
                 let mut out = Vec::with_capacity(ENC_MAGIC.len() + 12 + ct.len());
                 out.extend_from_slice(ENC_MAGIC);
                 out.extend_from_slice(&nonce);
@@ -399,7 +399,7 @@ impl BlobStore {
             let c = self.cipher.as_ref().ok_or_else(|| anyhow!("blob is encrypted but no key is configured"))?;
             let nonce = &data[ENC_MAGIC.len()..ENC_MAGIC.len() + 12];
             return c
-                .decrypt(Nonce::from_slice(nonce), &data[ENC_MAGIC.len() + 12..])
+                .decrypt(<&Nonce<_>>::try_from(nonce).expect("12-byte nonce"), &data[ENC_MAGIC.len() + 12..])
                 .map_err(|_| anyhow!("blob decryption failed (wrong key or corrupted data)"));
         }
         Ok(data)

@@ -139,7 +139,7 @@ impl crate::db::Db {
         for r in rows {
             let id: i64 = r.get(0);
             let Some(a) = Access::parse(&r.get::<String, _>(1)) else { continue };
-            let row = sqlx::query(&format!("SELECT {N_COLS} FROM dav_nodes WHERE id = $1")).bind(id).fetch_optional(&self.pool).await?;
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE id = $1"))).bind(id).fetch_optional(&self.pool).await?;
             if let Some(row) = row {
                 let n = node_from(&row)?;
                 let owner = n.principal_id;

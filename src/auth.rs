@@ -1,7 +1,7 @@
 //! Password hashing, login, brute-force protection and the setup access key.
 use crate::db::Account;
 use crate::state::State;
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use dashmap::DashMap;
 use hmac::{Hmac, Mac};
@@ -19,9 +19,8 @@ fn argon() -> Argon2<'static> {
 }
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
     argon()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| anyhow::anyhow!("hash: {e}"))
 }
@@ -380,7 +379,7 @@ impl CredCache {
     const TTL: Duration = Duration::from_secs(300);
 
     fn tag(&self, email: &str, password: &str, hash: &str) -> [u8; 32] {
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).unwrap();
+        let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&self.key).unwrap();
         m.update(email.as_bytes());
         m.update(&[0]);
         m.update(password.as_bytes());

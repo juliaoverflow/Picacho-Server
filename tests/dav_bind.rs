@@ -29,7 +29,7 @@ async fn server() -> Srv {
         let admin = admin.trim_end_matches('/');
         let name = format!("picacho_test_{}", uuid::Uuid::new_v4().simple());
         let mut conn = sqlx::PgConnection::connect(&format!("{admin}/postgres")).await.unwrap();
-        sqlx::query(&format!("CREATE DATABASE {name}")).execute(&mut conn).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut conn).await.unwrap();
         cfg.storage.database.kind = picacho_server::config::DatabaseKind::Postgres;
         cfg.storage.database.url = Some(format!("{admin}/{name}"));
         cfg.storage.database.max_connections = 8;

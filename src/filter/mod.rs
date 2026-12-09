@@ -213,10 +213,11 @@ fn blocked_attachment(msg: &mail_parser::Message<'_>, exts: &[String]) -> Option
             if let Ok(mut z) = zip::ZipArchive::new(std::io::Cursor::new(part.decoded().into_owned())) {
                 for i in 0..z.len().min(500) {
                     if let Ok(f) = z.by_index_raw(i) {
-                        let n = f.name().to_ascii_lowercase();
+                        let fname = f.name().map(|n| n.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(f.name_raw()).into_owned());
+                        let n = fname.to_ascii_lowercase();
                         let e = n.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
                         if exts.iter().any(|x| x.trim_start_matches('.').eq_ignore_ascii_case(e)) {
-                            return Some(format!("{name}/{}", f.name()));
+                            return Some(format!("{name}/{fname}"));
                         }
                     }
                 }

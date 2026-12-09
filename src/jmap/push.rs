@@ -95,8 +95,8 @@ const COLS: &str = "id, account_id, device_client_id, url, p256dh, auth, expires
 impl Db {
     pub async fn push_subscriptions(&self, account_id: Option<i64>) -> Result<Vec<Sub>> {
         let rows = match account_id {
-            Some(a) => sqlx::query(&format!("SELECT {COLS} FROM push_subscriptions WHERE account_id = $1 ORDER BY id")).bind(a).fetch_all(&self.pool).await?,
-            None => sqlx::query(&format!("SELECT {COLS} FROM push_subscriptions ORDER BY id")).fetch_all(&self.pool).await?,
+            Some(a) => sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM push_subscriptions WHERE account_id = $1 ORDER BY id"))).bind(a).fetch_all(&self.pool).await?,
+            None => sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM push_subscriptions ORDER BY id"))).fetch_all(&self.pool).await?,
         };
         Ok(rows.iter().map(sub_from).collect())
     }
@@ -180,7 +180,7 @@ async fn vapid_header(state: &State, url: &url::Url) -> Result<String> {
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     use hmac::Mac;
-    let mut m = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("hmac");
+    let mut m = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(key).expect("hmac");
     for p in parts {
         m.update(p);
     }
@@ -216,7 +216,7 @@ pub fn encrypt_padded(p256dh: &[u8], auth: &[u8], plain: &[u8], pad_to: usize) -
         padded.resize(pad_to, 0);
     }
     let cipher = aes_gcm::Aes128Gcm::new_from_slice(cek).map_err(|_| anyhow::anyhow!("key"))?;
-    let ct = cipher.encrypt(aes_gcm::Nonce::from_slice(nonce), padded.as_ref()).map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    let ct = cipher.encrypt(<&aes_gcm::Nonce<_>>::try_from(nonce).expect("12-byte nonce"), padded.as_ref()).map_err(|_| anyhow::anyhow!("encryption failed"))?;
     let mut out = Vec::with_capacity(16 + 4 + 1 + 65 + ct.len());
     out.extend_from_slice(&salt);
     out.extend_from_slice(&4096u32.to_be_bytes());
@@ -650,7 +650,7 @@ mod tests {
         let prk = hmac(salt, &[&ikm]);
         let cek = &hmac(&prk, &[b"Content-Encoding: aes128gcm\0", &[1]])[..16];
         let nonce = &hmac(&prk, &[b"Content-Encoding: nonce\0", &[1]])[..12];
-        let plain = aes_gcm::Aes128Gcm::new_from_slice(cek).unwrap().decrypt(aes_gcm::Nonce::from_slice(nonce), ct).unwrap();
+        let plain = aes_gcm::Aes128Gcm::new_from_slice(cek).unwrap().decrypt(<&aes_gcm::Nonce<_>>::try_from(nonce).expect("12-byte nonce"), ct).unwrap();
         assert_eq!(&plain[..plain.len() - 1], b"hello push");
         assert_eq!(*plain.last().unwrap(), 2);
     }

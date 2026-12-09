@@ -131,7 +131,7 @@ fn grants_from(rows: &[AnyRow]) -> Result<Vec<Grant>> {
 impl Db {
     /// The grants an account holds, by mailbox address.
     pub async fn delegations_of(&self, account_id: i64) -> Result<Vec<Grant>> {
-        let rows = sqlx::query(&format!("{SELECT} WHERE g.account_id = $1 ORDER BY g.address LIMIT {}", MAX_PER_ACCOUNT * 2))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE g.account_id = $1 ORDER BY g.address LIMIT {}", MAX_PER_ACCOUNT * 2)))
             .bind(account_id)
             .fetch_all(&self.pool)
             .await?;
@@ -140,7 +140,7 @@ impl Db {
 
     /// The grants others hold on the mailbox at `address`, by holder.
     pub async fn delegates_of(&self, address: &str) -> Result<Vec<Grant>> {
-        let rows = sqlx::query(&format!("{SELECT} WHERE g.address = $1 ORDER BY d.email LIMIT 1000"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE g.address = $1 ORDER BY d.email LIMIT 1000")))
             .bind(address.to_ascii_lowercase())
             .fetch_all(&self.pool)
             .await?;
@@ -152,7 +152,7 @@ impl Db {
     pub async fn delegation_for(&self, account_id: i64, address: &str, base: Option<&str>) -> Result<Option<Grant>> {
         let address = address.to_ascii_lowercase();
         let base = base.map(str::to_ascii_lowercase).unwrap_or_else(|| address.clone());
-        let rows = sqlx::query(&format!("{SELECT} WHERE g.account_id = $1 AND g.address IN ($2, $3)"))
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT} WHERE g.account_id = $1 AND g.address IN ($2, $3)")))
             .bind(account_id)
             .bind(&address)
             .bind(&base)
