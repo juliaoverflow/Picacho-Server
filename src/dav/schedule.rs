@@ -80,13 +80,22 @@ pub(super) async fn attending_addrs<'a>(state: &crate::state::State, p: &super::
 /// Busy periods in [rs, re) across a principal's calendars that count for
 /// free/busy (not marked transparent; in "attending" calendars only the
 /// events they attend), merged: for outbox lookups and JMAP
-/// Principal/getAvailability alike.
+/// Principal/getAvailability alike. For a zero-access account, the busy
+/// periods its app published (src/za_collections.rs) count, and its
+/// calendars are read only while its keys are open (Open mode).
 pub(crate) async fn busy_of(state: &crate::state::State, principal: &super::Principal, rs: DateTime<Utc>, re: DateTime<Utc>) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>, String)>> {
     let db = &state.db;
     let mut periods = vec![];
     let mut avail = vec![];
     let mut addrs = None;
-    for cal in db.dav_children(principal.id, "calendars").await?.into_iter().filter(|c| c.collection && c.is_calendar()) {
+    let mut read_calendars = true;
+    if let Some(acc) = db.dav_za_account(principal.id).await? {
+        if let Some(p) = crate::za_collections::published(db, acc).await? {
+            periods.extend(p.within(rs, re));
+        }
+        read_calendars = crate::za::is_unlocked(acc);
+    }
+    for cal in db.dav_children(principal.id, "calendars").await?.into_iter().filter(|c| read_calendars && c.collection && c.is_calendar()) {
         if is_transparent(&cal) {
             continue;
         }

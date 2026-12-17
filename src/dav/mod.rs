@@ -332,19 +332,25 @@ fn node_from(r: &sqlx::any::AnyRow) -> Result<Node> {
     let props: String = r.try_get("props")?;
     let id: i64 = r.try_get("id")?;
     let resource: i64 = r.try_get("resource_id")?;
+    let collection = r.try_get::<i64, _>("collection")? != 0;
+    let mut props: Map<String, Value> = serde_json::from_str(&props).unwrap_or_default();
+    if collection {
+        // Zero-access: sealed names and colours open with the keys held (Open mode).
+        crate::za_collections::open_props(&mut props);
+    }
     Ok(Node {
         id,
         resource_id: if resource == 0 { id } else { resource },
         principal_id: r.try_get("principal_id")?,
         path: r.try_get("path")?,
         parent: r.try_get("parent")?,
-        collection: r.try_get::<i64, _>("collection")? != 0,
+        collection,
         kind: r.try_get("kind")?,
         blob: r.try_get("blob")?,
         size: r.try_get("size")?,
         etag: r.try_get("etag")?,
         ctype: r.try_get("ctype")?,
-        props: serde_json::from_str(&props).unwrap_or_default(),
+        props,
         uid: r.try_get("uid")?,
         comp: r.try_get("comp")?,
         dtstart: r.try_get("dtstart")?,
@@ -440,18 +446,24 @@ impl crate::db::Db {
     /// replaced one stays a binding of its resource. The content written
     /// is the resource's, so every binding of it gets it (RFC 5842 2).
     pub async fn dav_put_as(&self, principal: i64, n: &NewNode<'_>, resource: Option<i64>) -> Result<i64> {
-        // Zero-access accounts: no readable UIDs or times in the index.
+        // Zero-access accounts: no readable UIDs, times or kinds in the index,
+        // and collections' names and colours sealed (src/za_collections.rs).
         let za = if n.collection { None } else { self.dav_za_account(principal).await? };
         let hashed;
         let n = match za {
             Some(acc) => {
                 hashed = if n.uid.starts_with("z:") { n.uid.to_string() } else { crate::za::hash_uid(acc, n.uid) };
-                &NewNode { uid: &hashed, dtstart: None, dtend: None, ..*n }
+                &NewNode { uid: &hashed, dtstart: None, dtend: None, comp: crate::za_collections::hidden_comp(n.comp), ..*n }
             }
             None => n,
         };
         let t = now();
-        let props = Value::Object(n.props.clone()).to_string();
+        let mut props = n.props.clone();
+        if n.collection {
+            let existing: Option<i64> = sqlx::query("SELECT id FROM dav_nodes WHERE principal_id = $1 AND path = $2").bind(principal).bind(n.path).fetch_optional(&self.pool).await?.map(|r| r.get(0));
+            crate::za_collections::seal_props(self, principal, existing, &mut props).await?;
+        }
+        let props = Value::Object(props).to_string();
         let mut tx = self.begin().await?;
         if !n.collection {
             // Every binding gets the new content: none may be added meanwhile
@@ -551,6 +563,11 @@ impl crate::db::Db {
     }
     /// Set a node's properties: its resource's, in every binding of it.
     pub async fn dav_set_props(&self, id: i64, props: &Map<String, Value>) -> Result<()> {
+        let mut props = props.clone();
+        if let Some(r) = sqlx::query("SELECT principal_id FROM dav_nodes WHERE id = $1 AND collection = 1").bind(id).fetch_optional(&self.pool).await? {
+            crate::za_collections::seal_props(self, r.get(0), Some(id), &mut props).await?;
+        }
+        let props = &props;
         let mut tx = self.begin().await?;
         let rid: Option<i64> = sqlx::query("SELECT resource_id FROM dav_nodes WHERE id = $1 AND resource_id <> 0").bind(id).fetch_optional(&mut *tx.tx).await?.map(|r| r.get(0));
         if let Some(r) = rid {
@@ -1532,6 +1549,7 @@ pub async fn record_change(state: &State, principal: i64, path: &str, deleted: b
 /// `record_change`; `bindings`: also for the resource's other bindings (its
 /// content changed), not when only this binding came, went or moved.
 pub(crate) async fn note_change(state: &State, principal: i64, path: &str, deleted: bool, bindings: bool) {
+    state.hub.notify_dav(principal);
     let parent = parent_of(path);
     if let Some(c) = change_collection(state, principal, &parent).await {
         let name = path.rsplit('/').next().unwrap_or("");
@@ -1624,6 +1642,7 @@ async fn log_jmap_kinds(state: &State, principal: i64, id: i64, kinds: &[&str], 
 /// coming or going while others stay is an update of the resource, for the
 /// JMAP types the others still give it.
 pub async fn jmap_change(state: &State, principal: i64, n: &Node, op: &str) {
+    state.hub.notify_dav(principal);
     let kinds = jmap_types(state, principal, n).await;
     let op = if op == "u" && n.created_at == n.updated_at { "c" } else { op };
     if n.collection {
@@ -1647,6 +1666,7 @@ pub async fn jmap_change(state: &State, principal: i64, n: &Node, op: &str) {
 /// an update (the collection's creation was logged when it was made), even
 /// within the second it was made.
 pub async fn jmap_collection_updated(state: &State, principal: i64, n: &Node) {
+    state.hub.notify_dav(principal);
     let kinds = jmap_types(state, principal, n).await;
     log_jmap_kinds(state, principal, n.id, kinds, "u").await;
 }

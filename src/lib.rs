@@ -56,3 +56,4 @@ pub mod util;
 pub mod web;
 pub mod xml;
 pub mod za;
+pub mod za_collections;

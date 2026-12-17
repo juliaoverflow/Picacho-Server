@@ -38,6 +38,10 @@
 //!   …/messages/{id}/key`, or storing the object again), by this server in
 //!   Open mode while the keys are open ([`reseal_soon`]).
 //!
+//! - **Calendars and contacts beyond their objects** (`src/za_collections.rs`):
+//!   sealed collection names and colours, hidden object kinds, free/busy the
+//!   app publishes, and collections shared with other zero-access accounts.
+//!
 //! Formats are Pinal's `za.js` (Pinal Technologies/zero-access): the same
 //! HPKE suite, `wrap`, chunked files and labels.
 use crate::db::MessageRow;
@@ -362,6 +366,27 @@ fn keys_for(account_id: i64, key: &KeyRef) -> Option<Zeroizing<[u8; 32]>> {
     }
 }
 
+/// A key of the account's held in memory, without counting as use (so
+/// background readers, such as collection properties opened as nodes load,
+/// don't keep idle keys open).
+pub(crate) fn peek_keys(account_id: i64, key: &KeyRef) -> Option<Zeroizing<[u8; 32]>> {
+    let map = UNLOCKED.lock();
+    let u = map.get(&account_id)?;
+    match key {
+        KeyRef::Service(v) => u.keys.get(v).cloned(),
+        KeyRef::Folder(f, v) => u.folders.get(&(f.clone(), *v)).cloned(),
+    }
+}
+
+/// Opens a sealed DAV object with keys held in memory, without counting as
+/// use ([`peek_keys`]); `None` when its key isn't open here.
+pub(crate) fn peek_open_dav(account_id: i64, data: &[u8]) -> Option<Vec<u8>> {
+    let (key, id, ek, file) = split_dav(data).ok()?;
+    let k = peek_keys(account_id, &key)?;
+    let content_key = Zeroizing::new(array32(&open(&k, ek, CONTENT_KEY_INFO, &dav_item(id)).ok()?).ok()?);
+    decrypt_file(&content_key, "dav", file).ok()
+}
+
 /// Whether this account's keys are open right now (an Open-mode session).
 pub fn is_unlocked(account_id: i64) -> bool {
     UNLOCKED.lock().contains_key(&account_id)
@@ -593,10 +618,15 @@ pub async fn mail_key(state: &State, account: &crate::db::Account) -> Result<Opt
 }
 
 async fn stored_key(state: &State, account_id: i64) -> Result<Option<MailKey>> {
+    stored_key_db(&state.db, account_id).await
+}
+
+/// The account's last known mail key (this server's record), if zero-access.
+pub(crate) async fn stored_key_db(db: &crate::db::Db, account_id: i64) -> Result<Option<MailKey>> {
     use sqlx::Row;
     let row = sqlx::query("SELECT version, public_key, mode FROM za_accounts WHERE account_id = $1")
         .bind(account_id)
-        .fetch_optional(&state.db.pool)
+        .fetch_optional(&db.pool)
         .await?;
     Ok(match row {
         Some(r) => Some(MailKey {
@@ -1077,6 +1107,14 @@ pub fn open_dav(account_id: i64, data: &[u8]) -> Result<Vec<u8>> {
     decrypt_file(&content_key, "dav", file)
 }
 
+/// Open a sealed DAV object with a given private key (the service key or
+/// the folder key its header names): what an app does on the device.
+pub fn open_dav_with(private: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
+    let (_, id, ek, file) = split_dav(data)?;
+    let content_key = Zeroizing::new(array32(&open(private, ek, CONTENT_KEY_INFO, &dav_item(id))?)?);
+    decrypt_file(&content_key, "dav", file)
+}
+
 /// A sealed DAV object with its content key sealed again to `to`, with the
 /// account's keys open: `None` when it's already sealed to `to` or its key
 /// isn't open here. The file is untouched.
@@ -1155,6 +1193,7 @@ pub async fn dav_key(state: &State, principal_account: Option<i64>) -> Option<(i
 pub async fn migrate_dav(state: &State, account: &crate::db::Account) -> Result<()> {
     let Some(key) = stored_key(state, account.id).await? else { return Ok(()) };
     let Some(p) = state.db.dav_principal_for_account(account.id).await? else { return Ok(()) };
+    crate::za_collections::hide_comps(&state.db, Some(p.id)).await?;
     let n = crate::dav::seal_existing(state, &p, &key).await?;
     if n > 0 {
         state.event("info", "zero-access", &format!("sealed {n} calendar, contact and file objects of {}", account.email));
@@ -1239,6 +1278,11 @@ pub async fn seal_target(state: &State, account_id: i64, mail: &MailKey, mailbox
 /// service key that may be retired, so content goes to the new service key
 /// until the app registers a folder key under it.
 pub async fn seal_target_folder(state: &State, account_id: i64, mail: &MailKey, folder: &str) -> Result<SealKey> {
+    seal_target_folder_db(&state.db, account_id, mail, folder).await
+}
+
+/// [`seal_target_folder`] for code that has the database only.
+pub(crate) async fn seal_target_folder_db(db: &crate::db::Db, account_id: i64, mail: &MailKey, folder: &str) -> Result<SealKey> {
     use sqlx::Row;
     let row = sqlx::query(
         "SELECT version, public_key FROM za_folders WHERE account_id = $1 AND folder = $2 AND verified = 1 AND service_version = $3
@@ -1247,7 +1291,7 @@ pub async fn seal_target_folder(state: &State, account_id: i64, mail: &MailKey, 
     .bind(account_id)
     .bind(folder)
     .bind(mail.version as i64)
-    .fetch_optional(&state.db.pool)
+    .fetch_optional(&db.pool)
     .await?;
     if let Some(r) = row {
         match unb64(&r.get::<String, _>(1)).ok().and_then(|p| array32(&p).ok()) {
@@ -1645,8 +1689,17 @@ pub async fn reseal_dav_account(state: &State, account_id: i64, collections: Opt
         .collect();
     let mut done = 0usize;
     let mut left = false;
-    for (_, path) in colls {
+    for (coll, path) in colls {
         let to = dav_target(state, account_id, &mail, p.id, &[format!("{path}/-")]).await?;
+        // Its sealed name and colour follow its key too (src/za_collections.rs).
+        match crate::za_collections::reseal_props(state, account_id, coll, &to).await {
+            Ok(true) => done += 1,
+            Ok(false) => {}
+            Err(e) => {
+                left = true;
+                tracing::debug!(account_id, coll, error = %e, "zero-access reseal skipped a collection's properties");
+            }
+        }
         let mut after = 0i64;
         loop {
             if !is_unlocked(account_id) {

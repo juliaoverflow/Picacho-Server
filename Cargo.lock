@@ -2702,9 +2702,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mail-auth"
-version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c559c3d43b1456d215a1ff9cfa00fa18258030875c480b156eb78649197cea"
+version = "0.17.2"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "encodify",
@@ -4895,7 +4893,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5995,8 +5993,3 @@ dependencies = [
  "log",
  "simd-adler32",
 ]
-
-[[patch.unused]]
-name = "mail-auth"
-version = "0.15.1"
-source = "git+https://github.com/pinaltech/Picacho-Patches?branch=vendor-split-dev#46c8a1f1b89f331bac9aa117f77a22912aa06527"

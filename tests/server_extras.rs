@@ -4039,3 +4039,426 @@ async fn standalone_dav_accounts_share_over_jmap() {
     // No mail there.
     assert_eq!(in_account(&bob, "Mailbox/get", &acc, json!({})).await[1]["type"], "accountNotSupportedByMethod");
 }
+
+// ------------------------------------------------------------------ zero-access calendars and contacts, further
+
+/// An account made zero-access with a key from `seed`; returns it, an API
+/// token standing in for Pinal's access token, and its service keypair.
+async fn zero_access_account(s: &Srv, email: &str, seed: u8) -> (picacho_server::db::Account, String, [u8; 32], [u8; 32]) {
+    let a = s.state.db.account_by_email(email).await.unwrap().unwrap();
+    let (sk, pk) = za_keypair(seed);
+    sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, $2, 'private', 0)")
+        .bind(a.id)
+        .bind(picacho_server::za::b64(&pk))
+        .execute(&s.state.db.pool)
+        .await
+        .unwrap();
+    let (tok, hash, prefix) = picacho_server::auth::generate_token();
+    s.state.db.create_token(a.id, "app", &hash, &prefix, "jmap,smtp", None).await.unwrap();
+    (a, tok, sk, pk)
+}
+
+fn std_b64(d: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(d)
+}
+
+/// The event stream and Web Push follow calendars and address books when
+/// asked (`types`): by collection id and sync token, nothing else; mail
+/// followers hear what they always did.
+#[tokio::test]
+async fn zero_access_collection_changes_are_announced_and_pushed() {
+    let _za = ZA_SERIAL.lock().await;
+    use picacho_server::za;
+    std::env::set_var("PICACHO_PUSH_ALLOW_PRIVATE", "1");
+    let s = server().await;
+    let (bob, tok, pk) = zero_access_bob(&s).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", s.web);
+    let events = format!("{base}/v1/mail/za/events");
+    let list: Value = c.get(format!("{base}/v1/dav/za/collections")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let id_of = |kind: &str| list["collections"].as_array().unwrap().iter().find(|x| x["kind"] == kind).unwrap()["id"].as_str().unwrap().to_string();
+    let (cal, book) = (id_of("calendar"), id_of("addressbook"));
+    // Each type needs its scope; unknown types are refused.
+    let (mail_tok, hash, prefix) = picacho_server::auth::generate_token();
+    s.state.db.create_token(bob.id, "app", &hash, &prefix, "jmap:read", None).await.unwrap();
+    assert_eq!(c.get(format!("{events}?types=calendars")).bearer_auth(&mail_tok).send().await.unwrap().status().as_u16(), 403);
+    assert_eq!(c.get(format!("{events}?types=files")).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 400);
+    // Mail alone, as before: no collections, no collectionsChanged.
+    let r = c.get(format!("{events}?ping=0&closeafter=state")).bearer_auth(&mail_tok).send().await.unwrap();
+    let ev = Sse { r, buf: String::new() }.state(5).await;
+    assert!(ev.get("collectionsChanged").is_none() && !ev["changed"].as_object().unwrap().keys().any(|k| k.starts_with('c')), "{ev}");
+
+    let r = c.get(format!("{events}?ping=0&types=calendars,contacts")).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let mut sse = Sse { r, buf: String::new() };
+    let first = sse.state(5).await;
+    assert_eq!(first["collectionsChanged"], true, "{first}");
+    assert!(first["changed"][&cal].is_i64() && first["changed"][&book].is_i64(), "{first}");
+    assert!(!first["changed"].as_object().unwrap().keys().any(|k| k.starts_with('m')), "mail isn't followed: {first}");
+    // An object stored: its collection and sync token, nothing about it.
+    let key = za::MailKey { version: 1, public: pk, mode: "private".into() };
+    let sealed = za::seal_dav(&za::SealKey::service(&key), b"BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Secret task\r\nEND:VTODO\r\nEND:VCALENDAR\r\n").unwrap();
+    let r = c.put(format!("{base}/v1/dav/za/collections/{cal}/objects/t1.ics")).bearer_auth(&tok).json(&json!({"data": std_b64(&sealed), "uidHash": za::hash_uid(bob.id, "t1")})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let ev = sse.state(10).await;
+    assert_eq!(ev["changed"].as_object().unwrap().keys().collect::<Vec<_>>(), vec![&cal], "{ev}");
+    assert_eq!(ev["collectionsChanged"], false);
+    let page: Value = c.get(format!("{base}/v1/dav/za/collections/{cal}/objects")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(ev["changed"][&cal], page["syncToken"], "the sync token to list from");
+    assert!(!ev.to_string().contains("t1.ics"));
+    // Renamed (or recoloured): the list changed.
+    assert_eq!(c.patch(format!("{base}/v1/dav/za/collections/{cal}")).bearer_auth(&tok).json(&json!({"color": "#123456"})).send().await.unwrap().status().as_u16(), 200);
+    let ev = sse.state(10).await;
+    assert_eq!(ev["collectionsChanged"], true, "{ev}");
+    // A collection made and removed.
+    let made: Value = c.post(format!("{base}/v1/dav/za/collections")).bearer_auth(&tok).json(&json!({"kind": "addressbook", "name": "Hidden book"})).send().await.unwrap().json().await.unwrap();
+    let made = made["id"].as_str().unwrap().to_string();
+    let ev = sse.state(10).await;
+    assert!(ev["changed"][&made].is_i64() && ev["collectionsChanged"] == true, "{ev}");
+    assert!(!ev.to_string().contains("Hidden"));
+    assert_eq!(c.delete(format!("{base}/v1/dav/za/collections/{made}")).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 204);
+    let ev = sse.state(10).await;
+    assert_eq!(ev["destroyed"], json!([made]), "{ev}");
+    // New mail isn't told to a calendars-and-contacts stream.
+    let last = ev["state"].as_str().unwrap().to_string();
+    drop(sse);
+    deliver_to_bob(&s, "not for this stream").await;
+    let r = c.get(format!("{events}?ping=5&types=calendars,contacts&since={last}")).bearer_auth(&tok).send().await.unwrap();
+    let mut sse = Sse { r, buf: String::new() };
+    assert_eq!(sse.next(10).await.unwrap().event, "ping", "nothing changed for it");
+    drop(sse);
+
+    // Web Push following calendars.
+    type Pushes = std::sync::Arc<parking_lot::Mutex<Vec<Vec<u8>>>>;
+    let got: Pushes = Default::default();
+    let g2 = got.clone();
+    let app = axum::Router::new().route(
+        "/push",
+        axum::routing::post(move |b: axum::body::Bytes| {
+            let g = g2.clone();
+            async move {
+                g.lock().push(b.to_vec());
+                axum::http::StatusCode::CREATED
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    let psk = p256::SecretKey::from_slice(&[0x43u8; 32]).unwrap();
+    let ua_pub = psk.public_key().to_sec1_point(false).as_bytes().to_vec();
+    let auth = [7u8; 16];
+    let u = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let keys = json!({"p256dh": u.encode(&ua_pub), "auth": u.encode(auth)});
+    let push_url = format!("{base}/v1/mail/za/push");
+    let sub = |types: Value, t: &str| c.post(&push_url).bearer_auth(t.to_string()).json(&json!({"deviceClientId": "tablet", "url": format!("http://127.0.0.1:{port}/push"), "keys": keys, "types": types})).send();
+    assert_eq!(sub(json!(["calendars"]), &mail_tok).await.unwrap().status().as_u16(), 403);
+    assert_eq!(sub(json!(["files"]), &tok).await.unwrap().status().as_u16(), 400);
+    let r = sub(json!(["calendars"]), &tok).await.unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let created: Value = r.json().await.unwrap();
+    assert_eq!(created["types"], json!(["calendars"]));
+    let wait = |n: usize| {
+        let got = got.clone();
+        async move {
+            for _ in 0..100 {
+                if got.lock().len() >= n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("no push");
+        }
+    };
+    wait(1).await;
+    let v: Value = serde_json::from_slice(&open_za_push(&psk, &ua_pub, &auth, &got.lock()[0])).unwrap();
+    let r = c.patch(format!("{push_url}/{}", created["id"].as_str().unwrap())).bearer_auth(&tok).json(&json!({"verificationCode": v["verificationCode"]})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    // Mail doesn't push to it; a calendar change does.
+    deliver_to_bob(&s, "mail").await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(got.lock().len(), 1);
+    assert_eq!(c.delete(format!("{base}/v1/dav/za/collections/{cal}/objects/t1.ics")).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 204);
+    wait(2).await;
+    let v: Value = serde_json::from_slice(&open_za_push(&psk, &ua_pub, &auth, &got.lock()[1])).unwrap();
+    assert_eq!(v["changed"].as_object().unwrap().keys().collect::<Vec<_>>(), vec![&cal], "{v}");
+    assert_eq!(v["collectionsChanged"], false);
+    let list: Value = c.get(&push_url).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(list["subscriptions"][0]["types"], json!(["calendars"]));
+}
+
+/// Collection names and colours sealed: by the app (`sealedProps`), or by
+/// the server as they arrive with `sealProps` on; opened in Open mode for
+/// CalDAV and CardDAV and sealed again on every write; and calendar
+/// objects indexed without saying whether they're events, tasks or notes.
+#[tokio::test]
+async fn zero_access_collection_properties_and_kinds_are_sealed() {
+    let _za = ZA_SERIAL.lock().await;
+    use picacho_server::za;
+    let s = server().await;
+    let (bob, tok, pk) = zero_access_bob(&s).await;
+    let (sk, _) = za_keypair(9);
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", s.web);
+    let p = picacho_server::dav::store::principal(&s.state, &bob).await.unwrap().unwrap();
+    let raw_props = |id: i64| {
+        let pool = s.state.db.pool.clone();
+        async move { sqlx::query_scalar::<_, String>("SELECT props FROM dav_nodes WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap() }
+    };
+    let num = |id: &str| id[1..].parse::<i64>().unwrap();
+    // Plaintext stays plaintext until the account seals properties.
+    let made: Value = c.post(format!("{base}/v1/dav/za/collections")).bearer_auth(&tok).json(&json!({"kind": "calendar", "name": "Work", "color": "#336699"})).send().await.unwrap().json().await.unwrap();
+    let work = made["id"].as_str().unwrap().to_string();
+    assert_eq!(made["name"], "Work");
+    assert!(made.get("sealedProps").is_none());
+    let st: Value = c.get(format!("{base}/v1/dav/za/settings")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st, json!({"sealProps": false}));
+    assert_eq!(c.patch(format!("{base}/v1/dav/za/settings")).bearer_auth(&tok).json(&json!({"sealProps": "yes"})).send().await.unwrap().status().as_u16(), 400);
+    let st: Value = c.patch(format!("{base}/v1/dav/za/settings")).bearer_auth(&tok).json(&json!({"sealProps": true})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st["sealProps"], true);
+    assert!(st["sealed"].as_u64().unwrap() >= 3, "Work, the default calendar and address book: {st}");
+    let raw = raw_props(num(&work)).await;
+    assert!(!raw.contains("Work") && !raw.contains("336699"), "{raw}");
+    let list: Value = c.get(format!("{base}/v1/dav/za/collections")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let w = list["collections"].as_array().unwrap().iter().find(|x| x["id"] == work.as_str()).unwrap().clone();
+    assert!(w["name"] == "" && w["color"] == "", "{w}");
+    let sealed_name = za::unb64(w["sealedProps"]["name"].as_str().unwrap()).unwrap();
+    assert_eq!(&sealed_name[..4], b"PZD1");
+    assert_eq!(za::open_dav_with(&sk, &sealed_name).unwrap(), b"Work");
+    assert_eq!(za::open_dav_with(&sk, &za::unb64(w["sealedProps"]["color"].as_str().unwrap()).unwrap()).unwrap(), b"#336699");
+    // A name sent in plaintext now is sealed as it arrives.
+    let r: Value = c.patch(format!("{base}/v1/dav/za/collections/{work}")).bearer_auth(&tok).json(&json!({"name": "Office"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["name"], "");
+    assert_eq!(za::open_dav_with(&sk, &za::unb64(r["sealedProps"]["name"].as_str().unwrap()).unwrap()).unwrap(), b"Office");
+    assert_eq!(r["sealedProps"]["color"], w["sealedProps"]["color"], "what didn't change keeps its sealed value");
+    // Sealed by the app: kept as sent; refused when it isn't sealed, is sent
+    // both ways, or names another collection's folder key.
+    let mine = za::seal_dav(&za::SealKey::service(&za::MailKey { version: 1, public: pk, mode: "private".into() }), b"Board meetings").unwrap();
+    let r: Value = c.patch(format!("{base}/v1/dav/za/collections/{work}")).bearer_auth(&tok).json(&json!({"sealedProps": {"name": za::b64(&mine)}})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["sealedProps"]["name"], za::b64(&mine));
+    let bad = |body: Value| {
+        let (c, tok, url) = (c.clone(), tok.clone(), format!("{base}/v1/dav/za/collections/{work}"));
+        async move { c.patch(url).bearer_auth(tok).json(&body).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(bad(json!({"sealedProps": {"name": za::b64(b"plain")}})).await, 400);
+    assert_eq!(bad(json!({"name": "x", "sealedProps": {"name": za::b64(&mine)}})).await, 400);
+    assert_eq!(bad(json!({"sealedProps": {"order": za::b64(&mine)}})).await, 400);
+    let other = za::seal_dav(&za::SealKey { key: za::KeyRef::Folder("c1".into(), 1), public: pk }, b"x").unwrap();
+    assert_eq!(bad(json!({"sealedProps": {"name": za::b64(&other)}})).await, 400);
+    // Made with a sealed name only.
+    let r = c.post(format!("{base}/v1/dav/za/collections")).bearer_auth(&tok).json(&json!({"kind": "calendar", "sealedProps": {"name": za::b64(&mine)}})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    assert_eq!(c.post(format!("{base}/v1/dav/za/collections")).bearer_auth(&tok).json(&json!({"kind": "calendar"})).send().await.unwrap().status().as_u16(), 400);
+    // Open mode: CalDAV's reading sees the names; the ciphertext routes still
+    // list them sealed; a write seals them again.
+    za::unlock_with_keys(&s.state, bob.id, std::collections::HashMap::from([(1u64, zeroize::Zeroizing::new(sk))]), None).await.unwrap();
+    let n = s.state.db.dav_node_by_id(p.id, num(&work)).await.unwrap().unwrap();
+    assert_eq!(n.prop_str("displayname").as_deref(), Some("Board meetings"));
+    assert_eq!(n.prop_str("color").as_deref(), Some("#336699"));
+    let list: Value = c.get(format!("{base}/v1/dav/za/collections")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert!(!list.to_string().contains("Board meetings"), "{list}");
+    let mut props = n.props.clone();
+    props.insert("displayname".into(), json!("Renamed in CalDAV"));
+    props.remove("color");
+    s.state.db.dav_set_props(n.id, &props).await.unwrap();
+    let raw = raw_props(n.id).await;
+    assert!(!raw.contains("Renamed") && !raw.contains("za_opened"), "{raw}");
+    let n = s.state.db.dav_node_by_id(p.id, num(&work)).await.unwrap().unwrap();
+    assert_eq!(n.prop_str("displayname").as_deref(), Some("Renamed in CalDAV"));
+    assert_eq!(n.prop_str("color"), None, "removed over CalDAV, removed sealed");
+    // A folder key proven for it: its sealed properties follow it (resealed
+    // in Open mode), so the people it's shared with can open them.
+    let (fsk, fpk) = za_keypair(41);
+    assert_eq!(za_register(&s, &tok, "/v1/dav/za", &work, &sk, &za_folder_record(&sk, &work, 1, &fsk, &fpk, false)).await, 201);
+    let mut followed = false;
+    for _ in 0..50 {
+        let v: Value = serde_json::from_str(&raw_props(num(&work)).await).unwrap();
+        let name = za::unb64(v["za_sealed"]["props"]["displayname"].as_str().unwrap()).unwrap();
+        if &name[..4] == b"PZD2" {
+            assert_eq!(za::open_dav_with(&fsk, &name).unwrap(), b"Renamed in CalDAV");
+            followed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(followed, "the name was resealed to the folder key");
+    za::lock(&s.state, bob.id);
+    let n = s.state.db.dav_node_by_id(p.id, num(&work)).await.unwrap().unwrap();
+    assert_eq!(n.prop_str("displayname"), None, "locked: sealed only");
+    // Kinds: an app's task and a task the server writes are both VCALENDAR.
+    let key = za::MailKey { version: 1, public: pk, mode: "private".into() };
+    let task = za::seal_dav(&za::SealKey::service(&key), b"BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t1\r\nEND:VTODO\r\nEND:VCALENDAR\r\n").unwrap();
+    let r = c.put(format!("{base}/v1/dav/za/collections/{work}/objects/t1.ics")).bearer_auth(&tok).json(&json!({"data": std_b64(&task), "uidHash": za::hash_uid(bob.id, "t1"), "comp": "VTODO"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 201);
+    let ics = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VTODO\r\nUID:t2\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Server task\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    picacho_server::dav::store::put(&s.state, &p, &format!("{}/t2.ics", n.path), ics).await.unwrap().unwrap();
+    let comps: Vec<String> = sqlx::query_scalar("SELECT comp FROM dav_nodes WHERE parent = $1 AND collection = 0").bind(&n.path).fetch_all(&s.state.db.pool).await.unwrap();
+    assert_eq!(comps, vec!["VCALENDAR", "VCALENDAR"]);
+    // Turned off: plaintext stays plaintext again; what's sealed stays sealed.
+    c.patch(format!("{base}/v1/dav/za/settings")).bearer_auth(&tok).json(&json!({"sealProps": false})).send().await.unwrap();
+    let r: Value = c.patch(format!("{base}/v1/dav/za/collections/{work}")).bearer_auth(&tok).json(&json!({"description": "plain"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["description"], "plain");
+    assert!(r["sealedProps"]["name"].is_string(), "{r}");
+}
+
+/// In Private mode the server can't read when someone is busy: the app
+/// publishes busy periods, and free/busy lookups answer from them.
+#[tokio::test]
+async fn zero_access_published_free_busy_answers_lookups() {
+    let _za = ZA_SERIAL.lock().await;
+    let s = server().await;
+    let (_, tok, _) = zero_access_bob(&s).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", s.web);
+    let fb = format!("{base}/v1/dav/za/freebusy");
+    // Amy asks when Bob is busy.
+    let (st, _) = http(&s, "amy@example.test", "PROPFIND", "/dav/", "0", "application/xml", "<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>").await;
+    assert_eq!(st, 207);
+    let request = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:fb-1\r\nDTSTAMP:20261122T000000Z\r\nDTSTART:20261201T000000Z\r\nDTEND:20261202T000000Z\r\nORGANIZER:mailto:amy@example.test\r\nATTENDEE:mailto:bob@example.test\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    let ask = || http(&s, "amy@example.test", "POST", "/dav/calendars/amy@example.test/outbox/", "", "text/calendar", request);
+    let (st, body) = ask().await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("2.0;Success") && !body.contains("FREEBUSY:"), "nothing published, nothing readable: {body}");
+    assert_eq!(c.get(&fb).bearer_auth(&tok).send().await.unwrap().json::<Value>().await.unwrap(), json!({"published": false}));
+    // Refused: backwards, too long, an unknown type, not a date-time.
+    let put = |body: Value| {
+        let (c, tok, fb) = (c.clone(), tok.clone(), fb.clone());
+        async move { c.put(fb).bearer_auth(tok).json(&body).send().await.unwrap() }
+    };
+    assert_eq!(put(json!({"start": "2026-12-02T00:00:00Z", "end": "2026-12-01T00:00:00Z", "busy": []})).await.status().as_u16(), 400);
+    assert_eq!(put(json!({"start": "2026-01-01T00:00:00Z", "end": "2027-06-01T00:00:00Z", "busy": []})).await.status().as_u16(), 400);
+    assert_eq!(put(json!({"start": "2026-12-01T00:00:00Z", "end": "2027-01-01T00:00:00Z", "busy": [{"start": "2026-12-01T10:00:00Z", "end": "2026-12-01T11:00:00Z", "type": "FREE"}]})).await.status().as_u16(), 400);
+    assert_eq!(put(json!({"start": "tomorrow", "end": "2027-01-01T00:00:00Z", "busy": []})).await.status().as_u16(), 400);
+    let r = put(json!({"start": "2026-12-01T00:00:00Z", "end": "2027-01-01T00:00:00Z", "busy": [
+        {"start": "2026-12-01T10:00:00Z", "end": "2026-12-01T11:00:00Z"},
+        {"start": "2026-12-01T10:30:00Z", "end": "2026-12-01T11:30:00Z"},
+        {"start": "2026-12-01T13:00:00+01:00", "end": "2026-12-01T14:00:00+01:00", "type": "busy-tentative"},
+        {"start": "2026-12-05T09:00:00Z", "end": "2026-12-05T10:00:00Z"}
+    ]}))
+    .await;
+    assert_eq!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["busy"].as_array().unwrap().len(), 3, "overlaps merged: {v}");
+    assert_eq!(v["busy"][0], json!({"start": "2026-12-01T10:00:00Z", "end": "2026-12-01T11:30:00Z", "type": "BUSY"}));
+    assert_eq!(c.get(&fb).bearer_auth(&tok).send().await.unwrap().json::<Value>().await.unwrap()["published"], true);
+    let (st, body) = ask().await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("FREEBUSY:20261201T100000Z/20261201T113000Z"), "{body}");
+    assert!(body.contains("FREEBUSY;FBTYPE=BUSY-TENTATIVE:20261201T120000Z/20261201T130000Z"), "{body}");
+    assert!(!body.contains("20261205"), "outside what was asked: {body}");
+    // Withdrawn.
+    assert_eq!(c.delete(&fb).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 204);
+    let (_, body) = ask().await;
+    assert!(!body.contains("FREEBUSY:"), "{body}");
+}
+
+/// A zero-access calendar shared with another zero-access account: the
+/// owner seals the collection's folder key to the sharee's key, the sharee
+/// reads (and with write rights stores) sealed objects, and sharing stops
+/// at once when either side ends it.
+#[tokio::test]
+async fn zero_access_calendars_are_shared_with_zero_access_accounts() {
+    let _za = ZA_SERIAL.lock().await;
+    use picacho_server::za;
+    use picacho_server::za_collections::{open_share, seal_share, share_label};
+    let s = server().await;
+    let (bob, tok, _) = zero_access_bob(&s).await;
+    let (sk, _) = za_keypair(9);
+    let (amy, amy_tok, amy_sk, amy_pk) = zero_access_account(&s, "amy@example.test", 31).await;
+    let (fsk, fpk) = za_keypair(32);
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", s.web);
+    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    let hash = picacho_server::auth::hash_password(PW).unwrap();
+    let cy = s.state.db.create_account("cy@example.test", d.id, &hash, "Cy", "user", 0).await.unwrap();
+    let list: Value = c.get(format!("{base}/v1/dav/za/collections")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    let cal = list["collections"].as_array().unwrap().iter().find(|x| x["kind"] == "calendar").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(list["shared"], json!([]));
+    // The sharee's key, for zero-access accounts only.
+    let k: Value = c.get(format!("{base}/v1/dav/za/keys/AMY@example.test")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(k, json!({"accountId": format!("a{}", amy.id), "address": "amy@example.test", "fv": 1, "publicKey": za::b64(&amy_pk)}));
+    assert_eq!(c.get(format!("{base}/v1/dav/za/keys/cy@example.test")).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 404);
+    assert_eq!(c.get(format!("{base}/v1/dav/za/keys/nobody@example.test")).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 404);
+    let shares = format!("{base}/v1/dav/za/collections/{cal}/shares");
+    let key_for = |version: u64, fv: u64| json!({"version": version, "fv": fv, "sealed": za::b64(&seal_share(&amy_pk, &fsk, &share_label(bob.id, &cal, version, amy.id, fv)).unwrap())});
+    let put = |who: String, body: Value| {
+        let (c, tok, shares) = (c.clone(), tok.clone(), shares.clone());
+        async move { c.put(format!("{shares}/{who}")).bearer_auth(tok).json(&body).send().await.unwrap() }
+    };
+    let a_amy = format!("a{}", amy.id);
+    // Before the calendar has a proven folder key, there's nothing to share.
+    let r = put(a_amy.clone(), json!({"rights": "read", "keys": [key_for(1, 1)]})).await;
+    assert_eq!((r.status().as_u16(), r.json::<Value>().await.unwrap()["error"].clone()), (400, json!("unknown_folder_key")));
+    assert_eq!(za_register(&s, &tok, "/v1/dav/za", &cal, &sk, &za_folder_record(&sk, &cal, 1, &fsk, &fpk, false)).await, 201);
+    assert_eq!(put(a_amy.clone(), json!({"rights": "read", "keys": [key_for(1, 2)]})).await.status().as_u16(), 409, "not amy's current key");
+    assert_eq!(put(a_amy.clone(), json!({"rights": "read", "keys": []})).await.status().as_u16(), 400, "a new share needs a key");
+    assert_eq!(put(a_amy.clone(), json!({"rights": "admin", "keys": [key_for(1, 1)]})).await.status().as_u16(), 400);
+    assert_eq!(put(format!("a{}", bob.id), json!({"rights": "read", "keys": [key_for(1, 1)]})).await.status().as_u16(), 400);
+    let r = put(format!("a{cy}"), json!({"rights": "read", "keys": [key_for(1, 1)]})).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "sharee_not_zero_access");
+    let r = put(a_amy.clone(), json!({"rights": "read", "keys": [key_for(1, 1)]})).await;
+    assert_eq!(r.status().as_u16(), 201);
+    let listed: Value = c.get(&shares).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(listed["shares"][0]["sharee"], a_amy.as_str());
+    assert_eq!(listed["shares"][0]["rights"], "read");
+    // Amy finds it, opens its folder key, and reads what Bob's calendar holds.
+    let p = picacho_server::dav::store::principal(&s.state, &bob).await.unwrap().unwrap();
+    let cal_path = s.state.db.dav_node_by_id(p.id, cal[1..].parse().unwrap()).await.unwrap().unwrap().path;
+    let ics = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261210T100000Z\r\nSUMMARY:Shared plans\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    picacho_server::dav::store::put(&s.state, &p, &format!("{cal_path}/s1.ics"), ics).await.unwrap().unwrap();
+    let mine: Value = c.get(format!("{base}/v1/dav/za/collections")).bearer_auth(&amy_tok).send().await.unwrap().json().await.unwrap();
+    let sh = mine["shared"].as_array().unwrap().iter().find(|x| x["id"] == cal.as_str()).unwrap_or_else(|| panic!("{mine}")).clone();
+    assert_eq!((sh["owner"].as_str(), sh["ownerAddress"].as_str(), sh["myRights"].as_str()), (Some(format!("a{}", bob.id).as_str()), Some("bob@example.test"), Some("read")));
+    assert_eq!(sh["sealTo"], json!({"fv": 1, "folder": cal}));
+    let sealed = za::unb64(sh["keys"][0]["sealed"].as_str().unwrap()).unwrap();
+    let folder_key: [u8; 32] = open_share(&amy_sk, &sealed, &share_label(bob.id, &cal, 1, amy.id, 1)).unwrap().as_slice().try_into().unwrap();
+    assert_eq!(folder_key, fsk);
+    let objects = format!("{base}/v1/dav/za/collections/{cal}/objects");
+    let page: Value = c.get(&objects).bearer_auth(&amy_tok).send().await.unwrap().json().await.unwrap();
+    let o = page["objects"].as_array().unwrap().iter().find(|o| o["name"] == "s1.ics").unwrap_or_else(|| panic!("{page}")).clone();
+    let data = base64::engine::general_purpose::STANDARD.decode(o["data"].as_str().unwrap()).unwrap();
+    assert_eq!(za::open_dav_with(&folder_key, &data).unwrap(), ics);
+    // Its change notifications include it.
+    let r = c.get(format!("{base}/v1/mail/za/events?ping=0&closeafter=state&types=calendars")).bearer_auth(&amy_tok).send().await.unwrap();
+    let ev = Sse { r, buf: String::new() }.state(5).await;
+    assert!(ev["changed"][&cal].is_i64(), "{ev}");
+    // Read only: no writes; Amy can't change its sharing or name.
+    let mine_obj = |key: za::KeyRef, public: [u8; 32]| za::seal_dav(&za::SealKey { key, public }, b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a1\r\nSUMMARY:From Amy\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
+    let amy_put = |data: Vec<u8>| {
+        let (c, t, url) = (c.clone(), amy_tok.clone(), format!("{objects}/a1.ics"));
+        async move { c.put(url).bearer_auth(t).json(&json!({"data": std_b64(&data), "uidHash": za::hash_uid(bob.id, "a1")})).send().await.unwrap() }
+    };
+    let in_folder = mine_obj(za::KeyRef::Folder(cal.clone(), 1), fpk);
+    assert_eq!(amy_put(in_folder.clone()).await.status().as_u16(), 403);
+    assert_eq!(c.patch(format!("{base}/v1/dav/za/collections/{cal}")).bearer_auth(&amy_tok).json(&json!({"name": "Mine"})).send().await.unwrap().status().as_u16(), 404);
+    assert_eq!(c.get(&shares).bearer_auth(&amy_tok).send().await.unwrap().status().as_u16(), 404);
+    // Read-write: stored, sealed to the folder key only.
+    assert_eq!(put(a_amy.clone(), json!({"rights": "write"})).await.status().as_u16(), 200);
+    let r = amy_put(mine_obj(za::KeyRef::Service(1), amy_pk)).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "wrong_key");
+    assert_eq!(amy_put(mine_obj(za::KeyRef::Folder(cal.clone(), 2), fpk)).await.status().as_u16(), 400, "a version not shared with her");
+    assert_eq!(amy_put(in_folder.clone()).await.status().as_u16(), 201);
+    let page: Value = c.get(&objects).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert!(page["objects"].as_array().unwrap().iter().any(|o| o["name"] == "a1.ics"), "in Bob's calendar: {page}");
+    assert_eq!(c.delete(format!("{objects}/a1.ics")).bearer_auth(&amy_tok).send().await.unwrap().status().as_u16(), 204);
+    // Amy leaves: gone at once.
+    assert_eq!(c.delete(format!("{shares}/{a_amy}")).bearer_auth(&amy_tok).send().await.unwrap().status().as_u16(), 204);
+    let mine: Value = c.get(format!("{base}/v1/dav/za/collections")).bearer_auth(&amy_tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(mine["shared"], json!([]));
+    assert_eq!(c.get(&objects).bearer_auth(&amy_tok).send().await.unwrap().status().as_u16(), 404);
+    // Shared again, then taken off by Bob; and not honoured with sharing off.
+    assert_eq!(put(a_amy.clone(), json!({"rights": "read", "keys": [key_for(1, 1)]})).await.status().as_u16(), 201);
+    let mut st = (*s.state.settings()).clone();
+    st.dav.sharing = false;
+    s.state.save_settings(st).await.unwrap();
+    assert_eq!(c.get(&objects).bearer_auth(&amy_tok).send().await.unwrap().status().as_u16(), 404);
+    assert_eq!(put(a_amy.clone(), json!({"rights": "write"})).await.status().as_u16(), 403);
+    let mut st = (*s.state.settings()).clone();
+    st.dav.sharing = true;
+    s.state.save_settings(st).await.unwrap();
+    assert_eq!(c.get(&objects).bearer_auth(&amy_tok).send().await.unwrap().status().as_u16(), 200);
+    assert_eq!(c.delete(format!("{shares}/{a_amy}")).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 204);
+    assert_eq!(c.get(&objects).bearer_auth(&amy_tok).send().await.unwrap().status().as_u16(), 404);
+    assert_eq!(c.delete(format!("{shares}/{a_amy}")).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 404);
+}

@@ -20,9 +20,57 @@
 //! | `DELETE …/collections/{id}/objects/{name}` | remove one (`If-Match`) |
 //! | `GET /v1/dav/za/folders`, `PUT …/folders/{folder}/{version}` | collections' folder key records (create-only) |
 //! | `POST …/folders/{folder}/{version}/challenge` | a challenge proving the service key, for `ZA-Proof` |
+//! | `GET`, `PATCH /v1/dav/za/settings` | `sealProps`: seal collection properties written in plaintext |
+//! | `GET`, `PUT`, `DELETE /v1/dav/za/freebusy` | the busy periods free/busy lookups answer from |
+//! | `GET /v1/dav/za/keys/{address}` | another zero-access account's service public key, to share with it |
+//! | `GET …/collections/{id}/shares`, `PUT`, `DELETE …/shares/{accountId}` | whom a collection is shared with, and their sealed folder keys |
 //!
 //! Calendars need `calendar.read` / `calendar.write`, address books
-//! `contacts.read` / `contacts.write`.
+//! `contacts.read` / `contacts.write`; published free/busy the calendar
+//! scopes.
+//!
+//! **Sealed properties** (`src/za_collections.rs`). A collection's name,
+//! colour, description and time zone may be sealed on the device, each as
+//! a sealed object (`PZD1`, or `PZD2` to the collection's folder key) whose
+//! plaintext is its text: `sealedProps: {"name": "<base64url>", "color":
+//! …, "description": …, "timeZone": …, "timeZoneId": …}` (null removes
+//! one) when creating or changing a collection. A collection is created
+//! before it has a folder key, so only `PZD1` then. Listings give
+//! `sealedProps` back, and `name`, `color` and `description` only for
+//! properties that aren't sealed. With `sealProps` on, plaintext written
+//! here or over CalDAV and CardDAV (Open mode) is sealed as it arrives.
+//!
+//! **Published free/busy.** `PUT /v1/dav/za/freebusy` `{start, end, busy:
+//! [{start, end, type?}]}` (RFC 3339 times; `type` BUSY, BUSY-TENTATIVE or
+//! BUSY-UNAVAILABLE) replaces what free/busy lookups (CalDAV's scheduling
+//! outbox, JMAP Principal/getAvailability) answer for the account: at most
+//! 400 days and 10000 periods. Outside `start`..`end` nothing is busy.
+//! `DELETE` withdraws it. With the keys open (Open mode), what the server
+//! reads from the calendars counts too.
+//!
+//! **Sharing.** The owner's app looks up the other account's service key
+//! (`GET /v1/dav/za/keys/{address}`: `{accountId, fv, publicKey}`), seals
+//! the collection's folder private key to it (HPKE, info
+//! `pinal-za/v1 folder-share`, AAD `folder-share:<owner account>:c<id>:
+//! <folder key version>:<sharee account>:<sharee fv>`) and sends `PUT
+//! …/collections/{id}/shares/a<sharee>` `{rights: "read"|"write", keys:
+//! [{version, fv, sealed}]}` (more key versions may follow later; at least
+//! one to start). The folder key must be a proven record of the
+//! collection's, and `fv` the sharee's current key version. The sharee
+//! must be zero-access, and sharing on (`dav.sharing`). The sharee then
+//! finds it under `shared` in `GET /v1/dav/za/collections` (with `owner`,
+//! `myRights`, its `keys` and `sealTo`), and reads its objects with the
+//! object routes above; with `write`, stores and removes them too, sealed
+//! to the collection's folder key (`PZD2`, a version shared with them;
+//! `uidHash` with the owner's account number). `DELETE
+//! …/shares/a<sharee>` stops sharing (the owner, or the sharee leaving):
+//! the server stops serving it at once, but the sharee may have kept the
+//! folder key, so the owner's app should register a new folder key version
+//! (and reseal) after taking someone off. Objects bound into collections
+//! with different keys are sealed to the owner's service key, which
+//! sharees can't open; so are objects the server seals after the owner's
+//! service key rotates, until a folder key is registered under it. Shared
+//! collections are reached here only, not over CalDAV and CardDAV.
 //!
 //! Folder keys (ZERO-ACCESS.md 3) work as for mail: a calendar or address
 //! book `c<id>` may have a folder key (folder `c<id>`, registered here with
@@ -64,6 +112,11 @@ pub fn routes(state: State) -> Router {
         .route("/v1/dav/za/folders", get(folders))
         .route("/v1/dav/za/folders/{folder}/{version}", put(put_folder))
         .route("/v1/dav/za/folders/{folder}/{version}/challenge", post(folder_challenge))
+        .route("/v1/dav/za/settings", get(get_settings).patch(patch_settings))
+        .route("/v1/dav/za/freebusy", get(get_freebusy).put(put_freebusy).delete(delete_freebusy))
+        .route("/v1/dav/za/keys/{address}", get(key_of))
+        .route("/v1/dav/za/collections/{id}/shares", get(list_shares))
+        .route("/v1/dav/za/collections/{id}/shares/{sharee}", put(put_share).delete(delete_share))
         // Base64 of the largest object, and its JSON around it.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_OBJECT * 4 / 3 + 64 * 1024))
         .layer(middleware::from_fn(super::rest::cors))
@@ -167,15 +220,23 @@ fn forbidden(scope: &str) -> Response {
 }
 
 fn collection_json(state_token: i64, n: &Node, kind: Kind) -> Value {
-    json!({
+    let sealed = crate::za_collections::sealed_values(&n.props);
+    // A sealed property's plaintext (opened in Open mode) is never listed.
+    let plain = |key: &str| if sealed.is_some_and(|s| s.contains_key(key)) { String::new() } else { n.prop_str(key).unwrap_or_default() };
+    let mut o = json!({
         "id": format!("c{}", n.id),
         "kind": kind.name(),
-        "name": n.prop_str("displayname").unwrap_or_default(),
-        "color": n.prop_str("color").unwrap_or_default(),
-        "description": n.prop_str("description").unwrap_or_default(),
+        "name": plain("displayname"),
+        "color": plain("color"),
+        "description": plain("description"),
         "components": n.prop_str("components").unwrap_or_default(),
         "syncToken": state_token,
-    })
+    });
+    if let Some(s) = sealed {
+        let m: Map<String, Value> = s.iter().filter_map(|(k, v)| Some((crate::za_collections::api_name(k)?.to_string(), v.clone()))).collect();
+        o["sealedProps"] = Value::Object(m);
+    }
+    o
 }
 
 /// `{fv}` for the service key, `{fv, folder}` for a folder key.
@@ -186,11 +247,11 @@ fn key_json(k: &crate::za::KeyRef) -> Value {
     }
 }
 
-/// The key the objects of collection `n` should be sealed to, when the
-/// account's mail key is known.
-async fn seal_to(state: &State, c: &Caller, p: &Principal, mail: Option<&crate::za::MailKey>, n: &Node) -> Result<Option<crate::za::KeyRef>, Response> {
+/// The key the objects of collection `n` (of `account`, principal `p`)
+/// should be sealed to, when the account's mail key is known.
+async fn seal_to(state: &State, account: i64, p: &Principal, mail: Option<&crate::za::MailKey>, n: &Node) -> Result<Option<crate::za::KeyRef>, Response> {
     let Some(mail) = mail else { return Ok(None) };
-    let to = crate::za::dav_target(state, c.ctx.account.id, mail, p.id, &[format!("{}/-", n.path)]).await.map_err(internal)?;
+    let to = crate::za::dav_target(state, account, mail, p.id, &[format!("{}/-", n.path)]).await.map_err(internal)?;
     Ok(Some(to.key))
 }
 
@@ -204,18 +265,83 @@ async fn collections(AxState(state): AxState<State>, headers: HeaderMap) -> Resp
                 let Some(kind) = Kind::of(&n).filter(|k| n.collection && readable(&c, *k)) else { continue };
                 let token = state.db.dav_sync_token(n.id).await.map_err(internal)?;
                 let mut o = collection_json(token, &n, kind);
-                if let Some(k) = seal_to(&state, &c, &p, mail.as_ref(), &n).await? {
+                if let Some(k) = seal_to(&state, c.ctx.account.id, &p, mail.as_ref(), &n).await? {
                     o["sealTo"] = key_json(&k);
                 }
                 list.push(o);
             }
         }
-        Ok(Json(json!({"accountId": super::account_id(&c.ctx.account), "collections": list})).into_response())
+        // Collections other zero-access accounts shared with this one.
+        let mut shared = Vec::new();
+        for share in crate::za_collections::shared_with(&state.db, c.ctx.account.id).await.map_err(internal)? {
+            let Some(owner_pid) = usable_share(&state, &share).await.map_err(internal)? else { continue };
+            let Some(n) = state.db.dav_node_by_id(owner_pid, share.collection).await.map_err(internal)?.filter(|n| n.collection) else { continue };
+            let Some(kind) = Kind::of(&n).filter(|k| readable(&c, *k)) else { continue };
+            let token = state.db.dav_sync_token(n.id).await.map_err(internal)?;
+            let mut o = collection_json(token, &n, kind);
+            let owner = state.db.get_account(share.owner).await.map_err(internal)?;
+            o["owner"] = json!(format!("a{}", share.owner));
+            o["ownerAddress"] = json!(owner.as_ref().map(|a| a.email.clone()).unwrap_or_default());
+            o["myRights"] = json!(share.rights);
+            o["keys"] = share_keys_json(&share);
+            if let Some(owner) = owner {
+                let owner_mail = crate::za::mail_key(&state, &owner).await.ok().flatten();
+                let owner_p = state.db.dav_principal_by_id(owner_pid).await.map_err(internal)?.ok_or_else(|| internal("owner principal vanished"))?;
+                if let Some(k) = seal_to(&state, share.owner, &owner_p, owner_mail.as_ref(), &n).await? {
+                    o["sealTo"] = key_json(&k);
+                }
+            }
+            shared.push(o);
+        }
+        Ok(Json(json!({"accountId": super::account_id(&c.ctx.account), "collections": list, "shared": shared})).into_response())
     }
     .await)
 }
 
-/// Displayed properties an app may set: name, colour, description.
+/// Displayed properties an app may set: name, colour, description, in
+/// plaintext or sealed (`sealedProps`), for collection `coll` of `account`
+/// (None while it's being made: only `PZD1` then).
+async fn apply_props(state: &State, account: i64, coll: Option<i64>, props: &mut Map<String, Value>, b: &Value) -> Result<(), Response> {
+    set_props(props, b)?;
+    let Some(sealed) = b.get("sealedProps").filter(|v| !v.is_null()) else { return Ok(()) };
+    let sealed = sealed.as_object().ok_or_else(|| bad("sealedProps is an object of sealed properties."))?;
+    for (api, v) in sealed {
+        let key = crate::za_collections::prop_key(api).ok_or_else(|| bad(format!("sealedProps takes {}.", crate::za_collections::SEALED_PROPS.iter().map(|(_, a)| *a).collect::<Vec<_>>().join(", "))))?;
+        if b.get(api).is_some() {
+            return Err(bad(format!("{api} is sent either plain or sealed.")));
+        }
+        let value = match v {
+            Value::Null => None,
+            Value::String(text) => {
+                let data = crate::za::unb64(text).ok().filter(|d| d.len() <= 64 * 1024).ok_or_else(|| bad(format!("sealedProps.{api} is a sealed object, base64url.")))?;
+                let k = crate::za::dav_key_ref(&data).map_err(|_| bad(format!("sealedProps.{api} must be sealed on the device (PZD1, or PZD2 for the collection's folder key).")))?;
+                if let crate::za::KeyRef::Folder(f, v) = &k {
+                    if coll.map(crate::za::collection_folder).as_deref() != Some(f.as_str()) || !folder_record_known(state, account, f, *v).await? {
+                        return Err(err(StatusCode::BAD_REQUEST, "unknown_folder_key", format!("sealedProps.{api} is sealed to a folder key that isn't this collection's.")));
+                    }
+                }
+                Some(crate::za::b64(&data))
+            }
+            _ => return Err(bad(format!("sealedProps.{api} is a sealed object, base64url, or null."))),
+        };
+        crate::za_collections::set_sealed(props, account, key, value);
+    }
+    Ok(())
+}
+
+/// Whether the account has a folder key record of that folder and version.
+async fn folder_record_known(state: &State, account: i64, folder: &str, version: u64) -> Result<bool, Response> {
+    Ok(sqlx::query("SELECT 1 FROM za_folders WHERE account_id = $1 AND folder = $2 AND version = $3")
+        .bind(account)
+        .bind(folder)
+        .bind(version as i64)
+        .fetch_optional(&state.db.pool)
+        .await
+        .map_err(internal)?
+        .is_some())
+}
+
+/// Displayed properties in plaintext: name, colour, description.
 fn set_props(props: &mut Map<String, Value>, b: &Value) -> Result<(), Response> {
     for (key, prop, most) in [("name", "displayname", 256), ("color", "color", 32), ("description", "description", 4096)] {
         if let Some(v) = b.get(key) {
@@ -240,9 +366,10 @@ async fn create_collection(AxState(state): AxState<State>, headers: HeaderMap, J
             return Err(forbidden(kind.write()));
         }
         let mut props = Map::new();
-        set_props(&mut props, &b)?;
-        if props.get("displayname").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
-            return Err(bad("name is required."));
+        apply_props(&state, c.ctx.account.id, None, &mut props, &b).await?;
+        let sealed_name = crate::za_collections::sealed_values(&props).is_some_and(|s| s.contains_key("displayname"));
+        if !sealed_name && props.get("displayname").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+            return Err(bad("name (or sealedProps.name) is required."));
         }
         if kind == Kind::Calendar {
             let components = b.get("components").and_then(|v| v.as_str()).unwrap_or("VEVENT,VTODO");
@@ -274,6 +401,57 @@ async fn own_collection(state: &State, p: &Principal, id: &str) -> Result<(Node,
     Ok((node, kind))
 }
 
+/// A calendar or address book the caller reaches: their own, or one shared
+/// with them.
+struct Reached {
+    node: Node,
+    kind: Kind,
+    /// Whose it is: account and DAV principal.
+    account: i64,
+    owner: Principal,
+    /// The share it's reached through, when it isn't the caller's.
+    share: Option<crate::za_collections::Share>,
+}
+
+impl Reached {
+    fn may_write(&self) -> bool {
+        self.share.as_ref().is_none_or(|s| s.may_write())
+    }
+}
+
+/// The owner's DAV principal for a share the server should honour: sharing
+/// is on, both accounts are still zero-access, the owner is active, and the
+/// collection is still the owner's. `None` otherwise.
+pub(super) async fn usable_share(state: &State, share: &crate::za_collections::Share) -> anyhow::Result<Option<i64>> {
+    if !state.settings().dav.sharing || !crate::za::is_zero_access(state, share.owner).await || !crate::za::is_zero_access(state, share.sharee).await {
+        return Ok(None);
+    }
+    if !state.db.get_account(share.owner).await?.is_some_and(|a| a.active) {
+        return Ok(None);
+    }
+    let Some(p) = state.db.dav_principal_for_account(share.owner).await?.filter(|p| p.active) else { return Ok(None) };
+    Ok(state.db.dav_node_by_id(p.id, share.collection).await?.filter(|n| n.collection).map(|_| p.id))
+}
+
+/// One of the principal's calendars or address books, or one shared with
+/// the caller, by `c<id>`.
+async fn reachable_collection(state: &State, c: &Caller, p: &Principal, id: &str) -> Result<Reached, Response> {
+    if let Ok((node, kind)) = own_collection(state, p, id).await {
+        return Ok(Reached { node, kind, account: c.ctx.account.id, owner: p.clone(), share: None });
+    }
+    let not_found = || err(StatusCode::NOT_FOUND, "not_found", "No such calendar or address book.");
+    let n: i64 = id.strip_prefix('c').and_then(|n| n.parse().ok()).ok_or_else(not_found)?;
+    let share = crate::za_collections::share(&state.db, n, c.ctx.account.id).await.map_err(internal)?.ok_or_else(not_found)?;
+    let owner_pid = usable_share(state, &share).await.map_err(internal)?.ok_or_else(not_found)?;
+    let owner = state.db.dav_principal_by_id(owner_pid).await.map_err(internal)?.ok_or_else(not_found)?;
+    let (node, kind) = own_collection(state, &owner, id).await?;
+    Ok(Reached { node, kind, account: share.owner, owner, share: Some(share) })
+}
+
+fn read_only() -> Response {
+    err(StatusCode::FORBIDDEN, "read_only", "This collection is shared with you to read only.")
+}
+
 async fn update_collection(AxState(state): AxState<State>, headers: HeaderMap, Path(id): Path<String>, Json(b): Json<Value>) -> Response {
     done(async {
         let (c, p) = za_principal(&state, &headers).await?;
@@ -282,11 +460,12 @@ async fn update_collection(AxState(state): AxState<State>, headers: HeaderMap, P
             return Err(forbidden(kind.write()));
         }
         let mut props = n.props.clone();
-        set_props(&mut props, &b)?;
+        apply_props(&state, c.ctx.account.id, Some(n.id), &mut props, &b).await?;
         state.db.dav_set_props(n.id, &props).await.map_err(internal)?;
         crate::dav::jmap_change(&state, p.id, &n, "u").await;
         let token = state.db.dav_sync_token(n.id).await.map_err(internal)?;
-        let n = Node { props, ..n };
+        // As stored (sealed where it should be).
+        let n = state.db.dav_node_by_id(p.id, n.id).await.map_err(internal)?.ok_or_else(|| internal("collection vanished"))?;
         Ok(Json(collection_json(token, &n, kind)).into_response())
     }
     .await)
@@ -354,7 +533,8 @@ fn valid_object_name(name: &str, kind: Kind) -> bool {
 async fn objects(AxState(state): AxState<State>, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     done(async {
         let (c, p) = za_principal(&state, &headers).await?;
-        let (coll, kind) = own_collection(&state, &p, &id).await?;
+        let r = reachable_collection(&state, &c, &p, &id).await?;
+        let (coll, kind, p) = (r.node, r.kind, r.owner);
         if !readable(&c, kind) {
             return Err(forbidden(kind.read()[0]));
         }
@@ -428,7 +608,8 @@ async fn objects(AxState(state): AxState<State>, headers: HeaderMap, Path(id): P
 async fn object(AxState(state): AxState<State>, headers: HeaderMap, Path((id, name)): Path<(String, String)>) -> Response {
     done(async {
         let (c, p) = za_principal(&state, &headers).await?;
-        let (coll, kind) = own_collection(&state, &p, &id).await?;
+        let r = reachable_collection(&state, &c, &p, &id).await?;
+        let (coll, kind, p) = (r.node, r.kind, r.owner);
         if !readable(&c, kind) {
             return Err(forbidden(kind.read()[0]));
         }
@@ -458,10 +639,14 @@ fn hex40(s: &str) -> bool {
 async fn put_object(AxState(state): AxState<State>, headers: HeaderMap, Path((id, name)): Path<(String, String)>, Json(b): Json<Value>) -> Response {
     done(async {
         let (c, p) = za_principal(&state, &headers).await?;
-        let (coll, kind) = own_collection(&state, &p, &id).await?;
-        if !c.grants(kind.write()) {
-            return Err(forbidden(kind.write()));
+        let r = reachable_collection(&state, &c, &p, &id).await?;
+        if !c.grants(r.kind.write()) {
+            return Err(forbidden(r.kind.write()));
         }
+        if !r.may_write() {
+            return Err(read_only());
+        }
+        let (coll, kind, p, owner, share) = (r.node, r.kind, r.owner, r.account, r.share);
         if !valid_object_name(&name, kind) {
             return Err(bad(format!("Object names are letters, digits, . _ - and @, ending in {}.", kind.extension())));
         }
@@ -474,17 +659,20 @@ async fn put_object(AxState(state): AxState<State>, headers: HeaderMap, Path((id
             return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "The object is too large."));
         }
         let Ok(sealed_to) = crate::za::dav_key_ref(&data) else { return Err(bad("data must be sealed on the device (PZD1, or PZD2 for a folder key).")) };
-        // A folder key it names must be one of the account's records.
+        // Shared with the caller: sealed to the collection's folder key, a
+        // version shared with them (the owner's service key isn't theirs).
+        if let Some(sh) = &share {
+            let ok = match &sealed_to {
+                crate::za::KeyRef::Folder(f, v) => *f == crate::za::collection_folder(coll.id) && sh.keys.iter().any(|k| k.version == *v),
+                crate::za::KeyRef::Service(_) => false,
+            };
+            if !ok {
+                return Err(err(StatusCode::BAD_REQUEST, "wrong_key", "Objects in a collection shared with you are sealed to its folder key (PZD2), a version shared with you."));
+            }
+        }
+        // A folder key it names must be one of the owner's records.
         if let crate::za::KeyRef::Folder(f, v) = &sealed_to {
-            let known = sqlx::query("SELECT 1 FROM za_folders WHERE account_id = $1 AND folder = $2 AND version = $3")
-                .bind(c.ctx.account.id)
-                .bind(f)
-                .bind(*v as i64)
-                .fetch_optional(&state.db.pool)
-                .await
-                .map_err(internal)?
-                .is_some();
-            if !known {
+            if !folder_record_known(&state, owner, f, *v).await? {
                 return Err(err(StatusCode::BAD_REQUEST, "unknown_folder_key", "No folder key record has that folder and version."));
             }
         }
@@ -492,14 +680,20 @@ async fn put_object(AxState(state): AxState<State>, headers: HeaderMap, Path((id
         if !hex40(uid) {
             return Err(bad("uidHash is z: and 40 lowercase hex characters."));
         }
+        // The component isn't kept: calendar objects are indexed as VCALENDAR
+        // (events, tasks and notes alike, src/za_collections.rs), cards as VCARD.
         let comp = b.get("comp").and_then(|v| v.as_str()).unwrap_or("");
         let comp_ok = match kind {
-            Kind::Calendar => matches!(comp, "VEVENT" | "VTODO" | "VJOURNAL"),
+            Kind::Calendar => matches!(comp, "" | "VEVENT" | "VTODO" | "VJOURNAL" | "VCALENDAR"),
             Kind::AddressBook => comp.is_empty() || comp == "VCARD",
         };
         if !comp_ok {
-            return Err(bad("comp is the object's component (VEVENT, VTODO, VJOURNAL; empty for cards)."));
+            return Err(bad("comp, if sent, is the object's component (VEVENT, VTODO, VJOURNAL; empty or VCARD for cards)."));
         }
+        let comp = match kind {
+            Kind::Calendar => "VCALENDAR",
+            Kind::AddressBook => "VCARD",
+        };
         let path = format!("{}/{name}", coll.path);
         let existing = state.db.dav_node(p.id, &path).await.map_err(internal)?;
         if existing.as_ref().is_some_and(|n| n.collection) {
@@ -543,12 +737,19 @@ async fn put_object(AxState(state): AxState<State>, headers: HeaderMap, Path((id
         }
         crate::dav::record_change(&state, p.id, &path, false).await;
         // Sealed to another key than this collection's: an Open-mode session
-        // reseals it, and the next pass at unlock looks again.
-        let mail = crate::za::mail_key(&state, &c.ctx.account).await.ok().flatten();
-        let target = seal_to(&state, &c, &p, mail.as_ref(), &coll).await?;
+        // (the owner's) reseals it, and the next pass at unlock looks again.
+        let owner_account = match &share {
+            None => Some(c.ctx.account.clone()),
+            Some(_) => state.db.get_account(owner).await.map_err(internal)?,
+        };
+        let mail = match &owner_account {
+            Some(a) => crate::za::mail_key(&state, a).await.ok().flatten(),
+            None => None,
+        };
+        let target = seal_to(&state, owner, &p, mail.as_ref(), &coll).await?;
         if target.as_ref().is_some_and(|t| *t != sealed_to) {
-            crate::za::dirty(c.ctx.account.id);
-            crate::za::reseal_soon(&state, c.ctx.account.id, crate::za::Scope::Collection(coll.id));
+            crate::za::dirty(owner);
+            crate::za::reseal_soon(&state, owner, crate::za::Scope::Collection(coll.id));
         }
         let status = if existing.is_some() { StatusCode::OK } else { StatusCode::CREATED };
         let mut out = json!({"name": name, "etag": etag, "size": data.len()});
@@ -563,10 +764,14 @@ async fn put_object(AxState(state): AxState<State>, headers: HeaderMap, Path((id
 async fn delete_object(AxState(state): AxState<State>, headers: HeaderMap, Path((id, name)): Path<(String, String)>) -> Response {
     done(async {
         let (c, p) = za_principal(&state, &headers).await?;
-        let (coll, kind) = own_collection(&state, &p, &id).await?;
-        if !c.grants(kind.write()) {
-            return Err(forbidden(kind.write()));
+        let r = reachable_collection(&state, &c, &p, &id).await?;
+        if !c.grants(r.kind.write()) {
+            return Err(forbidden(r.kind.write()));
         }
+        if !r.may_write() {
+            return Err(read_only());
+        }
+        let (coll, kind, p) = (r.node, r.kind, r.owner);
         if !valid_object_name(&name, kind) {
             return Err(err(StatusCode::NOT_FOUND, "not_found", "No such object."));
         }
@@ -642,6 +847,286 @@ async fn put_folder(AxState(state): AxState<State>, headers: HeaderMap, Path((fo
         let version = super::za_rest::folder_path(&folder, version)?;
         writable_folder(&state, &c, &p, &folder).await?;
         super::za_rest::register_folder(&state, &c.ctx.account, &headers, &folder, version, &record).await
+    }
+    .await)
+}
+
+// ------------------------------------------------------------------ settings
+
+async fn get_settings(AxState(state): AxState<State>, headers: HeaderMap) -> Response {
+    done(async {
+        let (c, _) = za_principal(&state, &headers).await?;
+        let on = crate::za_collections::seal_props_on(&state.db, c.ctx.account.id).await.map_err(internal)?;
+        Ok(Json(json!({"sealProps": on})).into_response())
+    }
+    .await)
+}
+
+async fn patch_settings(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<Value>) -> Response {
+    done(async {
+        let (c, _) = za_principal(&state, &headers).await?;
+        if !c.grants("calendar.write") && !c.grants("contacts.write") {
+            return Err(forbidden("calendar.write"));
+        }
+        let Some(patch) = b.as_object() else { return Err(bad("A patch is a JSON object.")) };
+        let mut sealed = 0;
+        for (k, v) in patch {
+            match (k.as_str(), v) {
+                ("sealProps", Value::Bool(on)) => {
+                    crate::za_collections::set_seal_props(&state.db, c.ctx.account.id, *on).await.map_err(internal)?;
+                    // What's already there in plaintext is sealed now.
+                    if *on {
+                        sealed = crate::za_collections::seal_all_props(&state, c.ctx.account.id).await.map_err(internal)?;
+                    }
+                }
+                ("sealProps", _) => return Err(bad("sealProps is true or false.")),
+                _ => return Err(bad("Only sealProps can be changed.")),
+            }
+        }
+        let on = crate::za_collections::seal_props_on(&state.db, c.ctx.account.id).await.map_err(internal)?;
+        Ok(Json(json!({"sealProps": on, "sealed": sealed})).into_response())
+    }
+    .await)
+}
+
+// ------------------------------------------------------------------ published free/busy
+
+fn utc(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn time_of(v: Option<&Value>, what: &str) -> Result<i64, Response> {
+    v.and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|d| d.timestamp())
+        .ok_or_else(|| bad(format!("{what} is an RFC 3339 date-time.")))
+}
+
+fn published_json(p: Option<&crate::za_collections::Published>) -> Value {
+    match p {
+        None => json!({"published": false}),
+        Some(p) => json!({
+            "published": true,
+            "start": utc(p.start),
+            "end": utc(p.end),
+            "busy": p.busy.iter().map(|(s, e, t)| json!({"start": utc(*s), "end": utc(*e), "type": t})).collect::<Vec<_>>(),
+            "updated": utc(p.updated),
+        }),
+    }
+}
+
+async fn get_freebusy(AxState(state): AxState<State>, headers: HeaderMap) -> Response {
+    done(async {
+        let (c, _) = za_principal(&state, &headers).await?;
+        if !readable(&c, Kind::Calendar) {
+            return Err(forbidden("calendar.read"));
+        }
+        let p = crate::za_collections::published(&state.db, c.ctx.account.id).await.map_err(internal)?;
+        Ok(Json(published_json(p.as_ref())).into_response())
+    }
+    .await)
+}
+
+async fn put_freebusy(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<Value>) -> Response {
+    done(async {
+        let (c, _) = za_principal(&state, &headers).await?;
+        if !c.grants("calendar.write") {
+            return Err(forbidden("calendar.write"));
+        }
+        let start = time_of(b.get("start"), "start")?;
+        let end = time_of(b.get("end"), "end")?;
+        let list = b.get("busy").and_then(|v| v.as_array()).ok_or_else(|| bad("busy is a list of {start, end, type}."))?;
+        if list.len() > crate::za_collections::MAX_PERIODS {
+            return Err(bad("At most 10000 busy periods."));
+        }
+        let mut periods = Vec::with_capacity(list.len());
+        for item in list {
+            let ty = match item.get("type") {
+                None | Some(Value::Null) => "BUSY".to_string(),
+                Some(Value::String(t)) => t.trim().to_ascii_uppercase(),
+                Some(_) => return Err(bad("type is BUSY, BUSY-TENTATIVE or BUSY-UNAVAILABLE.")),
+            };
+            periods.push((time_of(item.get("start"), "Each period's start")?, time_of(item.get("end"), "Each period's end")?, ty));
+        }
+        let p = crate::za_collections::Published::new(start, end, periods).map_err(bad)?;
+        crate::za_collections::publish(&state.db, c.ctx.account.id, &p).await.map_err(internal)?;
+        Ok(Json(published_json(Some(&p))).into_response())
+    }
+    .await)
+}
+
+async fn delete_freebusy(AxState(state): AxState<State>, headers: HeaderMap) -> Response {
+    done(async {
+        let (c, _) = za_principal(&state, &headers).await?;
+        if !c.grants("calendar.write") {
+            return Err(forbidden("calendar.write"));
+        }
+        crate::za_collections::withdraw(&state.db, c.ctx.account.id).await.map_err(internal)?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+    .await)
+}
+
+// ------------------------------------------------------------------ sharing
+
+fn sharing_off() -> Response {
+    err(StatusCode::FORBIDDEN, "sharing_off", "Sharing calendars and address books is turned off on this server.")
+}
+
+/// Another zero-access account's service public key, for sealing a folder
+/// key to it: a local, active, zero-access account with that address.
+async fn key_of(AxState(state): AxState<State>, headers: HeaderMap, Path(address): Path<String>) -> Response {
+    done(async {
+        let _ = za_principal(&state, &headers).await?;
+        if !state.settings().dav.sharing {
+            return Err(sharing_off());
+        }
+        let not_found = || err(StatusCode::NOT_FOUND, "not_found", "No zero-access account here has that address.");
+        let address = address.trim().to_ascii_lowercase();
+        if address.len() > 320 {
+            return Err(not_found());
+        }
+        let a = state.db.account_by_email(&address).await.map_err(internal)?.filter(|a| a.active).ok_or_else(not_found)?;
+        let key = crate::za::mail_key(&state, &a).await.ok().flatten().ok_or_else(not_found)?;
+        Ok(Json(json!({"accountId": format!("a{}", a.id), "address": a.email, "fv": key.version, "publicKey": crate::za::b64(&key.public)})).into_response())
+    }
+    .await)
+}
+
+fn share_keys_json(s: &crate::za_collections::Share) -> Value {
+    Value::Array(s.keys.iter().map(|k| json!({"version": k.version, "fv": k.sharee_version, "sealed": k.sealed})).collect())
+}
+
+async fn share_json(state: &State, s: &crate::za_collections::Share) -> Result<Value, Response> {
+    let address = state.db.get_account(s.sharee).await.map_err(internal)?.map(|a| a.email).unwrap_or_default();
+    Ok(json!({"sharee": format!("a{}", s.sharee), "address": address, "rights": s.rights, "keys": share_keys_json(s)}))
+}
+
+async fn list_shares(AxState(state): AxState<State>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    done(async {
+        let (c, p) = za_principal(&state, &headers).await?;
+        let (n, kind) = own_collection(&state, &p, &id).await?;
+        if !readable(&c, kind) {
+            return Err(forbidden(kind.read()[0]));
+        }
+        let mut out = Vec::new();
+        for s in crate::za_collections::shares_of(&state.db, n.id).await.map_err(internal)? {
+            out.push(share_json(&state, &s).await?);
+        }
+        Ok(Json(json!({"collection": format!("c{}", n.id), "shares": out})).into_response())
+    }
+    .await)
+}
+
+fn sharee_id(s: &str) -> Option<i64> {
+    s.strip_prefix('a').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse().ok())
+}
+
+/// Tells both sides' change notifications that a share moved.
+async fn share_changed(state: &State, owner_principal: i64, sharee: i64) {
+    state.hub.notify_dav(owner_principal);
+    if let Ok(Some(p)) = state.db.dav_principal_for_account(sharee).await {
+        state.hub.notify_dav(p.id);
+    }
+}
+
+async fn put_share(AxState(state): AxState<State>, headers: HeaderMap, Path((id, sharee)): Path<(String, String)>, Json(b): Json<Value>) -> Response {
+    use crate::za_collections::{ShareKey, MAX_SHAREES};
+    done(async {
+        let (c, p) = za_principal(&state, &headers).await?;
+        let (n, kind) = own_collection(&state, &p, &id).await?;
+        if !c.grants(kind.write()) {
+            return Err(forbidden(kind.write()));
+        }
+        if !state.settings().dav.sharing {
+            return Err(sharing_off());
+        }
+        let invalid = |m: &str| err(StatusCode::BAD_REQUEST, "invalid_sharee", m);
+        let sharee = sharee_id(&sharee).ok_or_else(|| invalid("Share with an account by its id (a<number>, from /v1/dav/za/keys)."))?;
+        if sharee == c.ctx.account.id {
+            return Err(invalid("A collection isn't shared with its owner."));
+        }
+        let account = state.db.get_account(sharee).await.map_err(internal)?.filter(|a| a.active).ok_or_else(|| invalid("No active account has that id."))?;
+        let Some(sharee_key) = crate::za::mail_key(&state, &account).await.ok().flatten() else {
+            return Err(err(StatusCode::BAD_REQUEST, "sharee_not_zero_access", "Zero-access collections are shared with zero-access accounts only."));
+        };
+        let rights = b.get("rights").and_then(|v| v.as_str()).filter(|r| matches!(*r, "read" | "write")).ok_or_else(|| bad("rights is \"read\" or \"write\"."))?;
+        let list = match b.get("keys") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(l)) if l.len() <= 64 => l.clone(),
+            Some(_) => return Err(bad("keys is a list of at most 64 {version, fv, sealed}.")),
+        };
+        let folder = crate::za::collection_folder(n.id);
+        let mut keys = Vec::with_capacity(list.len());
+        for k in &list {
+            let version = k.get("version").and_then(|v| v.as_u64()).filter(|v| (1..=crate::za::MAX_VERSION).contains(v)).ok_or_else(|| bad("Each key has its folder key version."))?;
+            let fv = k.get("fv").and_then(|v| v.as_u64()).ok_or_else(|| bad("Each key has fv, the sharee's service key version it's sealed to."))?;
+            let sealed = k.get("sealed").and_then(|v| v.as_str()).and_then(|s| crate::za::unb64(s).ok()).filter(|s| (32 + 32 + 16..=512).contains(&s.len())).ok_or_else(|| bad("Each key's sealed is the folder private key sealed to the sharee, base64url."))?;
+            if fv != sharee_key.version {
+                return Err(err(StatusCode::CONFLICT, "stale_key", format!("The sharee's service key is version {}; seal to it.", sharee_key.version)));
+            }
+            // A proven record of this collection's, not refused.
+            let proven = sqlx::query("SELECT 1 FROM za_folders WHERE account_id = $1 AND folder = $2 AND version = $3 AND verified = 1")
+                .bind(c.ctx.account.id)
+                .bind(&folder)
+                .bind(version as i64)
+                .fetch_optional(&state.db.pool)
+                .await
+                .map_err(internal)?
+                .is_some();
+            if !proven {
+                return Err(err(StatusCode::BAD_REQUEST, "unknown_folder_key", format!("Folder key {folder} version {version} isn't a proven record of this collection's.")));
+            }
+            keys.push(ShareKey { version, sharee_version: fv, sealed: crate::za::b64(&sealed) });
+        }
+        let existing = crate::za_collections::shares_of(&state.db, n.id).await.map_err(internal)?;
+        let known = existing.iter().any(|s| s.sharee == sharee);
+        if !known {
+            if keys.is_empty() {
+                return Err(bad("A new share needs at least one key."));
+            }
+            if existing.len() >= MAX_SHAREES {
+                return Err(err(StatusCode::CONFLICT, "too_many_sharees", format!("A collection is shared with at most {MAX_SHAREES} people.")));
+            }
+        }
+        let new = crate::za_collections::put_share(&state.db, c.ctx.account.id, n.id, sharee, rights, &keys).await.map_err(internal)?;
+        share_changed(&state, p.id, sharee).await;
+        let s = crate::za_collections::share(&state.db, n.id, sharee).await.map_err(internal)?.ok_or_else(|| internal("share vanished"))?;
+        let status = if new { StatusCode::CREATED } else { StatusCode::OK };
+        Ok((status, Json(share_json(&state, &s).await?)).into_response())
+    }
+    .await)
+}
+
+/// Stops sharing: the owner taking someone off, or the sharee leaving.
+async fn delete_share(AxState(state): AxState<State>, headers: HeaderMap, Path((id, sharee)): Path<(String, String)>) -> Response {
+    done(async {
+        let (c, p) = za_principal(&state, &headers).await?;
+        let not_found = || err(StatusCode::NOT_FOUND, "not_found", "No such share.");
+        let sharee = sharee_id(&sharee).ok_or_else(not_found)?;
+        let n: i64 = id.strip_prefix('c').and_then(|n| n.parse().ok()).ok_or_else(not_found)?;
+        let owner_principal = match own_collection(&state, &p, &id).await {
+            Ok((_, kind)) => {
+                if !c.grants(kind.write()) {
+                    return Err(forbidden(kind.write()));
+                }
+                p.id
+            }
+            // Not the caller's: they may leave a share of their own.
+            Err(_) if sharee == c.ctx.account.id => {
+                let s = crate::za_collections::share(&state.db, n, sharee).await.map_err(internal)?.ok_or_else(not_found)?;
+                match state.db.dav_principal_for_account(s.owner).await.map_err(internal)? {
+                    Some(op) => op.id,
+                    None => 0,
+                }
+            }
+            Err(_) => return Err(not_found()),
+        };
+        if !crate::za_collections::delete_share(&state.db, n, sharee).await.map_err(internal)? {
+            return Err(not_found());
+        }
+        share_changed(&state, owner_principal, sharee).await;
+        Ok(StatusCode::NO_CONTENT.into_response())
     }
     .await)
 }

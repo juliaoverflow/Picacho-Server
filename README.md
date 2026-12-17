@@ -228,11 +228,51 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
   Accounts checks it and returns the keys wrapped by it; they're opened in
   memory, used while the app is connected, re-checked every minute (deleting
   the password or going Private cuts apps off) and dropped when idle.
-- **Calendars and contacts** are sealed too (UIDs hashed, no readable times),
-  to their collection's folder key when it has one (see below); existing
-  ones are sealed when the account turns zero-access. CalDAV and
-  CardDAV refuse the account in Private mode; in Open mode they work with a
-  Pinal app password.
+- **Calendars, task lists, notes and contacts** are sealed too (UIDs hashed,
+  no readable times, and every calendar object indexed as `VCALENDAR`, so
+  whether it's an event, a task or a note isn't readable either), to their
+  collection's folder key when it has one (see below); existing ones are
+  sealed when the account turns zero-access. CalDAV and CardDAV refuse the
+  account in Private mode; in Open mode they work with a Pinal app password.
+- **Collection names and colours** (`src/za_collections.rs`): a
+  collection's name, colour, description and time zone can be sealed, each
+  as a sealed object (`PZD1`, or `PZD2` to the collection's folder key)
+  whose plaintext is its text. Apps seal them on the device (`sealedProps`
+  on `/v1/dav/za/collections`, `{"name": "<base64url>", …}`; null removes
+  one); with `PATCH /v1/dav/za/settings` `{"sealProps": true}` the server
+  also seals what arrives in plaintext (older apps, CalDAV and CardDAV in
+  Open mode) and what's already there. A sealed property stays sealed.
+  Listings give `sealedProps`, and `name`, `color` and `description` only
+  where they aren't sealed. In Open mode they're opened as collections load,
+  so CalDAV and CardDAV clients see them, and every write seals them again;
+  they follow the collection's key (resealed when a folder key is proven or
+  the service key rotates).
+- **Published free/busy:** in Private mode the server can't read when
+  someone is busy, so free/busy lookups (CalDAV's scheduling outbox, JMAP
+  Principal/getAvailability) would find them always free. The app may
+  publish busy periods instead, times and busy types only: `PUT
+  /v1/dav/za/freebusy` `{start, end, busy: [{start, end, type?}]}` (RFC
+  3339; BUSY, BUSY-TENTATIVE or BUSY-UNAVAILABLE; at most 400 days and
+  10000 periods, overlaps merged), `GET` to see it, `DELETE` to withdraw
+  it. Lookups answer from it (outside `start`..`end` nothing is busy); in
+  Open mode what the server reads from the calendars counts too.
+- **Sharing between zero-access accounts:** an owner's app looks up the
+  other account's service key (`GET /v1/dav/za/keys/{address}`), seals the
+  calendar's or address book's folder private key to it on the device
+  (HPKE, info `pinal-za/v1 folder-share`, AAD `folder-share:<owner>:c<id>:
+  <version>:<sharee>:<sharee fv>`) and sends `PUT
+  /v1/dav/za/collections/{id}/shares/a<sharee>` `{rights: "read"|"write",
+  keys: [{version, fv, sealed}]}`; `GET …/shares` lists them. The folder
+  key must be a proven record of the collection's and `fv` the sharee's
+  current key version; the sharee must be zero-access, and `dav.sharing`
+  on. The sharee finds it under `shared` in `GET /v1/dav/za/collections`
+  (`owner`, `myRights`, `keys`, `sealTo`) and uses the object routes with
+  its id: reading, and with `write` storing objects sealed to the folder key
+  (`PZD2`, a version shared with them). `DELETE …/shares/a<sharee>` (the
+  owner, or the sharee leaving) stops it at once; since the sharee may keep
+  the folder key, the owner's app should register a new folder key version
+  afterwards. The server never holds a folder key: it can't read what's
+  shared any more than what isn't.
 - **Pinal's own apps** read and write ciphertext under `/v1/mail/za/*`
   (mailboxes, message pages, ranged blobs, app-sealed messages, key
   reseals, folder key records, sending) without the server ever holding a
@@ -309,7 +349,8 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
   `za::za_tests::write_folder_vectors`), and this server opens what the app
   makes, its record's MAC included (`tests/fixtures/za-app-folder-vectors.json`,
   printed by the app's `sync::za::crypto::tests::write_app_folder_vectors`).
-- **Real-time push** for Pinal's apps (`src/jmap/za_events.rs`): JMAP,
+- **Real-time push** for Pinal's apps (`src/jmap/za_events.rs`), for mail
+  and, when asked, calendars and contacts (below): JMAP,
   its EventSource, WebSocket and PushSubscription included, refuses
   zero-access accounts (passwords, API tokens, Pinal access tokens and
   console cookies alike), so their changes are announced under
@@ -317,7 +358,15 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
   that changed (`{"m3": 88}`, id to mod-sequence), those removed, whether
   the mailbox list changed (a create, removal, rename, new role or
   UIDVALIDITY), and an opaque `state` (a keyed digest). Never names, roles,
-  counts, sizes, senders or subjects.
+  counts, sizes, senders or subjects. A stream with
+  `types=mail,calendars,contacts` (any of them; `mail` alone by default)
+  or a subscription with `types: [...]` also follows the account's
+  calendars and task lists and its address books, and those shared with it
+  (each type needs its read scope): `changed` maps each collection whose
+  objects changed to its sync token (`{"c12": 4711}`, to page
+  `…/objects?since=` from), `destroyed` names collections gone, and
+  `collectionsChanged` says when one was made, removed, shared, renamed or
+  recoloured. Followers of mail alone get exactly what they did before.
   - `GET /v1/mail/za/events` (Bearer, `mail.read` or `mail.metadata`) is a
     Server-Sent Events stream: `event: state` with the state as its `id`,
     first where things stand (every mailbox), then each change within about
@@ -363,6 +412,15 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 
 - LANGUAGE translates the common IMAP replies only; the rest stay in English.
 - People a calendar is shared with reach it over CalDAV only, not over JMAP.
+- Zero-access calendars and address books shared with another zero-access
+  account are reached over `/v1/dav/za` only, not CalDAV and CardDAV; objects
+  bound into collections with different keys, or sealed by the server
+  after the owner's service key rotated (until a new folder key is
+  registered), are sealed to the owner's service key, which sharees can't
+  open. `GET /v1/dav/za/keys/{address}` tells a zero-access account which
+  local addresses are zero-access, and the key it returns comes from this
+  server (apps should show its fingerprint to compare). Object sizes and
+  collection sync tokens stay readable.
 - RSCALE recurrence covers yearly and monthly rules.
 - S/MIME checks trust the system certificate bundle plus `[smime] trust_anchors`; revocation isn't checked.
 - Public file links (`dav.public_links`) can't have passwords and can't be to folders; the OCS share API refuses both with a reason. Their URLs can't be shown again after they're made, because only the token's hash is kept.
@@ -402,7 +460,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 
 `scripts/davtest.sh` runs the WebDAV **litmus** suite and Apple's **CalDAVTester** (CalDAV and CardDAV core suites) in Docker against a throwaway server. Current result: litmus **104/104** (basic, copymove, props, locks, http). CalDAVTester core suites: **407 passed, 78 failed, 101 skipped**. Skipped tests needed features not offered at the time (scheduling, sharing, proxies, attachments); scheduling, sharing and managed attachments exist now, so these numbers are due for a re-run. Most remaining failures expect Apple CalendarServer behaviour: the `/.well-known` target being the server root, scheduling inbox and outbox, a non-ASCII test principal, and server-side repair of malformed data.
 
-`cargo test` also runs end-to-end tests for the REST API (tokens, CSRF rules), JMAP (compose a draft, submit it, move it to Sent, read it as the recipient), single sign-on against a mock identity provider (linking, provisioning, admin groups, open-redirect protection, password lockout, first-run setup via SSO), the extensions the Picacho app uses (IMAP OBJECTID/SAVEDATE/PREVIEW/SEARCHRES/REPLACE, SMTP FUTURERELEASE, JMAP held submissions with undo, identities, blobs, Email/parse and read receipts, POP3, CalDAV free/busy, and encryption at rest checked by decrypting as the app does; IMAP4rev2, UTF-8 names, UIDONLY, PARTIAL, NOTIFY during IDLE, URLAUTH with BURL, Email/queryChanges, Mailbox subscriptions with sortAsTree/filterAsTree and Mailbox/queryChanges, EmailSubmission/queryChanges, JMAP full-body search and SearchSnippet/get, JMAP over WebSocket, and JMAP Calendars/Contacts checked against CalDAV/CardDAV), Kerberos against a throwaway MIT realm (`cargo test --test kerberos -- --ignored`), LDAP against an in-process directory (search and direct bind, filter injection, empty-password binds, groups, local fallback, unreachable directory, SSO accounts using directory passwords in mail apps) and provider access tokens (JWKS verification, refused issuers/audiences/algorithms/forgeries, scope mapping for IMAP, SMTP, JMAP, DAV and the account API, provisioning, and the REST API). `tests/server_extras.rs` covers the newer protocol extensions: IMAP limits, LANGUAGE, UNAUTHENTICATE, FILTERS, ANNOTATE, URLAUTH=BINARY, referrals and IMAPSIEVE; SCRAM; SMTP RRVS, SUBMITTER, MTRK/MTQP, ETRN and ODMR; JMAP Web Push, Tasks, notifications, masked email and S/MIME; DAV sharing, Schedule-Tag, Prefer, add-member, REBIND, jCal/jCard, the time-zone service, RSCALE and working hours; and the zero-access ciphertext API, its folder keys for mailboxes, calendars and address books (proofs, sealing, record checks in Open mode, reseals after moves, binds and rotations, the move-over), its event stream and its Web Push. Its conformance tests for the protocol gaps closed for the Picacho app cover BIND/UNBIND/REBIND with DAV:resource-id across listings, REPORTs and sync-collection; Preference-Applied on add-member POSTs; JMAP `shareWith` pointer patches, sharing on create and sharees; VJOURNALs kept out of JMAP by id and in queries; task waiting, due dates without a start, `recurrenceRule(s)` and acknowledged alerts; mTLS on HTTPS for CalDAV, CardDAV and JMAP; and zero-access send's recipient, sender, hold and rate checks. `tests/client_extensions.rs` adds free-busy-query with prioritised VAVAILABILITY, full-body Email/query over encoded and HTML bodies, and mailbox subscription edges with paged trees. `tests/dav_bind.rs` covers WebDAV bindings (BIND/UNBIND/REBIND, resource-id, parent-set, locks and scheduling across bindings, calendar deletion, export/import, and binds racing deletes and writes; with `PICACHO_TEST_POSTGRES` it checks PostgreSQL's row locking). `tests/dav_links.rs` covers public file links the way the Picacho app uses a Nextcloud server for large attachments (`/remote.php/dav/`, the OCS share API in v1/v2 and XML/JSON, downloads with ranges and validators, refusals, ownership and token scopes, MOVE/overwrite/delete, expiry, revocation and the setting). Set `PICACHO_TEST_POSTGRES=postgres://user@host:port` to run `tests/server_extras.rs` and `tests/client_extensions.rs` on PostgreSQL instead of SQLite (a fresh database per test, made through that server's `postgres` database).
+`cargo test` also runs end-to-end tests for the REST API (tokens, CSRF rules), JMAP (compose a draft, submit it, move it to Sent, read it as the recipient), single sign-on against a mock identity provider (linking, provisioning, admin groups, open-redirect protection, password lockout, first-run setup via SSO), the extensions the Picacho app uses (IMAP OBJECTID/SAVEDATE/PREVIEW/SEARCHRES/REPLACE, SMTP FUTURERELEASE, JMAP held submissions with undo, identities, blobs, Email/parse and read receipts, POP3, CalDAV free/busy, and encryption at rest checked by decrypting as the app does; IMAP4rev2, UTF-8 names, UIDONLY, PARTIAL, NOTIFY during IDLE, URLAUTH with BURL, Email/queryChanges, Mailbox subscriptions with sortAsTree/filterAsTree and Mailbox/queryChanges, EmailSubmission/queryChanges, JMAP full-body search and SearchSnippet/get, JMAP over WebSocket, and JMAP Calendars/Contacts checked against CalDAV/CardDAV), Kerberos against a throwaway MIT realm (`cargo test --test kerberos -- --ignored`), LDAP against an in-process directory (search and direct bind, filter injection, empty-password binds, groups, local fallback, unreachable directory, SSO accounts using directory passwords in mail apps) and provider access tokens (JWKS verification, refused issuers/audiences/algorithms/forgeries, scope mapping for IMAP, SMTP, JMAP, DAV and the account API, provisioning, and the REST API). `tests/server_extras.rs` covers the newer protocol extensions: IMAP limits, LANGUAGE, UNAUTHENTICATE, FILTERS, ANNOTATE, URLAUTH=BINARY, referrals and IMAPSIEVE; SCRAM; SMTP RRVS, SUBMITTER, MTRK/MTQP, ETRN and ODMR; JMAP Web Push, Tasks, notifications, masked email and S/MIME; DAV sharing, Schedule-Tag, Prefer, add-member, REBIND, jCal/jCard, the time-zone service, RSCALE and working hours; and the zero-access ciphertext API, its folder keys for mailboxes, calendars and address books (proofs, sealing, record checks in Open mode, reseals after moves, binds and rotations, the move-over), its event stream and its Web Push (mail, and calendars and contacts by collection), sealed collection names and colours, hidden object kinds, published free/busy, and calendars shared between zero-access accounts. Its conformance tests for the protocol gaps closed for the Picacho app cover BIND/UNBIND/REBIND with DAV:resource-id across listings, REPORTs and sync-collection; Preference-Applied on add-member POSTs; JMAP `shareWith` pointer patches, sharing on create and sharees; VJOURNALs kept out of JMAP by id and in queries; task waiting, due dates without a start, `recurrenceRule(s)` and acknowledged alerts; mTLS on HTTPS for CalDAV, CardDAV and JMAP; and zero-access send's recipient, sender, hold and rate checks. `tests/client_extensions.rs` adds free-busy-query with prioritised VAVAILABILITY, full-body Email/query over encoded and HTML bodies, and mailbox subscription edges with paged trees. `tests/dav_bind.rs` covers WebDAV bindings (BIND/UNBIND/REBIND, resource-id, parent-set, locks and scheduling across bindings, calendar deletion, export/import, and binds racing deletes and writes; with `PICACHO_TEST_POSTGRES` it checks PostgreSQL's row locking). `tests/dav_links.rs` covers public file links the way the Picacho app uses a Nextcloud server for large attachments (`/remote.php/dav/`, the OCS share API in v1/v2 and XML/JSON, downloads with ranges and validators, refusals, ownership and token scopes, MOVE/overwrite/delete, expiry, revocation and the setting). Set `PICACHO_TEST_POSTGRES=postgres://user@host:port` to run `tests/server_extras.rs` and `tests/client_extensions.rs` on PostgreSQL instead of SQLite (a fresh database per test, made through that server's `postgres` database).
 
 ## Layout
 

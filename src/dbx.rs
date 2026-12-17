@@ -133,6 +133,21 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
             created_at {int} NOT NULL)"),
         s("CREATE INDEX IF NOT EXISTS za_push_subscriptions_acc ON za_push_subscriptions (account_id, device_client_id)"),
         s("CREATE INDEX IF NOT EXISTS za_push_subscriptions_expires ON za_push_subscriptions (expires_at)"),
+        // ---- zero-access calendars and contacts (src/za_collections.rs): whether
+        // collection properties written in plaintext are sealed, the busy
+        // periods an app published, and collections shared with other
+        // zero-access accounts with their folder keys sealed to them.
+        s("CREATE TABLE IF NOT EXISTS za_dav_settings (account_id {int} PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+            seal_props {int} NOT NULL DEFAULT 0, updated {int} NOT NULL)"),
+        s("CREATE TABLE IF NOT EXISTS za_freebusy (account_id {int} PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+            range_start {int} NOT NULL, range_end {int} NOT NULL, periods TEXT NOT NULL, updated {int} NOT NULL)"),
+        s("CREATE TABLE IF NOT EXISTS za_shares (id {id}, owner_account {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            collection_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
+            sharee_account {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, rights TEXT NOT NULL, created_at {int} NOT NULL,
+            UNIQUE (collection_id, sharee_account))"),
+        s("CREATE INDEX IF NOT EXISTS za_shares_sharee ON za_shares (sharee_account)"),
+        s("CREATE TABLE IF NOT EXISTS za_share_keys (share_id {int} NOT NULL REFERENCES za_shares(id) ON DELETE CASCADE,
+            version {int} NOT NULL, sharee_version {int} NOT NULL, sealed TEXT NOT NULL, PRIMARY KEY (share_id, version))"),
         // ---- DAV sharing (src/dav/share.rs)
         s("CREATE TABLE IF NOT EXISTS dav_acl (node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
             grantee_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, access TEXT NOT NULL, PRIMARY KEY (node_id, grantee_id))"),
@@ -219,8 +234,13 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
     // Zero-access push subscriptions (src/jmap/za_events.rs): the mailboxes
     // as each last heard of them.
     let _ = sqlx::query("ALTER TABLE za_push_subscriptions ADD COLUMN baseline TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
+    // ...and what each follows: mail, calendars, contacts.
+    let _ = sqlx::query("ALTER TABLE za_push_subscriptions ADD COLUMN types TEXT NOT NULL DEFAULT 'mail'").execute(&db.pool).await;
     sqlx::query("CREATE INDEX IF NOT EXISTS dav_nodes_resource ON dav_nodes (resource_id)").execute(&db.pool).await?;
     sqlx::query("UPDATE dav_nodes SET resource_id = id WHERE resource_id = 0").execute(&db.pool).await?;
+    // Zero-access accounts' calendar objects don't say whether they're events,
+    // tasks or notes (src/za_collections.rs `hidden_comp`).
+    crate::za_collections::hide_comps(db, None).await?;
     if full_text {
         if let Err(e) = full_text_index(db).await {
             tracing::warn!("full-text index unavailable, searches will scan: {e:#}");

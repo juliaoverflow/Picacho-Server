@@ -55,7 +55,7 @@ fn diff_from_nothing_lists_every_mailbox() {
 #[test]
 fn diff_of_new_mail_names_only_its_mailbox() {
     let new = snap(&[(1, "INBOX", "", 100, 12), (2, "Sent", "\\Sent", 100, 4), (5, "Projects/Secret", "", 100, 7)]);
-    assert_eq!(diff(Some(&base()), &new), Diff { changed: vec![(1, 12)], destroyed: vec![], list_changed: false });
+    assert_eq!(diff(Some(&base()), &new), Diff { changed: vec![(1, 12)], destroyed: vec![], list_changed: false, ..Diff::default() });
     assert_eq!(diff(Some(&base()), &base()), Diff::default());
 }
 
@@ -63,13 +63,13 @@ fn diff_of_new_mail_names_only_its_mailbox() {
 fn diff_of_list_changes() {
     // Renamed: the list changed, no content did.
     let renamed = snap(&[(1, "INBOX", "", 100, 10), (2, "Sent", "\\Sent", 100, 4), (5, "Projects/Done", "", 100, 7)]);
-    assert_eq!(diff(Some(&base()), &renamed), Diff { changed: vec![], destroyed: vec![], list_changed: true });
+    assert_eq!(diff(Some(&base()), &renamed), Diff { changed: vec![], destroyed: vec![], list_changed: true, ..Diff::default() });
     // Created and removed.
     let moved = snap(&[(1, "INBOX", "", 100, 10), (2, "Sent", "\\Sent", 100, 4), (8, "New", "", 200, 1)]);
-    assert_eq!(diff(Some(&base()), &moved), Diff { changed: vec![(8, 1)], destroyed: vec![5], list_changed: true });
+    assert_eq!(diff(Some(&base()), &moved), Diff { changed: vec![(8, 1)], destroyed: vec![5], list_changed: true, ..Diff::default() });
     // A new UIDVALIDITY: everything in it is new, even at the same modseq.
     let reset = snap(&[(1, "INBOX", "", 101, 10), (2, "Sent", "\\Sent", 100, 4), (5, "Projects/Secret", "", 100, 7)]);
-    assert_eq!(diff(Some(&base()), &reset), Diff { changed: vec![(1, 10)], destroyed: vec![], list_changed: true });
+    assert_eq!(diff(Some(&base()), &reset), Diff { changed: vec![(1, 10)], destroyed: vec![], list_changed: true, ..Diff::default() });
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn q(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 
 #[test]
 fn stream_options() {
-    assert_eq!(options(&q(&[]), None), Ok(Options { ping: Some(30), close_after_state: false, since: None }));
+    assert_eq!(options(&q(&[]), None), Ok(Options { types: Types::MAIL, ping: Some(30), close_after_state: false, since: None }));
     assert_eq!(options(&q(&[("ping", "0")]), None).unwrap().ping, None);
     assert_eq!(options(&q(&[("ping", "1")]), None).unwrap().ping, Some(5));
     assert_eq!(options(&q(&[("ping", "100000")]), None).unwrap().ping, Some(300));
@@ -245,4 +245,83 @@ fn verification_pushes_are_rate_limited_per_account() {
     }
     assert!(!push::verification_allowed(account));
     assert!(push::verification_allowed(-6162));
+}
+
+fn with_colls(types: Types, colls: &[(i64, &str, &str, i64)]) -> Snapshot {
+    let mut s = base();
+    s.types = types;
+    for (id, kind, props, token) in colls {
+        s.insert_collection(*id, kind, props, "", *token);
+    }
+    s
+}
+
+const ALL: Types = Types { mail: true, calendars: true, contacts: true };
+
+#[test]
+fn types_parse_and_say_what_they_need() {
+    assert_eq!(Types::parse("mail"), Ok(Types::MAIL));
+    assert_eq!(Types::parse("calendars, contacts").unwrap().to_text(), "calendars,contacts");
+    assert!(Types::parse("").is_err());
+    assert!(Types::parse("mail,files").is_err());
+    assert_eq!(Types::from_json(None), Ok(Types::MAIL));
+    assert_eq!(Types::from_json(Some(&json!(["calendars"]))).unwrap().to_text(), "calendars");
+    assert!(Types::from_json(Some(&json!("calendars"))).is_err());
+    assert!(Types::from_json(Some(&json!([]))).is_err());
+    assert_eq!(options(&q(&[("types", "mail,calendars")]), None).unwrap().types, Types { mail: true, calendars: true, contacts: false });
+    assert!(options(&q(&[("types", "nope")]), None).is_err());
+}
+
+#[test]
+fn mail_alone_is_as_before() {
+    // States, stored baselines and events of mail-only followers don't change.
+    let s = base();
+    assert!(s.to_text().starts_with('['));
+    let v = change_json(9, "st", &diff(None, &s));
+    assert!(v.get("collectionsChanged").is_none(), "{v}");
+}
+
+#[test]
+fn collections_are_told_by_id_and_sync_token() {
+    let old = with_colls(ALL, &[(20, "calendar", "{}", 5), (21, "addressbook", "{}", 2)]);
+    assert_ne!(old.state(&KEY, 9), base().state(&KEY, 9), "following collections changes the state");
+    // An object written: its collection's sync token moves.
+    let new = with_colls(ALL, &[(20, "calendar", "{}", 6), (21, "addressbook", "{}", 2)]);
+    assert_ne!(old.state(&KEY, 9), new.state(&KEY, 9));
+    let d = diff(Some(&old), &new);
+    assert_eq!((d.colls_changed.clone(), d.colls_list_changed), (vec![(20, 6)], false));
+    let v = change_json(9, "st", &d);
+    assert_eq!(v["changed"], json!({"c20": 6}));
+    assert_eq!(v["collectionsChanged"], false);
+    // Renamed (its sealed name changed), made, removed: the list changed.
+    let renamed = with_colls(ALL, &[(20, "calendar", "{\"za_sealed\":1}", 6), (21, "addressbook", "{}", 2)]);
+    assert!(diff(Some(&new), &renamed).colls_list_changed);
+    let gone = with_colls(ALL, &[(20, "calendar", "{}", 6), (22, "calendar", "{}", 0)]);
+    let d = diff(Some(&new), &gone);
+    assert_eq!((d.colls_changed.clone(), d.colls_destroyed.clone(), d.colls_list_changed), (vec![(22, 0)], vec![21], true));
+    let v = change_json(9, "st", &d);
+    assert_eq!(v["destroyed"], json!(["c21"]));
+    // From nothing known: every collection, and look at the list.
+    let v = change_json(9, "st", &diff(None, &new));
+    assert_eq!(v["changed"]["c21"], 2);
+    assert_eq!(v["collectionsChanged"], true);
+    // Stored with a push subscription and read back, state and all.
+    let text = new.to_text();
+    assert_eq!(Snapshot::from_text(&text), Some(new.clone()));
+    assert_eq!(Snapshot::from_text(&text).unwrap().state(&KEY, 9), new.state(&KEY, 9));
+    // A baseline following other types is no baseline.
+    let mail_only = base();
+    assert!(diff(Some(&mail_only), &new).colls_list_changed);
+}
+
+#[test]
+fn a_collections_push_too_large_says_look_again() {
+    let mut many = Snapshot::with_types(Types { mail: false, calendars: true, contacts: false });
+    for i in 0..400 {
+        many.insert_collection(i, "calendar", "{}", "", i * 1000);
+    }
+    let v = push_json(9, "st", &diff(None, &many));
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["collectionsChanged"], true);
+    assert_eq!(v["mailboxesChanged"], false);
 }

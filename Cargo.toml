@@ -94,7 +94,10 @@ p256 = { version = "0.14", features = ["ecdh"] }
 # https://github.com/pinaltech/Picacho-Patches (branch vendor-split-dev).
 # Authentication-Results entries for methods mail-auth doesn't build
 # (`with_raw_result`), so BIMI's `bimi=` is in the header and in ARC seals.
-mail-auth = { git = "https://github.com/pinaltech/Picacho-Patches", branch = "vendor-split-dev" }
+# Temporarily the local checkout, until mail-auth 0.17.1 (Picacho-Patches #10)
+# is on vendor-split-dev; then back to:
+# mail-auth = { git = "https://github.com/pinaltech/Picacho-Patches", branch = "vendor-split-dev" }
+mail-auth = { path = "../Picacho-Patches/mail-auth/crate" }
 
 [profile.release]
 lto = "thin"
