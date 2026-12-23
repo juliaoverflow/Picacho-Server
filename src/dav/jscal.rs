@@ -2080,13 +2080,49 @@ fn place_prop(name: &str, place: &Value) -> Option<Prop> {
     Some(Prop { name: name.into(), params: vec![("VALUE".into(), "uri".into())], value: geo })
 }
 
-/// EMAIL or TEL values with their PREF, whether they're derived, and
-/// their label.
-fn vcard_values(c: &Comp, name: &str) -> Vec<(String, Option<i64>, bool, Option<String>)> {
-    c.props_named(name)
-        .map(|x| (unescape(&x.value).trim().trim_start_matches("tel:").to_string(), x.param("PREF").and_then(|p| p.parse().ok()), is_derived(x), label_of(c, x)))
-        .filter(|(v, _, _, _)| !v.is_empty())
-        .collect()
+/// EMAIL or TEL lines with their values, in the order their ids count.
+fn vcard_values<'a>(c: &'a Comp, name: &'a str) -> Vec<(String, &'a Prop)> {
+    c.props_named(name).map(|x| (unescape(&x.value).trim().trim_start_matches("tel:").to_string(), x)).filter(|(v, _)| !v.is_empty()).collect()
+}
+
+/// TEL's TYPE values and the JSContact phone features they are (RFC 9555
+/// §2.7.1).
+const PHONE_FEATURES: [(&str, &str); 8] = [
+    ("cell", "mobile"), ("voice", "voice"), ("text", "text"), ("fax", "fax"), ("pager", "pager"), ("video", "video"), ("textphone", "textphone"), ("main-number", "main-number"),
+];
+
+/// A line's TYPE values, lowercase.
+fn types_of(pr: &Prop) -> Vec<String> {
+    pr.params.iter().filter(|(k, _)| k.eq_ignore_ascii_case("TYPE")).flat_map(|(_, v)| v.split(',')).map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect()
+}
+
+/// The parameters of an EMAIL or TEL line for entry `x`: its contexts,
+/// features and preference, with what JSContact doesn't say (TYPE=INTERNET,
+/// X- parameters) from the line it was, `old`.
+fn value_params(name: &str, x: &Value, old: Option<&Prop>) -> Vec<(String, String)> {
+    let mut types: Vec<String> = type_param(x).into_iter().flat_map(|(_, t)| t.split(',').map(String::from).collect::<Vec<_>>()).collect();
+    let phone = name == "TEL";
+    if phone {
+        let on = true_keys(&x["features"]);
+        types.extend(PHONE_FEATURES.iter().filter(|(_, f)| on.iter().any(|o| o == f)).map(|(t, _)| t.to_ascii_uppercase()));
+    }
+    let had = old.map(types_of).unwrap_or_default();
+    let pref = pref_param(x);
+    // vCard 3.0's way of saying PREF=1.
+    let pref_type = x["pref"] == 1 && had.iter().any(|t| t == "pref");
+    for t in had {
+        let said = matches!(t.as_str(), "work" | "home") || (phone && PHONE_FEATURES.iter().any(|(n, _)| *n == t)) || (t == "pref" && !pref_type);
+        if !said {
+            types.push(t.to_ascii_uppercase());
+        }
+    }
+    let mut params: Vec<(String, String)> = vec![];
+    if !types.is_empty() {
+        params.push(("TYPE".into(), types.join(",")));
+    }
+    params.extend(pref.filter(|_| !pref_type));
+    params.extend(old.into_iter().flat_map(|p| &p.params).filter(|(k, _)| k.to_ascii_uppercase().starts_with("X-")).cloned());
+    params
 }
 
 /// A vCard as a JSContact Card, with other languages' versions of its
@@ -2176,15 +2212,23 @@ fn card_json(c: &Comp) -> Map<String, Value> {
         let m: Map<String, Value> = vcard_values(c, name)
             .into_iter()
             .enumerate()
-            .map(|(i, (v, pref, derived, label))| {
+            .map(|(i, (v, line))| {
                 let mut e = json!({"@type": ty, field: v});
-                if let Some(pr) = pref {
+                let types = types_of(line);
+                if let Some(ctx) = contexts_of(line) {
+                    e["contexts"] = ctx;
+                }
+                let features: Map<String, Value> = PHONE_FEATURES.iter().filter(|(t, _)| name == "TEL" && types.iter().any(|x| x == t)).map(|(_, f)| (f.to_string(), json!(true))).collect();
+                if !features.is_empty() {
+                    e["features"] = Value::Object(features);
+                }
+                if let Some(pr) = line.param("PREF").and_then(|p| p.parse::<i64>().ok()).or(types.iter().any(|t| t == "pref").then_some(1)) {
                     e["pref"] = json!(pr);
                 }
-                if derived {
+                if is_derived(line) {
                     e["vCardParams"] = json!({"derived": "true"});
                 }
-                if let Some(l) = label {
+                if let Some(l) = label_of(c, line) {
                     e["label"] = json!(l);
                 }
                 (format!("{prefix}{}", i + 1), e)
@@ -2586,20 +2630,29 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             set_all(&mut c, prop, line.into_iter().collect());
         }
     }
-    for (key, field, name) in [("emails", "address", "EMAIL"), ("phones", "number", "TEL")] {
+    for (key, field, name, prefix) in [("emails", "address", "EMAIL", "e"), ("phones", "number", "TEL", "t")] {
         let Some(m) = o.get(key) else { continue };
-        let mut v: Vec<(i64, String, Option<i64>, &Value)> = m
+        let lines = card.map(|c| vcard_values(c, name)).unwrap_or_default();
+        // The line an entry was: the one with its value, else its id's.
+        let line_of = |id: &str, value: &str| {
+            let by_id = || id.strip_prefix(prefix)?.parse::<usize>().ok()?.checked_sub(1).and_then(|i| lines.get(i));
+            lines.iter().find(|(v, _)| v == value).or_else(by_id).map(|(_, p)| *p)
+        };
+        let mut v: Vec<(i64, String, Option<&Prop>, &Value)> = m
             .as_object()
             .into_iter()
             .flatten()
-            .filter_map(|(_, e)| Some((e["pref"].as_i64().unwrap_or(100), e[field].as_str()?.to_string(), e["pref"].as_i64(), e)))
+            .filter_map(|(id, e)| {
+                let value = e[field].as_str()?.to_string();
+                Some((e["pref"].as_i64().unwrap_or(100), value.clone(), line_of(id, &value), e))
+            })
             .collect();
         v.sort_by_key(|x| x.0);
         let props = v
             .into_iter()
-            .flat_map(|(_, val, pref, e)| {
+            .flat_map(|(_, val, old, e)| {
                 let value = escape(&val);
-                let mut params: Vec<(String, String)> = pref.map(|n| vec![("PREF".into(), n.to_string())]).unwrap_or_default();
+                let mut params = value_params(name, e, old);
                 params.extend(derived_param(card, v4, name, &value, e));
                 labels.label(Prop { name: name.into(), params, value }, e)
             })

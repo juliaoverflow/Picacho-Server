@@ -37,6 +37,20 @@ fn tasks_roundtrip() {
     assert_eq!(to_jstask(&cal2).unwrap()["progress"], "failed");
 }
 
+/// RFC 10051 §11.2: STATUS has both values of its own.
+#[test]
+fn failed_and_pending_are_the_same_over_caldav() {
+    let cal = apply_jstask(None, &obj(json!({"title": "Deliver", "progress": "in-process"}))).unwrap();
+    for (progress, status) in [("failed", "STATUS:FAILED\r\n"), ("pending", "STATUS:PENDING\r\n")] {
+        let t = text(&apply_jstask(Some(&cal), &obj(json!({"progress": progress}))).unwrap());
+        assert!(t.contains(status) && !t.contains("X-JMAP-PROGRESS"), "{t}");
+        assert_eq!(to_jstask(&ical::parse(&t).unwrap()).unwrap()["progress"], progress);
+    }
+    // As kept before STATUS:FAILED was written.
+    let old = text(&cal).replace("STATUS:IN-PROCESS", "STATUS:CANCELLED\r\nX-JMAP-PROGRESS:failed");
+    assert_eq!(to_jstask(&ical::parse(&old).unwrap()).unwrap()["progress"], "failed");
+}
+
 #[test]
 fn waiting_is_bridged_both_ways() {
     // JMAP -> CalDAV: still to do, marked as the app marks it.

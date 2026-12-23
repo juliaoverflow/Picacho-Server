@@ -145,7 +145,7 @@ impl Conn {
         loop {
             let line = self.read_line(max_line).await?;
             if first {
-                append = is_append(&line);
+                append = takes_message(&line);
             }
             let limit = if append { big_literal } else { max_literal };
             first = false;
@@ -176,13 +176,14 @@ impl Conn {
     }
 }
 
-fn is_append(line: &[u8]) -> bool {
+/// Whether the command's literal is a message: APPEND and REPLACE (RFC 8508).
+fn takes_message(line: &[u8]) -> bool {
     let up: Vec<u8> = line.iter().take(64).map(|c| c.to_ascii_uppercase()).collect();
     let mut parts = up.split(|c| *c == b' ');
     parts.next();
     match parts.next() {
-        Some(b"APPEND") => true,
-        Some(b"UID") => false,
+        Some(b"APPEND" | b"REPLACE") => true,
+        Some(b"UID") => parts.next() == Some(b"REPLACE"),
         _ => false,
     }
 }

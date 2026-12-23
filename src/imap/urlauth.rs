@@ -182,7 +182,8 @@ pub async fn fetch_ext(state: &State, url: &str, reader: Option<&Account>, submi
     if !allowed {
         return Ok(None);
     }
-    let name = crate::imap::normalize_mailbox(&u.mailbox);
+    let boxes = state.db.list_mailboxes(owner.id).await?;
+    let name = crate::imap::utf7::stored_name(&boxes, &crate::imap::normalize_mailbox(&u.mailbox));
     let Some(mb) = state.db.mailbox(owner.id, &name).await? else { return Ok(None) };
     if u.uidvalidity.is_some_and(|v| v != mb.uidvalidity) {
         return Ok(None);

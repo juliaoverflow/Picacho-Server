@@ -706,3 +706,18 @@ fn unused_timezones_are_dropped() {
     let out = ical::serialize(&apply_jscalendar(Some(&cal), &o).unwrap());
     assert!(out.contains("TZID:Europe/Paris") && out.contains("X-OCC:1"), "{out}");
 }
+
+#[test]
+fn email_and_phone_types_survive_an_edit() {
+    let card = ical::parse("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana\r\nEMAIL;TYPE=INTERNET,WORK,PREF:ana@x.test\r\nEMAIL;TYPE=home;X-SEEN=1:ana@home.test\r\nTEL;TYPE=CELL;TYPE=VOICE:+34 600\r\nEND:VCARD\r\n").unwrap();
+    let mut o = to_jscontact(&card);
+    assert_eq!(o["emails"]["e1"], json!({"@type": "EmailAddress", "address": "ana@x.test", "contexts": {"work": true}, "pref": 1}));
+    assert_eq!(o["phones"]["t1"]["features"], json!({"mobile": true, "voice": true}));
+    o["emails"]["e1"]["address"] = json!("ana@y.test");
+    o["phones"]["t1"]["features"] = json!({"fax": true});
+    let out = ical::serialize(&apply_jscontact(Some(&card), &o).unwrap());
+    let line = |v: &str| out.lines().find(|l| l.ends_with(v)).unwrap_or_else(|| panic!("no {v}: {out}")).to_ascii_uppercase();
+    assert!(["INTERNET", "WORK", "PREF"].iter().all(|t| line(":ana@y.test").contains(t)), "{out}");
+    assert!(line(":ana@home.test").contains("HOME") && line(":ana@home.test").contains("X-SEEN=1"), "{out}");
+    assert!(line("+34 600").contains("FAX") && !line("+34 600").contains("CELL") && !line("+34 600").contains("VOICE"), "{out}");
+}

@@ -1,7 +1,7 @@
 //! JMAP for Tasks (draft-ietf-jmap-tasks): Task objects are the VTODOs of
 //! the CalDAV store, as JSCalendar Tasks (RFC 8984 5.2). On top of what
-//! events share, a task has `progress` (VTODO STATUS, with `failed` kept
-//! as `X-JMAP-PROGRESS`), `progressUpdated` (COMPLETED or LAST-MODIFIED),
+//! events share, a task has `progress` (VTODO STATUS, with RFC
+//! 10051's FAILED and PENDING), `progressUpdated` (COMPLETED or LAST-MODIFIED),
 //! `estimatedDuration` and Picacho's `pinal.tech:waiting` (RFC 8984 3.3
 //! vendor property: waiting on others, kept as NEEDS-ACTION with
 //! `X-PICACHO-TASK-STATUS:WAITING`, as the Picacho app writes over
@@ -45,10 +45,13 @@ fn to_do(c: &Comp) -> bool {
 /// in place of the Event `status`.
 pub(crate) fn task_fields(c: &Comp, o: &mut Map<String, Value>) {
     let status = c.prop("STATUS").map(|s| s.value.trim().to_ascii_uppercase()).unwrap_or_default();
+    // How `failed` was kept before STATUS:FAILED.
     let failed = c.prop("X-JMAP-PROGRESS").is_some_and(|x| x.value.trim().eq_ignore_ascii_case("failed"));
     let progress = match status.as_str() {
         "COMPLETED" => "completed",
         "IN-PROCESS" => "in-process",
+        "FAILED" => "failed",
+        "PENDING" => "pending",
         "CANCELLED" if failed => "failed",
         "CANCELLED" => "cancelled",
         _ if c.prop("COMPLETED").is_some() => "completed",
@@ -80,14 +83,16 @@ pub(crate) fn apply_task_fields(c: &mut Comp, o: &Map<String, Value>) -> Result<
             _ => return Err("progress must be a string".into()),
         };
         let status = match p {
-            "needs-action" | "pending" => "NEEDS-ACTION",
+            "needs-action" => "NEEDS-ACTION",
+            "pending" => "PENDING",
             "in-process" => "IN-PROCESS",
             "completed" => "COMPLETED",
-            "failed" | "cancelled" => "CANCELLED",
+            "failed" => "FAILED",
+            "cancelled" => "CANCELLED",
             other => return Err(format!("Unknown progress {}", other.chars().take(64).collect::<String>())),
         };
         set(c, "STATUS", Some(prop("STATUS", status)));
-        set(c, "X-JMAP-PROGRESS", (p == "failed").then(|| prop("X-JMAP-PROGRESS", "failed")));
+        set(c, "X-JMAP-PROGRESS", None);
         if p == "completed" {
             if c.prop("COMPLETED").is_none() {
                 let when = o.get("progressUpdated").and_then(|v| v.as_str()).and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&chrono::Utc)).unwrap_or_else(chrono::Utc::now);

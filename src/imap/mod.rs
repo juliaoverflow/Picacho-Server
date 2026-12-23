@@ -1968,7 +1968,14 @@ impl Session {
     async fn multisearch(&mut self, args: &[Arg]) -> anyhow::Result<Resp> {
         let mut i = 0;
         let acc = self.account_id();
-        let all = self.state.db.list_mailboxes(acc).await?;
+        let mut all = self.state.db.list_mailboxes(acc).await?;
+        let me = self.account.as_ref().map(|a| a.email.clone()).unwrap_or_default();
+        for (owner, mut mb, rights) in self.state.db.shared_with(&me, acc).await? {
+            if rights.contains('r') {
+                mb.name = format!("{}/{owner}/{}", acl::SHARED, mb.name);
+                all.push(mb);
+            }
+        }
         let subs: HashSet<String> = self.state.db.subscriptions(acc).await?.into_iter().collect();
         let mut targets: Vec<Mailbox> = vec![];
         if args.first().and_then(|a| a.as_atom()).is_some_and(|a| a.eq_ignore_ascii_case("IN")) {
@@ -1992,7 +1999,7 @@ impl Session {
                     let hit = match kind.as_str() {
                         "SELECTED" => self.sel.as_ref().is_some_and(|s| s.mb.id == mb.id),
                         "INBOXES" => mb.name == "INBOX",
-                        "PERSONAL" => true,
+                        "PERSONAL" => mb.account_id == acc,
                         "SUBSCRIBED" => subs.contains(&mb.name),
                         "MAILBOXES" => names.contains(&mb.name),
                         "SUBTREE" => names.iter().any(|n| mb.name == *n || mb.name.starts_with(&format!("{n}/"))),
@@ -2313,11 +2320,17 @@ impl Session {
         let Some(path) = url.strip_prefix('/') else { return Ok(None) };
         let mut parts = path.split("/;");
         let mbpart = parts.next().unwrap_or("");
-        let (mbname, validity) = match mbpart.split_once(";uidvalidity=") {
-            Some((n, v)) => (n, v.parse::<i64>().ok()),
+        const VALIDITY: &str = ";uidvalidity=";
+        let (mbname, validity) = match mbpart.to_ascii_lowercase().find(VALIDITY) {
+            Some(i) => (&mbpart[..i], mbpart[i + VALIDITY.len()..].parse::<i64>().ok()),
             None => (mbpart, None),
         };
-        let name = normalize_mailbox(&pct_decode(mbname));
+        // UTF-8 (RFC 5092 §3), or the stored form some clients write.
+        let name = pct_decode(mbname);
+        let found = match self.resolve_mb(&normalize_mailbox(&utf7::encode(&name))).await? {
+            Some(m) => Some(m),
+            None => self.resolve_mb(&normalize_mailbox(&name)).await?,
+        };
         let (mut uid, mut section, mut partial) = (None, String::new(), None);
         for p in parts {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
@@ -2332,7 +2345,7 @@ impl Session {
             }
         }
         let Some(uid) = uid else { return Ok(None) };
-        let Some((mb, rights)) = self.resolve_mb(&name).await? else { return Ok(None) };
+        let Some((mb, rights)) = found else { return Ok(None) };
         if !rights.contains('r') {
             return Ok(None);
         }
@@ -3602,8 +3615,7 @@ impl Session {
             }
             i = 1;
         }
-        let Some(name) = args.get(i).and_then(|a| a.string()) else { return Ok(Resp::Bad("Missing mailbox.".into())) };
-        let name = if name.is_empty() { String::new() } else { normalize_mailbox(name.trim_end_matches(DELIM)) };
+        let Some(name) = self.mailbox_arg(args.get(i)) else { return Ok(Resp::Bad("Missing mailbox.".into())) };
         let entries: Vec<String> = match args.get(i + 1) {
             Some(Arg::List(l)) => l.iter().filter_map(|a| a.string()).collect(),
             Some(a) => a.string().into_iter().collect(),
@@ -3672,8 +3684,7 @@ impl Session {
     }
 
     async fn setmetadata(&mut self, args: &[Arg]) -> anyhow::Result<Resp> {
-        let Some(name) = args.first().and_then(|a| a.string()) else { return Ok(Resp::Bad("Missing mailbox.".into())) };
-        let name = if name.is_empty() { String::new() } else { normalize_mailbox(name.trim_end_matches(DELIM)) };
+        let Some(name) = self.mailbox_arg(args.first()) else { return Ok(Resp::Bad("Missing mailbox.".into())) };
         let Some(Arg::List(pairs)) = args.get(1) else { return Ok(Resp::Bad("Expected a list of entries and values.".into())) };
         let Some((mbid, owner, rights)) = self.metadata_target(&name).await? else {
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
@@ -3700,10 +3711,10 @@ impl Session {
                 }
             }
             let o = if private { me } else { shared_owner };
-            if value.is_some() && self.state.db.metadata_count(mbid, o).await? >= 200 {
+            let rel = if private { &entry[8..] } else { &entry[7..] };
+            if value.is_some() && self.state.db.metadata_count(mbid, o).await? >= 200 && !self.state.db.metadata(mbid, &[o]).await?.iter().any(|(_, n, _)| n == rel) {
                 return Ok(Resp::No("[METADATA TOOMANY] Too many entries.".into()));
             }
-            let rel = if private { &entry[8..] } else { &entry[7..] };
             self.state.db.set_metadata(o, mbid, rel, value.as_deref()).await?;
         }
         Ok(Resp::Ok("Setmetadata completed.".into()))

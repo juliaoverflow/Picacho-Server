@@ -18,6 +18,7 @@ struct Srv {
     state: State,
     smtp: SocketAddr,
     submission: SocketAddr,
+    imap: SocketAddr,
     base: String,
     http: reqwest::Client,
     _dir: tempfile::TempDir,
@@ -43,8 +44,9 @@ async fn server() -> Srv {
     let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let smtp = spawn_listener(state.clone(), any, Proto::Smtp).await.unwrap();
     let submission = spawn_listener(state.clone(), any, Proto::Submission).await.unwrap();
+    let imap = spawn_listener(state.clone(), any, Proto::Imap).await.unwrap();
     let web = picacho_server::web::serve(state.clone(), any).await.unwrap();
-    Srv { state, smtp, submission, base: format!("http://{web}"), http: reqwest::Client::new(), _dir: dir }
+    Srv { state, smtp, submission, imap, base: format!("http://{web}"), http: reqwest::Client::new(), _dir: dir }
 }
 
 impl Srv {
@@ -52,7 +54,7 @@ impl Srv {
         self.state.db.account_by_email(email).await.unwrap().unwrap().id
     }
     async fn jmap(&self, user: &str, calls: Value) -> Value {
-        let using: Vec<String> = ["core", "mail", "submission", "contacts", "principals"].iter().map(|c| format!("urn:ietf:params:jmap:{c}")).collect();
+        let using: Vec<String> = ["core", "mail", "submission", "contacts", "tasks", "principals"].iter().map(|c| format!("urn:ietf:params:jmap:{c}")).collect();
         let r = self.http.post(format!("{}/jmap/api", self.base)).basic_auth(user, Some(PASSWORD)).json(&json!({"using": using, "methodCalls": calls})).send().await.unwrap();
         assert_eq!(r.status(), 200);
         r.json::<Value>().await.unwrap()["methodResponses"].take()
@@ -89,6 +91,39 @@ impl Srv {
             let a = reply(&mut r).await;
             assert!(a.starts_with('2') || a.starts_with("354"), "{l}: {a}");
         }
+    }
+}
+
+struct Imap {
+    r: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    w: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl Imap {
+    async fn login(s: &Srv, user: &str) -> Self {
+        let (r, w) = TcpStream::connect(s.imap).await.unwrap().into_split();
+        let mut c = Imap { r: BufReader::new(r), w };
+        c.r.read_line(&mut String::new()).await.unwrap();
+        c.ok(&format!("LOGIN {user} {PASSWORD}")).await;
+        c
+    }
+    async fn cmd(&mut self, c: &str) -> String {
+        self.w.write_all(format!("t1 {c}\r\n").as_bytes()).await.unwrap();
+        let mut all = String::new();
+        loop {
+            let mut l = vec![];
+            assert!(self.r.read_until(b'\n', &mut l).await.unwrap() > 0, "closed after {all}");
+            let l = String::from_utf8_lossy(&l).into_owned();
+            all.push_str(&l);
+            if l.starts_with("t1 ") {
+                return all;
+            }
+        }
+    }
+    async fn ok(&mut self, c: &str) -> String {
+        let r = self.cmd(c).await;
+        assert!(r.lines().last().unwrap().starts_with("t1 OK"), "{}: {r}", c.chars().take(200).collect::<String>());
+        r
     }
 }
 
@@ -373,4 +408,123 @@ async fn submitted_mail_is_signed_for_colleagues_too() {
         assert_eq!(m.matches("DKIM-Signature:").count(), 1, "{m}");
         assert!(m.contains("d=example.test"), "{m}");
     }
+}
+
+#[tokio::test]
+async fn large_drafts_are_replaced_in_place() {
+    let s = server().await;
+    let mut c = Imap::login(&s, BOB).await;
+    let msg = |n: usize| format!("Subject: draft\r\n\r\n{}\r\n", "0123456789\r\n".repeat(n));
+    c.ok(&format!("APPEND Drafts {{{}+}}\r\n{}", msg(1).len(), msg(1))).await;
+    c.ok("SELECT Drafts").await;
+    for (cmd, n) in [("UID REPLACE 1", 10_000), ("REPLACE 1", 12_000)] {
+        let r = c.ok(&format!("{cmd} Drafts (\\Draft) {{{}+}}\r\n{}", msg(n).len(), msg(n))).await;
+        assert!(r.contains("EXPUNGE") || r.contains("VANISHED"), "{}", &r[..r.len().min(300)]);
+        assert_eq!(s.newest(BOB, "Drafts").await.len(), msg(n).len());
+    }
+    // Other commands keep the small limit.
+    let r = c.cmd(&format!("UID SEARCH SUBJECT {{{}}}", 100_000)).await;
+    assert!(r.contains("TOOBIG"), "{r}");
+}
+
+#[tokio::test]
+async fn messages_are_put_together_from_the_apps_urls() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    s.state.db.create_mailbox(id, "Entw&APw-rfe", "").await.unwrap();
+    s.state.db.create_mailbox(id, "A &- B", "").await.unwrap();
+    let mut c = Imap::login(&s, BOB).await;
+    c.ok("ENABLE UTF8=ACCEPT").await;
+    let body = "Subject: original\r\n\r\nlarge\r\n";
+    for (folder, stored, url) in [("INBOX", "INBOX", "INBOX"), ("Entwürfe", "Entw&APw-rfe", "Entw%C3%BCrfe"), ("A & B", "A &- B", "A%20&%20B")] {
+        c.ok(&format!("APPEND \"{folder}\" {{{}+}}\r\n{body}", body.len())).await;
+        let v = s.state.db.mailbox(id, stored).await.unwrap().unwrap().uidvalidity;
+        // manage/connection.rs `append_forward`.
+        c.ok(&format!("APPEND Sent (\\Seen) CATENATE (TEXT {{12+}}\r\nSubject: f\r\n URL \"/{url};UIDVALIDITY={v}/;UID=1\" TEXT {{3+}}\r\nend)")).await;
+        let sent = s.newest(BOB, "Sent").await;
+        assert!(sent.contains("large\r\nend"), "{folder}: {sent}");
+        assert!(c.cmd(&format!("APPEND Sent CATENATE (URL \"/{url};UIDVALIDITY=1/;UID=1\")")).await.contains("BADURL"));
+        let full = format!("imap://bob%40example.test@mx.example.test/{url};UIDVALIDITY={v}/;UID=1;urlauth=authuser");
+        let r = c.ok(&format!("GENURLAUTH \"{full}\" INTERNAL")).await;
+        let url = r.split('"').nth(1).unwrap().to_string();
+        let r = c.ok(&format!("URLFETCH \"{url}\"")).await;
+        assert!(r.contains("large"), "{folder}: {r}");
+        c.ok(&format!("SETMETADATA \"{folder}\" (/private/comment \"note\")")).await;
+        assert!(c.ok(&format!("GETMETADATA \"{folder}\" /private/comment")).await.contains("note"));
+    }
+}
+
+#[tokio::test]
+async fn a_full_folder_of_entries_can_still_be_edited() {
+    let s = server().await;
+    let mut c = Imap::login(&s, BOB).await;
+    for n in 0..200 {
+        c.ok(&format!("SETMETADATA INBOX (/private/vendor/x/{n} \"a\")")).await;
+    }
+    assert!(c.cmd("SETMETADATA INBOX (/private/vendor/x/new \"a\")").await.contains("TOOMANY"));
+    c.ok("SETMETADATA INBOX (/private/vendor/x/7 \"b\")").await;
+    assert!(c.ok("GETMETADATA INBOX /private/vendor/x/7").await.contains("\"b\""));
+}
+
+#[tokio::test]
+async fn searching_folders_includes_shared_ones() {
+    let s = server().await;
+    let alice = s.id(ALICE).await;
+    for to in [ALICE, BOB] {
+        s.send(None, "cy@elsewhere.test", to, &format!("From: cy@elsewhere.test\r\nTo: {to}\r\nSubject: needle\r\n\r\nhi")).await;
+    }
+    let inbox = s.state.db.mailbox(alice, "INBOX").await.unwrap().unwrap().id;
+    let mut c = Imap::login(&s, BOB).await;
+    let shared = format!("Shared/{ALICE}/INBOX");
+    let named = format!("ESEARCH IN (mailboxes (INBOX \"{shared}\")) SUBJECT needle");
+    // Only listed (`l`), it can't be searched.
+    s.state.db.set_acl(inbox, BOB, "l").await.unwrap();
+    assert!(!c.ok(&named).await.contains("Shared/"));
+    s.state.db.set_acl(inbox, BOB, "lr").await.unwrap();
+    for cmd in [named, "ESEARCH IN (subtree \"Shared\") SUBJECT needle".into()] {
+        let r = c.ok(&cmd).await;
+        assert!(r.contains(&shared), "{cmd}: {r}");
+    }
+    assert!(!c.ok("ESEARCH IN (personal) SUBJECT needle").await.contains("Shared/"));
+    c.ok(&format!("SUBSCRIBE \"{shared}\"")).await;
+    assert!(c.ok("ESEARCH IN (subscribed) SUBJECT needle").await.contains(&shared));
+    c.ok(&format!("SELECT \"{shared}\"")).await;
+    assert!(c.ok("ESEARCH IN (selected) SUBJECT needle").await.contains(&shared));
+}
+
+#[tokio::test]
+async fn dns_suggestions_name_the_jmap_server() {
+    let s = server().await;
+    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    let hash = picacho_server::auth::hash_password(PASSWORD).unwrap();
+    let admin = s.state.db.create_account("admin@example.test", d.id, &hash, "Admin", "admin", 0).await.unwrap();
+    let (token, h, p) = picacho_server::auth::generate_token();
+    s.state.db.create_token(admin, "t", &h, &p, "admin", None).await.unwrap();
+    let r: Value = s.http.get(format!("{}/api/v1/domains/{}", s.base, d.id)).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+    let text = r.to_string();
+    assert!(text.contains("_jmap._tcp.example.test"), "{text}");
+}
+
+#[tokio::test]
+async fn contact_labels_are_kept() {
+    let s = server().await;
+    let bob = format!("a{}", s.id(BOB).await);
+    let r = s.jmap(BOB, json!([["AddressBook/get", {"accountId": bob}, "b"]])).await;
+    let book = r[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+    let r = s.jmap(BOB, json!([
+        ["ContactCard/set", {"accountId": bob, "create": {"c": {"addressBookIds": {book: true}, "name": {"full": "Cy"},
+            "emails": {"e1": {"@type": "EmailAddress", "address": "cy@work.test", "contexts": {"work": true}, "pref": 1}, "e2": {"@type": "EmailAddress", "address": "cy@home.test", "contexts": {"private": true}}},
+            "phones": {"t1": {"@type": "Phone", "number": "+1 555 0100", "contexts": {"work": true}, "features": {"mobile": true, "text": true}}}}}}, "s"],
+        ["ContactCard/get", {"accountId": bob, "ids": ["#c"]}, "g"]])).await;
+    let id = r[0][1]["created"]["c"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let c = &r[1][1]["list"][0];
+    assert_eq!(c["emails"]["e1"]["contexts"], json!({"work": true}), "{r}");
+    assert_eq!(c["emails"]["e2"]["contexts"], json!({"private": true}), "{r}");
+    assert_eq!((&c["phones"]["t1"]["contexts"], &c["phones"]["t1"]["features"]), (&json!({"work": true}), &json!({"mobile": true, "text": true})), "{r}");
+    let r = s.jmap(BOB, json!([
+        ["ContactCard/set", {"accountId": bob, "update": {id.clone(): {"emails/e1/address": "cy@new.test"}}}, "s"],
+        ["ContactCard/get", {"accountId": bob, "ids": [id]}, "g"]])).await;
+    let c = &r[1][1]["list"][0];
+    assert_eq!((&c["emails"]["e1"]["address"], &c["emails"]["e1"]["contexts"]), (&json!("cy@new.test"), &json!({"work": true})), "{r}");
+    assert_eq!(c["emails"]["e2"]["contexts"], json!({"private": true}), "{r}");
 }

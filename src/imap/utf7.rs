@@ -69,8 +69,8 @@ pub fn decode(s: &str) -> Option<String> {
     Some(out)
 }
 
-/// The stored name of the mailbox a Sieve script calls `name` (UTF-8, RFC
-/// 5228 §4.1). A mailbox stored under `name` itself is used where there's
+/// The stored name of the mailbox a Sieve script or IMAP URL calls `name`
+/// (UTF-8: RFC 5228 §4.1, RFC 5092 §3). A mailbox stored under `name` itself is used where there's
 /// no other: scripts written with IMAP's form, and folders made before
 /// names were converted.
 pub fn stored_name(boxes: &[crate::db::Mailbox], name: &str) -> String {

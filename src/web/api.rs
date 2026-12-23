@@ -958,6 +958,10 @@ fn dns_records(state: &State, d: &Domain) -> Value {
     recs.push(json!({"type": "SRV", "name": format!("_imaps._tcp.{}", d.name), "value": format!("0 1 993 {host}."), "purpose": "Client autodiscovery (IMAP)"}));
     recs.push(json!({"type": "SRV", "name": format!("_submissions._tcp.{}", d.name), "value": format!("0 1 465 {host}."), "purpose": "Client autodiscovery (SMTP)"}));
     let web_port = state.config.web.public_url.as_deref().and_then(|u| url::Url::parse(u).ok()).and_then(|u| u.port_or_known_default()).or(state.config.web.listen.first().map(|a| a.port())).unwrap_or(443);
+    if let Some(p) = state.config.listen.pop3s.first() {
+        recs.push(json!({"type": "SRV", "name": format!("_pop3s._tcp.{}", d.name), "value": format!("10 1 {} {host}.", p.port()), "purpose": "Client autodiscovery (POP3)"}));
+    }
+    recs.push(json!({"type": "SRV", "name": format!("_jmap._tcp.{}", d.name), "value": format!("0 1 {web_port} {host}."), "purpose": "Client autodiscovery (JMAP)"}));
     recs.push(json!({"type": "SRV", "name": format!("_caldavs._tcp.{}", d.name), "value": format!("0 1 {web_port} {host}."), "purpose": "Calendar app autodiscovery (CalDAV)"}));
     recs.push(json!({"type": "SRV", "name": format!("_carddavs._tcp.{}", d.name), "value": format!("0 1 {web_port} {host}."), "purpose": "Contacts app autodiscovery (CardDAV)"}));
     recs.push(json!({"type": "TXT", "name": format!("_caldavs._tcp.{}", d.name), "value": "path=/dav/", "purpose": "CalDAV context path"}));
