@@ -206,9 +206,13 @@ pub fn literal_suffix(line: &[u8]) -> Option<(usize, bool)> {
     Some((n, nonsync))
 }
 
+/// How deep lists and search keys may nest: both are read recursively.
+pub const MAX_NESTING: usize = 250;
+
 pub struct Parser<'a> {
     s: &'a [u8],
     pub p: usize,
+    depth: usize,
 }
 
 #[derive(Debug)]
@@ -222,7 +226,7 @@ fn perr<T>(m: &str) -> PResult<T> {
 
 impl<'a> Parser<'a> {
     pub fn new(s: &'a [u8]) -> Self {
-        Self { s, p: 0 }
+        Self { s, p: 0, depth: 0 }
     }
 
     pub fn at_end(&self) -> bool {
@@ -351,12 +355,17 @@ impl<'a> Parser<'a> {
                 Ok(Arg::Lit8(self.literal()?))
             }
             Some(b'(') => {
+                if self.depth >= MAX_NESTING {
+                    return perr("Lists nest too deep");
+                }
+                self.depth += 1;
                 self.p += 1;
                 let mut items = vec![];
                 loop {
                     match self.peek() {
                         Some(b')') => {
                             self.p += 1;
+                            self.depth -= 1;
                             return Ok(Arg::List(items));
                         }
                         Some(b' ') if !items.is_empty() => {

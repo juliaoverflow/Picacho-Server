@@ -202,6 +202,9 @@ struct Tree {
 
 impl Tree {
     fn is_ancestor(&self, anc: usize, mut n: usize) -> bool {
+        if anc != n && self.nodes[anc].children.is_empty() {
+            return false;
+        }
         let mut guard = 0;
         loop {
             if n == anc {
@@ -229,33 +232,33 @@ impl Tree {
     }
 }
 
-fn render(tree: &Tree, n: usize, items: &[Item], uid: bool, out: &mut String) {
-    let node = &tree.nodes[n];
-    match node.msg {
-        Some(m) => {
+fn render(tree: &Tree, root: usize, items: &[Item], uid: bool, out: &mut String) {
+    enum Step {
+        Node(usize),
+        Text(char),
+    }
+    let mut todo = vec![Step::Node(root)];
+    while let Some(step) = todo.pop() {
+        let n = match step {
+            Step::Text(c) => {
+                out.push(c);
+                continue;
+            }
+            Step::Node(n) => n,
+        };
+        let node = &tree.nodes[n];
+        if let Some(m) = node.msg {
             out.push_str(&items[m].id(uid).to_string());
-            match node.children.len() {
-                0 => {}
-                1 => {
-                    out.push(' ');
-                    render(tree, node.children[0], items, uid, out);
-                }
-                _ => {
-                    out.push(' ');
-                    for &c in &node.children {
-                        out.push('(');
-                        render(tree, c, items, uid, out);
-                        out.push(')');
-                    }
-                }
+            if !node.children.is_empty() {
+                out.push(' ');
+            }
+            if let [only] = node.children[..] {
+                todo.push(Step::Node(only));
+                continue;
             }
         }
-        None => {
-            for &c in &node.children {
-                out.push('(');
-                render(tree, c, items, uid, out);
-                out.push(')');
-            }
+        for &c in node.children.iter().rev() {
+            todo.extend([Step::Text(')'), Step::Node(c), Step::Text('(')]);
         }
     }
 }
@@ -301,6 +304,50 @@ pub fn thread_orderedsubject(items: &[Item], uid: bool) -> String {
         out.push(')');
     }
     out
+}
+
+/// The tree under `root`, each node before its children. Threads can be as
+/// deep as a mailbox is long, so they're walked without recursing.
+fn preorder(tree: &Tree, root: usize) -> Vec<usize> {
+    let mut out = vec![];
+    let mut todo = vec![root];
+    while let Some(n) = todo.pop() {
+        out.push(n);
+        todo.extend(tree.nodes[n].children.iter().rev());
+    }
+    out
+}
+
+/// RFC 5256 step (3) for the thread at `root`: containers without a message
+/// go, their children taking their place, except a root with several.
+/// Returns what the root became.
+fn prune(tree: &mut Tree, root: usize) -> Vec<usize> {
+    let mut stands_for: HashMap<usize, Vec<usize>> = HashMap::new();
+    for n in preorder(tree, root).into_iter().rev() {
+        let mut kids = vec![];
+        for k in std::mem::take(&mut tree.nodes[n].children) {
+            for r in stands_for.remove(&k).unwrap_or_default() {
+                tree.nodes[r].parent = Some(n);
+                kids.push(r);
+            }
+        }
+        let keep = tree.nodes[n].msg.is_some() || (n == root && kids.len() > 1);
+        if keep {
+            tree.nodes[n].children = kids;
+            stands_for.insert(n, vec![n]);
+        } else {
+            stands_for.insert(n, kids);
+        }
+    }
+    stands_for.remove(&root).unwrap_or_default()
+}
+
+fn sort_children(tree: &mut Tree, root: usize, key: &dyn Fn(&Tree, usize) -> (i64, i64)) {
+    for n in preorder(tree, root).into_iter().rev() {
+        let mut kids = std::mem::take(&mut tree.nodes[n].children);
+        kids.sort_by_key(|&k| key(tree, k));
+        tree.nodes[n].children = kids;
+    }
 }
 
 pub fn thread_references(items: &[Item], uid: bool) -> String {
@@ -365,37 +412,9 @@ pub fn thread_references(items: &[Item], uid: bool) -> String {
     let mut roots: Vec<usize> = (0..tree.nodes.len()).filter(|&n| tree.nodes[n].parent.is_none()).collect();
 
     // (3) Prune dummies.
-    fn prune(tree: &mut Tree, n: usize, is_root: bool) -> Vec<usize> {
-        let kids = std::mem::take(&mut tree.nodes[n].children);
-        let mut new_kids = vec![];
-        for k in kids {
-            tree.nodes[k].parent = None;
-            for r in prune(tree, k, false) {
-                tree.nodes[r].parent = Some(n);
-                new_kids.push(r);
-            }
-        }
-        tree.nodes[n].children = new_kids;
-        if tree.nodes[n].msg.is_some() {
-            return vec![n];
-        }
-        let kids = tree.nodes[n].children.clone();
-        if kids.is_empty() {
-            return vec![];
-        }
-        if is_root && kids.len() > 1 {
-            return vec![n];
-        }
-        // Promote children.
-        tree.nodes[n].children.clear();
-        for &k in &kids {
-            tree.nodes[k].parent = None;
-        }
-        kids
-    }
     let mut pruned = vec![];
     for r in roots.drain(..) {
-        for x in prune(&mut tree, r, true) {
+        for x in prune(&mut tree, r) {
             tree.nodes[x].parent = None;
             pruned.push(x);
         }
@@ -406,15 +425,6 @@ pub fn thread_references(items: &[Item], uid: bool) -> String {
         let m = tree.nodes[n].msg.or_else(|| tree.nodes[n].children.first().and_then(|c| tree.nodes[*c].msg));
         m.map(|m| (items[m].date(), items[m].msn)).unwrap_or((0, 0))
     };
-    fn sort_children(tree: &mut Tree, n: usize, key: &dyn Fn(&Tree, usize) -> (i64, i64)) {
-        let mut kids = std::mem::take(&mut tree.nodes[n].children);
-        for &k in &kids {
-            sort_children(tree, k, key);
-        }
-        kids.sort_by_key(|&k| key(tree, k));
-        tree.nodes[n].children = kids;
-    }
-
     // (4) Sort the root set (dummies by their first child after sorting).
     for &r in &roots {
         sort_children(&mut tree, r, &date_of);
@@ -515,6 +525,12 @@ mod tests {
     fn references_chain() {
         let items = vec![item(1, "a", &[], "x", 1), item(2, "b", &["a"], "Re: x", 2), item(3, "c", &[], "y", 3)];
         assert_eq!(thread_references(&items, false), "(1 2)(3)");
+    }
+    #[test]
+    fn missing_messages_leave_their_replies_together() {
+        // 1 and 2 answer a message that isn't here; 3 answers 2 through one.
+        let items = vec![item(1, "b", &["a"], "p", 1), item(2, "c", &["a"], "q", 2), item(3, "e", &["a", "c", "d"], "r", 3)];
+        assert_eq!(thread_references(&items, false), "((1)(2 3))");
     }
     #[test]
     fn subject_merge() {

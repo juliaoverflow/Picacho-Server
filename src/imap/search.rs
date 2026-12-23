@@ -1,5 +1,5 @@
 //! SEARCH: key parsing and evaluation.
-use super::proto::Arg;
+use super::proto::{Arg, MAX_NESTING};
 use super::seq::{has_flag, SeqSet};
 use chrono::{NaiveDate, TimeZone};
 
@@ -133,11 +133,12 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
 pub struct KeyParser<'a> {
     args: &'a [Arg],
     pub i: usize,
+    depth: usize,
 }
 
 impl<'a> KeyParser<'a> {
     pub fn new(args: &'a [Arg]) -> Self {
-        Self { args, i: 0 }
+        Self { args, i: 0, depth: 0 }
     }
 
     fn next(&mut self) -> Result<&'a Arg, String> {
@@ -172,10 +173,20 @@ impl<'a> KeyParser<'a> {
     }
 
     pub fn key(&mut self) -> Result<Key, String> {
+        if self.depth >= MAX_NESTING {
+            return Err("Search keys nest too deep".into());
+        }
+        self.depth += 1;
+        let key = self.key_inner();
+        self.depth -= 1;
+        key
+    }
+
+    fn key_inner(&mut self) -> Result<Key, String> {
         let a = self.next()?;
         let atom = match a {
             Arg::List(items) => {
-                let mut sub = KeyParser::new(items);
+                let mut sub = KeyParser { args: items, i: 0, depth: self.depth };
                 return sub.parse_all();
             }
             Arg::Atom(s) => s.to_ascii_uppercase(),
