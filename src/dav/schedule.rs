@@ -125,22 +125,6 @@ fn address(p: &Prop) -> String {
     v.strip_prefix("mailto:").or_else(|| v.strip_prefix("MAILTO:")).unwrap_or(v).trim().to_ascii_lowercase()
 }
 
-/// The account an address delivers to on this server, if any.
-async fn account_for(ctx: &Ctx, addr: &str) -> Result<Option<crate::db::Account>> {
-    let db = &ctx.state.db;
-    if let Some(a) = db.account_by_email(addr).await? {
-        return Ok(a.active.then_some(a));
-    }
-    if let Some(alias) = db.alias_by_source(addr).await?.filter(|a| a.active) {
-        for d in alias.destination.split([',', ' ']).map(str::trim).filter(|d| !d.is_empty()) {
-            if let Some(a) = db.account_by_email(d).await?.filter(|a| a.active) {
-                return Ok(Some(a));
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// The request's media type (one of `CAL_TYPES`) and the VCALENDAR in it.
 /// None: a type the outbox doesn't take; Some(Err): not a valid calendar.
 fn parse_request(ctype: &str, body: &[u8]) -> Option<(&'static str, Result<Comp, String>)> {
@@ -245,7 +229,7 @@ pub async fn outbox_post(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<
         w.open(CALDAV, "recipient");
         w.text_el(DAV, "href", &format!("mailto:{a}"));
         w.close(CALDAV, "recipient");
-        let principal = match account_for(ctx, a).await? {
+        let principal = match super::participant::account_at(&ctx.state, a).await? {
             Some(acc) if lookups || ctx.principal.account_id == Some(acc.id) => super::principal_for_account(&ctx.state, &acc).await?,
             // RFC 3744 / RFC 4791 6.1.1: someone who shared a calendar with this user.
             Some(acc) => match super::principal_for_account(&ctx.state, &acc).await? {

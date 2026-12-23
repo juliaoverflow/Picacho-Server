@@ -294,3 +294,28 @@ async fn the_default_identity_organizes_and_answers() {
     let reply = got.iter().find(|m| m.contains("METHOD:REPLY")).unwrap_or_else(|| panic!("{got:?}"));
     assert!(reply.contains("ACCEPTED:mailto:boss@example.test") && !reply.contains("mailto:bob@example.test"), "{reply}");
 }
+
+#[tokio::test]
+async fn calendar_addresses_list_aliases_preferred_first() {
+    let s = with_aliases().await;
+    let me = format!("/dav/principals/{BOB}/");
+    let props = "<c:calendar-user-address-set/><cs:email-address-set/>";
+    let addresses = |body: &str| -> Vec<String> { texts(body, "href").into_iter().filter(|h| h.starts_with("mailto:")).collect() };
+    let b = s.propfind(BOB, &me, "0", props).await.body;
+    let all = ["mailto:bob@example.test", "mailto:b.jones@example.test", "mailto:boss@example.test"];
+    assert_eq!(addresses(&b), [all, all].concat(), "{b}");
+    assert_eq!(texts(&b, "email-address"), all.map(|a| a.trim_start_matches("mailto:").to_string()));
+    let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null})).await;
+    s.jmap(BOB, "ParticipantIdentity/set", json!({"onSuccessSetIsDefault": r["list"][2]["id"]})).await;
+    let b = s.propfind(BOB, &me, "0", props).await.body;
+    assert_eq!(addresses(&b)[..2], ["mailto:boss@example.test", "mailto:bob@example.test"], "{b}");
+    // Others see the main address; aliases may be private (masked email).
+    let b = s.propfind(AMY, &me, "0", props).await.body;
+    assert_eq!(addresses(&b), ["mailto:bob@example.test", "mailto:bob@example.test"], "{b}");
+
+    // Free/busy asked of an alias, by an organizer at an alias.
+    assert_eq!(s.put(BOB, &format!("{}m.ics", cal(BOB, "default")), "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:m\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261228T090000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").await, 201);
+    let ask = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:f\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261228T000000Z\r\nDTEND:20261229T000000Z\r\nORGANIZER:mailto:amy.w@example.test\r\nATTENDEE:mailto:boss@example.test\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    let r = s.req(AMY, "POST", &cal(AMY, "outbox"), &[("content-type", "text/calendar; charset=utf-8")], ask).await;
+    assert!(r.status == 200 && r.body.contains("20261228T090000Z/20261228T100000Z"), "{}", r.body);
+}

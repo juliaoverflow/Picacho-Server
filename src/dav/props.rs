@@ -557,11 +557,24 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         (CALDAV, "calendar-user-address-set") | (CS, "email-address-set") => match res {
             Res::Principal(p) => {
                 w.open(ns, name);
-                let email = if p.email.is_empty() { p.username.clone() } else { p.email.clone() };
-                if ns == CS {
-                    w.text_el(CS, "email-address", &email);
-                } else {
-                    w.text_el(DAV, "href", &format!("mailto:{email}"));
+                // RFC 6638 2.4.1: the preferred one first. All of them are for
+                // the person and those they share with; others see the main one.
+                let known = p.id == ctx.me().id || share::shares_with(st, ctx.me(), p).await;
+                let emails = match known {
+                    true => itip::own_addresses(st, p).await.unwrap_or_default(),
+                    false => vec![],
+                };
+                let emails = if emails.is_empty() { vec![if p.email.is_empty() { p.username.clone() } else { p.email.clone() }] } else { emails };
+                for email in &emails {
+                    if ns == CS {
+                        w.text_el(CS, "email-address", email);
+                    }
+                    // (The Picacho app reads hrefs in either set.)
+                    if ns == CS || email.contains('@') {
+                        w.text_el(DAV, "href", &format!("mailto:{email}"));
+                    }
+                }
+                if ns == CALDAV {
                     w.text_el(DAV, "href", &href_principal(&p.username));
                 }
                 w.close(ns, name);
