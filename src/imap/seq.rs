@@ -85,7 +85,24 @@ impl SeqSet {
     }
 
     pub fn contains(&self, n: i64, max: i64) -> bool {
-        self.resolve(max).iter().any(|&(a, b)| n >= a && n <= b)
+        let at = |x: i64| if x == STAR { max } else { x };
+        self.0.iter().any(|&(a, b)| {
+            let (a, b) = (at(a), at(b));
+            n >= a.min(b) && n <= a.max(b)
+        })
+    }
+
+    /// Whether the set names the last message (`*`), whichever that is.
+    pub fn has_star(&self) -> bool {
+        self.0.iter().any(|&(a, b)| a == STAR || b == STAR)
+    }
+
+    /// This set of message numbers as the UIDs those messages have now, in
+    /// `uids`. Numbers past the end name nothing.
+    pub fn to_uids(&self, uids: &[i64]) -> SeqSet {
+        let last = uids.len() as i64;
+        let ranges = self.resolve(last).into_iter().filter(|&(a, _)| a >= 1 && a <= last);
+        SeqSet(ranges.map(|(a, b)| (uids[a as usize - 1], uids[b.min(last) as usize - 1])).collect())
     }
 }
 
@@ -160,5 +177,15 @@ mod tests {
         let u = SeqSet::parse("100:*").unwrap();
         assert_eq!(u.uid_indices(&[1, 5, 50]), vec![2]);
         assert_eq!(compress(&[1, 2, 3, 5, 7, 8]), "1:3,5,7:8");
+        assert!(u.contains(50, 50) && u.contains(100, 120) && !u.contains(5, 50));
+    }
+    #[test]
+    fn numbers_become_uids() {
+        let s = SeqSet::parse("2:3,5:9,*").unwrap();
+        assert!(s.has_star());
+        let u = s.to_uids(&[10, 20, 30, 40, 50]);
+        assert_eq!(u, SeqSet(vec![(20, 30), (50, 50), (50, 50)]));
+        assert!(!u.has_star());
+        assert_eq!(s.to_uids(&[]), SeqSet(vec![]));
     }
 }

@@ -45,9 +45,61 @@ pub enum Key {
     Fuzzy(Box<Key>),
     /// ANNOTATE (RFC 5257): `ANNOTATION entry attribute value`.
     Annotation(String, String, Vec<u8>),
+    /// These UIDs: a saved result as it was when a context was opened.
+    Among(std::sync::Arc<std::collections::HashSet<i64>>),
 }
 
 impl Key {
+    fn any(&self, f: &dyn Fn(&Key) -> bool) -> bool {
+        f(self)
+            || match self {
+                Key::Not(k) | Key::Fuzzy(k) => k.any(f),
+                Key::Or(a, b) => a.any(f) || b.any(f),
+                Key::And(v) => v.iter().any(|k| k.any(f)),
+                _ => false,
+            }
+    }
+
+    /// Whether changes to a message (what raises its MODSEQ) can change the
+    /// answer. Its content, dates and size never change.
+    pub fn follows_changes(&self) -> bool {
+        self.any(&|k| matches!(k, Key::Flag(..) | Key::Keyword(..) | Key::New | Key::ModSeq(_) | Key::Annotation(..)))
+    }
+
+    /// Whether the answer depends on which message is the last (`UID 5:*`).
+    pub fn follows_last(&self) -> bool {
+        self.any(&|k| matches!(k, Key::Uid(s) if s.has_star()))
+    }
+
+    /// The ages, in seconds, at which a message's answer changes (WITHIN).
+    pub fn ages(&self) -> Vec<i64> {
+        let found = std::cell::RefCell::new(vec![]);
+        self.any(&|k| {
+            if let Key::Older(n) | Key::Younger(n) = k {
+                found.borrow_mut().push(*n);
+            }
+            false
+        });
+        let mut ages = found.into_inner();
+        ages.sort_unstable();
+        ages.dedup();
+        ages
+    }
+
+    /// The key with message numbers and `$` meaning the messages they name
+    /// now (RFC 5267 4.3), whatever happens to the mailbox later.
+    pub fn pinned(&self, uids: &[i64], saved: &std::sync::Arc<std::collections::HashSet<i64>>) -> Key {
+        match self {
+            Key::Seq(s) => Key::Uid(s.to_uids(uids)),
+            Key::Saved => Key::Among(saved.clone()),
+            Key::Not(k) => Key::Not(Box::new(k.pinned(uids, saved))),
+            Key::Fuzzy(k) => Key::Fuzzy(Box::new(k.pinned(uids, saved))),
+            Key::Or(a, b) => Key::Or(Box::new(a.pinned(uids, saved)), Box::new(b.pinned(uids, saved))),
+            Key::And(v) => Key::And(v.iter().map(|k| k.pinned(uids, saved)).collect()),
+            k => k.clone(),
+        }
+    }
+
     /// Whether the criteria use MODSEQ (enables CONDSTORE).
     pub fn uses_modseq(&self) -> bool {
         match self {
@@ -424,8 +476,35 @@ fn eval_fuzzy(k: &Key, c: &Ctx) -> bool {
     }
 }
 
+/// The answer where it doesn't take the message's content to know it.
+pub fn eval_without_content(k: &Key, c: &Ctx) -> Option<bool> {
+    match k {
+        Key::Fuzzy(k) => eval_without_content(k, c),
+        Key::Not(k) => eval_without_content(k, c).map(|b| !b),
+        Key::Or(a, b) => match (eval_without_content(a, c), eval_without_content(b, c)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        },
+        Key::And(v) => {
+            let mut known = Some(true);
+            for k in v {
+                match eval_without_content(k, c) {
+                    Some(false) => return Some(false),
+                    None => known = None,
+                    Some(true) => {}
+                }
+            }
+            known
+        }
+        k if k.needs_content() => None,
+        k => Some(eval(k, c)),
+    }
+}
+
 pub fn eval(k: &Key, c: &Ctx) -> bool {
     match k {
+        Key::Among(uids) => uids.contains(&c.uid),
         Key::Fuzzy(inner) => eval_fuzzy(inner, c),
         Key::All => true,
         Key::Flag(f, want) => has_flag(c.flags, f) == *want,

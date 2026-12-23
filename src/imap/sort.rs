@@ -1,6 +1,6 @@
 //! SORT (RFC 5256, RFC 5957 DISPLAY) and THREAD (ORDEREDSUBJECT, REFERENCES).
+use super::search::Comparator;
 use crate::mime::{EmailAddr, Meta};
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 pub struct Item {
@@ -137,54 +137,70 @@ fn display(key: &str, a: &[EmailAddr]) -> String {
         .to_lowercase()
 }
 
-fn key_cmp(a: &Item, b: &Item, c: Crit, cmp: Option<super::search::Comparator>) -> Ordering {
-    if let Some(k) = cmp {
-        let s = |x: &Item| -> Option<String> {
-            Some(match c {
-                Crit::Subject => x.meta.base_subject.clone(),
-                Crit::From => mailbox_part(&x.meta.sort_from, &x.meta.from),
-                Crit::To => mailbox_part(&x.meta.sort_to, &x.meta.to),
-                Crit::Cc => mailbox_part(&x.meta.sort_cc, &x.meta.cc),
-                Crit::DisplayFrom => display(&x.meta.display_from, &x.meta.from),
-                Crit::DisplayTo => display(&x.meta.display_to, &x.meta.to),
-                Crit::Annotation(n) => x.ann.get(n).cloned().unwrap_or_default(),
-                _ => return None,
-            })
-        };
-        if let (Some(x), Some(y)) = (s(a), s(b)) {
-            return k.key(&x).cmp(&k.key(&y));
-        }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Value {
+    Number(i64),
+    Text(Box<str>),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Ranked {
+    Up(Value),
+    Down(std::cmp::Reverse<Value>),
+}
+
+/// Where a message goes under one set of criteria. Compares only with keys
+/// made from the same criteria and comparator; equal ones go in mailbox order.
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SortKey(Box<[Ranked]>);
+
+impl SortKey {
+    pub fn new(item: &Item, crits: &[(Crit, bool)], cmp: Option<Comparator>) -> SortKey {
+        SortKey(
+            crits
+                .iter()
+                .map(|&(c, reverse)| {
+                    let v = value(item, c, cmp);
+                    if reverse { Ranked::Down(std::cmp::Reverse(v)) } else { Ranked::Up(v) }
+                })
+                .collect(),
+        )
     }
-    match c {
-        Crit::Annotation(n) => a.ann.get(n).map(|s| s.to_uppercase()).cmp(&b.ann.get(n).map(|s| s.to_uppercase())),
-        Crit::Arrival => a.internal.cmp(&b.internal),
-        Crit::Date => a.date().cmp(&b.date()),
-        Crit::Size => a.size.cmp(&b.size),
-        Crit::Subject => a.meta.base_subject.to_ascii_uppercase().cmp(&b.meta.base_subject.to_ascii_uppercase()),
-        Crit::From => mailbox_part(&a.meta.sort_from, &a.meta.from).cmp(&mailbox_part(&b.meta.sort_from, &b.meta.from)),
-        Crit::To => mailbox_part(&a.meta.sort_to, &a.meta.to).cmp(&mailbox_part(&b.meta.sort_to, &b.meta.to)),
-        Crit::Cc => mailbox_part(&a.meta.sort_cc, &a.meta.cc).cmp(&mailbox_part(&b.meta.sort_cc, &b.meta.cc)),
-        Crit::DisplayFrom => display(&a.meta.display_from, &a.meta.from).cmp(&display(&b.meta.display_from, &b.meta.from)),
-        Crit::DisplayTo => display(&a.meta.display_to, &a.meta.to).cmp(&display(&b.meta.display_to, &b.meta.to)),
+
+    /// Bytes of memory held.
+    pub fn size(&self) -> usize {
+        let text = |r: &Ranked| match r {
+            Ranked::Up(Value::Text(t)) | Ranked::Down(std::cmp::Reverse(Value::Text(t))) => t.len(),
+            _ => 0,
+        };
+        self.0.iter().map(|r| std::mem::size_of::<Ranked>() + text(r)).sum()
     }
 }
 
-pub fn sort(items: &mut [Item], crits: &[(Crit, bool)]) {
-    sort_with(items, crits, None)
+fn value(x: &Item, c: Crit, cmp: Option<Comparator>) -> Value {
+    let text = match c {
+        Crit::Arrival => return Value::Number(x.internal),
+        Crit::Date => return Value::Number(x.date()),
+        Crit::Size => return Value::Number(x.size),
+        Crit::Subject => x.meta.base_subject.clone(),
+        Crit::From => mailbox_part(&x.meta.sort_from, &x.meta.from),
+        Crit::To => mailbox_part(&x.meta.sort_to, &x.meta.to),
+        Crit::Cc => mailbox_part(&x.meta.sort_cc, &x.meta.cc),
+        Crit::DisplayFrom => display(&x.meta.display_from, &x.meta.from),
+        Crit::DisplayTo => display(&x.meta.display_to, &x.meta.to),
+        Crit::Annotation(n) => x.ann.get(n).cloned().unwrap_or_default(),
+    };
+    Value::Text(match (cmp, c) {
+        (Some(k), _) => k.key(&text),
+        (None, Crit::Subject) => text.to_ascii_uppercase(),
+        (None, Crit::Annotation(_)) => text.to_uppercase(),
+        (None, _) => text,
+    }.into())
 }
 
 /// SORT with the session's comparator (RFC 5255 4).
-pub fn sort_with(items: &mut [Item], crits: &[(Crit, bool)], cmp: Option<super::search::Comparator>) {
-    items.sort_by(|a, b| {
-        for &(c, rev) in crits {
-            let o = key_cmp(a, b, c, cmp);
-            let o = if rev { o.reverse() } else { o };
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        a.msn.cmp(&b.msn)
-    });
+pub fn sort_with(items: &mut [Item], crits: &[(Crit, bool)], cmp: Option<Comparator>) {
+    items.sort_by_cached_key(|it| (SortKey::new(it, crits, cmp), it.msn));
 }
 
 // ------------------------------------------------------------------ THREAD
@@ -520,6 +536,17 @@ mod tests {
             ..Default::default()
         };
         Item { msn, uid: msn, size: 0, internal: date, meta, ann: vec![] }
+    }
+    #[test]
+    fn keys_order_as_sort_does() {
+        let mut items = vec![item(1, "a", &[], "Zebra", 5), item(2, "b", &[], "apple", 9), item(3, "c", &[], "Re: APPLE", 9), item(4, "d", &[], "mango", 1)];
+        let crits = [(Crit::Subject, false), (Crit::Date, true)];
+        sort_with(&mut items, &crits, None);
+        assert_eq!(items.iter().map(|i| i.uid).collect::<Vec<_>>(), [2, 3, 4, 1], "equal keys stay in mailbox order");
+        let keys: Vec<SortKey> = items.iter().map(|i| SortKey::new(i, &crits, None)).collect();
+        assert!(keys.is_sorted());
+        sort_with(&mut items, &[(Crit::Date, true)], None);
+        assert_eq!(items.iter().map(|i| i.uid).collect::<Vec<_>>(), [2, 3, 1, 4], "reversing doesn't reverse ties");
     }
     #[test]
     fn references_chain() {

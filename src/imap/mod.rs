@@ -1,6 +1,7 @@
 //! IMAP4rev1 server (RFC 3501) with LITERAL+, SASL-IR, IDLE, NAMESPACE,
 //! UIDPLUS, MOVE, UNSELECT, CHILDREN, SPECIAL-USE, CREATE-SPECIAL-USE, ID,
-//! ENABLE, CONDSTORE, QRESYNC, ESEARCH, ESORT, SORT, SORT=DISPLAY,
+//! ENABLE, CONDSTORE, QRESYNC, ESEARCH, ESORT, CONTEXT=SEARCH, CONTEXT=SORT,
+//! SORT, SORT=DISPLAY,
 //! THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, BINARY, MULTIAPPEND, CATENATE,
 //! LIST-EXTENDED, LIST-STATUS, QUOTA, WITHIN, STATUS=SIZE, OBJECTID,
 //! SAVEDATE, PREVIEW, APPENDLIMIT, REPLACE, SEARCHRES, UTF8=ACCEPT, UIDONLY,
@@ -10,6 +11,7 @@
 //! LOGIN-REFERRALS, MAILBOX-REFERRALS, IMAPSIEVE and SCRAM (SHA-1/256/512, -PLUS).
 pub mod acl;
 pub mod annotate;
+pub mod context;
 pub mod imapsieve;
 pub mod lang;
 pub mod fetch;
@@ -149,6 +151,9 @@ struct Selected {
     keywords: Vec<String>,
     /// ACL rights on this mailbox (all of them for one's own).
     rights: String,
+    /// Searches the client asked to be kept current; they end with the
+    /// selection (RFC 5267 4.3).
+    contexts: Vec<context::Context>,
 }
 
 enum Resp {
@@ -268,7 +273,7 @@ impl Session {
     fn capabilities(&mut self) -> String {
         let mut c = String::from(
             "IMAP4rev1 IMAP4rev2 SASL-IR LITERAL+ ID ENABLE IDLE NAMESPACE UNSELECT CHILDREN UIDPLUS MOVE SPECIAL-USE CREATE-SPECIAL-USE \
-             CONDSTORE QRESYNC ESEARCH ESORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES BINARY MULTIAPPEND \
+             CONDSTORE QRESYNC ESEARCH ESORT CONTEXT=SEARCH CONTEXT=SORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES BINARY MULTIAPPEND \
              CATENATE LIST-EXTENDED LIST-STATUS QUOTA QUOTA=RES-STORAGE QUOTA=RES-DELETED-STORAGE QUOTA=RES-MESSAGE WITHIN STATUS=SIZE ACL RIGHTS=texk METADATA \
              OBJECTID SAVEDATE PREVIEW REPLACE SEARCHRES UTF8=ACCEPT UIDONLY PARTIAL NOTIFY URLAUTH LIST-MYRIGHTS \
              METADATA-SERVER MULTISEARCH SEARCH=FUZZY JMAPACCESS INPROGRESS UNAUTHENTICATE LANGUAGE I18NLEVEL=2 \
@@ -554,7 +559,7 @@ impl Session {
             "STATUS" => self.status(&args).await?,
             "APPEND" => self.append(&args).await?,
             "CHECK" | "CLOSE" | "UNSELECT" | "EXPUNGE" | "SEARCH" | "FETCH" | "STORE" | "COPY" | "MOVE" | "UID" | "SORT"
-            | "THREAD" | "REPLACE"
+            | "THREAD" | "REPLACE" | "CANCELUPDATE"
                 if !selected =>
             {
                 Resp::Bad("No mailbox selected.".into())
@@ -576,6 +581,7 @@ impl Session {
                 return Ok(Resp::Ok("Unselect completed.".into()));
             }
             "EXPUNGE" => self.expunge(None).await?,
+            "CANCELUPDATE" => self.cancel_update(&args),
             "SEARCH" => self.search(&args, false).await?,
             "SORT" => self.sort(&args, false).await?,
             "THREAD" => self.thread(&args, false).await?,
@@ -618,7 +624,12 @@ impl Session {
         }
         // Report changes. Expunges may not be sent during FETCH, STORE or
         // SEARCH (sequence numbers would shift under the client).
-        if self.sel.is_some() {
+        if let Some(sel) = self.sel.as_mut() {
+            // A context's first update waits for the next command: before
+            // this one's tagged OK it would read as part of its result.
+            if sel.contexts.last_mut().is_some_and(|c| std::mem::take(&mut c.fresh)) {
+                return Ok(r);
+            }
             let allow_expunge = !matches!(name, "FETCH" | "STORE" | "SEARCH" | "SORT" | "THREAD");
             self.sync(allow_expunge).await?;
         }
@@ -1244,7 +1255,7 @@ impl Session {
         self.conn.push(&format!("* OK [MAILBOXID (m{})] Ok\r\n", mb.id));
         let (validity, uidnext) = (mb.uidvalidity, mb.uidnext);
         let mb_id = mb.id;
-        self.sel = Some(Selected { mb, read_only, view, modseq, rx, recent, keywords, rights });
+        self.sel = Some(Selected { mb, read_only, view, modseq, rx, recent, keywords, rights, contexts: vec![] });
         if let Some((v, m, known)) = qr {
             if v == validity {
                 let mut vanished = self.state.db.vanished_since(mb_id, m).await?;
@@ -2016,11 +2027,15 @@ impl Session {
         } else {
             return Ok(Resp::Bad("ESEARCH without IN needs a selected mailbox.".into()));
         }
-        let (ret, rest) = match Self::parse_return(&args[i..]) {
+        let (mut ret, rest) = match Self::parse_return(&args[i..]) {
             Ok(x) => x,
             Err(r) => return Ok(r),
         };
-        let opts = ret.unwrap_or_else(|| vec!["ALL".into()]);
+        let wanted = match self.context_options(&mut ret) {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        let opts = ret.filter(|o| wanted.nothing_else || !o.is_empty()).unwrap_or_else(|| vec!["ALL".into()]);
         if opts.iter().any(|o| o == "SAVE") {
             return Ok(Resp::Bad("[CANNOT] SAVE isn't allowed with multiple mailboxes.".into()));
         }
@@ -2038,6 +2053,7 @@ impl Session {
         let needs = key.needs_content();
         // Across mailboxes the total isn't known up front: NIL counts.
         let mut ticker = progress::Ticker::new(self.progress_every());
+        let mut kept = false;
         for mb in targets {
             let rows = self.state.db.messages_by_uids(mb.id, 1, i64::MAX).await?;
             let max_uid = rows.last().map(|r| r.uid).unwrap_or(0);
@@ -2060,7 +2076,7 @@ impl Session {
                     uid: row.uid,
                     max_uid,
                     flags: &row.flags,
-                    recent: false,
+                    recent: self.sel.as_ref().is_some_and(|s| s.mb.id == mb.id && s.recent.contains(&row.uid)),
                     size: row.size,
                     internal_date: row.internal_date,
                     modseq: row.modseq,
@@ -2076,20 +2092,33 @@ impl Session {
                     ids.push((row.uid, row.modseq));
                 }
             }
-            // One ESEARCH per mailbox with results, or COUNT 0 when asked.
-            if ids.is_empty() && !opts.iter().any(|o| o == "COUNT") {
-                continue;
-            }
             let mut line = String::new();
             self.name_out(&mut line, &mb.name);
             let tag = self.tag.clone();
-            let before = self.conn.out.len();
-            self.esearch(&opts, true, &ids, false, key.uses_modseq());
-            // Put MAILBOX and UIDVALIDITY into the correlator.
-            let pushed = String::from_utf8_lossy(&self.conn.out[before..]).into_owned();
-            self.conn.out.truncate(before);
-            let fixed = pushed.replacen(&format!("(TAG \"{tag}\")"), &format!("(TAG \"{tag}\" MAILBOX {line} UIDVALIDITY {})", mb.uidvalidity), 1);
-            self.conn.push(&fixed);
+            let correlator = format!("(TAG \"{tag}\" MAILBOX {line} UIDVALIDITY {})", mb.uidvalidity);
+            // One ESEARCH per mailbox with results, or COUNT 0 when asked.
+            if !ids.is_empty() || opts.iter().any(|o| o == "COUNT") {
+                let before = self.conn.out.len();
+                self.esearch(&opts, true, &ids, false, key.uses_modseq());
+                // Put MAILBOX and UIDVALIDITY into the correlator.
+                let pushed = String::from_utf8_lossy(&self.conn.out[before..]).into_owned();
+                self.conn.out.truncate(before);
+                self.conn.push(&pushed.replacen(&format!("(TAG \"{tag}\")"), &correlator, 1));
+            }
+            // RFC 7377 2.2: only the selected mailbox is kept current.
+            if wanted.update && self.sel.as_ref().is_some_and(|s| s.mb.id == mb.id) {
+                kept = true;
+                let members = ids.iter().map(|&(uid, _)| context::Member { key: Default::default(), uid }).collect();
+                if self.open_context(&key, &rest, None, true, members, wanted.started) {
+                    if let Some(c) = self.sel.as_mut().and_then(|s| s.contexts.last_mut()) {
+                        c.correlator = Some(correlator);
+                        c.last_uid = c.last_uid.max(max_uid);
+                    }
+                }
+            }
+        }
+        if wanted.update && !kept {
+            self.conn.push(&format!("* NO [NOUPDATE \"{}\"] Only the selected mailbox is kept current.\r\n", self.tag));
         }
         Ok(Resp::Ok("ESEARCH completed.".into()))
     }
@@ -2417,13 +2446,19 @@ impl Session {
         };
         let pending_ghosts = sel.view.iter().any(|e| e.expunged);
         if modseq == sel.modseq && !(allow_expunge && pending_ghosts) {
-            return Ok(());
+            return self.refresh_contexts().await;
         }
         let rows = self.state.db.view(sel.mb.id).await?;
         let current: HashMap<i64, &crate::db::ViewRow> = rows.iter().map(|r| (r.uid, r)).collect();
         for e in sel.view.iter_mut() {
             if !current.contains_key(&e.uid) {
                 e.expunged = true;
+            }
+        }
+        // Before the EXPUNGEs, while the message numbers still hold.
+        for c in &mut sel.contexts {
+            if let Some(line) = c.drop_missing(&sel.view, &current) {
+                self.conn.push(&line);
             }
         }
         if allow_expunge {
@@ -2504,7 +2539,7 @@ impl Session {
             }
         }
         sel.modseq = modseq;
-        Ok(())
+        self.refresh_contexts().await
     }
 
     fn fmt_flags(flags: &str, recent: bool) -> String {
@@ -2590,7 +2625,7 @@ impl Session {
                     k += 2;
                     continue;
                 }
-                if !matches!(o.as_str(), "MIN" | "MAX" | "ALL" | "COUNT" | "SAVE") {
+                if !matches!(o.as_str(), "MIN" | "MAX" | "ALL" | "COUNT" | "SAVE" | "UPDATE" | "CONTEXT") {
                     return Err(Resp::Bad(format!("Unsupported RETURN option {o}.")));
                 }
                 out.push(o);
@@ -2704,8 +2739,6 @@ impl Session {
     /// `* ESEARCH (TAG "t") [UID] MIN.. MAX.. ALL.. COUNT.. [MODSEQ ..]`.
     /// `ids` are in result order; `ordered` keeps that order for ALL (ESORT).
     fn esearch(&mut self, opts: &[String], uid: bool, ids: &[(i64, i64)], ordered: bool, with_modseq: bool) {
-        let all_opts = vec!["ALL".to_string()];
-        let opts = if opts.is_empty() { &all_opts } else { opts };
         let mut s = format!("* ESEARCH (TAG \"{}\")", self.tag);
         if uid {
             s.push_str(" UID");
@@ -2770,8 +2803,12 @@ impl Session {
     }
 
     async fn search(&mut self, args: &[Arg], uid: bool) -> anyhow::Result<Resp> {
-        let (ret, args) = match Self::parse_return(args) {
+        let (mut ret, args) = match Self::parse_return(args) {
             Ok(x) => x,
+            Err(r) => return Ok(r),
+        };
+        let wanted = match self.context_options(&mut ret) {
+            Ok(w) => w,
             Err(r) => return Ok(r),
         };
         let args = match self.expand_filters(args, 0).await {
@@ -2790,12 +2827,12 @@ impl Session {
         let sel = self.sel.as_ref().unwrap();
         let ids: Vec<(i64, i64)> =
             hits.iter().map(|&i| (if uid { sel.view[i].uid } else { i as i64 + 1 }, sel.view[i].modseq)).collect();
-        let ret = self.save_result(ret, &hits);
+        let ret = if wanted.nothing_else { ret } else { self.save_result(ret, &hits) };
         // IMAP4rev2 answers every SEARCH with ESEARCH (RFC 9051 7.3.4).
         let ret = if self.rev2 && ret.is_none() { Some(vec!["ALL".to_string()]) } else { ret };
         match ret {
             // SAVE alone: the result is kept, nothing is returned (RFC 5182 2.1).
-            Some(opts) if opts.is_empty() => {}
+            Some(opts) if opts.is_empty() && !wanted.nothing_else => {}
             Some(opts) => self.esearch(&opts, uid, &ids, false, with_modseq),
             None => {
                 let mut line = String::from("* SEARCH");
@@ -2810,6 +2847,11 @@ impl Session {
                 line.push_str("\r\n");
                 self.conn.push(&line);
             }
+        }
+        if wanted.update {
+            let sel = self.sel.as_ref().unwrap();
+            let members = hits.iter().map(|&i| context::Member { key: Default::default(), uid: sel.view[i].uid }).collect();
+            self.open_context(&key, &args, None, uid, members, wanted.started);
         }
         Ok(Resp::Ok("Search completed.".into()))
     }
@@ -2828,29 +2870,39 @@ impl Session {
             }
             let e = &sel.view[i];
             let Some(row) = rows.get(&e.uid) else { continue };
-            let meta = match serde_json::from_str::<crate::mime::Meta>(&row.meta) {
-                Ok(m) if !row.meta.is_empty() => m,
-                _ => match self.state.blobs.get(&row.blob).await {
-                    Ok(raw) => crate::mime::meta_of(&raw, &crate::mime::parse(&raw)),
-                    Err(_) => Default::default(),
-                },
-            };
-            let ann = anns
-                .iter()
-                .map(|(entry, attr)| {
-                    let found = notes.get(&row.id).and_then(|l| l.iter().find(|(e, _, _)| e.eq_ignore_ascii_case(entry)));
-                    let v = found.and_then(|(_, p, sh)| if attr == "value.priv" { p.clone() } else { sh.clone() });
-                    v.map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()
-                })
-                .collect();
-            out.push(sort::Item { msn: i as i64 + 1, uid: e.uid, size: row.size, internal: row.internal_date, meta, ann });
+            out.push(self.sort_item(i as i64 + 1, row, anns, notes.get(&row.id)).await);
         }
         Ok(out)
     }
 
+    /// What SORT and THREAD need of one message. `anns` are the ANNOTATION
+    /// criteria, `notes` the message's annotations.
+    async fn sort_item(&self, msn: i64, row: &crate::db::MessageRow, anns: &[(String, String)], notes: Option<&Vec<search::MessageAnnotation>>) -> sort::Item {
+        let meta = match serde_json::from_str::<crate::mime::Meta>(&row.meta) {
+            Ok(m) if !row.meta.is_empty() => m,
+            _ => match self.state.blobs.get(&row.blob).await {
+                Ok(raw) => crate::mime::meta_of(&raw, &crate::mime::parse(&raw)),
+                Err(_) => Default::default(),
+            },
+        };
+        let ann = anns
+            .iter()
+            .map(|(entry, attr)| {
+                let found = notes.and_then(|l| l.iter().find(|(e, _, _)| e.eq_ignore_ascii_case(entry)));
+                let v = found.and_then(|(_, p, sh)| if attr == "value.priv" { p.clone() } else { sh.clone() });
+                v.map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()
+            })
+            .collect();
+        sort::Item { msn, uid: row.uid, size: row.size, internal: row.internal_date, meta, ann }
+    }
+
     async fn sort(&mut self, args: &[Arg], uid: bool) -> anyhow::Result<Resp> {
-        let (ret, args) = match Self::parse_return(args) {
+        let (mut ret, args) = match Self::parse_return(args) {
             Ok(x) => x,
+            Err(r) => return Ok(r),
+        };
+        let wanted = match self.context_options(&mut ret) {
+            Ok(w) => w,
             Err(r) => return Ok(r),
         };
         let Some(Arg::List(crit)) = args.first() else {
@@ -2881,9 +2933,9 @@ impl Session {
             .iter()
             .map(|it| (it.id(uid), sel.view[(it.msn - 1) as usize].modseq))
             .collect();
-        let ret = self.save_result(ret, &hits);
+        let ret = if wanted.nothing_else { ret } else { self.save_result(ret, &hits) };
         match ret {
-            Some(opts) if opts.is_empty() => {}
+            Some(opts) if opts.is_empty() && !wanted.nothing_else => {}
             Some(opts) => self.esearch(&opts, uid, &ids, true, with_modseq),
             None => {
                 let mut line = String::from("* SORT");
@@ -2893,6 +2945,10 @@ impl Session {
                 line.push_str("\r\n");
                 self.conn.push(&line);
             }
+        }
+        if wanted.update {
+            let members = items.iter().map(|it| context::Member { key: sort::SortKey::new(it, &crits, self.comparator), uid: it.uid }).collect();
+            self.open_context(&key, &rest, Some((crits, anns)), uid, members, wanted.started);
         }
         Ok(Resp::Ok("Sort completed.".into()))
     }
