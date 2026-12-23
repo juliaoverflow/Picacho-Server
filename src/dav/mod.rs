@@ -256,11 +256,15 @@ pub async fn principal_for_account(state: &State, acc: &crate::db::Account) -> R
     }
     let quota = (s.default_quota_mb as i64) * 1024 * 1024;
     if state.db.dav_principal(&acc.email).await?.is_some() {
-        // A standalone principal already uses this name.
-        return Ok(None);
+        // A standalone principal already uses this name, unless another
+        // request made this account's just now.
+        return state.db.dav_principal_for_account(acc.id).await;
     }
-    state.db.create_dav_principal(&acc.email, Some(acc.id), "", &acc.display_name, &acc.email, quota).await?;
+    let made = state.db.create_dav_principal(&acc.email, Some(acc.id), "", &acc.display_name, &acc.email, quota).await;
     let p = state.db.dav_principal_for_account(acc.id).await?;
+    if p.is_none() {
+        made?;
+    }
     if let Some(p) = &p {
         ensure_homes(state, p).await?;
     }
