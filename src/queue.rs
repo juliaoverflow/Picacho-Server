@@ -80,41 +80,44 @@ impl crate::db::Db {
 }
 
 pub fn spawn_worker(state: State) {
-    tokio::spawn(async move {
-        let sem = Arc::new(Semaphore::new(state.settings().delivery.concurrency.max(1)));
-        loop {
-            if state.shutdown.is_cancelled() {
-                break;
-            }
-            let due = match state.db.due_queue(200).await {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::error!("queue scan failed: {e:#}");
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    continue;
-                }
-            };
-            for item in due {
+    crate::util::keep_running("the mail queue", move || {
+        let state = state.clone();
+        async move {
+            let sem = Arc::new(Semaphore::new(state.settings().delivery.concurrency.max(1)));
+            loop {
                 if state.shutdown.is_cancelled() {
                     break;
                 }
-                if !state.db.claim_queue(item.id, 900).await.unwrap_or(false) {
-                    continue;
-                }
-                let permit = sem.clone().acquire_owned().await.unwrap();
-                let st = state.clone();
-                let task = st.tasks.clone();
-                task.spawn(async move {
-                    let _p = permit;
-                    if let Err(e) = process(&st, item).await {
-                        tracing::error!("queue item failed: {e:#}");
+                let due = match state.db.due_queue(200).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::error!("queue scan failed: {e:#}");
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        continue;
                     }
-                });
-            }
-            tokio::select! {
-                _ = state.queue_wake.notified() => {}
-                _ = state.shutdown.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                };
+                for item in due {
+                    if state.shutdown.is_cancelled() {
+                        break;
+                    }
+                    if !state.db.claim_queue(item.id, 900).await.unwrap_or(false) {
+                        continue;
+                    }
+                    let permit = sem.clone().acquire_owned().await.unwrap();
+                    let st = state.clone();
+                    let task = st.tasks.clone();
+                    task.spawn(async move {
+                        let _p = permit;
+                        if let Err(e) = process(&st, item).await {
+                            tracing::error!("queue item failed: {e:#}");
+                        }
+                    });
+                }
+                tokio::select! {
+                    _ = state.queue_wake.notified() => {}
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                }
             }
         }
     });

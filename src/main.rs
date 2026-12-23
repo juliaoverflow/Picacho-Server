@@ -197,7 +197,10 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
     picacho_server::client_cert::spawn(state.clone());
     picacho_server::dbx::spawn_indexer(state.clone());
     // Zero-access mail: re-check app passwords, drop idle keys (src/za.rs).
-    tokio::spawn(picacho_server::za::keeper(state.clone()));
+    {
+        let st = state.clone();
+        picacho_server::util::keep_running("zero-access keys", move || picacho_server::za::keeper(st.clone()));
+    }
     {
         // Compute header metadata (SORT/THREAD/JMAP) for messages stored by older versions.
         let st = state.clone();
@@ -210,8 +213,9 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
                 for (id, blob) in rows {
                     let (meta, msgid) = match st.blobs.get(&blob).await {
                         Ok(raw) => {
-                            let s = picacho_server::mime::summarize(&raw);
-                            (s.meta, s.msgid)
+                            // One that can't be read mustn't keep the rest waiting.
+                            let read = tokio::task::spawn_blocking(move || picacho_server::mime::summarize(&raw)).await;
+                            read.map_or(("{}".to_string(), String::new()), |s| (s.meta, s.msgid))
                         }
                         Err(_) => ("{}".to_string(), String::new()),
                     };
@@ -222,20 +226,23 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
     }
     {
         let st = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let _ = st.db.prune_events(30).await;
-                let _ = st.db.prune_changes(30).await;
-                let _ = st.db.prune_tracking().await;
-                let _ = st.db.masked_expire().await;
-                if let Ok(blobs) = st.db.expire_uploads(24 * 3600).await {
-                    for b in blobs {
-                        if st.db.release_blob(&b).await.unwrap_or(false) {
-                            let _ = st.blobs.delete(&b).await;
+        picacho_server::util::keep_running("cleanup", move || {
+            let st = st.clone();
+            async move {
+                loop {
+                    let _ = st.db.prune_events(30).await;
+                    let _ = st.db.prune_changes(30).await;
+                    let _ = st.db.prune_tracking().await;
+                    let _ = st.db.masked_expire().await;
+                    if let Ok(blobs) = st.db.expire_uploads(24 * 3600).await {
+                        for b in blobs {
+                            if st.db.release_blob(&b).await.unwrap_or(false) {
+                                let _ = st.blobs.delete(&b).await;
+                            }
                         }
                     }
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
         });
     }

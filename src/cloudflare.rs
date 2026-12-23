@@ -149,7 +149,7 @@ fn verify(secret: &str, headers: &HeaderMap, body: &[u8]) -> Result<(), &'static
 pub fn cloudflare_results(raw: &[u8]) -> Option<crate::filter::AuthSummary> {
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
     let head = String::from_utf8_lossy(&raw[..end]).replace("\r\n ", " ").replace("\r\n\t", " ");
-    let first = head.lines().find(|l| l.len() > 23 && l[..23].eq_ignore_ascii_case("authentication-results:"))?;
+    let first = head.lines().find(|l| l.get(..23).is_some_and(|n| n.eq_ignore_ascii_case("authentication-results:")))?;
     let value = first[23..].trim();
     let (authserv, rest) = value.split_once(';').unwrap_or((value, ""));
     if !authserv.split_whitespace().next().is_some_and(|a| a.eq_ignore_ascii_case("mx.cloudflare.net")) {
@@ -345,5 +345,22 @@ mod tests {
         assert!(cloudflare_results(forged).is_none(), "only the topmost header counts");
         let sig = signature("0123456789abcdef", "1700000000", b"hello");
         assert!(sig.starts_with("sha256=") && sig.len() == 71);
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn results_are_found_past_other_text() {
+        let results = "Authentication-Results: mx.cloudflare.net; spf=pass";
+        for line in crate::util::accented("Subject: a subject of some length") {
+            let raw = format!("{line}\r\n{results}\r\n\r\nhi");
+            assert_eq!(cloudflare_results(raw.as_bytes()).unwrap().spf, "pass", "{line}");
+        }
+        for line in crate::util::accented(results) {
+            cloudflare_results(format!("{line}\r\n\r\nhi").as_bytes());
+        }
     }
 }

@@ -136,16 +136,19 @@ pub async fn wake_due(state: &State) -> Result<usize> {
 }
 
 pub fn spawn_worker(state: State) {
-    tokio::spawn(async move {
-        loop {
-            match wake_due(&state).await {
-                Ok(n) if n as i64 == BATCH => continue,
-                Ok(_) => {}
-                Err(e) => tracing::error!("snoozed mail: {e:#}"),
-            }
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+    crate::util::keep_running("snoozed mail", move || {
+        let state = state.clone();
+        async move {
+            loop {
+                match wake_due(&state).await {
+                    Ok(n) if n as i64 == BATCH => continue,
+                    Ok(_) => {}
+                    Err(e) => tracing::error!("snoozed mail: {e:#}"),
+                }
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
             }
         }
     });

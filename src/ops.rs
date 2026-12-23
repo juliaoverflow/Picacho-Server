@@ -181,33 +181,36 @@ pub async fn sweep_orphans(state: &State) -> Result<(usize, usize)> {
 /// Background maintenance: reports hourly, retention and sweeps daily,
 /// greylist and cache pruning.
 pub fn spawn_maintenance(state: State) {
-    tokio::spawn(async move {
-        let mut tick = 0u64;
-        // Let startup settle first.
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-            _ = state.shutdown.cancelled() => return,
-        }
-        loop {
-            crate::filter::prune_greylist(&state).await;
-            crate::reports::run(&state).await;
-            if tick.is_multiple_of(24) {
-                if let Err(e) = apply_retention(&state).await {
-                    tracing::warn!("retention: {e:#}");
-                }
-                if let Err(e) = sweep_orphans(&state).await {
-                    tracing::warn!("orphan sweep: {e:#}");
-                }
-                crate::dav::links::prune(&state).await;
-                let _g = state.db.wl().await;
-                let _ = sqlx::query("DELETE FROM mta_sts_cache WHERE expires_at < $1").bind(now() - 86400).execute(&state.db.pool).await;
-                let _ = sqlx::query("DELETE FROM dav_locks WHERE expires_at < $1").bind(now()).execute(&state.db.pool).await;
-                let _ = sqlx::query("DELETE FROM vacation_sent WHERE sent_at < $1").bind(now() - 366 * 86400).execute(&state.db.pool).await;
-            }
-            tick += 1;
+    crate::util::keep_running("maintenance", move || {
+        let state = state.clone();
+        async move {
+            let mut tick = 0u64;
+            // Let startup settle first.
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
                 _ = state.shutdown.cancelled() => return,
+            }
+            loop {
+                crate::filter::prune_greylist(&state).await;
+                crate::reports::run(&state).await;
+                if tick.is_multiple_of(24) {
+                    if let Err(e) = apply_retention(&state).await {
+                        tracing::warn!("retention: {e:#}");
+                    }
+                    if let Err(e) = sweep_orphans(&state).await {
+                        tracing::warn!("orphan sweep: {e:#}");
+                    }
+                    crate::dav::links::prune(&state).await;
+                    let _g = state.db.wl().await;
+                    let _ = sqlx::query("DELETE FROM mta_sts_cache WHERE expires_at < $1").bind(now() - 86400).execute(&state.db.pool).await;
+                    let _ = sqlx::query("DELETE FROM dav_locks WHERE expires_at < $1").bind(now()).execute(&state.db.pool).await;
+                    let _ = sqlx::query("DELETE FROM vacation_sent WHERE sent_at < $1").bind(now() - 366 * 86400).execute(&state.db.pool).await;
+                }
+                tick += 1;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                    _ = state.shutdown.cancelled() => return,
+                }
             }
         }
     });
@@ -659,8 +662,9 @@ impl ImapClient {
 fn parse_list(line: &str) -> Option<(String, String, char)> {
     // * LIST (\HasNoChildren \Sent) "/" "Sent Items"
     let rest = line.strip_prefix("* LIST ")?;
+    let rest = rest.strip_prefix('(')?;
     let close = rest.find(')')?;
-    let attrs = rest[1..close].to_string();
+    let attrs = rest[..close].to_string();
     let rest = rest[close + 1..].trim_start();
     let (delim, rest) = if let Some(r) = rest.strip_prefix("NIL") {
         ('/', r)
@@ -902,5 +906,20 @@ mod tests {
         assert!(a.contains("\\Sent"));
         let (n, _, d) = parse_list(r#"* LIST (\HasChildren) "." INBOX"#).unwrap();
         assert_eq!((n.as_str(), d), ("INBOX", '.'));
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn list_replies_take_any_text() {
+        let line = "* LIST (\\Sent) \"/\" \"Sent Items\"";
+        assert_eq!(parse_list(line), Some(("Sent Items".into(), "\\Sent".into(), '/')));
+        assert!(parse_list("* LIST )").is_none());
+        for l in crate::util::accented(line) {
+            parse_list(&l);
+        }
     }
 }

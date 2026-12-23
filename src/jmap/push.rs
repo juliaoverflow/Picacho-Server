@@ -555,75 +555,78 @@ const SHARED_ROUNDS: u64 = 3;
 /// for zero-access accounts, their opaque changes: `za_events.rs`).
 pub fn spawn(state: State) {
     super::za_events::spawn_push(state.clone());
-    tokio::spawn(async move {
-        // Accounts shared with each subscription's account, at their states
-        // when last looked at (by subscription), and how many rounds ran.
-        let mut shared_seen: std::collections::HashMap<i64, Map<String, Value>> = std::collections::HashMap::new();
-        let mut round: u64 = 0;
-        loop {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            }
-            round += 1;
-            let subs = match state.db.push_subscriptions(None).await {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            shared_seen.retain(|id, _| subs.iter().any(|s| s.id == *id));
-            // Shared accounts are looked at every few rounds (they cost more).
-            let look_shared = round.is_multiple_of(SHARED_ROUNDS);
-            let now = crate::util::now();
-            for mut s in subs {
-                if s.expires <= now {
-                    let _ = state.db.delete_push_subscription(s.id).await;
-                    continue;
+    crate::util::keep_running("Web Push", move || {
+        let state = state.clone();
+        async move {
+            // Accounts shared with each subscription's account, at their states
+            // when last looked at (by subscription), and how many rounds ran.
+            let mut shared_seen: std::collections::HashMap<i64, Map<String, Value>> = std::collections::HashMap::new();
+            let mut round: u64 = 0;
+            loop {
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
-                if !s.verified {
-                    continue;
-                }
-                let Ok(st) = state.db.jmap_state(s.account_id).await else { continue };
-                // The last state pushed keeps the shared accounts' too
-                // (`push_state_text`), so what moved in them while the
-                // server was down is pushed once it's back.
-                let (own_last, kept) = super::shared::push_state_of(&s.last_state).map_or((None, None), |(o, k)| (Some(o), k));
-                let own_moved = own_last != Some(st);
-                if !own_moved && !look_shared {
-                    continue;
-                }
-                let Ok(Some(acc)) = state.db.get_account(s.account_id).await else { continue };
-                let mut all = Map::new();
-                if look_shared {
-                    let fresh = super::shared::push_states(&state, &acc, s.types.as_deref()).await;
-                    // Without a last look (in memory, or kept), this one
-                    // only sets where to start from.
-                    if let Some(old) = shared_seen.get(&s.id).or(kept.as_ref()) {
-                        all = super::shared::moved(old, &fresh);
+                round += 1;
+                let subs = match state.db.push_subscriptions(None).await {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                shared_seen.retain(|id, _| subs.iter().any(|s| s.id == *id));
+                // Shared accounts are looked at every few rounds (they cost more).
+                let look_shared = round.is_multiple_of(SHARED_ROUNDS);
+                let now = crate::util::now();
+                for mut s in subs {
+                    if s.expires <= now {
+                        let _ = state.db.delete_push_subscription(s.id).await;
+                        continue;
                     }
-                    shared_seen.insert(s.id, fresh);
-                }
-                if own_moved {
-                    let changed = super::push_types(st, None, s.types.as_deref());
-                    if !changed.is_empty() {
-                        all.insert(account_id(&acc), Value::Object(changed));
+                    if !s.verified {
+                        continue;
                     }
-                }
-                let seen = shared_seen.get(&s.id).or(kept.as_ref()).cloned().unwrap_or_default();
-                let text = super::shared::push_state_text(st, &seen);
-                if text != s.last_state {
-                    s.last_state = text;
-                    let _ = state.db.update_push_subscription(&s).await;
-                }
-                if all.is_empty() {
-                    continue;
-                }
-                let body = json!({"@type": "StateChange", "changed": all});
-                let st2 = state.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = deliver(&st2, &s, &body, "normal").await {
-                        tracing::debug!("push to subscription {}: {e:#}", s.id);
+                    let Ok(st) = state.db.jmap_state(s.account_id).await else { continue };
+                    // The last state pushed keeps the shared accounts' too
+                    // (`push_state_text`), so what moved in them while the
+                    // server was down is pushed once it's back.
+                    let (own_last, kept) = super::shared::push_state_of(&s.last_state).map_or((None, None), |(o, k)| (Some(o), k));
+                    let own_moved = own_last != Some(st);
+                    if !own_moved && !look_shared {
+                        continue;
                     }
-                });
+                    let Ok(Some(acc)) = state.db.get_account(s.account_id).await else { continue };
+                    let mut all = Map::new();
+                    if look_shared {
+                        let fresh = super::shared::push_states(&state, &acc, s.types.as_deref()).await;
+                        // Without a last look (in memory, or kept), this one
+                        // only sets where to start from.
+                        if let Some(old) = shared_seen.get(&s.id).or(kept.as_ref()) {
+                            all = super::shared::moved(old, &fresh);
+                        }
+                        shared_seen.insert(s.id, fresh);
+                    }
+                    if own_moved {
+                        let changed = super::push_types(st, None, s.types.as_deref());
+                        if !changed.is_empty() {
+                            all.insert(account_id(&acc), Value::Object(changed));
+                        }
+                    }
+                    let seen = shared_seen.get(&s.id).or(kept.as_ref()).cloned().unwrap_or_default();
+                    let text = super::shared::push_state_text(st, &seen);
+                    if text != s.last_state {
+                        s.last_state = text;
+                        let _ = state.db.update_push_subscription(&s).await;
+                    }
+                    if all.is_empty() {
+                        continue;
+                    }
+                    let body = json!({"@type": "StateChange", "changed": all});
+                    let st2 = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = deliver(&st2, &s, &body, "normal").await {
+                            tracing::debug!("push to subscription {}: {e:#}", s.id);
+                        }
+                    });
+                }
             }
         }
     });

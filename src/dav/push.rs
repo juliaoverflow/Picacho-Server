@@ -331,21 +331,24 @@ pub async fn tell(state: &State) -> Result<()> {
 }
 
 pub fn spawn(state: State) {
-    tokio::spawn(async move {
-        let mut changes = state.hub.subscribe_dav();
-        loop {
-            if let Err(e) = tell(&state).await {
-                tracing::warn!("webdav push: {e:#}");
+    crate::util::keep_running("WebDAV Push", move || {
+        let state = state.clone();
+        async move {
+            let mut changes = state.hub.subscribe_dav();
+            loop {
+                if let Err(e) = tell(&state).await {
+                    tracing::warn!("webdav push: {e:#}");
+                }
+                // Lagging only means many changes: `tell` looks at the log.
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    r = changes.recv() => if matches!(r, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break },
+                    // Changes made by another process on the same database.
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                }
+                tokio::time::sleep(SETTLE).await;
+                while changes.try_recv().is_ok() {}
             }
-            // Lagging only means many changes: `tell` looks at the log.
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                r = changes.recv() => if matches!(r, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break },
-                // Changes made by another process on the same database.
-                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
-            }
-            tokio::time::sleep(SETTLE).await;
-            while changes.try_recv().is_ok() {}
         }
     });
 }

@@ -107,7 +107,8 @@ pgp = { path = "../Picacho-Patches/pgp/crate" }
 lto = "thin"
 codegen-units = 4
 strip = true
-panic = "abort"
+# Panics unwind: one ends its connection or job, not the server.
+panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 2

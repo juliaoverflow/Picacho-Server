@@ -424,62 +424,65 @@ pub async fn test_upstream(_state: &State, t: &Transport) -> Result<String, Stri
 
 /// Inbound: long-poll the upstream for mail addressed to our domains.
 pub fn spawn_puller(state: State) {
-    tokio::spawn(async move {
-        let mut backoff = 1u64;
-        loop {
-            if state.shutdown.is_cancelled() {
-                return;
-            }
-            let Some(up) = state.settings().relay.upstream.clone().filter(|u| u.enabled && u.inbound) else {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
-                    _ = state.shutdown.cancelled() => return,
+    crate::util::keep_running("the relay link", move || {
+        let state = state.clone();
+        async move {
+            let mut backoff = 1u64;
+            loop {
+                if state.shutdown.is_cancelled() {
+                    return;
                 }
-            };
-            let url = up.url.trim_end_matches('/').to_string();
-            let token = up.token.clone().unwrap_or_default();
-            let http = client(up.insecure, Duration::from_secs(90));
-            let res = tokio::select! {
-                r = http.get(format!("{url}/api/relay/v1/pull?wait=50&max=20")).bearer_auth(&token).send() => r,
-                _ = state.shutdown.cancelled() => return,
-            };
-            let batch: Vec<WireMessage> = match res {
-                Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
-                    Ok(v) => serde_json::from_value(v["messages"].clone()).unwrap_or_default(),
+                let Some(up) = state.settings().relay.upstream.clone().filter(|u| u.enabled && u.inbound) else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
+                        _ = state.shutdown.cancelled() => return,
+                    }
+                };
+                let url = up.url.trim_end_matches('/').to_string();
+                let token = up.token.clone().unwrap_or_default();
+                let http = client(up.insecure, Duration::from_secs(90));
+                let res = tokio::select! {
+                    r = http.get(format!("{url}/api/relay/v1/pull?wait=50&max=20")).bearer_auth(&token).send() => r,
+                    _ = state.shutdown.cancelled() => return,
+                };
+                let batch: Vec<WireMessage> = match res {
+                    Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+                        Ok(v) => serde_json::from_value(v["messages"].clone()).unwrap_or_default(),
+                        Err(e) => {
+                            tracing::warn!("relay pull: {e}");
+                            vec![]
+                        }
+                    },
+                    Ok(r) => {
+                        tracing::warn!("relay pull: upstream answered HTTP {}", r.status());
+                        tokio::time::sleep(Duration::from_secs(backoff)).await;
+                        backoff = (backoff * 2).min(300);
+                        continue;
+                    }
                     Err(e) => {
                         tracing::warn!("relay pull: {e}");
-                        vec![]
+                        tokio::time::sleep(Duration::from_secs(backoff)).await;
+                        backoff = (backoff * 2).min(300);
+                        continue;
                     }
-                },
-                Ok(r) => {
-                    tracing::warn!("relay pull: upstream answered HTTP {}", r.status());
-                    tokio::time::sleep(Duration::from_secs(backoff)).await;
-                    backoff = (backoff * 2).min(300);
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!("relay pull: {e}");
-                    tokio::time::sleep(Duration::from_secs(backoff)).await;
-                    backoff = (backoff * 2).min(300);
-                    continue;
-                }
-            };
-            backoff = 1;
-            let mut acked = vec![];
-            for m in batch {
-                let Ok(raw) = B64.decode(m.raw.as_bytes()) else {
-                    acked.push(m.id);
-                    continue;
                 };
-                match ingest(&state, &m.from, &m.to, &raw).await {
-                    Ok(()) => acked.push(m.id),
-                    Err(e) => tracing::warn!("relay ingest of upstream message {} failed, will retry: {e:#}", m.id),
+                backoff = 1;
+                let mut acked = vec![];
+                for m in batch {
+                    let Ok(raw) = B64.decode(m.raw.as_bytes()) else {
+                        acked.push(m.id);
+                        continue;
+                    };
+                    match ingest(&state, &m.from, &m.to, &raw).await {
+                        Ok(()) => acked.push(m.id),
+                        Err(e) => tracing::warn!("relay ingest of upstream message {} failed, will retry: {e:#}", m.id),
+                    }
                 }
-            }
-            if !acked.is_empty() {
-                let r = http.post(format!("{url}/api/relay/v1/ack")).bearer_auth(&token).json(&json!({"ids": acked})).send().await;
-                if let Err(e) = r {
-                    tracing::warn!("relay ack: {e}");
+                if !acked.is_empty() {
+                    let r = http.post(format!("{url}/api/relay/v1/ack")).bearer_auth(&token).json(&json!({"ids": acked})).send().await;
+                    if let Err(e) = r {
+                        tracing::warn!("relay ack: {e}");
+                    }
                 }
             }
         }

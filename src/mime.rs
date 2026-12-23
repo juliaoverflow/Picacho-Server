@@ -1164,14 +1164,16 @@ pub fn meta_of(data: &[u8], root: &Part) -> Meta {
 fn strip_html(h: &str) -> String {
     let mut out = String::with_capacity(h.len() / 2);
     let mut in_tag = false;
-    let lower = h.to_ascii_lowercase();
+    // Bytes: `i` may be inside a character.
+    let lower = h.as_bytes().to_ascii_lowercase();
     let mut skip_until: Option<&str> = None;
     let mut i = 0;
     let b = h.as_bytes();
     while i < b.len() {
         if let Some(end) = skip_until {
-            if lower[i..].starts_with(end) {
+            if lower[i..].starts_with(end.as_bytes()) {
                 skip_until = None;
+                in_tag = false;
                 i += end.len();
             } else {
                 i += 1;
@@ -1180,9 +1182,9 @@ fn strip_html(h: &str) -> String {
         }
         let c = b[i];
         if c == b'<' {
-            if lower[i..].starts_with("<style") {
+            if lower[i..].starts_with(b"<style") {
                 skip_until = Some("</style>");
-            } else if lower[i..].starts_with("<script") {
+            } else if lower[i..].starts_with(b"<script") {
                 skip_until = Some("</script>");
             }
             in_tag = true;
@@ -1557,5 +1559,18 @@ mod tests {
             envelope(m, &p),
             "(\"Mon, 1 Jan 2024 00:00:00 +0000\" \"S\" ((\"A\" NIL \"a\" \"b.c\")) ((\"A\" NIL \"a\" \"b.c\")) ((\"A\" NIL \"a\" \"b.c\")) NIL NIL NIL NIL \"<x@y>\")"
         );
+    }
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+
+    #[test]
+    fn styles_and_scripts_take_any_text() {
+        for html in crate::util::accented("<style>p{}</style><p>hi</p><script>x</script>") {
+            strip_html(&html);
+        }
+        assert_eq!(strip_html("<style>/* é */</style>né").trim(), "né");
     }
 }

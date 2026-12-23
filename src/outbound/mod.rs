@@ -351,7 +351,7 @@ impl Client {
             if line.len() < 3 || line.len() > 4096 {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed SMTP reply"));
             }
-            let code: u16 = line[..3].parse().map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed SMTP reply"))?;
+            let code: u16 = line.get(..3).and_then(|c| c.parse().ok()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed SMTP reply"))?;
             let more = line.as_bytes().get(3) == Some(&b'-');
             if !text.is_empty() {
                 text.push('\n');
@@ -881,5 +881,22 @@ mod tests {
         assert!(d.wants("SUCCESS") && d.wants("DELAY") && !d.wants("FAILURE"));
         assert!(RcptDsn::default().wants("FAILURE"));
         assert!(!RcptDsn { notify: "NEVER".into(), orcpt: String::new(), rrvs: String::new() }.wants("FAILURE"));
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn replies_that_arent_ascii_are_refused_or_read() {
+        use tokio::io::AsyncWriteExt;
+        for line in crate::util::accented("250 ok") {
+            let (ours, mut theirs) = tokio::io::duplex(1024);
+            theirs.write_all(format!("{line}\r\n").as_bytes()).await.unwrap();
+            drop(theirs);
+            let r = Client::over(crate::net::Stream::Duplex(ours), "x").read_reply().await;
+            assert_eq!(r.is_ok(), line.starts_with("250"), "{line}");
+        }
     }
 }

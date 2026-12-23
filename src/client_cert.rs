@@ -336,41 +336,45 @@ pub fn spawn(state: crate::state::State) {
     if !v.has_crls() {
         return;
     }
-    tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::limited(3))
-            .user_agent("Picacho-Server")
-            .build()
-            .ok();
-        let mut last_fetch: Option<std::time::Instant> = None;
-        let mut warned_stale: Vec<String> = vec![];
-        loop {
-            let files = v.clone();
-            let (done, failed) = tokio::task::spawn_blocking(move || files.reload_files()).await.unwrap_or_default();
-            for n in done {
-                state.event("info", "tls", &format!("reloaded the client certificate CRL {n}"));
-            }
-            for e in failed {
-                state.event("warn", "tls", &format!("client certificate CRL not reloaded: {e}"));
-            }
-            if v.has_urls() && last_fetch.is_none_or(|t| t.elapsed() >= REFRESH) {
-                if let Some(c) = &client {
-                    let (_, failed) = v.fetch_urls(c).await;
-                    for e in failed {
-                        state.event("warn", "tls", &format!("client certificate CRL not downloaded: {e}"));
-                    }
+    crate::util::keep_running("CRL refresh", move || {
+        let state = state.clone();
+        let v = v.clone();
+        async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::limited(3))
+                .user_agent("Picacho-Server")
+                .build()
+                .ok();
+            let mut last_fetch: Option<std::time::Instant> = None;
+            let mut warned_stale: Vec<String> = vec![];
+            loop {
+                let files = v.clone();
+                let (done, failed) = tokio::task::spawn_blocking(move || files.reload_files()).await.unwrap_or_default();
+                for n in done {
+                    state.event("info", "tls", &format!("reloaded the client certificate CRL {n}"));
                 }
-                last_fetch = Some(std::time::Instant::now());
-            }
-            let stale = v.stale_sources();
-            for s in stale.iter().filter(|s| !warned_stale.contains(s)) {
-                state.event("warn", "tls", &format!("client certificate CRL {s} is past its next update"));
-            }
-            warned_stale = stale;
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                _ = state.shutdown.cancelled() => return,
+                for e in failed {
+                    state.event("warn", "tls", &format!("client certificate CRL not reloaded: {e}"));
+                }
+                if v.has_urls() && last_fetch.is_none_or(|t| t.elapsed() >= REFRESH) {
+                    if let Some(c) = &client {
+                        let (_, failed) = v.fetch_urls(c).await;
+                        for e in failed {
+                            state.event("warn", "tls", &format!("client certificate CRL not downloaded: {e}"));
+                        }
+                    }
+                    last_fetch = Some(std::time::Instant::now());
+                }
+                let stale = v.stale_sources();
+                for s in stale.iter().filter(|s| !warned_stale.contains(s)) {
+                    state.event("warn", "tls", &format!("client certificate CRL {s} is past its next update"));
+                }
+                warned_stale = stale;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = state.shutdown.cancelled() => return,
+                }
             }
         }
     });

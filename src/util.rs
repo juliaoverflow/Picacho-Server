@@ -90,6 +90,33 @@ pub fn normalize_address(addr: &str) -> Option<String> {
     Some(format!("{}@{}", local, domain.to_ascii_lowercase()).to_lowercase())
 }
 
+/// `text` with a two-byte character put in at each place, and over each
+/// character: what cutting text at a fixed byte must survive.
+#[cfg(test)]
+pub fn accented(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let with = |from: usize, to: usize| chars[..from].iter().chain(&['é']).chain(&chars[to..]).collect::<String>();
+    (0..=chars.len()).map(|i| with(i, i)).chain((0..chars.len()).map(|i| with(i, i + 1))).collect()
+}
+
+const RESTART: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(5) } else { std::time::Duration::from_secs(10) };
+
+/// Runs a background loop for as long as the server does: where it panics,
+/// it's started again, or its work would stop without anyone noticing.
+/// Returning ends it.
+pub fn keep_running<F, Fut>(name: &'static str, job: F)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        while tokio::spawn(job()).await.is_err_and(|e| e.is_panic()) {
+            tracing::error!("{name} stopped on a panic; starting it again");
+            tokio::time::sleep(RESTART).await;
+        }
+    });
+}
+
 pub fn valid_domain(d: &str) -> bool {
     let d = d.trim_end_matches('.');
     if d.is_empty() || d.len() > 253 {
@@ -212,5 +239,21 @@ mod tests {
         assert!(ip_matches(ip, "10.0.0.0/8"));
         assert!(!ip_matches(ip, "11.0.0.0/8"));
         assert!(ip_matches(ip, "10.1.2.3"));
+    }
+}
+
+#[cfg(test)]
+mod running_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_loop_that_panics_is_started_again() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        keep_running("a test", || async {
+            assert!(RUNS.fetch_add(1, Ordering::SeqCst) >= 2, "stops");
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(RUNS.load(Ordering::SeqCst), 3, "again after each panic, and not after it returned");
     }
 }

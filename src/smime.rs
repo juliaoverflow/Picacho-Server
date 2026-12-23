@@ -113,6 +113,7 @@ fn children<'a>(t: &Tlv<'a>) -> Vec<Tlv<'a>> {
 fn asn1_time(t: &Tlv<'_>) -> Option<ASN1Time> {
     let s = std::str::from_utf8(t.content).ok()?.trim_end_matches('Z');
     let full = match t.tag {
+        _ if !s.is_ascii() => return None,
         0x17 if s.len() >= 12 => {
             let yy: i32 = s[..2].parse().ok()?;
             format!("{}{}", if yy >= 50 { 1900 + yy } else { 2000 + yy }, &s[2..12])
@@ -547,5 +548,22 @@ mod tests {
         assert!(check(b"From: a@b\r\nContent-Type: text/plain\r\n\r\nhi\r\n").is_none());
         let s = check(b"From: a@b\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pkcs7-signature\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n--x--\r\n").unwrap();
         assert_eq!(s.status, "signed/failed");
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+
+    #[test]
+    fn signing_times_that_arent_ascii_are_none() {
+        for (tag, v) in [(0x17u8, "261224090000Z"), (0x18, "20261224090000Z")] {
+            let read = |v: &str| {
+                let der = [&[tag, v.len() as u8], v.as_bytes()].concat();
+                asn1_time(&ber(&der).unwrap().0).is_some()
+            };
+            assert!(read(v));
+            assert!(!crate::util::accented(v).iter().any(|v| read(v)));
+        }
     }
 }

@@ -261,40 +261,43 @@ pub async fn issue(state: &State) -> Result<String> {
 /// Renew when due (or when names changed); checks twice a day. Also
 /// reloads `[tls] cert/key` from disk when `watch_files` is set.
 pub fn spawn(state: State) {
-    tokio::spawn(async move {
-        let mut failures = 0u32;
-        loop {
-            if let Some(cfg) = state.config.tls.acme.clone() {
-                let left = state.tls.expires_in().unwrap_or(-1);
-                let wanted = wanted_names(&state).await;
-                let have = state.tls.names();
-                let names_changed = !wanted.iter().all(|n| have.iter().any(|h| h.eq_ignore_ascii_case(n)));
-                let due = *state.tls.source.read() != "acme" || left < cfg.renew_days * 86400 || names_changed || rollover_due(&state).await;
-                if due {
-                    match issue(&state).await {
-                        Ok(_) => failures = 0,
-                        Err(e) => {
-                            failures += 1;
-                            state.event("warn", "tls", &format!("certificate renewal failed: {e:#}"));
+    crate::util::keep_running("certificate renewal", move || {
+        let state = state.clone();
+        async move {
+            let mut failures = 0u32;
+            loop {
+                if let Some(cfg) = state.config.tls.acme.clone() {
+                    let left = state.tls.expires_in().unwrap_or(-1);
+                    let wanted = wanted_names(&state).await;
+                    let have = state.tls.names();
+                    let names_changed = !wanted.iter().all(|n| have.iter().any(|h| h.eq_ignore_ascii_case(n)));
+                    let due = *state.tls.source.read() != "acme" || left < cfg.renew_days * 86400 || names_changed || rollover_due(&state).await;
+                    if due {
+                        match issue(&state).await {
+                            Ok(_) => failures = 0,
+                            Err(e) => {
+                                failures += 1;
+                                state.event("warn", "tls", &format!("certificate renewal failed: {e:#}"));
+                            }
                         }
                     }
+                } else if state.config.tls.watch_files {
+                    match state.tls.reload_if_changed() {
+                        Ok(true) => state.event("info", "tls", "reloaded the certificate from disk"),
+                        Ok(false) => {}
+                        Err(e) => state.event("warn", "tls", &format!("certificate reload failed: {e:#}")),
+                    }
                 }
-            } else if state.config.tls.watch_files {
-                match state.tls.reload_if_changed() {
-                    Ok(true) => state.event("info", "tls", "reloaded the certificate from disk"),
-                    Ok(false) => {}
-                    Err(e) => state.event("warn", "tls", &format!("certificate reload failed: {e:#}")),
+                let wait = if state.config.tls.acme.is_some() {
+                    // Back off after failures (CA rate limits), else twice a day.
+                    if failures > 0 { Duration::from_secs((300u64 << failures.min(6)).min(43_200)) } else { Duration::from_secs(43_200) }
+                } else {
+                    Duration::from_secs(60)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = state.shutdown.cancelled() => return,
                 }
-            }
-            let wait = if state.config.tls.acme.is_some() {
-                // Back off after failures (CA rate limits), else twice a day.
-                if failures > 0 { Duration::from_secs((300u64 << failures.min(6)).min(43_200)) } else { Duration::from_secs(43_200) }
-            } else {
-                Duration::from_secs(60)
-            };
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = state.shutdown.cancelled() => return,
             }
         }
     });

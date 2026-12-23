@@ -321,50 +321,53 @@ pub fn spawn_indexer(state: crate::state::State) {
     if !state.db.fts.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    tokio::spawn(async move {
-        loop {
-            let col = fts_id_col(&state.db);
-            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id, blob FROM messages WHERE id NOT IN (SELECT {col} FROM message_fts) AND blob NOT LIKE 'z/%' ORDER BY id DESC LIMIT 200")))
-                .fetch_all(&state.db.pool)
-                .await
-                .unwrap_or_default();
-            if rows.is_empty() {
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => continue,
-                    _ = state.shutdown.cancelled() => return,
-                }
-            }
-            for r in rows {
-                use sqlx::Row;
-                let id: i64 = r.get(0);
-                let blob: String = r.get(1);
-                let text = match state.blobs.get(&blob).await {
-                    Ok(raw) => tokio::task::spawn_blocking(move || {
-                        let c = crate::imap::search::Content::load(raw);
-                        let mut t = String::new();
-                        for (n, v) in &c.headers {
-                            t.push_str(n);
-                            t.push_str(": ");
-                            t.push_str(&v.to_lowercase());
-                            t.push('\n');
-                        }
-                        t.push('\n');
-                        t.push_str(&c.body);
-                        t
-                    })
+    crate::util::keep_running("the search index", move || {
+        let state = state.clone();
+        async move {
+            loop {
+                let col = fts_id_col(&state.db);
+                let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id, blob FROM messages WHERE id NOT IN (SELECT {col} FROM message_fts) AND blob NOT LIKE 'z/%' ORDER BY id DESC LIMIT 200")))
+                    .fetch_all(&state.db.pool)
                     .await
-                    .unwrap_or_default(),
-                    Err(_) => String::new(),
-                };
-                let _g = state.db.wl().await;
-                let q = if state.db.kind == DatabaseKind::Sqlite {
-                    "INSERT OR REPLACE INTO message_fts (rowid, text) VALUES ($1, $2)"
-                } else {
-                    "INSERT INTO message_fts (id, text) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET text = excluded.text"
-                };
-                let _ = sqlx::query(q).bind(id).bind(text).execute(&state.db.pool).await;
-                if state.shutdown.is_cancelled() {
-                    return;
+                    .unwrap_or_default();
+                if rows.is_empty() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => continue,
+                        _ = state.shutdown.cancelled() => return,
+                    }
+                }
+                for r in rows {
+                    use sqlx::Row;
+                    let id: i64 = r.get(0);
+                    let blob: String = r.get(1);
+                    let text = match state.blobs.get(&blob).await {
+                        Ok(raw) => tokio::task::spawn_blocking(move || {
+                            let c = crate::imap::search::Content::load(raw);
+                            let mut t = String::new();
+                            for (n, v) in &c.headers {
+                                t.push_str(n);
+                                t.push_str(": ");
+                                t.push_str(&v.to_lowercase());
+                                t.push('\n');
+                            }
+                            t.push('\n');
+                            t.push_str(&c.body);
+                            t
+                        })
+                        .await
+                        .unwrap_or_default(),
+                        Err(_) => String::new(),
+                    };
+                    let _g = state.db.wl().await;
+                    let q = if state.db.kind == DatabaseKind::Sqlite {
+                        "INSERT OR REPLACE INTO message_fts (rowid, text) VALUES ($1, $2)"
+                    } else {
+                        "INSERT INTO message_fts (id, text) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET text = excluded.text"
+                    };
+                    let _ = sqlx::query(q).bind(id).bind(text).execute(&state.db.pool).await;
+                    if state.shutdown.is_cancelled() {
+                        return;
+                    }
                 }
             }
         }

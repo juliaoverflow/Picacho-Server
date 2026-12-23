@@ -50,7 +50,7 @@ pub fn normalize_mailbox(name: &str) -> String {
     if name.eq_ignore_ascii_case("INBOX") {
         return "INBOX".into();
     }
-    if name.len() > 6 && name[..6].eq_ignore_ascii_case("INBOX/") {
+    if name.len() > 6 && name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("INBOX/")) {
         return format!("INBOX/{}", &name[6..]);
     }
     name.to_string()
@@ -125,7 +125,7 @@ fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -3906,5 +3906,23 @@ mod tests {
         assert!(list_match(b"a/%", b"a/b"));
         assert!(list_match(b"a*c", b"a/b/c"));
         assert!(!list_match(b"a%c", b"a/b/c"));
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn names_and_urls_take_any_text() {
+        for name in crate::util::accented("inbox/work") {
+            normalize_mailbox(&name);
+        }
+        assert_eq!(normalize_mailbox("inbox/wörk"), "INBOX/wörk");
+        for url in crate::util::accented("a%20b%2") {
+            pct_decode(&url);
+            urlauth::parse(&format!("imap://{url}@host/{url};uidvalidity=1/;uid=2;urlauth=anonymous"));
+        }
+        assert_eq!(pct_decode("%é%20"), "%é ");
     }
 }

@@ -522,7 +522,8 @@ fn date_part(d: &chrono::DateTime<chrono::FixedOffset>, part: &str) -> Option<St
         "second" => format!("{:02}", d.second()),
         "time" => d.format("%H:%M:%S").to_string(),
         "iso8601" => d.to_rfc3339(),
-        "std11" => d.to_rfc2822(),
+        // chrono panics on years RFC 5322 can't write.
+        "std11" if (0..=9999).contains(&d.year()) => d.to_rfc2822(),
         "zone" => d.format("%z").to_string(),
         "weekday" => d.weekday().num_days_from_sunday().to_string(),
         _ => return None,
@@ -531,7 +532,7 @@ fn date_part(d: &chrono::DateTime<chrono::FixedOffset>, part: &str) -> Option<St
 
 fn zone(z: &str) -> Option<chrono::FixedOffset> {
     let z = z.trim();
-    if z.len() != 5 {
+    if z.len() != 5 || !z.is_ascii() {
         return None;
     }
     let sign = if z.starts_with('-') { -1 } else { 1 };
@@ -1398,5 +1399,20 @@ if string :is "${tag}" "dev" { discard; }
         .unwrap();
         let o = run(&s, &env(b"", ""));
         assert_eq!(o.actions, vec![Action::Discard]);
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    #[test]
+    fn zones_and_far_years() {
+        assert!(!crate::util::accented("+0100").iter().any(|z| zone(z).is_some()));
+        for z in ["é100", "+é00", "+0é0"] {
+            assert!(zone(z).is_none(), "{z}");
+        }
+        let far = chrono::NaiveDate::from_ymd_opt(10_000, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().fixed_offset();
+        assert_eq!(date_part(&far, "std11"), None);
     }
 }

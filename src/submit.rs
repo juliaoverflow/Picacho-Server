@@ -591,14 +591,17 @@ pub async fn release_due(state: &State) -> anyhow::Result<usize> {
 
 /// Release held submissions as they come due.
 pub fn spawn_worker(state: State) {
-    tokio::spawn(async move {
-        loop {
-            if let Err(e) = release_due(&state).await {
-                tracing::error!("held submissions: {e:#}");
-            }
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+    crate::util::keep_running("held mail", move || {
+        let state = state.clone();
+        async move {
+            loop {
+                if let Err(e) = release_due(&state).await {
+                    tracing::error!("held submissions: {e:#}");
+                }
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
             }
         }
     });

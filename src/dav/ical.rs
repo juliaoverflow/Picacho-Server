@@ -693,7 +693,7 @@ fn display_offset(name: &str) -> Option<i32> {
     };
     let (h, m) = hm.split_once([':', '.']).unwrap_or((hm, "0"));
     let (h, m): (i32, i32) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
-    (h <= 14 && m < 60).then_some(sign * (h * 3600 + m * 60))
+    ((0..=14).contains(&h) && (0..60).contains(&m)).then(|| sign * (h * 3600 + m * 60))
 }
 
 /// Most display names whose city lookups are remembered.

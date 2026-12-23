@@ -105,6 +105,7 @@ fn split_unescaped(s: &str, sep: char) -> Vec<String> {
 fn to_iso(v: &str, ty: &str) -> String {
     let v = v.trim();
     match ty {
+        _ if !v.is_ascii() => v.to_string(),
         "date" if v.len() == 8 => format!("{}-{}-{}", &v[..4], &v[4..6], &v[6..8]),
         "date-time" | "timestamp" if v.len() >= 15 && v.as_bytes()[8] == b'T' => {
             format!("{}-{}-{}T{}:{}:{}{}", &v[..4], &v[4..6], &v[6..8], &v[9..11], &v[11..13], &v[13..15], &v[15..])
@@ -730,5 +731,20 @@ mod tests {
         let back = super::super::ical::serialize(&from_xcard(&xc).unwrap());
         assert!(back.contains("FN:Ana Ek") && back.contains("N:Ek;Ana;;;"), "{back}");
         assert_eq!(negotiate(Some("application/calendar+json, text/calendar;q=0.5"), &[CAL_JSON, CAL_XML]), Some(CAL_JSON));
+    }
+}
+
+#[cfg(test)]
+mod iso_tests {
+    use super::*;
+
+    #[test]
+    fn dates_take_any_text() {
+        for (v, ty) in [("20261224", "date"), ("20261224T090000Z", "date-time"), ("090000Z", "time"), ("+0100", "utc-offset")] {
+            for v in crate::util::accented(v) {
+                assert_eq!(to_iso(&v, ty), v, "kept as it is");
+            }
+        }
+        assert_eq!(to_iso("20261224T090000Z", "date-time"), "2026-12-24T09:00:00Z");
     }
 }

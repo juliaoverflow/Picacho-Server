@@ -1209,89 +1209,92 @@ fn worth_a_look(w: Option<&Watched>, types: Types, boxes: &Option<HashSet<i64>>,
 /// address books, for subscriptions that follow them) were touched, or
 /// that weren't looked at for `FULL_RECHECK` seconds, are read again.
 pub fn spawn_push(state: State) {
-    tokio::spawn(async move {
-        let mut rx = state.hub.subscribe_all();
-        let mut dav_rx = state.hub.subscribe_dav();
-        let slots = Arc::new(tokio::sync::Semaphore::new(PUSH_IN_FLIGHT));
-        let mut watched: HashMap<(i64, Types), Watched> = HashMap::new();
-        let mut key: Option<[u8; 32]> = None;
-        let mut cleaned: Option<Instant> = None;
-        loop {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = tokio::time::sleep(PUSH_TICK) => {}
-            }
-            let batch = take_batch(&mut rx);
-            let dav_batch = take_batch(&mut dav_rx);
-            let now = crate::util::now();
-            if cleaned.is_none_or(|t| t.elapsed() >= Duration::from_secs(CLEANUP)) {
-                cleaned = Some(Instant::now());
-                if let Err(e) = state.db.delete_expired_za_push(now).await {
-                    tracing::debug!("za push: {e:#}");
+    crate::util::keep_running("zero-access push", move || {
+        let state = state.clone();
+        async move {
+            let mut rx = state.hub.subscribe_all();
+            let mut dav_rx = state.hub.subscribe_dav();
+            let slots = Arc::new(tokio::sync::Semaphore::new(PUSH_IN_FLIGHT));
+            let mut watched: HashMap<(i64, Types), Watched> = HashMap::new();
+            let mut key: Option<[u8; 32]> = None;
+            let mut cleaned: Option<Instant> = None;
+            loop {
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(PUSH_TICK) => {}
                 }
-            }
-            let subs = match state.db.za_push_verified(now).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::debug!("za push: {e:#}");
-                    continue;
-                }
-            };
-            let mut groups: BTreeMap<(i64, u8), (Types, Vec<Sub>)> = BTreeMap::new();
-            for s in subs {
-                groups.entry((s.account_id, s.types.bits())).or_insert_with(|| (s.types, vec![])).1.push(s);
-            }
-            watched.retain(|(a, t), _| groups.contains_key(&(*a, t.bits())));
-            if groups.is_empty() {
-                continue;
-            }
-            let k = match key {
-                Some(k) => k,
-                None => match events_key(&state).await {
-                    Ok(k) => *key.insert(k),
-                    Err(e) => {
+                let batch = take_batch(&mut rx);
+                let dav_batch = take_batch(&mut dav_rx);
+                let now = crate::util::now();
+                if cleaned.is_none_or(|t| t.elapsed() >= Duration::from_secs(CLEANUP)) {
+                    cleaned = Some(Instant::now());
+                    if let Err(e) = state.db.delete_expired_za_push(now).await {
                         tracing::debug!("za push: {e:#}");
-                        continue;
                     }
-                },
-            };
-            let batch_max = batch.as_ref().and_then(|b| b.iter().max().copied()).unwrap_or(0);
-            for ((account, _), (types, list)) in groups {
-                if !worth_a_look(watched.get(&(account, types)), types, &batch, &dav_batch, &list) || !crate::za::is_zero_access(&state, account).await {
-                    continue;
                 }
-                let new = match snapshot(&state, account, types).await {
+                let subs = match state.db.za_push_verified(now).await {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::debug!("za push: {e:#}");
                         continue;
                     }
                 };
-                let st = new.state(&k, account);
-                let text = new.to_text();
-                for s in list.into_iter().filter(|s| s.last_state != st) {
-                    // From what this subscription last heard (kept in its row).
-                    let body = push_body(account, &st, &new, &s.last_state, &s.baseline, &k);
-                    if let Err(e) = state.db.set_za_push_state(s.id, &st, &text).await {
-                        tracing::debug!("za push: {e:#}");
+                let mut groups: BTreeMap<(i64, u8), (Types, Vec<Sub>)> = BTreeMap::new();
+                for s in subs {
+                    groups.entry((s.account_id, s.types.bits())).or_insert_with(|| (s.types, vec![])).1.push(s);
+                }
+                watched.retain(|(a, t), _| groups.contains_key(&(*a, t.bits())));
+                if groups.is_empty() {
+                    continue;
+                }
+                let k = match key {
+                    Some(k) => k,
+                    None => match events_key(&state).await {
+                        Ok(k) => *key.insert(k),
+                        Err(e) => {
+                            tracing::debug!("za push: {e:#}");
+                            continue;
+                        }
+                    },
+                };
+                let batch_max = batch.as_ref().and_then(|b| b.iter().max().copied()).unwrap_or(0);
+                for ((account, _), (types, list)) in groups {
+                    if !worth_a_look(watched.get(&(account, types)), types, &batch, &dav_batch, &list) || !crate::za::is_zero_access(&state, account).await {
                         continue;
                     }
-                    let Ok(permit) = slots.clone().acquire_owned().await else { break };
-                    let st2 = state.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        match push::post(&st2, &s.url, &s.p256dh, &s.auth, &body, "normal", PUSH_PAD).await {
-                            Ok(Delivered::Gone) => {
-                                let _ = st2.db.delete_za_push(s.account_id, s.id).await;
-                            }
-                            Ok(Delivered::Accepted) => {}
-                            Ok(Delivered::Refused) => tracing::debug!("za push to subscription {}: refused", s.id),
-                            Err(e) => tracing::debug!("za push to subscription {}: {e:#}", s.id),
+                    let new = match snapshot(&state, account, types).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::debug!("za push: {e:#}");
+                            continue;
                         }
-                    });
+                    };
+                    let st = new.state(&k, account);
+                    let text = new.to_text();
+                    for s in list.into_iter().filter(|s| s.last_state != st) {
+                        // From what this subscription last heard (kept in its row).
+                        let body = push_body(account, &st, &new, &s.last_state, &s.baseline, &k);
+                        if let Err(e) = state.db.set_za_push_state(s.id, &st, &text).await {
+                            tracing::debug!("za push: {e:#}");
+                            continue;
+                        }
+                        let Ok(permit) = slots.clone().acquire_owned().await else { break };
+                        let st2 = state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            match push::post(&st2, &s.url, &s.p256dh, &s.auth, &body, "normal", PUSH_PAD).await {
+                                Ok(Delivered::Gone) => {
+                                    let _ = st2.db.delete_za_push(s.account_id, s.id).await;
+                                }
+                                Ok(Delivered::Accepted) => {}
+                                Ok(Delivered::Refused) => tracing::debug!("za push to subscription {}: refused", s.id),
+                                Err(e) => tracing::debug!("za push to subscription {}: {e:#}", s.id),
+                            }
+                        });
+                    }
+                    let seen_upto = new.max_id().max(batch_max);
+                    watched.insert((account, types), Watched { snap: new, state: st, seen_upto, looked: Instant::now() });
                 }
-                let seen_upto = new.max_id().max(batch_max);
-                watched.insert((account, types), Watched { snap: new, state: st, seen_upto, looked: Instant::now() });
             }
         }
     });

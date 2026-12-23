@@ -3553,3 +3553,19 @@ mod tests {
         assert!(n.contains("TEL:+1 999") && n.contains("EMAIL;TYPE=work:amy@x.test") && n.contains("X-SOCIAL:keep"), "{n}");
     }
 }
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn rules_and_offsets_take_any_text() {
+        let event = |line: &str| format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261224T090000Z\r\n{line}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        for rule in crate::util::accented("FREQ=MONTHLY;BYDAY=2MO,-1FR;UNTIL=20270101T000000Z;WKST=MO") {
+            to_jscalendar(&ical::parse(&event(&format!("RRULE:{rule}"))).unwrap());
+        }
+        for zone in ["(UTC+99999999) X", "(UTC+-9999999) X", "(UTé+01:00) X"].map(String::from).into_iter().chain(crate::util::accented("(UTC+01:00) X")) {
+            to_jscalendar(&ical::parse(&event(&format!("DTEND;TZID=\"{zone}\":20261224T100000"))).unwrap());
+        }
+    }
+}
