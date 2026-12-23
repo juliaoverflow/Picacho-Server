@@ -1303,9 +1303,9 @@ pub fn summarize(data: &[u8]) -> Summary {
 }
 
 /// The calendar date of an RFC 2822 date in its own time zone.
-pub fn parse_rfc2822_local_date(s: &str) -> Option<chrono::NaiveDate> {
+pub fn parse_rfc2822_local_date(s: &str) -> Option<jiff::civil::Date> {
     let clean = strip_comments(s);
-    chrono::DateTime::parse_from_rfc2822(&clean).ok().map(|d| d.date_naive())
+    crate::time::parse_rfc2822(&clean).map(|d| d.date())
 }
 
 fn strip_comments(s: &str) -> String {
@@ -1335,7 +1335,7 @@ pub fn parse_rfc2822_date(s: &str) -> Option<i64> {
         }
     }
     let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    chrono::DateTime::parse_from_rfc2822(&clean).ok().map(|d| d.timestamp())
+    crate::time::parse_rfc2822(&clean).map(|d| d.timestamp().as_second())
 }
 
 /// Parameter `name` as text: RFC 2231's extended form (`name*`, and in

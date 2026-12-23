@@ -2,10 +2,10 @@
 //! ranges, download names and the download limits. Links end to end
 //! (OCS, downloads, MOVE, delete, expiry) are in tests/dav_links.rs.
 use super::*;
-use chrono::NaiveDate;
+use jiff::civil::Date;
 
-fn day(s: &str) -> NaiveDate {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+fn day(s: &str) -> Date {
+    Date::strptime("%Y-%m-%d", s).unwrap()
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn expire_dates_parse_like_nextclouds() {
 #[test]
 fn links_work_through_their_last_day() {
     let end = end_of(day("2026-12-31"));
-    assert_eq!(end, day("2027-01-01").and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp());
+    assert_eq!(end, crate::time::Utc::from(day("2027-01-01")).timestamp());
     assert_eq!(last_day(end), day("2026-12-31"));
 }
 

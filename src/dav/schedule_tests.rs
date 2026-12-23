@@ -1,10 +1,9 @@
 use super::*;
-use chrono::TimeZone;
 
 const REQUEST: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:fb-1\r\nDTSTAMP:20261122T000000Z\r\nDTSTART:20261201T000000Z\r\nDTEND:20261202T000000Z\r\nORGANIZER:mailto:bob@example.test\r\nATTENDEE:mailto:amy@example.test\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
 
-fn at(h: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 1, h, 0, 0).unwrap()
+fn at(h: i8) -> Utc {
+    jiff::civil::date(2026, 12, 1).at(h, 0, 0, 0).into()
 }
 
 fn freebusy_request(cal: &Comp) -> (String, String, Vec<String>) {

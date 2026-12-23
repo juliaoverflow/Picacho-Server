@@ -7,7 +7,7 @@ fn availability_busy_status_and_times() {
     assert_eq!(busy_status("BUSY"), "confirmed");
     assert_eq!(busy_status("BUSY-TENTATIVE"), "tentative");
     assert_eq!(busy_status("BUSY-UNAVAILABLE"), "unavailable");
-    let at = |h| chrono::DateTime::parse_from_rfc3339(&format!("2026-11-24T{h:02}:00:00+00:00")).unwrap().with_timezone(&chrono::Utc);
+    let at = |h| crate::time::parse_rfc3339(&format!("2026-11-24T{h:02}:00:00+00:00")).unwrap();
     assert_eq!(busy_json(at(14), at(15), "confirmed"), json!({"utcStart": "2026-11-24T14:00:00Z", "utcEnd": "2026-11-24T15:00:00Z", "busyStatus": "confirmed", "event": null}));
 }
 

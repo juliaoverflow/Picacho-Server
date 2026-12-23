@@ -28,7 +28,7 @@ use crate::db::Db;
 use crate::state::State;
 use crate::za::{self, MailKey, SealKey};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use crate::time::Utc;
 use serde_json::{json, Map, Value};
 use sqlx::Row;
 
@@ -330,12 +330,12 @@ impl Published {
     }
 
     /// The periods within [rs, re), clipped to it.
-    pub fn within(&self, rs: DateTime<Utc>, re: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>, String)> {
+    pub fn within(&self, rs: Utc, re: Utc) -> Vec<(Utc, Utc, String)> {
         let (rs, re) = (rs.timestamp(), re.timestamp());
         self.busy
             .iter()
             .filter(|(s, e, _)| *s < re && *e > rs)
-            .filter_map(|(s, e, t)| Some((DateTime::from_timestamp((*s).max(rs), 0)?, DateTime::from_timestamp((*e).min(re), 0)?, t.clone())))
+            .map(|(s, e, t)| (Utc::from_timestamp((*s).max(rs)), Utc::from_timestamp((*e).min(re)), t.clone()))
             .collect()
     }
 }

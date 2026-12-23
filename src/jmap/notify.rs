@@ -142,8 +142,8 @@ pub async fn changes(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value, M
 pub async fn query(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value, MethodError> {
     let all = ctx.state.db.notifications(ctx.account.id, kind_of(name)).await?;
     let f = args.get("filter").cloned().unwrap_or(Value::Null);
-    let after = f.get("after").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp());
-    let before = f.get("before").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp());
+    let after = f.get("after").and_then(|v| v.as_str()).and_then(crate::time::parse_rfc3339).map(|d| d.timestamp());
+    let before = f.get("before").and_then(|v| v.as_str()).and_then(crate::time::parse_rfc3339).map(|d| d.timestamp());
     let mut ids: Vec<String> = all.iter().filter(|(_, c, _)| after.is_none_or(|a| *c >= a) && before.is_none_or(|b| *c < b)).map(|(i, _, _)| format!("N{i}")).collect();
     ids.reverse();
     let total = ids.len();

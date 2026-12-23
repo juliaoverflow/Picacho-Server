@@ -3,7 +3,7 @@
 use crate::state::State;
 
 pub fn today() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    crate::time::Utc::now().strftime("%Y-%m-%d").to_string()
 }
 
 /// Count one session (or failure) towards today's report for `domain`.

@@ -2,6 +2,7 @@
 //! the actions to take. Pure (no I/O): everything the script may look at is
 //! in `Env`.
 use super::parse::{Arg, Command, Script, Test};
+use jiff::tz::{Offset, TimeZone};
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +102,7 @@ pub struct Env<'a> {
     pub spamtest: u8,
     /// 0 = not scanned, 1 = clean, 5 = infected.
     pub virustest: u8,
-    pub now: chrono::DateTime<chrono::Utc>,
+    pub now: jiff::Timestamp,
     /// RFC 5183 `environment` items (`location`, `phase`, and IMAPSIEVE's
     /// `imap.cause`, `imap.mailbox`, … from RFC 6785).
     pub environment: HashMap<String, String>,
@@ -497,40 +498,35 @@ fn address_part(addr: &str, part: &str) -> Option<String> {
     })
 }
 
-fn parse_date(v: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+fn parse_date(v: &str) -> Option<jiff::ZonedDateTime> {
     let v = v.trim();
-    chrono::DateTime::parse_from_rfc2822(v).ok().or_else(|| {
+    crate::time::parse_rfc2822(v).or_else(|| {
         // Strip trailing comments like "(PST)".
         let cut = v.find('(').map(|i| &v[..i]).unwrap_or(v).trim();
-        chrono::DateTime::parse_from_rfc2822(cut).ok()
+        crate::time::parse_rfc2822(cut)
     })
 }
 
-fn date_part(d: &chrono::DateTime<chrono::FixedOffset>, part: &str) -> Option<String> {
-    use chrono::{Datelike, Timelike};
+fn date_part(d: &jiff::ZonedDateTime, part: &str) -> Option<String> {
     Some(match part {
-        "year" => format!("{:04}", d.year()),
-        "month" => format!("{:02}", d.month()),
-        "day" => format!("{:02}", d.day()),
-        "date" => d.format("%Y-%m-%d").to_string(),
-        "julian" => {
-            let epoch = chrono::NaiveDate::from_ymd_opt(1858, 11, 17)?;
-            (d.date_naive() - epoch).num_days().to_string()
-        }
-        "hour" => format!("{:02}", d.hour()),
-        "minute" => format!("{:02}", d.minute()),
-        "second" => format!("{:02}", d.second()),
-        "time" => d.format("%H:%M:%S").to_string(),
-        "iso8601" => d.to_rfc3339(),
-        // chrono panics on years RFC 5322 can't write.
-        "std11" if (0..=9999).contains(&d.year()) => d.to_rfc2822(),
-        "zone" => d.format("%z").to_string(),
-        "weekday" => d.weekday().num_days_from_sunday().to_string(),
+        "year" => d.strftime("%Y").to_string(),
+        "month" => d.strftime("%m").to_string(),
+        "day" => d.strftime("%d").to_string(),
+        "date" => d.strftime("%Y-%m-%d").to_string(),
+        "julian" => (d.date().duration_since(jiff::civil::date(1858, 11, 17)).as_hours() / 24).to_string(),
+        "hour" => d.strftime("%H").to_string(),
+        "minute" => d.strftime("%M").to_string(),
+        "second" => d.strftime("%S").to_string(),
+        "time" => d.strftime("%H:%M:%S").to_string(),
+        "iso8601" => d.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+        "std11" => d.strftime("%a, %-d %b %Y %H:%M:%S %z").to_string(),
+        "zone" => d.strftime("%z").to_string(),
+        "weekday" => d.weekday().to_sunday_zero_offset().to_string(),
         _ => return None,
     })
 }
 
-fn zone(z: &str) -> Option<chrono::FixedOffset> {
+fn zone(z: &str) -> Option<Offset> {
     let z = z.trim();
     if z.len() != 5 || !z.is_ascii() {
         return None;
@@ -538,7 +534,7 @@ fn zone(z: &str) -> Option<chrono::FixedOffset> {
     let sign = if z.starts_with('-') { -1 } else { 1 };
     let h: i32 = z[1..3].parse().ok()?;
     let m: i32 = z[3..5].parse().ok()?;
-    chrono::FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+    Offset::from_seconds(sign * (h * 3600 + m * 60)).ok().filter(|_| h < 24)
 }
 
 impl Run<'_, '_> {
@@ -827,13 +823,13 @@ impl Run<'_, '_> {
                     let d = vals.first().and_then(|v| parse_date(v));
                     (d, self.str1(o.positional.get(1)), self.strs(o.positional.get(2)))
                 } else {
-                    (Some(self.env.now.fixed_offset()), self.str1(o.positional.first()), self.strs(o.positional.get(1)))
+                    (Some(self.env.now.to_zoned_datetime(TimeZone::UTC)), self.str1(o.positional.first()), self.strs(o.positional.get(1)))
                 };
                 let Some(mut d) = date else { return Ok(false) };
                 if !o.tags.iter().any(|x| x == "originalzone") {
                     let z = o.tag_values.get("zone").and_then(|a| a.strings()).and_then(|v| v.first().cloned());
-                    let off = z.as_deref().and_then(zone).unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
-                    d = d.with_timezone(&off);
+                    let off = z.as_deref().and_then(zone).unwrap_or(Offset::UTC);
+                    d = d.with_time_zone(off.to_time_zone());
                 }
                 match date_part(&d, &part.to_ascii_lowercase()) {
                     Some(v) => match_any(&o, &[v], &keys, &mut caps),
@@ -1245,7 +1241,7 @@ mod tests {
             scripts: HashMap::new(),
             spamtest: 2,
             virustest: 1,
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             environment: HashMap::new(),
             initial_flags: vec![],
             mailbox_ids: vec![("m7".into(), "Entw&APw-rfe".into())],
@@ -1412,7 +1408,7 @@ mod date_tests {
         for z in ["é100", "+é00", "+0é0"] {
             assert!(zone(z).is_none(), "{z}");
         }
-        let far = chrono::NaiveDate::from_ymd_opt(10_000, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().fixed_offset();
-        assert_eq!(date_part(&far, "std11"), None);
+        let far = jiff::Timestamp::MAX.to_zoned_datetime(TimeZone::UTC);
+        assert_eq!(date_part(&far, "std11").as_deref(), Some("Thu, 30 Dec 9999 22:00:00 +0000"));
     }
 }

@@ -684,7 +684,7 @@ async fn snoozed_mail_comes_back_by_itself() {
     assert_eq!(r[2][1]["list"][0]["role"], "snoozed", "{r}");
     let z = r[1][1]["created"]["z"]["id"].as_str().unwrap().to_string();
     let ids: Vec<String> = r[3][1]["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect();
-    let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let at = |secs: i64| (picacho_server::time::Utc::now() + jiff::SignedDuration::from_secs(secs)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let snooze = |until: String| json!({"mailboxIds": {z.clone(): true}, "snoozed": {"until": until, "moveToMailboxId": inbox, "setKeywords": {"$seen": false, "$flagged": true}}});
     let get = json!(["Email/get", {"accountId": bob, "ids": ids, "properties": ["mailboxIds", "keywords", "snoozed"]}, "g"]);
     let (due, later) = (at(-5), at(3600));

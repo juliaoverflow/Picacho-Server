@@ -216,10 +216,10 @@ fn object_busy(
     data: &[u8],
     tz: Option<&str>,
     attending: Option<&[String]>,
-    rs: chrono::DateTime<chrono::Utc>,
-    re: chrono::DateTime<chrono::Utc>,
+    rs: crate::time::Utc,
+    re: crate::time::Utc,
     avail: &mut Vec<ical::Comp>,
-) -> Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, String)> {
+) -> Vec<(crate::time::Utc, crate::time::Utc, String)> {
     let Ok(mut obj) = ical::parse(&String::from_utf8_lossy(data)) else { return vec![] };
     if obj.name != "VCALENDAR" {
         return vec![];
@@ -244,8 +244,8 @@ async fn free_busy(ctx: &Ctx, t: &Target, doc: &Element) -> Result<Response> {
     let Some(tr) = doc.child(CALDAV, "time-range").filter(|t| ical::valid_time_range(t)) else {
         return Ok(empty(StatusCode::BAD_REQUEST));
     };
-    let rs = tr.attr("start").and_then(ical::parse_utc).unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
-    let re = tr.attr("end").and_then(ical::parse_utc).unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+    let rs = tr.attr("start").and_then(ical::parse_utc).unwrap_or(crate::time::Utc::MIN);
+    let re = tr.attr("end").and_then(ical::parse_utc).unwrap_or(crate::time::Utc::MAX);
     let Target::Node(_, path) = t else { return Ok(empty(StatusCode::NOT_FOUND)) };
     let Some(n) = super::directory::lookup(ctx, path).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
     let db = &ctx.state.db;
@@ -306,9 +306,9 @@ async fn free_busy(ctx: &Ctx, t: &Target, doc: &Element) -> Result<Response> {
 }
 
 /// The VFREEBUSY answer to a free-busy-query.
-fn free_busy_response(rs: chrono::DateTime<chrono::Utc>, re: chrono::DateTime<chrono::Utc>, periods: Vec<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, String)>) -> Response {
+fn free_busy_response(rs: crate::time::Utc, re: crate::time::Utc, periods: Vec<(crate::time::Utc, crate::time::Utc, String)>) -> Response {
     let mut fb = ical::Comp { name: "VFREEBUSY".into(), ..Default::default() };
-    fb.props.push(ical::Prop { name: "DTSTAMP".into(), params: vec![], value: ical::fmt_utc(chrono::Utc::now()) });
+    fb.props.push(ical::Prop { name: "DTSTAMP".into(), params: vec![], value: ical::fmt_utc(crate::time::Utc::now()) });
     fb.props.push(ical::Prop { name: "DTSTART".into(), params: vec![], value: ical::fmt_utc(rs) });
     fb.props.push(ical::Prop { name: "DTEND".into(), params: vec![], value: ical::fmt_utc(re) });
     for (a, b, kind) in periods {

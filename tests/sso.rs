@@ -45,7 +45,7 @@ async fn idp_token(AxState(s): AxState<IdpState>, Form(f): Form<HashMap<String, 
     assert_eq!(computed, challenge, "PKCE");
     let b64 = |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
     let claims = json!({"iss": g.base, "aud": client, "sub": g.user.0, "email": g.user.1, "email_verified": true,
-        "exp": chrono::Utc::now().timestamp() + 300, "nonce": nonce, "groups": g.user.2, "name": "From IdP"});
+        "exp": picacho_server::time::Utc::now().timestamp() + 300, "nonce": nonce, "groups": g.user.2, "name": "From IdP"});
     let id_token = format!("{}.{}.sig", b64(&json!({"alg": "RS256"})), b64(&claims));
     Json(json!({"access_token": "idp-at", "token_type": "Bearer", "id_token": id_token}))
 }

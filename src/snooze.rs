@@ -29,7 +29,7 @@ pub struct Snooze {
 
 impl Snooze {
     pub fn json(&self) -> Value {
-        let mut o = json!({"until": chrono::DateTime::from_timestamp(self.until, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()});
+        let mut o = json!({"until": crate::time::utc_date(self.until)});
         if let Some(m) = self.move_to {
             o["moveToMailboxId"] = json!(format!("m{m}"));
         }

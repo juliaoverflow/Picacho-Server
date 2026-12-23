@@ -32,14 +32,14 @@ fn utc_offsets() {
 #[test]
 fn custom_name_resolves_by_its_rules() {
     let z = vtz("Customized Time Zone", SYDNEY);
-    assert_eq!(vtimezone_zone(&z, &[2026]), Some(chrono_tz::Australia::Sydney));
+    assert_eq!(vtimezone_zone(&z, &[2026]), Tz::named("Australia/Sydney"));
     let z = vtz("Customized Time Zone 1", &fixed("+0530"));
-    assert_eq!(vtimezone_zone(&z, &[2026]), Some(chrono_tz::Asia::Kolkata));
+    assert_eq!(vtimezone_zone(&z, &[2026]), Tz::named("Asia/Kolkata"));
     // Any zone at UTC-3 all year will do.
     let z = vtimezone_zone(&vtz("Some Vendor Zone", &fixed("-0300")), &[2026]).unwrap();
     for m in 1..=12 {
         let t = parse_utc(&format!("2026{m:02}10T120000Z")).unwrap().timestamp();
-        assert_eq!(offset_of(z, t), Some(-3 * 3600), "{} in month {m}", z.name());
+        assert_eq!(z.offset_at(Utc::from_timestamp(t)), -3 * 3600, "{} in month {m}", z.name());
     }
 }
 
@@ -47,33 +47,33 @@ fn custom_name_resolves_by_its_rules() {
 fn iana_names_are_trusted() {
     // A truncated VTIMEZONE (RFC 7809) doesn't overrule the IANA name.
     let z = vtz("America/New_York", "BEGIN:STANDARD\r\nDTSTART:19701101T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\n");
-    assert_eq!(vtimezone_zone(&z, &[2026]), Some(chrono_tz::America::New_York));
+    assert_eq!(vtimezone_zone(&z, &[2026]), Tz::named("America/New_York"));
     let z = vtz("Customized Time Zone", &format!("X-LIC-LOCATION:Europe/Paris\r\n{}", fixed("+0900")));
-    assert_eq!(vtimezone_zone(&z, &[2026]), Some(chrono_tz::Europe::Paris));
+    assert_eq!(vtimezone_zone(&z, &[2026]), Tz::named("Europe/Paris"));
 }
 
 #[test]
 fn windows_name_with_other_rules_follows_them() {
     // Rules that agree with the name keep its CLDR zone.
     let z = vtz("AUS Eastern Standard Time", SYDNEY);
-    assert_eq!(vtimezone_zone(&z, &[2026]), Some(chrono_tz::Australia::Sydney));
+    assert_eq!(vtimezone_zone(&z, &[2026]), Tz::named("Australia/Sydney"));
     // "Pacific Standard Time" defined as UTC-7 all year is Arizona's time.
     let z = vtz("Pacific Standard Time", &fixed("-0700"));
-    assert_eq!(vtimezone_zone(&z, &[2026]), Some(chrono_tz::America::Phoenix));
+    assert_eq!(vtimezone_zone(&z, &[2026]), Tz::named("America/Phoenix"));
     // Rules no zone has: the name keeps its mapping.
     let odd = "BEGIN:STANDARD\r\nDTSTART:16010101T030000\r\nTZOFFSETFROM:-0423\r\nTZOFFSETTO:-0517\r\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=2\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:16010101T020000\r\nTZOFFSETFROM:-0517\r\nTZOFFSETTO:-0423\r\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=7\r\nEND:DAYLIGHT\r\n";
-    assert_eq!(vtimezone_zone(&vtz("Eastern Standard Time", odd), &[2026]), Some(chrono_tz::America::New_York));
+    assert_eq!(vtimezone_zone(&vtz("Eastern Standard Time", odd), &[2026]), Tz::named("America/New_York"));
     // ...and a name without one gets the closest zone rather than none.
     // UTC-5 is the nearest whole offset to -05:17 and -04:23 alike.
     let near = vtimezone_zone(&vtz("Nowhere", odd), &[2026]).unwrap();
     let t = parse_utc("20260101T120000Z").unwrap().timestamp();
-    assert!(matches!(offset_of(near, t), Some(o) if (-5 * 3600..=-4 * 3600).contains(&o)), "{}", near.name());
+    assert!((-5 * 3600..=-4 * 3600).contains(&near.offset_at(Utc::from_timestamp(t))), "{}", near.name());
 }
 
 #[test]
 fn unreadable_vtimezone_falls_back_to_the_name() {
     let z = vtz("W. Europe Standard Time", "BEGIN:STANDARD\r\nDTSTART:garbage\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n");
-    assert_eq!(vtimezone_zone(&z, &[2026]), Some(chrono_tz::Europe::Berlin));
+    assert_eq!(vtimezone_zone(&z, &[2026]), Tz::named("Europe/Berlin"));
     assert_eq!(vtimezone_zone(&vtz("Nowhere", ""), &[2026]), None);
 }
 
@@ -86,7 +86,7 @@ fn rules_that_ended_still_count() {
     let at = |s: &str| parse_utc(s).unwrap().timestamp();
     assert_eq!(rules.offset_at(at("20060320T120000Z")), -5 * 3600, "old rules: not yet");
     assert_eq!(rules.offset_at(at("20260320T120000Z")), -4 * 3600, "new rules: already");
-    assert_eq!(vtimezone_zone(&z, &[2006, 2007, 2026]), Some(chrono_tz::America::New_York));
+    assert_eq!(vtimezone_zone(&z, &[2006, 2007, 2026]), Tz::named("America/New_York"));
 }
 
 #[test]
@@ -160,9 +160,9 @@ fn context_is_restored_after_a_panic() {
     // Nested calendars each see their own zones.
     let other = parse(&event("Customized Time Zone", &fixed("+0530"))).unwrap();
     ical::with_zones(&cal, || {
-        assert_eq!(context_zone("Customized Time Zone"), Some(chrono_tz::Australia::Sydney));
-        ical::with_zones(&other, || assert_eq!(context_zone("Customized Time Zone"), Some(chrono_tz::Asia::Kolkata)));
-        assert_eq!(context_zone("Customized Time Zone"), Some(chrono_tz::Australia::Sydney));
+        assert_eq!(context_zone("Customized Time Zone"), Tz::named("Australia/Sydney"));
+        ical::with_zones(&other, || assert_eq!(context_zone("Customized Time Zone"), Tz::named("Asia/Kolkata")));
+        assert_eq!(context_zone("Customized Time Zone"), Tz::named("Australia/Sydney"));
     });
 }
 
@@ -188,7 +188,7 @@ fn hostile_vtimezones_are_bounded() {
 fn unused_vtimezones_are_skipped() {
     let text = event("Customized Time Zone", SYDNEY).replace("BEGIN:VEVENT", &format!("BEGIN:VTIMEZONE\r\nTZID:Unused\r\n{}END:VTIMEZONE\r\nBEGIN:VEVENT", fixed("+0530")));
     let found = overrides(&parse(&text).unwrap());
-    assert_eq!(found, vec![("Customized Time Zone".to_string(), chrono_tz::Australia::Sydney)]);
+    assert_eq!(found, vec![("Customized Time Zone".to_string(), Tz::named("Australia/Sydney").unwrap())]);
 }
 
 /// Rules no zone has: UTC-4:23, and UTC-5:17 from the second Sunday of
@@ -257,7 +257,7 @@ fn exact_rules_until_and_exdate() {
 #[test]
 fn exact_rules_gap_and_overlap() {
     let e = Exact::new(&vtz("Customized Time Zone", ODD)).unwrap();
-    let local = |s: &str| NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%S").unwrap();
+    let local = |s: &str| parse_ical(s).unwrap();
     // 8 February 2026, 03:00 back to 02:06: 02:30 happens twice, the first counts.
     assert_eq!(ical::fmt_utc(e.to_utc(local("20260208T023000")).unwrap()), "20260208T065300Z");
     // 12 July 2026, 02:00 on to 02:54: 02:20 doesn't happen, read at -5:17.

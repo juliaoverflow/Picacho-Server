@@ -141,7 +141,7 @@ fn message_headers(ctx: &Ctx, obj: &Map<String, Value>) -> Result<(String, Vec<S
         h.push_str(&format!("From: {}\r\n", ctx.account.email));
     }
     if !claimed.iter().any(|c| c == "date") {
-        h.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
+        h.push_str(&format!("Date: {}\r\n", crate::time::rfc2822_now()));
     }
     if !claimed.iter().any(|c| c == "message-id") {
         h.push_str(&format!("Message-ID: <{}@{}>\r\n", uuid::Uuid::new_v4().simple(), ctx.state.hostname()));
@@ -198,7 +198,7 @@ fn field(name: &str, form: &str, v: &Value) -> Result<Option<String>, String> {
         }
         "asMessageIds" => bracketed(" ")?,
         "asURLs" => bracketed(", ")?,
-        "asDate" => chrono::DateTime::parse_from_rfc3339(string()?).map_err(|_| "needs a date")?.to_rfc2822(),
+        "asDate" => crate::time::rfc2822(crate::time::parse_rfc3339(string()?).ok_or("needs a date")?.timestamp()),
         _ => return Err(format!("no such form {form}")),
     };
     if value.is_empty() && form != "asRaw" && form != "asText" {

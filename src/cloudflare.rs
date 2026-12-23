@@ -266,7 +266,7 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
     let mut message = format!("Return-Path: <{sender}>\r\n").into_bytes();
     message.extend_from_slice(&crate::filter::apply_headers(&verdict, Vec::new()));
     message.extend_from_slice(bimi_header.as_bytes());
-    message.extend_from_slice(format!("Received: from mx.cloudflare.net (Cloudflare Email Routing)\r\n\tby {host} (Picacho Server) with HTTPS id {id}\r\n\tfor <{rcpt}>; {}\r\n", chrono::Utc::now().to_rfc2822()).as_bytes());
+    message.extend_from_slice(format!("Received: from mx.cloudflare.net (Cloudflare Email Routing)\r\n\tby {host} (Picacho Server) with HTTPS id {id}\r\n\tfor <{rcpt}>; {}\r\n", crate::time::rfc2822_now()).as_bytes());
     message.extend_from_slice(&raw);
     for t in targets {
         match t {

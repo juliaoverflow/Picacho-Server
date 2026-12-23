@@ -87,7 +87,7 @@ pub fn parse(url: &str) -> Option<Url> {
                     let (o, l) = v.split_once('.').unwrap_or((v, ""));
                     u.partial = Some((o.parse().ok()?, l.parse().ok()));
                 }
-                (_, "expire") => u.expire = chrono::DateTime::parse_from_rfc3339(v).ok().map(|d| d.timestamp()),
+                (_, "expire") => u.expire = crate::time::parse_rfc3339(v).map(|d| d.timestamp()),
                 (_, "urlauth") => u.access = v.to_string(),
                 _ => return None,
             }

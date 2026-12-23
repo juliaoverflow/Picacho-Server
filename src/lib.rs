@@ -55,6 +55,7 @@ pub mod snooze;
 pub mod submission_reports;
 pub mod submit;
 pub mod state;
+pub mod time;
 pub mod tls;
 pub mod util;
 pub mod web;

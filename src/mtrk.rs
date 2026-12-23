@@ -196,7 +196,7 @@ fn status_of(text: &str, default: &str) -> String {
 /// The tracking statuses as a multipart/related entity (RFC 3887 4,
 /// RFC 3886 3).
 pub fn entity(host: &str, envid: &str, arrived: i64, rcpts: &[RcptStatus]) -> String {
-    let date = |t: i64| chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().to_rfc2822();
+    let date = |t: i64| crate::time::rfc2822(t);
     let boundary = format!("=_mtqp_{}", &crate::util::random_token()[..16]);
     let mut out = format!("Content-Type: multipart/related; boundary=\"{boundary}\"; type=\"message/tracking-status\"\r\n\r\n--{boundary}\r\nContent-Type: message/tracking-status\r\n\r\n");
     out.push_str(&format!("Original-Envelope-Id: {envid}\r\nReporting-MTA: dns; {host}\r\nArrival-Date: {}\r\n", date(arrived)));

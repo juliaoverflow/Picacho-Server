@@ -379,7 +379,7 @@ async fn perform_setup(state: &State, b: &SetupBody, oidc_key: Option<&str>) -> 
                 .map_err(|e| anyhow::anyhow!(e))??;
             d.dkim_private = private;
             d.dkim_public = public;
-            d.dkim_selector = format!("picacho{}", chrono::Utc::now().format("%Y%m"));
+            d.dkim_selector = format!("picacho{}", crate::time::Utc::now().strftime("%Y%m"));
             state.db.update_domain(&d).await?;
         }
     }
@@ -818,7 +818,7 @@ async fn set_dkim(state: &State, id: i64) -> Result<Domain, ApiError> {
         tokio::task::spawn_blocking(move || crate::smtp::delivery::generate_dkim(bits)).await.map_err(|e| anyhow::anyhow!(e))??;
     d.dkim_private = private;
     d.dkim_public = public;
-    d.dkim_selector = format!("picacho{}", chrono::Utc::now().format("%Y%m%d"));
+    d.dkim_selector = format!("picacho{}", crate::time::Utc::now().strftime("%Y%m%d"));
     state.db.update_domain(&d).await?;
     Ok(d)
 }
@@ -1566,7 +1566,7 @@ async fn test_message(AxState(state): AxState<State>, headers: HeaderMap, Json(b
     let who = admin(&state, &headers).await?;
     let to = normalize_address(&b.to).ok_or_else(|| bad("Enter a valid address."))?;
     let host = state.hostname();
-    let date = chrono::Utc::now().to_rfc2822();
+    let date = crate::time::rfc2822_now();
     let body = format!(
         "From: Picacho Server <{from}>\r\nTo: <{to}>\r\nSubject: Picacho Server test message\r\nDate: {date}\r\nMessage-ID: <{id}@{host}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is a test message from {host}.\r\nIf you can read it, delivery works.\r\n",
         from = who.email,
@@ -2786,7 +2786,7 @@ async fn me_apple_profile(AxState(state): AxState<State>, headers: HeaderMap) ->
     }
     let scopes = "mail dav";
     let (secret, hash, prefix) = crate::auth::generate_token();
-    let name = format!("Apple profile ({})", chrono::Utc::now().format("%Y-%m-%d"));
+    let name = format!("Apple profile ({})", crate::time::Utc::now().strftime("%Y-%m-%d"));
     let id = state.db.create_token(a.id, &name, &hash, &prefix, scopes, None).await?;
     crate::scram::remember(&state, a.id, &format!("token:{id}"), &secret).await;
     let profile = crate::web::wellknown::mobileconfig_profile(&state, &headers, &a.email, Some(&secret)).await;

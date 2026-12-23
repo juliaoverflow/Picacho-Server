@@ -15,6 +15,8 @@ use crate::db::Account;
 use crate::settings::LdapSettings;
 use crate::state::State;
 use ldap3::{dn_escape, ldap_escape, Ldap, LdapConnAsync, LdapConnSettings, LdapError, Scope, SearchEntry};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,7 +105,7 @@ fn tls_config(cfg: &LdapSettings) -> Result<Arc<rustls::ClientConfig>, String> {
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for c in rustls_pemfile::certs(&mut cfg.ca_cert.as_bytes()) {
+    for c in CertificateDer::pem_slice_iter(cfg.ca_cert.as_bytes()) {
         let c = c.map_err(|e| format!("CA certificate: {e}"))?;
         roots.add(c).map_err(|e| format!("CA certificate: {e}"))?;
     }

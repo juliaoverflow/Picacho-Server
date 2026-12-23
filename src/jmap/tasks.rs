@@ -31,7 +31,7 @@ fn set(c: &mut Comp, name: &str, v: Option<Prop>) {
 
 fn utc_text(v: &str) -> Option<String> {
     let t = ical::parse_utc(v)?;
-    Some(t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    Some(t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// Whether a VTODO is still to do and not under way (STATUS NEEDS-ACTION
@@ -62,7 +62,7 @@ pub(crate) fn task_fields(c: &Comp, o: &mut Map<String, Value>) {
     let updated = c.prop("COMPLETED").filter(|_| progress == "completed").or(c.prop("LAST-MODIFIED")).and_then(|p| utc_text(&p.value));
     o.insert("progressUpdated".into(), updated.map(Value::from).unwrap_or(Value::Null));
     if let Some(d) = c.prop("ESTIMATED-DURATION").and_then(|d| ical::parse_duration(&d.value)) {
-        o.insert("estimatedDuration".into(), json!(jscal::duration_text(d.num_seconds())));
+        o.insert("estimatedDuration".into(), json!(jscal::duration_text(d.as_secs())));
     }
     // Waiting only while still to do: an app that starts or finishes the
     // task changes STATUS, which wins.
@@ -95,7 +95,7 @@ pub(crate) fn apply_task_fields(c: &mut Comp, o: &Map<String, Value>) -> Result<
         set(c, "X-JMAP-PROGRESS", None);
         if p == "completed" {
             if c.prop("COMPLETED").is_none() {
-                let when = o.get("progressUpdated").and_then(|v| v.as_str()).and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&chrono::Utc)).unwrap_or_else(chrono::Utc::now);
+                let when = o.get("progressUpdated").and_then(|v| v.as_str()).and_then(crate::time::parse_rfc3339).unwrap_or_else(crate::time::Utc::now);
                 set(c, "COMPLETED", Some(prop("COMPLETED", ical::fmt_utc(when))));
             }
             set(c, "PERCENT-COMPLETE", Some(prop("PERCENT-COMPLETE", "100")));
@@ -106,10 +106,10 @@ pub(crate) fn apply_task_fields(c: &mut Comp, o: &Map<String, Value>) -> Result<
     if let Some(v) = o.get("estimatedDuration") {
         let d = match v {
             Value::Null => None,
-            Value::String(s) => Some(ical::parse_duration(s).filter(|d| *d >= chrono::Duration::zero()).ok_or("Invalid estimatedDuration")?),
+            Value::String(s) => Some(ical::parse_duration(s).filter(|d| *d >= jiff::SignedDuration::ZERO).ok_or("Invalid estimatedDuration")?),
             _ => return Err("Invalid estimatedDuration".into()),
         };
-        set(c, "ESTIMATED-DURATION", d.map(|d| prop("ESTIMATED-DURATION", jscal::duration_text(d.num_seconds()))));
+        set(c, "ESTIMATED-DURATION", d.map(|d| prop("ESTIMATED-DURATION", jscal::duration_text(d.as_secs()))));
     }
     if o.contains_key(WAITING) || o.contains_key("progress") {
         let waiting = match o.get(WAITING) {

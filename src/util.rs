@@ -30,7 +30,7 @@ pub fn reexec_with(env: &[(&str, &str)]) {
 }
 
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    crate::time::Utc::now().timestamp()
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {

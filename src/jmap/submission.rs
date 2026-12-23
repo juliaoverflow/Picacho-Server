@@ -368,7 +368,7 @@ async fn submission_ids(ctx: &Ctx, args: &Value) -> Result<(Vec<String>, i64), M
     if let Some(u) = f.get("undoStatus").and_then(|v| v.as_str()) {
         all.retain(|s| s.undo_status == u);
     }
-    let date = |k: &str| f.get(k).and_then(|v| v.as_str()).and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.timestamp());
+    let date = |k: &str| f.get(k).and_then(|v| v.as_str()).and_then(crate::time::parse_rfc3339).map(|d| d.timestamp());
     if let Some(t) = date("before") {
         all.retain(|s| s.send_at < t);
     }

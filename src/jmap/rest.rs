@@ -469,7 +469,7 @@ fn terms(q: &str) -> Vec<String> {
 /// text matches senders, recipients and subjects only, never bodies.
 fn search_filter(q: &str, folders: &Folders, bodies: bool) -> Result<Vec<Value>, Response> {
     let day = |s: &str| {
-        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        jiff::civil::Date::strptime("%Y-%m-%d", s)
             .map(|d| format!("{d}T00:00:00Z"))
             .map_err(|_| bad(format!("Use YYYY-MM-DD dates, not {s}")))
     };

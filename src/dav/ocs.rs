@@ -265,7 +265,7 @@ impl Asked {
             None => None,
             Some(d) => Some(links::parse_date(d).ok_or_else(|| Box::new(self.form.fail(StatusCode::BAD_REQUEST, "Invalid date, date format must be YYYY-MM-DD")))?),
         };
-        let today = chrono::Utc::now().date_naive();
+        let today = crate::time::Utc::now().civil().date();
         links::expiry(asked, today, s.link_default_days, s.link_max_days).map_err(|m| Box::new(self.form.fail(StatusCode::BAD_REQUEST, &m)))
     }
 }
@@ -289,7 +289,7 @@ fn share_json(a: &Asked, l: &Listed, token: Option<&str>) -> Value {
         "can_delete": true,
         "stime": l.link.created_at,
         "parent": null,
-        "expiration": format!("{} 00:00:00", links::last_day(l.link.expires_at).format("%Y-%m-%d")),
+        "expiration": format!("{} 00:00:00", links::last_day(l.link.expires_at).strftime("%Y-%m-%d")),
         "token": token,
         "uid_file_owner": p.username,
         "displayname_file_owner": display,

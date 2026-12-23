@@ -20,7 +20,7 @@ use crate::xml::Writer;
 use anyhow::Result;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
+use crate::time::Utc;
 
 /// The outbox's path under a user's calendar home.
 pub const OUTBOX: &str = "calendars/outbox";
@@ -52,7 +52,7 @@ pub(crate) fn zone_of(n: &Node) -> Option<String> {
 /// scheduling inbox (7.2.4: `calendar-availability`, floating times read
 /// in the inbox's time zone where it has one), combined by PRIORITY.
 /// Shared with JMAP Principal/getAvailability (src/jmap/dav.rs).
-pub(crate) async fn availability_busy(state: &crate::state::State, principal: i64, rs: DateTime<Utc>, re: DateTime<Utc>, mut found: Vec<Comp>) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>, String)>> {
+pub(crate) async fn availability_busy(state: &crate::state::State, principal: i64, rs: Utc, re: Utc, mut found: Vec<Comp>) -> Result<Vec<(Utc, Utc, String)>> {
     if let Some(inbox) = state.db.dav_node(principal, super::itip::INBOX).await? {
         if let Some(Ok(mut cal)) = inbox.prop_str("availability").map(|t| ical::parse(&t)) {
             if let Some(tz) = zone_of(&inbox) {
@@ -83,7 +83,7 @@ pub(super) async fn attending_addrs<'a>(state: &crate::state::State, p: &super::
 /// Principal/getAvailability alike. For a zero-access account, the busy
 /// periods its app published (src/za_collections.rs) count, and its
 /// calendars are read only while its keys are open (Open mode).
-pub(crate) async fn busy_of(state: &crate::state::State, principal: &super::Principal, rs: DateTime<Utc>, re: DateTime<Utc>) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>, String)>> {
+pub(crate) async fn busy_of(state: &crate::state::State, principal: &super::Principal, rs: Utc, re: Utc) -> Result<Vec<(Utc, Utc, String)>> {
     let db = &state.db;
     let mut periods = vec![];
     let mut avail = vec![];
@@ -154,7 +154,7 @@ fn render(cal: &Comp, ty: &str) -> String {
     }
 }
 
-fn reply(request: &Comp, organizer: &Prop, attendee: &str, rs: DateTime<Utc>, re: DateTime<Utc>, busy: &[(DateTime<Utc>, DateTime<Utc>, String)]) -> Comp {
+fn reply(request: &Comp, organizer: &Prop, attendee: &str, rs: Utc, re: Utc, busy: &[(Utc, Utc, String)]) -> Comp {
     let p = |n: &str, v: String| Prop { name: n.into(), params: vec![], value: v };
     let mut fb = Comp { name: "VFREEBUSY".into(), ..Default::default() };
     if let Some(uid) = request.prop("UID") {
@@ -198,7 +198,7 @@ pub async fn outbox_post(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<
     let (Some(rs), Some(re)) = (req.prop("DTSTART").and_then(|p| ical::parse_utc(&p.value)), req.prop("DTEND").and_then(|p| ical::parse_utc(&p.value))) else {
         return Ok(super::precondition(StatusCode::BAD_REQUEST, CALDAV, "valid-scheduling-message"));
     };
-    if re <= rs || re - rs > chrono::Duration::days(370) {
+    if re <= rs || re - rs > crate::time::days(370) {
         return Ok(super::precondition(StatusCode::BAD_REQUEST, CALDAV, "valid-scheduling-message"));
     }
     // The organizer is the person asking (RFC 6638 6.1.1: originator).

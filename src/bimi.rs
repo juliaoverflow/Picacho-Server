@@ -31,6 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mail_auth::hickory_resolver::TokioResolver;
 use mail_auth::{DkimOutput, DkimResult, DmarcOutput, DmarcResult};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
 
 /// The selector used unless a signed `BIMI-Selector` header names another.
@@ -289,7 +291,7 @@ pub enum CertCheck {
 fn trust_anchors() -> &'static [rustls::pki_types::TrustAnchor<'static>] {
     static ANCHORS: OnceLock<Vec<rustls::pki_types::TrustAnchor<'static>>> = OnceLock::new();
     ANCHORS.get_or_init(|| {
-        rustls_pemfile::certs(&mut ROOTS.as_bytes())
+        CertificateDer::pem_slice_iter(ROOTS.as_bytes())
             .filter_map(Result::ok)
             .filter_map(|der| webpki::anchor_from_trusted_cert(&der).ok().map(|a| a.to_owned()))
             .collect()
@@ -304,7 +306,7 @@ pub fn verify_chain(pem: &[u8], domains: &[&str], now: u64) -> Result<Mark, Stri
 }
 
 fn verify_chain_with(pem: &[u8], domains: &[&str], now: u64, anchors: &[rustls::pki_types::TrustAnchor<'_>]) -> Result<Mark, String> {
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(&mut &pem[..]).take(MAX_CHAIN + 1).collect::<Result<_, _>>().map_err(|_| "the certificate can't be read")?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem).take(MAX_CHAIN + 1).collect::<Result<_, _>>().map_err(|_| "the certificate can't be read")?;
     if certs.len() > MAX_CHAIN {
         return Err("the certificate chain is too long".into());
     }

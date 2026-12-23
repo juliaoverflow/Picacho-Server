@@ -231,12 +231,11 @@ pub(super) fn num_id(s: &str, prefix: char) -> Option<i64> {
 }
 
 pub(super) fn utc(ts: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Utc.timestamp_opt(ts, 0).single().unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    crate::time::utc_date(ts)
 }
 
 pub(super) fn parse_utc(s: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp())
+    crate::time::parse_rfc3339(s).map(|d| d.timestamp())
 }
 
 /// Requested ids (`null` means all) and the properties to return.

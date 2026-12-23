@@ -264,7 +264,7 @@ pub async fn mdn_send(ctx: &mut Ctx, args: &Value) -> R {
         }
         m.push_str(&format!("To: <{to}>\r\n"));
         m.push_str(&format!("Subject: {}\r\n", super::mail::encode_header_text(&subject)));
-        m.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
+        m.push_str(&format!("Date: {}\r\n", crate::time::rfc2822_now()));
         m.push_str(&format!("Message-ID: <{msgid}>\r\n"));
         if let Some(orig) = &meta.msgid {
             m.push_str(&format!("In-Reply-To: <{orig}>\r\nReferences: <{orig}>\r\n"));

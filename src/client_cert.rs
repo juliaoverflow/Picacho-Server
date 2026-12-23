@@ -16,6 +16,7 @@ use crate::config::TlsConfig;
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, RwLock};
 use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
@@ -92,7 +93,7 @@ pub struct ClientVerifier {
 pub fn parse_crls(data: &[u8]) -> Result<Vec<CertificateRevocationListDer<'static>>> {
     anyhow::ensure!(data.len() <= MAX_CRL, "CRL larger than {} MiB", MAX_CRL >> 20);
     let crls: Vec<CertificateRevocationListDer<'static>> = if data.windows(10).any(|w| w == b"-----BEGIN") {
-        rustls_pemfile::crls(&mut &data[..]).collect::<Result<_, _>>().context("PEM")?
+        CertificateRevocationListDer::pem_slice_iter(data).collect::<Result<_, _>>().context("PEM")?
     } else {
         vec![CertificateRevocationListDer::from(data.to_vec())]
     };
@@ -117,8 +118,7 @@ impl ClientVerifier {
     /// earlier run); a CRL file that can't be read is an error.
     pub fn load(cfg: &TlsConfig, ca: &Path, cache_dir: PathBuf) -> Result<Arc<Self>> {
         let mut roots = RootCertStore::empty();
-        let pem = std::fs::File::open(ca).with_context(|| format!("open {}", ca.display()))?;
-        for c in rustls_pemfile::certs(&mut std::io::BufReader::new(pem)) {
+        for c in CertificateDer::pem_file_iter(ca).with_context(|| format!("open {}", ca.display()))? {
             roots.add(c?).with_context(|| format!("CA certificate in {}", ca.display()))?;
         }
         anyhow::ensure!(!roots.is_empty(), "no CA certificates in {}", ca.display());

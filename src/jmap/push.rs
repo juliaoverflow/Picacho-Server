@@ -343,7 +343,7 @@ pub(super) fn parse_expires(v: Option<&Value>) -> Result<i64, &'static str> {
     let now = crate::util::now();
     let t = match v {
         None | Some(Value::Null) => now + DEFAULT_LIFETIME,
-        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s).map_err(|_| "expires must be a UTCDate")?.timestamp(),
+        Some(Value::String(s)) => crate::time::parse_rfc3339(s).ok_or("expires must be a UTCDate")?.timestamp(),
         _ => return Err("expires must be a UTCDate"),
     };
     // RFC 8620 7.2: the server may shorten it.

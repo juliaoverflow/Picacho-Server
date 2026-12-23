@@ -892,12 +892,12 @@ async fn patch_settings(AxState(state): AxState<State>, headers: HeaderMap, Json
 // ------------------------------------------------------------------ published free/busy
 
 fn utc(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    crate::time::utc_date(t)
 }
 
 fn time_of(v: Option<&Value>, what: &str) -> Result<i64, Response> {
     v.and_then(|v| v.as_str())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+        .and_then(|s| crate::time::parse_rfc3339(s.trim()))
         .map(|d| d.timestamp())
         .ok_or_else(|| bad(format!("{what} is an RFC 3339 date-time.")))
 }

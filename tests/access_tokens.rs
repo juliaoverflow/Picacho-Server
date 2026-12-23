@@ -62,7 +62,7 @@ impl Idp {
 
     /// An RFC 9068 access token for `sub` with `scope`.
     fn token(&self, sub: &str, scope: &str) -> String {
-        let now = chrono::Utc::now().timestamp();
+        let now = picacho_server::time::Utc::now().timestamp();
         self.sign(
             json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"}),
             json!({"iss": self.issuer, "aud": [RESOURCE, format!("{}/api/auth/oauth2/userinfo", self.issuer)], "sub": sub,
@@ -363,7 +363,7 @@ async fn provisioning_and_protocol_access() {
     assert!(line.starts_with("235"), "SMTP XOAUTH2: {line}");
 
     // Tokens that must be refused.
-    let now = chrono::Utc::now().timestamp();
+    let now = picacho_server::time::Utc::now().timestamp();
     let refused = [
         // Another resource.
         idp.sign(json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"}), json!({"iss": idp.issuer, "aud": "https://other.example", "sub": "user-sam", "scope": "mail.read", "exp": now + 600})),
@@ -901,7 +901,7 @@ async fn token_claims_sync_the_directory() {
     let sam = s.state.db.account_by_email("sam@sonoran.exchange").await.unwrap().unwrap();
     s.state.db.set_account_groups(sam.id, "oidc", &["family".into(), "hiking".into()]).await.unwrap();
     let token = |client: &str, extra: Value| {
-        let now = chrono::Utc::now().timestamp();
+        let now = picacho_server::time::Utc::now().timestamp();
         let mut c = json!({"iss": idp.issuer, "aud": RESOURCE, "sub": "user-sam", "scope": "contacts.read",
             "client_id": client, "iat": now, "exp": now + 600, "jti": uuid::Uuid::new_v4().to_string()});
         for (k, v) in extra.as_object().unwrap() {
@@ -1147,7 +1147,7 @@ impl DpopKey {
         format!("{msg}.{}", b64(self.key.sign(&SystemRandom::new(), msg.as_bytes()).unwrap().as_ref()))
     }
     fn claims(&self, method: &str, url: &str, token: &str) -> Value {
-        json!({"jti": uuid::Uuid::new_v4().to_string(), "htm": method, "htu": url, "iat": chrono::Utc::now().timestamp(),
+        json!({"jti": uuid::Uuid::new_v4().to_string(), "htm": method, "htu": url, "iat": picacho_server::time::Utc::now().timestamp(),
             "ath": b64(ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref())})
     }
 }
@@ -1160,7 +1160,7 @@ async fn dpop_bound_tokens_need_their_keys_proof() {
     let r = http.post(format!("{}/api/v1/accounts", s.base)).bearer_auth(&s.admin).json(&json!({"email": "sam@sonoran.exchange", "display_name": "Sam", "oidc_subject": "user-sam"})).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let (key, other) = (DpopKey::new(), DpopKey::new());
-    let now = chrono::Utc::now().timestamp();
+    let now = picacho_server::time::Utc::now().timestamp();
     let bound = idp.sign(
         json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"}),
         json!({"iss": idp.issuer, "aud": RESOURCE, "sub": "user-sam", "scope": "mail.read calendar.write mail.settings", "iat": now, "exp": now + 600, "cnf": {"jkt": key.jkt}}),

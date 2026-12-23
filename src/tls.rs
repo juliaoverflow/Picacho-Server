@@ -13,6 +13,7 @@
 use crate::config::Config;
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -60,11 +61,8 @@ pub struct Tls {
 
 fn load_pair(cert: &Path, key: &Path) -> Result<CertifiedKey> {
     let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(cert).with_context(|| format!("open {}", cert.display()))?))
-            .collect::<Result<_, _>>()?;
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(key).with_context(|| format!("open {}", key.display()))?))?
-            .context("no private key found")?;
+        CertificateDer::pem_file_iter(cert).with_context(|| format!("open {}", cert.display()))?.collect::<Result<_, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key).with_context(|| format!("private key in {}", key.display()))?;
     certified(certs, key)
 }
 
@@ -279,8 +277,8 @@ pub fn load(cfg: &Config, hostname: &str) -> Result<Tls> {
 impl Tls {
     /// Serve a new certificate from PEM text (ACME).
     pub fn install_pem(&self, chain_pem: &str, key_pem: &str) -> Result<()> {
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut chain_pem.as_bytes()).collect::<Result<_, _>>()?;
-        let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())?.context("no private key")?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain_pem.as_bytes()).collect::<Result<_, _>>()?;
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("private key")?;
         let ck = certified(certs, key)?;
         cnsa_check(self.cnsa, ck.cert.first());
         *self.resolver.current.write() = Arc::new(ck);

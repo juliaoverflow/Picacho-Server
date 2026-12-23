@@ -5,7 +5,8 @@
 //! rule's calendar (ICU4X's); daily and weekly ones are the same in every
 //! calendar.
 #![allow(deprecated)] // ICU4X 2.x renames; the old names still work.
-use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use crate::time::{date, days, parse_ical, parse_ical_date};
+use jiff::civil::{Date as Day, DateTime};
 use icu_calendar::types::Month;
 use icu_calendar::{AnyCalendar, AnyCalendarKind, Date, Ref};
 
@@ -87,7 +88,7 @@ fn month(n: u8, leap: bool) -> Month {
 
 /// A date in `cal` (extended year, month number, leap, day), as an ISO
 /// date; None where it doesn't exist.
-fn resolve(cal: &AnyCalendar, year: i32, m: u8, leap: bool, day: i32, skip: Skip) -> Option<NaiveDate> {
+fn resolve(cal: &AnyCalendar, year: i32, m: u8, leap: bool, day: i32, skip: Skip) -> Option<Day> {
     let first = Date::try_new(year.into(), month(m, leap), 1, Ref(cal));
     let first = match first {
         Ok(d) => d,
@@ -98,7 +99,7 @@ fn resolve(cal: &AnyCalendar, year: i32, m: u8, leap: bool, day: i32, skip: Skip
             Skip::Forward => {
                 let next = Date::try_new(year.into(), Month::new(m + 1), 1, Ref(cal)).ok().or_else(|| Date::try_new((year + 1).into(), Month::new(1), 1, Ref(cal)).ok())?;
                 let iso = next.to_iso();
-                return NaiveDate::from_ymd_opt(iso.extended_year(), iso.month().ordinal as u32, iso.day_of_month().0 as u32);
+                return date(iso.extended_year(), iso.month().ordinal, iso.day_of_month().0);
             }
         },
         Err(_) => return None,
@@ -118,21 +119,21 @@ fn resolve(cal: &AnyCalendar, year: i32, m: u8, leap: bool, day: i32, skip: Skip
             Skip::Forward => {
                 // The first day of the next month.
                 let iso = first.to_iso();
-                let start = NaiveDate::from_ymd_opt(iso.extended_year(), iso.month().ordinal as u32, iso.day_of_month().0 as u32)?;
-                return Some(start + chrono::Duration::days(len as i64));
+                let start = date(iso.extended_year(), iso.month().ordinal, iso.day_of_month().0)?;
+                return start.checked_add(days(len.into())).ok();
             }
         }
     } else {
         d
     };
     let iso = first.to_iso();
-    let start = NaiveDate::from_ymd_opt(iso.extended_year(), iso.month().ordinal as u32, iso.day_of_month().0 as u32)?;
-    Some(start + chrono::Duration::days((d - 1) as i64))
+    let start = date(iso.extended_year(), iso.month().ordinal, iso.day_of_month().0)?;
+    start.checked_add(days((d - 1).into())).ok()
 }
 
 /// Occurrences (local start times) of an RSCALE rule from `start` up to
 /// `end`, at most `max`. Err when the rule can't be used.
-pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) -> Result<Vec<NaiveDateTime>, String> {
+pub fn expand(rule: &str, start: DateTime, end: DateTime, max: usize) -> Result<Vec<DateTime>, String> {
     let scale = scale_of(rule).ok_or("not an RSCALE rule")?;
     let k = kind(&scale).ok_or_else(|| format!("unsupported RSCALE {scale}"))?;
     let cal = AnyCalendar::new(k);
@@ -141,9 +142,9 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
     let freq = get("FREQ").unwrap_or_default().to_ascii_uppercase();
     let interval: i32 = get("INTERVAL").and_then(|v| v.parse().ok()).filter(|n: &i32| *n > 0).unwrap_or(1).min(10_000);
     let count: Option<usize> = get("COUNT").and_then(|v| v.parse().ok());
-    let until: Option<NaiveDateTime> = get("UNTIL").and_then(|u| {
+    let until: Option<DateTime> = get("UNTIL").and_then(|u| {
         let u = u.trim_end_matches('Z');
-        NaiveDateTime::parse_from_str(u, "%Y%m%dT%H%M%S").ok().or_else(|| NaiveDate::parse_from_str(u, "%Y%m%d").ok().and_then(|d| d.and_hms_opt(23, 59, 59)))
+        parse_ical(u).or_else(|| Some(parse_ical_date(u)?.at(23, 59, 59, 0)))
     });
     let skip = match get("SKIP").map(|s| s.to_ascii_uppercase()).as_deref() {
         Some("BACKWARD") => Skip::Backward,
@@ -151,7 +152,7 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
         _ => Skip::Omit,
     };
     let s = start.date();
-    let iso = Date::try_new_iso(s.year(), s.month() as u8, s.day() as u8).map_err(|_| "DTSTART out of range")?;
+    let iso = Date::try_new_iso(s.year().into(), s.month() as u8, s.day() as u8).map_err(|_| "DTSTART out of range")?;
     let here = iso.to_calendar(Ref(&cal));
     let (m0, leap0) = month_of(here.month().standard_code.0.as_str()).ok_or("month")?;
     let y0 = here.extended_year();
@@ -164,13 +165,13 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
         }).collect())
         .unwrap_or_default();
     let bymonthday: Vec<i32> = get("BYMONTHDAY").map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
-    let days = if bymonthday.is_empty() { vec![d0] } else { bymonthday };
+    let month_days = if bymonthday.is_empty() { vec![d0] } else { bymonthday };
     let time = start.time();
     let limit = until.map_or(end, |u| u.min(end));
-    let mut out: Vec<NaiveDateTime> = vec![];
+    let mut out: Vec<DateTime> = vec![];
     let mut seen = 0usize;
-    let mut push = |d: NaiveDate, out: &mut Vec<NaiveDateTime>| -> bool {
-        let t = d.and_time(time);
+    let mut push = |d: Day, out: &mut Vec<DateTime>| -> bool {
+        let t = d.to_datetime(time);
         if t < start {
             return true;
         }
@@ -189,9 +190,9 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
             let months = if bymonth.is_empty() { vec![(m0, leap0)] } else { bymonth };
             for i in 0..2000 {
                 let y = y0 + i * interval;
-                let mut dates: Vec<NaiveDate> = vec![];
+                let mut dates: Vec<Day> = vec![];
                 for (m, leap) in &months {
-                    for d in &days {
+                    for d in &month_days {
                         if let Some(x) = resolve(&cal, y, *m, *leap, *d, skip) {
                             dates.push(x);
                         }
@@ -206,7 +207,7 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
                 }
                 // Past the end: a year later starts after it for sure.
                 if let Some(first) = resolve(&cal, y, 1, false, 1, Skip::Forward) {
-                    if first.and_time(time) > limit + chrono::Duration::days(400) {
+                    if first.to_datetime(time) > limit.saturating_add(days(400)) {
                         break;
                     }
                 }
@@ -232,7 +233,7 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
                     }
                     if let Some((n, lp)) = code {
                         if bymonth.is_empty() || bymonth.contains(&(n, lp)) {
-                            let mut dates: Vec<NaiveDate> = days.iter().filter_map(|d| resolve(&cal, y, n, lp, *d, skip)).collect();
+                            let mut dates: Vec<Day> = month_days.iter().filter_map(|d| resolve(&cal, y, n, lp, *d, skip)).collect();
                             dates.sort();
                             dates.dedup();
                             for d in dates {
@@ -240,7 +241,7 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
                                     return Ok(out);
                                 }
                             }
-                            if resolve(&cal, y, n, lp, 1, Skip::Forward).is_some_and(|d| d.and_time(time) > limit + chrono::Duration::days(40)) {
+                            if resolve(&cal, y, n, lp, 1, Skip::Forward).is_some_and(|d| d.to_datetime(time) > limit.saturating_add(days(40))) {
                                 break;
                             }
                         }
@@ -264,24 +265,24 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn dt(s: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%S").unwrap()
+    fn dt(s: &str) -> DateTime {
+        parse_ical(s).unwrap()
     }
     #[test]
     fn chinese_new_year_and_hebrew_leap_months() {
         // Chinese New Year: the 1st of the 1st month, 2025-01-29, 2026-02-17, 2027-02-06.
         let v = expand("RSCALE=CHINESE;FREQ=YEARLY;COUNT=3", dt("20250129T000000"), dt("20300101T000000"), 10).unwrap();
-        let d: Vec<String> = v.iter().map(|x| x.format("%Y-%m-%d").to_string()).collect();
+        let d: Vec<String> = v.iter().map(|x| x.strftime("%Y-%m-%d").to_string()).collect();
         assert_eq!(d, ["2025-01-29", "2026-02-17", "2027-02-06"]);
         // Adar I (5L) only in leap years; SKIP=BACKWARD falls back to Adar (M06 is Adar in ICU? use the plain month).
         let v = expand("RSCALE=HEBREW;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=8;COUNT=3", dt("20240216T090000"), dt("20400101T000000"), 10).unwrap();
         assert_eq!(v.len(), 3);
-        assert!(v.iter().all(|x| x.format("%H%M").to_string() == "0900"));
+        assert!(v.iter().all(|x| x.strftime("%H%M").to_string() == "0900"));
         assert!(needs_expansion("RSCALE=HEBREW;FREQ=YEARLY") && !needs_expansion("RSCALE=GREGORIAN;FREQ=YEARLY") && !needs_expansion("RSCALE=HEBREW;FREQ=WEEKLY"));
         assert_eq!(strip("RSCALE=GREGORIAN;FREQ=YEARLY;SKIP=BACKWARD"), "FREQ=YEARLY");
         // Monthly by the Islamic calendar: one a month.
         let v = expand("RSCALE=ISLAMIC-CIVIL;FREQ=MONTHLY;COUNT=12", dt("20250301T080000"), dt("20300101T000000"), 20).unwrap();
         assert_eq!(v.len(), 12);
-        assert!(v.windows(2).all(|w| (w[1] - w[0]).num_days() >= 29 && (w[1] - w[0]).num_days() <= 30));
+        assert!(v.windows(2).all(|w| [29 * 24, 30 * 24].contains(&w[1].duration_since(w[0]).as_hours())));
     }
 }

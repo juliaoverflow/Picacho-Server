@@ -69,7 +69,7 @@ fn huge_durations_are_invalid_not_a_panic() {
     assert!(ical::parse_duration("P99999999999999999D").is_none());
     assert!(ical::parse_duration("P9999999999999W").is_none());
     assert!(ical::parse_duration("PT9223372036854775807S").is_none());
-    assert_eq!(ical::parse_duration("P1DT2H").map(|d| d.num_seconds()), Some(93_600));
+    assert_eq!(ical::parse_duration("P1DT2H").map(|d| d.as_secs()), Some(93_600));
     let o = json!({"@type": "Event", "title": "x", "start": "2026-12-01T09:00:00", "duration": "P99999999999999999D"});
     assert!(apply_jscalendar(None, o.as_object().unwrap()).is_err());
 }
@@ -94,8 +94,8 @@ fn override_must_be_an_object() {
 fn override_bounds() {
     let cal = ical::parse(WEEKLY).unwrap();
     let mut o = to_jscalendar(&cal).unwrap();
-    let start = NaiveDateTime::parse_from_str("2026-12-01T09:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
-    let many: Map<String, Value> = (0..=MAX_CHANGED_OCCURRENCES as i64).map(|i| ((start + chrono::Duration::weeks(i)).format("%Y-%m-%dT%H:%M:%S").to_string(), json!({"title": "x"}))).collect();
+    let start = jiff::civil::date(2026, 12, 1).at(9, 0, 0, 0);
+    let many: Map<String, Value> = (0..=MAX_CHANGED_OCCURRENCES as i64).map(|i| ((start + days(7 * i)).strftime("%Y-%m-%dT%H:%M:%S").to_string(), json!({"title": "x"}))).collect();
     o.insert("recurrenceOverrides".into(), Value::Object(many.clone()));
     assert!(apply_jscalendar(Some(&cal), &o).unwrap_err().contains("changed occurrences"));
     // Exclusions don't copy the master, so they aren't counted.
@@ -799,8 +799,8 @@ fn exrules_are_excluded_recurrence_rules() {
 
 /// Busy times in 2026, as free/busy and CalDAV expansion see them.
 fn busy_starts(c: &Comp) -> Vec<String> {
-    let range = (Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(), Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
-    ical::busy(c, range.0, range.1).iter().map(|(a, b, _)| format!("{}/{}", a.format("%m%dT%H%M"), b.format("%H%M"))).collect()
+    let range = (jiff::civil::date(2026, 1, 1).into(), jiff::civil::date(2027, 1, 1).into());
+    ical::busy(c, range.0, range.1).iter().map(|(a, b, _)| format!("{}/{}", a.strftime("%m%dT%H%M"), b.strftime("%H%M"))).collect()
 }
 
 #[test]
@@ -900,4 +900,13 @@ fn rules_in_json_never_panic() {
     let o = to_jscalendar(&cal).unwrap();
     assert!(o["recurrenceOverrides"].get("2026-01-07T09:00:00").is_some());
     let _ = apply_jscalendar(Some(&cal), &o);
+}
+
+#[test]
+fn vtimezones_change_on_the_hour() {
+    let z = vtimezone("America/New_York", 2026).unwrap();
+    let onsets: Vec<&str> = z.comps.iter().filter_map(|c| c.prop("DTSTART")).map(|p| p.value.as_str()).collect();
+    assert_eq!(onsets, ["20260308T020000", "20261101T020000"]);
+    // The last year there is ends too.
+    assert!(vtimezone("America/New_York", 9999).is_some() && vtimezone("America/New_York", 10_000).is_none());
 }

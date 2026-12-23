@@ -41,7 +41,9 @@
 //! by property, so what JSCalendar/JSContact doesn't describe is kept.
 use super::ical::{self, Comp, Prop, When};
 use super::recurrence::{self, Frame, Place};
-use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Utc};
+use crate::time::{days, parse_rfc3339, Utc};
+use jiff::civil::DateTime;
+use jiff::SignedDuration;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -81,13 +83,13 @@ fn escape(v: &str) -> String {
 /// whether it is a date.
 fn local_of(w: When) -> (String, Option<String>, bool) {
     match w {
-        When::Date(d) => (format!("{}T00:00:00", d.format("%Y-%m-%d")), None, true),
-        When::Utc(t) => (t.format("%Y-%m-%dT%H:%M:%S").to_string(), Some("Etc/UTC".into()), false),
-        When::Local(n, Some(tz)) => (n.format("%Y-%m-%dT%H:%M:%S").to_string(), Some(tz.name().to_string()), false),
-        When::Local(n, None) => (n.format("%Y-%m-%dT%H:%M:%S").to_string(), None, false),
+        When::Date(d) => (format!("{}T00:00:00", d.strftime("%Y-%m-%d")), None, true),
+        When::Utc(t) => (t.strftime("%Y-%m-%dT%H:%M:%S").to_string(), Some("Etc/UTC".into()), false),
+        When::Local(n, Some(tz)) => (n.strftime("%Y-%m-%dT%H:%M:%S").to_string(), Some(tz.name().to_string()), false),
+        When::Local(n, None) => (n.strftime("%Y-%m-%dT%H:%M:%S").to_string(), None, false),
         // Rules no IANA zone has: the same instant in the zone that names
         // them (JSCalendar clients read IANA names), so it stays exact.
-        When::Custom(n, z) => (z.to_utc(n).with_timezone(&z.zone()).format("%Y-%m-%dT%H:%M:%S").to_string(), Some(z.zone().name().to_string()), false),
+        When::Custom(n, z) => (z.zone().local(z.to_utc(n)).strftime("%Y-%m-%dT%H:%M:%S").to_string(), Some(z.zone().name().to_string()), false),
     }
 }
 
@@ -115,16 +117,21 @@ pub fn duration_text(secs: i64) -> String {
     out
 }
 
+/// A JSCalendar LocalDateTime.
+fn parse_local(s: &str) -> Option<DateTime> {
+    DateTime::strptime("%Y-%m-%dT%H:%M:%S", s).ok()
+}
+
 /// An iCalendar date-time property for a JSCalendar LocalDateTime in `zone`.
 fn when_prop(name: &str, local: &str, zone: Option<&str>, all_day: bool) -> Option<Prop> {
-    let n = NaiveDateTime::parse_from_str(local, "%Y-%m-%dT%H:%M:%S").ok()?;
+    let n = parse_local(local)?;
     if all_day {
-        return Some(Prop { name: name.into(), params: vec![("VALUE".into(), "DATE".into())], value: n.format("%Y%m%d").to_string() });
+        return Some(Prop { name: name.into(), params: vec![("VALUE".into(), "DATE".into())], value: n.strftime("%Y%m%d").to_string() });
     }
     Some(match zone {
-        Some("Etc/UTC" | "UTC") => p(name, format!("{}Z", n.format("%Y%m%dT%H%M%S"))),
-        Some(z) => Prop { name: name.into(), params: vec![("TZID".into(), z.into())], value: n.format("%Y%m%dT%H%M%S").to_string() },
-        None => p(name, n.format("%Y%m%dT%H%M%S").to_string()),
+        Some("Etc/UTC" | "UTC") => p(name, format!("{}Z", n.strftime("%Y%m%dT%H%M%S"))),
+        Some(z) => Prop { name: name.into(), params: vec![("TZID".into(), z.into())], value: n.strftime("%Y%m%dT%H%M%S").to_string() },
+        None => p(name, n.strftime("%Y%m%dT%H%M%S").to_string()),
     })
 }
 
@@ -149,28 +156,24 @@ fn written_zone(c: &Comp, zone: Option<&str>) -> Option<String> {
 /// in those rules.
 fn written_local(local: &str, tzid: Option<&str>) -> String {
     let Some(super::tzrules::ContextZone::Rules(z)) = tzid.and_then(super::tzrules::context_resolve) else { return local.to_string() };
-    let Ok(n) = NaiveDateTime::parse_from_str(local, "%Y-%m-%dT%H:%M:%S") else { return local.to_string() };
-    let Some(at) = z.zone().from_local_datetime(&n).earliest() else { return local.to_string() };
-    z.local_of(at.with_timezone(&Utc)).format("%Y-%m-%dT%H:%M:%S").to_string()
+    let Some(n) = parse_local(local) else { return local.to_string() };
+    z.local_of(z.zone().utc(n)).strftime("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
 /// A LocalDateTime in `zone` as UTC.
-pub fn to_utc(local: &str, zone: Option<&str>) -> Option<DateTime<Utc>> {
-    let n = NaiveDateTime::parse_from_str(local, "%Y-%m-%dT%H:%M:%S").ok()?;
-    match zone.and_then(ical::zone) {
-        Some(tz) => tz.from_local_datetime(&n).earliest().map(|t| t.with_timezone(&Utc)),
-        None => Some(Utc.from_utc_datetime(&n)),
-    }
+pub fn to_utc(local: &str, zone: Option<&str>) -> Option<Utc> {
+    let n = parse_local(local)?;
+    Some(zone.and_then(ical::zone).map_or_else(|| n.into(), |tz| tz.utc(n)))
 }
 
 /// A RECURRENCE-ID/EXDATE value as a recurrenceOverrides key, in the
 /// series' zone.
 fn override_key(w: When, zone: Option<&str>) -> String {
     match (w, zone.and_then(ical::zone)) {
-        (When::Date(d), _) => format!("{}T00:00:00", d.format("%Y-%m-%d")),
-        (When::Local(n, None), None) => n.format("%Y-%m-%dT%H:%M:%S").to_string(),
-        (w, Some(tz)) => w.utc().with_timezone(&tz).format("%Y-%m-%dT%H:%M:%S").to_string(),
-        (w, None) => w.utc().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        (When::Date(d), _) => format!("{}T00:00:00", d.strftime("%Y-%m-%d")),
+        (When::Local(n, None), None) => n.strftime("%Y-%m-%dT%H:%M:%S").to_string(),
+        (w, Some(tz)) => tz.local(w.utc()).strftime("%Y-%m-%dT%H:%M:%S").to_string(),
+        (w, None) => w.utc().strftime("%Y-%m-%dT%H:%M:%S").to_string(),
     }
 }
 
@@ -206,9 +209,9 @@ fn rule_of(rrule: &str, zone: Option<&str>) -> Option<Value> {
             "UNTIL" => {
                 let w = ical::parse_when(v, None)?;
                 let local = match (w, zone.and_then(ical::zone)) {
-                    (When::Utc(t), Some(tz)) => t.with_timezone(&tz).format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    (When::Utc(t), Some(tz)) => tz.local(t).strftime("%Y-%m-%dT%H:%M:%S").to_string(),
                     // The whole of that day, as it's expanded.
-                    (When::Date(d), _) => format!("{}T23:59:59", d.format("%Y-%m-%d")),
+                    (When::Date(d), _) => format!("{}T23:59:59", d.strftime("%Y-%m-%d")),
                     _ => local_of(w).0,
                 };
                 r.insert("until".into(), json!(local));
@@ -477,10 +480,10 @@ fn alert_of(a: &Comp) -> Option<Value> {
     let t = a.prop("TRIGGER")?;
     let action = a.prop("ACTION").map(|x| x.value.to_ascii_lowercase()).unwrap_or_else(|| "display".into());
     let trigger = if t.param("VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE-TIME")) {
-        json!({"@type": "AbsoluteTrigger", "when": ical::parse_utc(&t.value)?.format("%Y-%m-%dT%H:%M:%SZ").to_string()})
+        json!({"@type": "AbsoluteTrigger", "when": ical::parse_utc(&t.value)?.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()})
     } else {
         let neg = t.value.starts_with('-');
-        let d = ical::parse_duration(t.value.trim_start_matches(['-', '+']))?.num_seconds();
+        let d = ical::parse_duration(t.value.trim_start_matches(['-', '+']))?.as_secs();
         let mut o = json!({"@type": "OffsetTrigger", "offset": duration_text(if neg { -d } else { d })});
         if t.param("RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END")) {
             o["relativeTo"] = json!("end");
@@ -490,7 +493,7 @@ fn alert_of(a: &Comp) -> Option<Value> {
     let mut out = json!({"@type": "Alert", "trigger": trigger, "action": if action == "email" { "email" } else { "display" }});
     // RFC 9074 6 / RFC 8984 4.5.2: when it was last dismissed.
     if let Some(ack) = a.prop("ACKNOWLEDGED").and_then(|x| ical::parse_utc(&x.value)) {
-        out["acknowledged"] = json!(ack.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        out["acknowledged"] = json!(ack.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
     }
     Some(out)
 }
@@ -501,7 +504,7 @@ fn alarm_of(a: &Value, prev: Option<&Comp>) -> Option<Comp> {
     let t = &a["trigger"];
     let trigger = match t["@type"].as_str().unwrap_or("OffsetTrigger") {
         "AbsoluteTrigger" => {
-            let w = DateTime::parse_from_rfc3339(t["when"].as_str()?).ok()?.with_timezone(&Utc);
+            let w = parse_rfc3339(t["when"].as_str()?)?;
             Prop { name: "TRIGGER".into(), params: vec![("VALUE".into(), "DATE-TIME".into())], value: ical::fmt_utc(w) }
         }
         _ => {
@@ -517,7 +520,7 @@ fn alarm_of(a: &Value, prev: Option<&Comp>) -> Option<Comp> {
     let action = if a["action"].as_str() == Some("email") { "EMAIL" } else { "DISPLAY" };
     let acknowledged = match &a["acknowledged"] {
         Value::Null => None,
-        v => Some(p("ACKNOWLEDGED", ical::fmt_utc(DateTime::parse_from_rfc3339(v.as_str()?).ok()?.with_timezone(&Utc)))),
+        v => Some(p("ACKNOWLEDGED", ical::fmt_utc(parse_rfc3339(v.as_str()?)?))),
     };
     let mut c = prev.cloned().unwrap_or_else(|| Comp { name: "VALARM".into(), props: vec![], comps: vec![] });
     set_prop(&mut c, "ACTION", Some(p("ACTION", action)));
@@ -707,7 +710,7 @@ fn event_props(c: &Comp) -> Map<String, Value> {
         o.insert("showWithoutTime".into(), json!(all_day));
         if c.name == "VEVENT" {
             let (a, b) = ical::span(c, s);
-            o.insert("duration".into(), json!(duration_text((b - a).num_seconds())));
+            o.insert("duration".into(), json!(duration_text((b - a).as_secs())));
         }
     }
     if let Some(s) = c.prop("STATUS") {
@@ -887,12 +890,12 @@ fn event_props(c: &Comp) -> Map<String, Value> {
 }
 
 /// A date or date-time moved by `d` (a VTODO's DTSTART plus DURATION).
-fn when_plus(w: When, d: chrono::Duration) -> Option<When> {
+fn when_plus(w: When, d: SignedDuration) -> Option<When> {
     Some(match w {
-        When::Date(x) => When::Date(x.checked_add_signed(chrono::Duration::days(d.num_days()))?),
-        When::Utc(t) => When::Utc(t.checked_add_signed(d)?),
-        When::Local(n, tz) => When::Local(n.checked_add_signed(d)?, tz),
-        When::Custom(n, z) => When::Custom(n.checked_add_signed(d)?, z),
+        When::Date(x) => When::Date(x.checked_add(days(d.as_secs() / 86_400)).ok()?),
+        When::Utc(t) => When::Utc(t + d),
+        When::Local(n, tz) => When::Local(n.checked_add(d).ok()?, tz),
+        When::Custom(n, z) => When::Custom(n.checked_add(d).ok()?, z),
     })
 }
 
@@ -921,13 +924,13 @@ struct Added {
 }
 
 fn added_occurrences(c: &Comp, frame: Frame, zone: Option<&str>) -> Vec<Added> {
-    let found: Vec<(DateTime<Utc>, Option<chrono::Duration>)> = c.props_named("RDATE").flat_map(|r| r.value.split(',').filter_map(|v| recurrence::rdate_value(v, r.param("TZID")))).map(|(w, l)| (frame.at(w), l)).collect();
+    let found: Vec<(Utc, Option<SignedDuration>)> = c.props_named("RDATE").flat_map(|r| r.value.split(',').filter_map(|v| recurrence::rdate_value(v, r.param("TZID")))).map(|(w, l)| (frame.at(w), l)).collect();
     let places = if found.is_empty() || c.prop("EXRULE").is_none() { HashMap::new() } else { recurrence::places(c, frame.0, &found.iter().map(|f| f.0).collect::<Vec<_>>()).0 };
     let mut out: Vec<Added> = found
         .into_iter()
         .map(|(t, length)| Added {
             key: override_key(frame.when(t), zone),
-            patch: length.filter(|_| c.name == "VEVENT").map(|l| ("duration".to_string(), json!(duration_text(l.num_seconds())))).into_iter().collect(),
+            patch: length.filter(|_| c.name == "VEVENT").map(|l| ("duration".to_string(), json!(duration_text(l.as_secs())))).into_iter().collect(),
             shown: places.get(&t) != Some(&Place::LeftOut),
         })
         .collect();
@@ -1062,7 +1065,7 @@ fn apply_props(c: &mut Comp, o: &Map<String, Value>) -> Result<(), String> {
         if c.name == "VEVENT" {
             c.props.retain(|x| !x.name.eq_ignore_ascii_case("DTEND"));
             let dur = get("duration").as_str().map(|d| ical::parse_duration(d).ok_or("Invalid duration")).transpose()?;
-            set_prop(c, "DURATION", dur.map(|d| p("DURATION", duration_text(d.num_seconds()))));
+            set_prop(c, "DURATION", dur.map(|d| p("DURATION", duration_text(d.as_secs()))));
         }
     }
     if let Some(s) = o.get("status") {
@@ -1313,30 +1316,29 @@ fn recurrence_rules(c: &Comp, o: &Map<String, Value>) -> Result<Option<Vec<Strin
 }
 
 /// A VTIMEZONE for an IANA zone: its offsets in `year`, and the dates it
-/// changes between them (found from chrono-tz, the zone database).
+/// changes between them (found from the zone database).
 pub fn vtimezone(zone: &str, year: i32) -> Option<Comp> {
-    use chrono::Offset;
     let tz = ical::zone(zone)?;
-    let off = |t: DateTime<Utc>| t.with_timezone(&tz).offset().fix().local_minus_utc();
+    let off = |t: Utc| tz.offset_at(t);
     let fmt = |secs: i32| format!("{}{:02}{:02}", if secs < 0 { '-' } else { '+' }, secs.abs() / 3600, secs.abs() % 3600 / 60);
-    let start = Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0).single()?;
-    // Offset changes during the year, to the minute.
-    let mut changes: Vec<(DateTime<Utc>, i32, i32)> = vec![];
+    let first = crate::time::date(year, 1, 1)?;
+    let start = Utc::from(first);
+    // Offset changes during the year, to the second.
+    let mut changes: Vec<(Utc, i32, i32)> = vec![];
     let mut prev = off(start);
-    let mut t = start;
-    while t.year_ce().1 as i32 == year {
-        let next = t + chrono::Duration::days(1);
+    for day in 0..i64::from(first.days_in_year()) {
+        let t = start + days(day);
+        let next = t + days(1);
         let o = off(next);
         if o != prev {
             let (mut lo, mut hi) = (t, next);
-            while hi - lo > chrono::Duration::minutes(1) {
-                let mid = lo + (hi - lo) / 2;
+            while (hi - lo).as_secs() > 1 {
+                let mid = lo.add_secs((hi - lo).as_secs() / 2);
                 if off(mid) == prev { lo = mid } else { hi = mid }
             }
             changes.push((hi, prev, o));
             prev = o;
         }
-        t = next;
     }
     let name = tz.name().to_string();
     let mut c = Comp { name: "VTIMEZONE".into(), props: vec![p("TZID", name)], comps: vec![] };
@@ -1346,11 +1348,11 @@ pub fn vtimezone(zone: &str, year: i32) -> Option<Comp> {
         return Some(c);
     }
     for (at, from, to) in changes {
-        let local = (at + chrono::Duration::seconds(from as i64)).naive_utc();
+        let local = at.add_secs(from.into()).civil();
         let kind = if to > from { "DAYLIGHT" } else { "STANDARD" };
         c.comps.push(Comp {
             name: kind.into(),
-            props: vec![p("DTSTART", local.format("%Y%m%dT%H%M%S").to_string()), p("TZOFFSETFROM", fmt(from)), p("TZOFFSETTO", fmt(to))],
+            props: vec![p("DTSTART", local.strftime("%Y%m%dT%H%M%S").to_string()), p("TZOFFSETFROM", fmt(from)), p("TZOFFSETTO", fmt(to))],
             comps: vec![],
         });
     }
@@ -1373,7 +1375,6 @@ fn tzids_used(c: &Comp, out: &mut Vec<String>) {
 /// removed through JMAP), then add a VTIMEZONE for each TZID used and not
 /// yet defined.
 fn add_timezones(cal: &mut Comp) {
-    use chrono::Datelike;
     let mut referenced = vec![];
     tzids_used(cal, &mut referenced);
     cal.comps.retain(|t| t.name != "VTIMEZONE" || t.prop("TZID").is_some_and(|z| referenced.contains(&z.value)));
@@ -1451,11 +1452,10 @@ fn override_props(base: &Map<String, Value>, at: &str, anchor: &str, patch: &Map
     let mut po: Map<String, Value> = seen.into_iter().map(|k| (k.clone(), view.get(&k).cloned().unwrap_or(Value::Null))).collect();
     po.entry(anchor.to_string()).or_insert_with(|| json!(at));
     if anchor == "start" && !po.contains_key("due") {
-        let local = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok();
-        let field = |k: &str| base.get(k).and_then(|v| v.as_str()).and_then(local);
-        if let (Some(s), Some(d), Some(here)) = (field("start"), field("due"), local(at)) {
-            if let Some(due) = here.checked_add_signed(d - s) {
-                po.insert("due".into(), json!(due.format("%Y-%m-%dT%H:%M:%S").to_string()));
+                let field = |k: &str| base.get(k).and_then(|v| v.as_str()).and_then(parse_local);
+        if let (Some(s), Some(d), Some(here)) = (field("start"), field("due"), parse_local(at)) {
+            if let Ok(due) = here.checked_add(d.duration_since(s)) {
+                po.insert("due".into(), json!(due.strftime("%Y-%m-%dT%H:%M:%S").to_string()));
             }
         }
     }
@@ -1463,11 +1463,11 @@ fn override_props(base: &Map<String, Value>, at: &str, anchor: &str, patch: &Map
 }
 
 /// An RDATE at a RECURRENCE-ID's time, a PERIOD where it has a length.
-fn rdate(rid: &Prop, length: Option<chrono::Duration>) -> Prop {
+fn rdate(rid: &Prop, length: Option<SignedDuration>) -> Prop {
     let mut out = Prop { name: "RDATE".into(), ..rid.clone() };
     if let Some(l) = length {
         out.params.insert(0, ("VALUE".into(), "PERIOD".into()));
-        out.value = format!("{}/{}", out.value, duration_text(l.num_seconds()));
+        out.value = format!("{}/{}", out.value, duration_text(l.as_secs()));
     }
     out
 }
@@ -1561,7 +1561,7 @@ fn apply_jscalendar_in(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Com
         cal.comps = kept;
         let idx = find_master(&cal).unwrap_or(0);
         let start = recurrence::start_of(&master);
-        let stored: HashMap<DateTime<Utc>, &Comp> = stored.iter().rev().filter_map(|c| Some((ical::prop_when(c.prop("RECURRENCE-ID")?)?.utc(), c))).collect();
+        let stored: HashMap<Utc, &Comp> = stored.iter().rev().filter_map(|c| Some((ical::prop_when(c.prop("RECURRENCE-ID")?)?.utc(), c))).collect();
         // The dates as stored stay as they're written while their keys mean
         // the same times.
         let clock = |c: &Comp| recurrence::start_of(c).map(local_of).map(|(_, zone, day)| (zone, day));
@@ -1577,7 +1577,7 @@ fn apply_jscalendar_in(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Com
             patch: &'a Map<String, Value>,
             rid: Prop,
             /// The occurrence in the series' frame.
-            time: Option<DateTime<Utc>>,
+            time: Option<Utc>,
         }
         let mut given: Vec<Override> = Vec::with_capacity(ov.len());
         for (at, patch) in &ov {
@@ -1586,7 +1586,7 @@ fn apply_jscalendar_in(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Com
             let time = start.and_then(|s| Some(Frame(s).at(ical::prop_when(&rid)?)));
             given.push(Override { at, patch, rid, time });
         }
-        let asked: Vec<DateTime<Utc>> = given.iter().filter(|o| !excluded(&ov[o.at])).filter_map(|o| o.time).collect();
+        let asked: Vec<Utc> = given.iter().filter(|o| !excluded(&ov[o.at])).filter_map(|o| o.time).collect();
         let places = start.map(|s| recurrence::places(&master, s, &asked).0).unwrap_or_default();
         let (mut keep, mut dates, mut changed) = (HashSet::<&str>::new(), vec![], 0);
         for Override { at, patch, rid, time } in given {
@@ -1606,7 +1606,7 @@ fn apply_jscalendar_in(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Com
                 // An added occurrence that's the series' own, or that but
                 // for its length, is an RDATE; one the rules give needs
                 // nothing said.
-                let length = patch.get("duration").filter(|_| patch.len() == 1 && master.name == "VEVENT" && !all_day).and_then(|d| ical::parse_duration(d.as_str()?)).filter(|d| *d > chrono::Duration::zero());
+                let length = patch.get("duration").filter(|_| patch.len() == 1 && master.name == "VEVENT" && !all_day).and_then(|d| ical::parse_duration(d.as_str()?)).filter(|d| *d > SignedDuration::ZERO);
                 if patch.is_empty() && place == Place::Given {
                     continue;
                 }
@@ -2780,7 +2780,7 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
         o.insert("links".into(), Value::Object(links));
     }
     if let Some(t) = c.prop("CREATED").and_then(|r| ical::parse_utc(&r.value.replace(['-', ':'], ""))) {
-        o.insert("created".into(), json!(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()));
+        o.insert("created".into(), json!(t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()));
     }
     card_fields::read(c, &mut o, places);
     let members: Map<String, Value> = c.props_named("MEMBER").chain(c.props_named("X-ADDRESSBOOKSERVER-MEMBER")).map(|m| (m.value.trim().to_string(), json!(true))).collect();
@@ -2788,7 +2788,7 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
         o.insert("members".into(), Value::Object(members));
     }
     if let Some(t) = c.prop("REV").and_then(|r| ical::parse_utc(&r.value.replace(['-', ':'], ""))) {
-        o.insert("updated".into(), json!(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()));
+        o.insert("updated".into(), json!(t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()));
     }
     o
 }
@@ -3391,10 +3391,10 @@ fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) ->
         set_all(&mut c, "CONTACT-URI", contact);
     }
     if c.prop("CREATED").is_none() && card.is_none() {
-        let when = o.get("created").and_then(|v| v.as_str()).and_then(|v| DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&Utc)).unwrap_or_else(Utc::now);
+        let when = o.get("created").and_then(|v| v.as_str()).and_then(parse_rfc3339).unwrap_or_else(Utc::now);
         c.props.push(p("CREATED", ical::fmt_utc(when)));
-    } else if let Some(when) = o.get("created").filter(|_| was.is_some()).and_then(Value::as_str).and_then(|v| DateTime::parse_from_rfc3339(v).ok()) {
-        set_all(&mut c, "CREATED", vec![p("CREATED", ical::fmt_utc(when.with_timezone(&Utc)))]);
+    } else if let Some(when) = o.get("created").filter(|_| was.is_some()).and_then(Value::as_str).and_then(parse_rfc3339) {
+        set_all(&mut c, "CREATED", vec![p("CREATED", ical::fmt_utc(when))]);
     }
     let members = o.get("members").filter(|m| !m.is_null());
     if o.contains_key("kind") || members.is_some() {

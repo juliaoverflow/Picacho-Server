@@ -333,7 +333,7 @@ async fn smtp_futurerelease_and_limits() {
 
     // A held message canceled before its time is never sent.
     assert!(c.cmd("MAIL FROM:<bob@example.test> HOLDUNTIL=2099-01-01T00:00:00Z").await.starts_with("501"));
-    let until = (chrono::Utc::now() + chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let until = (picacho_server::time::Utc::now() + jiff::SignedDuration::from_hours(1)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     assert!(c.cmd(&format!("MAIL FROM:<bob@example.test> HOLDUNTIL={until}")).await.starts_with("250"));
     assert!(c.cmd("RCPT TO:<amy@example.test>").await.starts_with("250"));
     assert!(c.data(&bob_msg("never", "Canceled")).await.starts_with("250"));
@@ -432,7 +432,7 @@ async fn jmap_held_submissions_undo_and_delivery_status() {
     let (draft, _) = bob.import("drafts", draft_raw, json!({"$draft": true})).await;
 
     // Held for an hour, then taken back.
-    let until = (chrono::Utc::now() + chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let until = (picacho_server::time::Utc::now() + jiff::SignedDuration::from_hours(1)).strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let r = bob
         .one(
             "EmailSubmission/set",
@@ -1680,7 +1680,7 @@ async fn cloudflare_email_worker_delivers_inbound_mail() {
     let url = format!("http://{}/api/inbound/v1/cloudflare", s.web);
     let msg = "Authentication-Results: mx.cloudflare.net; dkim=pass header.d=elsewhere.test; spf=pass smtp.mailfrom=elsewhere.test; dmarc=pass\r\nFrom: Cy <cy@elsewhere.test>\r\nTo: bob@example.test\r\nSubject: Via Cloudflare\r\nMessage-ID: <cf-1@elsewhere.test>\r\n\r\nHello\r\n";
     let post = |secret: &str, to: &str, body: &str| {
-        let ts = chrono::Utc::now().timestamp().to_string();
+        let ts = picacho_server::time::Utc::now().timestamp().to_string();
         c.post(&url)
             .header("content-type", "message/rfc822")
             .header("x-picacho-timestamp", &ts)
@@ -1719,7 +1719,7 @@ async fn cloudflare_email_worker_delivers_inbound_mail() {
     assert_eq!(inbox_count(&s, "bob@example.test").await, 2);
     // Wrong secret, stale or tampered: refused, nothing delivered.
     assert_eq!(post("not-the-secret-at-all", "bob@example.test", msg).await.unwrap().status(), 401);
-    let ts = (chrono::Utc::now().timestamp() - 3600).to_string();
+    let ts = (picacho_server::time::Utc::now().timestamp() - 3600).to_string();
     let r = c.post(&url).header("x-picacho-timestamp", &ts).header("x-picacho-signature", picacho_server::cloudflare::signature(&secret, &ts, msg.as_bytes()))
         .header("x-picacho-from", "cy@elsewhere.test").header("x-picacho-to", "bob@example.test").body(msg).send().await.unwrap();
     assert_eq!(r.status(), 401);

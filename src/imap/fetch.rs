@@ -324,17 +324,12 @@ pub fn section_bytes(data: &[u8], root: &Part, path: &[usize], spec: &Spec) -> O
 }
 
 pub fn format_internal_date(ts: i64) -> String {
-    use chrono::TimeZone;
-    let d = chrono::Utc.timestamp_opt(ts, 0).single().unwrap_or_default();
-    d.format("%d-%b-%Y %H:%M:%S +0000").to_string()
+    crate::time::Utc::from_timestamp(ts).strftime("%d-%b-%Y %H:%M:%S +0000").to_string()
 }
 
 pub fn parse_internal_date(s: &str) -> Option<i64> {
     let s = s.trim();
-    chrono::DateTime::parse_from_str(s, "%d-%b-%Y %H:%M:%S %z")
-        .or_else(|_| chrono::DateTime::parse_from_str(&format!("0{s}"), "%d-%b-%Y %H:%M:%S %z"))
-        .ok()
-        .map(|d| d.timestamp())
+    jiff::Timestamp::strptime("%d-%b-%Y %H:%M:%S %z", s).ok().map(|t| t.as_second())
 }
 
 #[cfg(test)]

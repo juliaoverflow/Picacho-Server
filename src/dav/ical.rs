@@ -2,7 +2,9 @@
 //! with recurrence expansion, and the CalDAV/CardDAV filter languages.
 use super::recurrence;
 use crate::xml::Element;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use crate::time::{self, days, parse_ical, parse_ical_date, Tz, Utc};
+use jiff::civil::{Date, DateTime};
+use jiff::SignedDuration;
 
 pub const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 pub const CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
@@ -214,24 +216,24 @@ pub fn serialize(c: &Comp) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum When {
-    Date(NaiveDate),
+    Date(Date),
     /// UTC instant.
-    Utc(DateTime<Utc>),
+    Utc(Utc),
     /// Floating local time, or a time in a zone we resolved to `tz`.
-    Local(NaiveDateTime, Option<chrono_tz::Tz>),
+    Local(DateTime, Option<Tz>),
     /// A local time in a VTIMEZONE of the object that no IANA zone matches,
     /// evaluated by its own rules ([`super::tzrules::ZoneRef`]).
-    Custom(NaiveDateTime, super::tzrules::ZoneRef),
+    Custom(DateTime, super::tzrules::ZoneRef),
 }
 
 impl When {
     /// UTC instant; floating times and dates are taken as UTC.
-    pub fn utc(&self) -> DateTime<Utc> {
+    pub fn utc(&self) -> Utc {
         match self {
-            When::Date(d) => Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap()),
+            When::Date(d) => (*d).into(),
             When::Utc(t) => *t,
-            When::Local(n, Some(tz)) => tz.from_local_datetime(n).earliest().map(|t| t.with_timezone(&Utc)).unwrap_or_else(|| Utc.from_utc_datetime(n)),
-            When::Local(n, None) => Utc.from_utc_datetime(n),
+            When::Local(n, Some(tz)) => tz.utc(*n),
+            When::Local(n, None) => (*n).into(),
             When::Custom(n, z) => z.to_utc(*n),
         }
     }
@@ -244,24 +246,24 @@ impl When {
 /// works too), a Windows zone name ([`windows_zone`]) or a Windows display
 /// name ([`windows_display_zone`]). Within [`with_zones`], a calendar's own
 /// VTIMEZONE rules may resolve the TZIDs this can't, see [`super::tzrules`].
-pub fn zone(tzid: &str) -> Option<chrono_tz::Tz> {
+pub fn zone(tzid: &str) -> Option<Tz> {
     let t = tzid.trim().trim_matches('"');
     iana_zone(t).or_else(|| windows_zone(t)).or_else(|| windows_display_zone(t))
 }
 
 /// An IANA zone name, or a path ending in one.
-pub fn iana_zone(tzid: &str) -> Option<chrono_tz::Tz> {
+pub fn iana_zone(tzid: &str) -> Option<Tz> {
     let t = tzid.trim().trim_matches('"');
     if t.is_empty() || t.len() > 256 {
         return None;
     }
-    if let Ok(z) = t.parse::<chrono_tz::Tz>() {
+    if let Some(z) = Tz::named(t) {
         return Some(z);
     }
     let parts: Vec<&str> = t.split('/').filter(|p| !p.is_empty()).collect();
     for n in [2, 3, 1] {
         if parts.len() >= n {
-            if let Ok(z) = parts[parts.len() - n..].join("/").parse::<chrono_tz::Tz>() {
+            if let Some(z) = Tz::named(&parts[parts.len() - n..].join("/")) {
                 return Some(z);
             }
         }
@@ -274,157 +276,154 @@ pub fn iana_zone(tzid: &str) -> Option<chrono_tz::Tz> {
 /// (territory 001), plus the older names Windows used before, the same
 /// table Picacho clients use. "Central Asia Standard Time" (UTC+6) is
 /// Asia/Bishkek, CLDR's current choice: Asia/Almaty moved to UTC+5 in 2024.
-/// The zones are chrono-tz constants, so every one is checked at build time.
-pub const WINDOWS_ZONES: &[(&str, chrono_tz::Tz)] = {
-    use chrono_tz::*;
-    &[
-        ("Dateline Standard Time", Etc::GMTPlus12),
-        ("UTC-11", Etc::GMTPlus11),
-        ("Aleutian Standard Time", America::Adak),
-        ("Hawaiian Standard Time", Pacific::Honolulu),
-        ("Marquesas Standard Time", Pacific::Marquesas),
-        ("Alaskan Standard Time", America::Anchorage),
-        ("UTC-09", Etc::GMTPlus9),
-        ("Pacific Standard Time (Mexico)", America::Tijuana),
-        ("UTC-08", Etc::GMTPlus8),
-        ("Pacific Standard Time", America::Los_Angeles),
-        ("US Mountain Standard Time", America::Phoenix),
-        ("Mountain Standard Time (Mexico)", America::Mazatlan),
-        ("Mountain Standard Time", America::Denver),
-        ("Yukon Standard Time", America::Whitehorse),
-        ("Central America Standard Time", America::Guatemala),
-        ("Central Standard Time", America::Chicago),
-        ("Easter Island Standard Time", Pacific::Easter),
-        ("Central Standard Time (Mexico)", America::Mexico_City),
-        ("Mexico Standard Time", America::Mexico_City),
-        ("Mexico Standard Time 2", America::Chihuahua),
-        ("Canada Central Standard Time", America::Regina),
-        ("SA Pacific Standard Time", America::Bogota),
-        ("Eastern Standard Time (Mexico)", America::Cancun),
-        ("Eastern Standard Time", America::New_York),
-        ("Haiti Standard Time", America::PortauPrince),
-        ("Cuba Standard Time", America::Havana),
-        ("US Eastern Standard Time", America::Indiana::Indianapolis),
-        ("Turks And Caicos Standard Time", America::Grand_Turk),
-        ("Paraguay Standard Time", America::Asuncion),
-        ("Atlantic Standard Time", America::Halifax),
-        ("Venezuela Standard Time", America::Caracas),
-        ("Central Brazilian Standard Time", America::Cuiaba),
-        ("SA Western Standard Time", America::La_Paz),
-        ("Pacific SA Standard Time", America::Santiago),
-        ("Newfoundland Standard Time", America::St_Johns),
-        ("Tocantins Standard Time", America::Araguaina),
-        ("E. South America Standard Time", America::Sao_Paulo),
-        ("SA Eastern Standard Time", America::Cayenne),
-        ("Argentina Standard Time", America::Argentina::Buenos_Aires),
-        ("Greenland Standard Time", America::Nuuk),
-        ("Montevideo Standard Time", America::Montevideo),
-        ("Magallanes Standard Time", America::Punta_Arenas),
-        ("Saint Pierre Standard Time", America::Miquelon),
-        ("Bahia Standard Time", America::Bahia),
-        ("UTC-02", Etc::GMTPlus2),
-        ("Mid-Atlantic Standard Time", Etc::GMTPlus2),
-        ("Azores Standard Time", Atlantic::Azores),
-        ("Cape Verde Standard Time", Atlantic::Cape_Verde),
-        ("UTC", UTC),
-        ("Coordinated Universal Time", UTC),
-        ("GMT Standard Time", Europe::London),
-        ("Greenwich Standard Time", Atlantic::Reykjavik),
-        ("Sao Tome Standard Time", Africa::Sao_Tome),
-        ("Morocco Standard Time", Africa::Casablanca),
-        ("W. Europe Standard Time", Europe::Berlin),
-        ("Central Europe Standard Time", Europe::Budapest),
-        ("Romance Standard Time", Europe::Paris),
-        ("Central European Standard Time", Europe::Warsaw),
-        ("W. Central Africa Standard Time", Africa::Lagos),
-        ("Jordan Standard Time", Asia::Amman),
-        ("GTB Standard Time", Europe::Bucharest),
-        ("Middle East Standard Time", Asia::Beirut),
-        ("Egypt Standard Time", Africa::Cairo),
-        ("E. Europe Standard Time", Europe::Chisinau),
-        ("Syria Standard Time", Asia::Damascus),
-        ("West Bank Standard Time", Asia::Hebron),
-        ("South Africa Standard Time", Africa::Johannesburg),
-        ("FLE Standard Time", Europe::Kiev),
-        ("Israel Standard Time", Asia::Jerusalem),
-        ("South Sudan Standard Time", Africa::Juba),
-        ("Kaliningrad Standard Time", Europe::Kaliningrad),
-        ("Sudan Standard Time", Africa::Khartoum),
-        ("Libya Standard Time", Africa::Tripoli),
-        ("Namibia Standard Time", Africa::Windhoek),
-        ("Arabic Standard Time", Asia::Baghdad),
-        ("Turkey Standard Time", Europe::Istanbul),
-        ("Arab Standard Time", Asia::Riyadh),
-        ("Belarus Standard Time", Europe::Minsk),
-        ("Russian Standard Time", Europe::Moscow),
-        ("E. Africa Standard Time", Africa::Nairobi),
-        ("Volgograd Standard Time", Europe::Volgograd),
-        ("Iran Standard Time", Asia::Tehran),
-        ("Arabian Standard Time", Asia::Dubai),
-        ("Astrakhan Standard Time", Europe::Astrakhan),
-        ("Azerbaijan Standard Time", Asia::Baku),
-        ("Russia Time Zone 3", Europe::Samara),
-        ("Mauritius Standard Time", Indian::Mauritius),
-        ("Saratov Standard Time", Europe::Saratov),
-        ("Georgian Standard Time", Asia::Tbilisi),
-        ("Caucasus Standard Time", Asia::Yerevan),
-        ("Armenian Standard Time", Asia::Yerevan),
-        ("Afghanistan Standard Time", Asia::Kabul),
-        ("West Asia Standard Time", Asia::Tashkent),
-        ("Ekaterinburg Standard Time", Asia::Yekaterinburg),
-        ("Pakistan Standard Time", Asia::Karachi),
-        ("Qyzylorda Standard Time", Asia::Qyzylorda),
-        ("India Standard Time", Asia::Kolkata),
-        ("Sri Lanka Standard Time", Asia::Colombo),
-        ("Nepal Standard Time", Asia::Kathmandu),
-        ("Central Asia Standard Time", Asia::Bishkek),
-        ("Bangladesh Standard Time", Asia::Dhaka),
-        ("Omsk Standard Time", Asia::Omsk),
-        ("Myanmar Standard Time", Asia::Yangon),
-        ("SE Asia Standard Time", Asia::Bangkok),
-        ("Altai Standard Time", Asia::Barnaul),
-        ("W. Mongolia Standard Time", Asia::Hovd),
-        ("North Asia Standard Time", Asia::Krasnoyarsk),
-        ("N. Central Asia Standard Time", Asia::Novosibirsk),
-        ("Tomsk Standard Time", Asia::Tomsk),
-        ("China Standard Time", Asia::Shanghai),
-        ("North Asia East Standard Time", Asia::Irkutsk),
-        ("Singapore Standard Time", Asia::Singapore),
-        ("W. Australia Standard Time", Australia::Perth),
-        ("Taipei Standard Time", Asia::Taipei),
-        ("Ulaanbaatar Standard Time", Asia::Ulaanbaatar),
-        ("Aus Central W. Standard Time", Australia::Eucla),
-        ("Transbaikal Standard Time", Asia::Chita),
-        ("Tokyo Standard Time", Asia::Tokyo),
-        ("North Korea Standard Time", Asia::Pyongyang),
-        ("Korea Standard Time", Asia::Seoul),
-        ("Yakutsk Standard Time", Asia::Yakutsk),
-        ("Cen. Australia Standard Time", Australia::Adelaide),
-        ("AUS Central Standard Time", Australia::Darwin),
-        ("E. Australia Standard Time", Australia::Brisbane),
-        ("AUS Eastern Standard Time", Australia::Sydney),
-        ("West Pacific Standard Time", Pacific::Port_Moresby),
-        ("Tasmania Standard Time", Australia::Hobart),
-        ("Vladivostok Standard Time", Asia::Vladivostok),
-        ("Lord Howe Standard Time", Australia::Lord_Howe),
-        ("Bougainville Standard Time", Pacific::Bougainville),
-        ("Russia Time Zone 10", Asia::Srednekolymsk),
-        ("Magadan Standard Time", Asia::Magadan),
-        ("Norfolk Standard Time", Pacific::Norfolk),
-        ("Sakhalin Standard Time", Asia::Sakhalin),
-        ("Central Pacific Standard Time", Pacific::Guadalcanal),
-        ("Russia Time Zone 11", Asia::Kamchatka),
-        ("Kamchatka Standard Time", Asia::Kamchatka),
-        ("New Zealand Standard Time", Pacific::Auckland),
-        ("UTC+12", Etc::GMTMinus12),
-        ("Fiji Standard Time", Pacific::Fiji),
-        ("Chatham Islands Standard Time", Pacific::Chatham),
-        ("UTC+13", Etc::GMTMinus13),
-        ("Tonga Standard Time", Pacific::Tongatapu),
-        ("Samoa Standard Time", Pacific::Apia),
-        ("Line Islands Standard Time", Pacific::Kiritimati),
-    ]
-};
+/// A test checks that every zone is in the database.
+pub const WINDOWS_ZONES: &[(&str, &str)] = &[
+    ("Dateline Standard Time", "Etc/GMT+12"),
+    ("UTC-11", "Etc/GMT+11"),
+    ("Aleutian Standard Time", "America/Adak"),
+    ("Hawaiian Standard Time", "Pacific/Honolulu"),
+    ("Marquesas Standard Time", "Pacific/Marquesas"),
+    ("Alaskan Standard Time", "America/Anchorage"),
+    ("UTC-09", "Etc/GMT+9"),
+    ("Pacific Standard Time (Mexico)", "America/Tijuana"),
+    ("UTC-08", "Etc/GMT+8"),
+    ("Pacific Standard Time", "America/Los_Angeles"),
+    ("US Mountain Standard Time", "America/Phoenix"),
+    ("Mountain Standard Time (Mexico)", "America/Mazatlan"),
+    ("Mountain Standard Time", "America/Denver"),
+    ("Yukon Standard Time", "America/Whitehorse"),
+    ("Central America Standard Time", "America/Guatemala"),
+    ("Central Standard Time", "America/Chicago"),
+    ("Easter Island Standard Time", "Pacific/Easter"),
+    ("Central Standard Time (Mexico)", "America/Mexico_City"),
+    ("Mexico Standard Time", "America/Mexico_City"),
+    ("Mexico Standard Time 2", "America/Chihuahua"),
+    ("Canada Central Standard Time", "America/Regina"),
+    ("SA Pacific Standard Time", "America/Bogota"),
+    ("Eastern Standard Time (Mexico)", "America/Cancun"),
+    ("Eastern Standard Time", "America/New_York"),
+    ("Haiti Standard Time", "America/Port-au-Prince"),
+    ("Cuba Standard Time", "America/Havana"),
+    ("US Eastern Standard Time", "America/Indiana/Indianapolis"),
+    ("Turks And Caicos Standard Time", "America/Grand_Turk"),
+    ("Paraguay Standard Time", "America/Asuncion"),
+    ("Atlantic Standard Time", "America/Halifax"),
+    ("Venezuela Standard Time", "America/Caracas"),
+    ("Central Brazilian Standard Time", "America/Cuiaba"),
+    ("SA Western Standard Time", "America/La_Paz"),
+    ("Pacific SA Standard Time", "America/Santiago"),
+    ("Newfoundland Standard Time", "America/St_Johns"),
+    ("Tocantins Standard Time", "America/Araguaina"),
+    ("E. South America Standard Time", "America/Sao_Paulo"),
+    ("SA Eastern Standard Time", "America/Cayenne"),
+    ("Argentina Standard Time", "America/Argentina/Buenos_Aires"),
+    ("Greenland Standard Time", "America/Nuuk"),
+    ("Montevideo Standard Time", "America/Montevideo"),
+    ("Magallanes Standard Time", "America/Punta_Arenas"),
+    ("Saint Pierre Standard Time", "America/Miquelon"),
+    ("Bahia Standard Time", "America/Bahia"),
+    ("UTC-02", "Etc/GMT+2"),
+    ("Mid-Atlantic Standard Time", "Etc/GMT+2"),
+    ("Azores Standard Time", "Atlantic/Azores"),
+    ("Cape Verde Standard Time", "Atlantic/Cape_Verde"),
+    ("UTC", "UTC"),
+    ("Coordinated Universal Time", "UTC"),
+    ("GMT Standard Time", "Europe/London"),
+    ("Greenwich Standard Time", "Atlantic/Reykjavik"),
+    ("Sao Tome Standard Time", "Africa/Sao_Tome"),
+    ("Morocco Standard Time", "Africa/Casablanca"),
+    ("W. Europe Standard Time", "Europe/Berlin"),
+    ("Central Europe Standard Time", "Europe/Budapest"),
+    ("Romance Standard Time", "Europe/Paris"),
+    ("Central European Standard Time", "Europe/Warsaw"),
+    ("W. Central Africa Standard Time", "Africa/Lagos"),
+    ("Jordan Standard Time", "Asia/Amman"),
+    ("GTB Standard Time", "Europe/Bucharest"),
+    ("Middle East Standard Time", "Asia/Beirut"),
+    ("Egypt Standard Time", "Africa/Cairo"),
+    ("E. Europe Standard Time", "Europe/Chisinau"),
+    ("Syria Standard Time", "Asia/Damascus"),
+    ("West Bank Standard Time", "Asia/Hebron"),
+    ("South Africa Standard Time", "Africa/Johannesburg"),
+    ("FLE Standard Time", "Europe/Kiev"),
+    ("Israel Standard Time", "Asia/Jerusalem"),
+    ("South Sudan Standard Time", "Africa/Juba"),
+    ("Kaliningrad Standard Time", "Europe/Kaliningrad"),
+    ("Sudan Standard Time", "Africa/Khartoum"),
+    ("Libya Standard Time", "Africa/Tripoli"),
+    ("Namibia Standard Time", "Africa/Windhoek"),
+    ("Arabic Standard Time", "Asia/Baghdad"),
+    ("Turkey Standard Time", "Europe/Istanbul"),
+    ("Arab Standard Time", "Asia/Riyadh"),
+    ("Belarus Standard Time", "Europe/Minsk"),
+    ("Russian Standard Time", "Europe/Moscow"),
+    ("E. Africa Standard Time", "Africa/Nairobi"),
+    ("Volgograd Standard Time", "Europe/Volgograd"),
+    ("Iran Standard Time", "Asia/Tehran"),
+    ("Arabian Standard Time", "Asia/Dubai"),
+    ("Astrakhan Standard Time", "Europe/Astrakhan"),
+    ("Azerbaijan Standard Time", "Asia/Baku"),
+    ("Russia Time Zone 3", "Europe/Samara"),
+    ("Mauritius Standard Time", "Indian/Mauritius"),
+    ("Saratov Standard Time", "Europe/Saratov"),
+    ("Georgian Standard Time", "Asia/Tbilisi"),
+    ("Caucasus Standard Time", "Asia/Yerevan"),
+    ("Armenian Standard Time", "Asia/Yerevan"),
+    ("Afghanistan Standard Time", "Asia/Kabul"),
+    ("West Asia Standard Time", "Asia/Tashkent"),
+    ("Ekaterinburg Standard Time", "Asia/Yekaterinburg"),
+    ("Pakistan Standard Time", "Asia/Karachi"),
+    ("Qyzylorda Standard Time", "Asia/Qyzylorda"),
+    ("India Standard Time", "Asia/Kolkata"),
+    ("Sri Lanka Standard Time", "Asia/Colombo"),
+    ("Nepal Standard Time", "Asia/Kathmandu"),
+    ("Central Asia Standard Time", "Asia/Bishkek"),
+    ("Bangladesh Standard Time", "Asia/Dhaka"),
+    ("Omsk Standard Time", "Asia/Omsk"),
+    ("Myanmar Standard Time", "Asia/Yangon"),
+    ("SE Asia Standard Time", "Asia/Bangkok"),
+    ("Altai Standard Time", "Asia/Barnaul"),
+    ("W. Mongolia Standard Time", "Asia/Hovd"),
+    ("North Asia Standard Time", "Asia/Krasnoyarsk"),
+    ("N. Central Asia Standard Time", "Asia/Novosibirsk"),
+    ("Tomsk Standard Time", "Asia/Tomsk"),
+    ("China Standard Time", "Asia/Shanghai"),
+    ("North Asia East Standard Time", "Asia/Irkutsk"),
+    ("Singapore Standard Time", "Asia/Singapore"),
+    ("W. Australia Standard Time", "Australia/Perth"),
+    ("Taipei Standard Time", "Asia/Taipei"),
+    ("Ulaanbaatar Standard Time", "Asia/Ulaanbaatar"),
+    ("Aus Central W. Standard Time", "Australia/Eucla"),
+    ("Transbaikal Standard Time", "Asia/Chita"),
+    ("Tokyo Standard Time", "Asia/Tokyo"),
+    ("North Korea Standard Time", "Asia/Pyongyang"),
+    ("Korea Standard Time", "Asia/Seoul"),
+    ("Yakutsk Standard Time", "Asia/Yakutsk"),
+    ("Cen. Australia Standard Time", "Australia/Adelaide"),
+    ("AUS Central Standard Time", "Australia/Darwin"),
+    ("E. Australia Standard Time", "Australia/Brisbane"),
+    ("AUS Eastern Standard Time", "Australia/Sydney"),
+    ("West Pacific Standard Time", "Pacific/Port_Moresby"),
+    ("Tasmania Standard Time", "Australia/Hobart"),
+    ("Vladivostok Standard Time", "Asia/Vladivostok"),
+    ("Lord Howe Standard Time", "Australia/Lord_Howe"),
+    ("Bougainville Standard Time", "Pacific/Bougainville"),
+    ("Russia Time Zone 10", "Asia/Srednekolymsk"),
+    ("Magadan Standard Time", "Asia/Magadan"),
+    ("Norfolk Standard Time", "Pacific/Norfolk"),
+    ("Sakhalin Standard Time", "Asia/Sakhalin"),
+    ("Central Pacific Standard Time", "Pacific/Guadalcanal"),
+    ("Russia Time Zone 11", "Asia/Kamchatka"),
+    ("Kamchatka Standard Time", "Asia/Kamchatka"),
+    ("New Zealand Standard Time", "Pacific/Auckland"),
+    ("UTC+12", "Etc/GMT-12"),
+    ("Fiji Standard Time", "Pacific/Fiji"),
+    ("Chatham Islands Standard Time", "Pacific/Chatham"),
+    ("UTC+13", "Etc/GMT-13"),
+    ("Tonga Standard Time", "Pacific/Tongatapu"),
+    ("Samoa Standard Time", "Pacific/Apia"),
+    ("Line Islands Standard Time", "Pacific/Kiritimati"),
+];
 
 /// The longest name in `WINDOWS_ZONES` is well under this; longer TZIDs are
 /// refused before anything is allocated.
@@ -432,9 +431,9 @@ const WINDOWS_ZONE_MAX_LEN: usize = 64;
 
 /// A Windows time zone name as its IANA zone (`WINDOWS_ZONES`), its case and
 /// surrounding space aside.
-pub fn windows_zone(name: &str) -> Option<chrono_tz::Tz> {
-    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<String, chrono_tz::Tz>> =
-        std::sync::LazyLock::new(|| WINDOWS_ZONES.iter().map(|(w, z)| (w.to_ascii_lowercase(), *z)).collect());
+pub fn windows_zone(name: &str) -> Option<Tz> {
+    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<String, Tz>> =
+        std::sync::LazyLock::new(|| WINDOWS_ZONES.iter().filter_map(|(w, z)| Some((w.to_ascii_lowercase(), Tz::named(z)?))).collect());
     let name = name.trim();
     if name.is_empty() || name.len() > WINDOWS_ZONE_MAX_LEN {
         return None;
@@ -655,8 +654,8 @@ fn display_key(name: &str) -> String {
 /// A Windows display name ("(UTC+01:00) Amsterdam, Berlin, Bern, Rome,
 /// Stockholm, Vienna", with or without the offset, any case and spacing) as
 /// its IANA zone, through [`WINDOWS_DISPLAY_NAMES`] and [`WINDOWS_ZONES`].
-pub fn windows_display_zone(name: &str) -> Option<chrono_tz::Tz> {
-    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<String, chrono_tz::Tz>> =
+pub fn windows_display_zone(name: &str) -> Option<Tz> {
+    static BY_NAME: std::sync::LazyLock<std::collections::HashMap<String, Tz>> =
         std::sync::LazyLock::new(|| WINDOWS_DISPLAY_NAMES.iter().filter_map(|(d, w)| Some((display_key(d), windows_zone(w)?))).collect());
     let name = name.trim();
     if name.is_empty() || name.len() > WINDOWS_DISPLAY_MAX_LEN {
@@ -665,7 +664,7 @@ pub fn windows_display_zone(name: &str) -> Option<chrono_tz::Tz> {
     let key = display_key(name);
     if key.is_empty() {
         // "(UTC)" alone.
-        return name.eq_ignore_ascii_case("(UTC)").then_some(chrono_tz::UTC);
+        return Tz::named("UTC").filter(|_| name.eq_ignore_ascii_case("(UTC)"));
     }
     BY_NAME.get(&key).copied().or_else(|| display_city_zone(name, &key))
 }
@@ -704,9 +703,8 @@ const DISPLAY_CITY_CACHE_CAP: usize = 1024;
 /// first zone (the Windows table's first) whose city the name lists and
 /// whose offset, in January or July, is the one in its prefix. Without a
 /// prefix there's nothing to check a city against, so nothing is found.
-fn display_city_zone(name: &str, key: &str) -> Option<chrono_tz::Tz> {
-    use chrono::Offset;
-    static CITIES: std::sync::LazyLock<Vec<(String, chrono_tz::Tz)>> = std::sync::LazyLock::new(|| {
+fn display_city_zone(name: &str, key: &str) -> Option<Tz> {
+    static CITIES: std::sync::LazyLock<Vec<(String, Tz)>> = std::sync::LazyLock::new(|| {
         super::tzrules::candidates()
             .iter()
             .filter_map(|z| {
@@ -715,16 +713,16 @@ fn display_city_zone(name: &str, key: &str) -> Option<chrono_tz::Tz> {
             })
             .collect()
     });
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<chrono_tz::Tz>>>> = std::sync::LazyLock::new(Default::default);
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Option<Tz>>>> = std::sync::LazyLock::new(Default::default);
     let offset = display_offset(name)?;
     if let Some(hit) = CACHE.lock().ok().and_then(|c| c.get(name).copied()) {
         return hit;
     }
     let year = Utc::now().year();
-    let at = |m: u32| NaiveDate::from_ymd_opt(year, m, 15).and_then(|d| d.and_hms_opt(12, 0, 0));
+    let at = |m| time::date(year, m, 15).map(|d| Utc::from(d.at(12, 0, 0, 0)));
     let (jan, jul) = (at(1)?, at(7)?);
     let padded = format!(" {key} ");
-    let found = CITIES.iter().find(|(city, z)| padded.contains(city.as_str()) && [jan, jul].iter().any(|t| z.offset_from_utc_datetime(t).fix().local_minus_utc() == offset)).map(|(_, z)| *z);
+    let found = CITIES.iter().find(|(city, z)| padded.contains(city.as_str()) && [jan, jul].iter().any(|t| z.offset_at(*t) == offset)).map(|(_, z)| *z);
     if let Ok(mut c) = CACHE.lock() {
         if c.len() >= DISPLAY_CITY_CACHE_CAP {
             c.clear();
@@ -737,12 +735,12 @@ fn display_city_zone(name: &str, key: &str) -> Option<chrono_tz::Tz> {
 pub fn parse_when(value: &str, tzid: Option<&str>) -> Option<When> {
     let v = value.trim();
     if v.len() == 8 {
-        return NaiveDate::parse_from_str(v, "%Y%m%d").ok().map(When::Date);
+        return parse_ical_date(v).map(When::Date);
     }
     if let Some(u) = v.strip_suffix('Z') {
-        return NaiveDateTime::parse_from_str(u, "%Y%m%dT%H%M%S").ok().map(|n| When::Utc(Utc.from_utc_datetime(&n)));
+        return parse_ical(u).map(|n| When::Utc(n.into()));
     }
-    let n = NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok()?;
+    let n = parse_ical(v)?;
     use super::tzrules::ContextZone;
     Some(match tzid.and_then(super::tzrules::context_resolve) {
         Some(ContextZone::Rules(z)) => When::Custom(n, z),
@@ -761,14 +759,17 @@ pub fn prop_when(p: &Prop) -> Option<When> {
     parse_when(&p.value, p.param("TZID"))
 }
 
-pub fn parse_duration(s: &str) -> Option<Duration> {
+/// Longest DURATION read, in seconds: past any date there is.
+const MAX_DURATION: i64 = 1 << 42;
+
+pub fn parse_duration(s: &str) -> Option<SignedDuration> {
     let s = s.trim();
     let (neg, s) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
     let s = s.strip_prefix('P')?;
-    let mut total = Duration::zero();
+    let mut total = 0i64;
     let mut num = String::new();
     let mut in_time = false;
     for c in s.chars() {
@@ -778,40 +779,39 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
             u => {
                 let n: i64 = num.parse().ok()?;
                 num.clear();
-                // Out-of-range values are invalid, not a panic.
-                let part = match (u, in_time) {
-                    ('W', _) => Duration::try_weeks(n),
-                    ('D', _) => Duration::try_days(n),
-                    ('H', true) => Duration::try_hours(n),
-                    ('M', true) => Duration::try_minutes(n),
-                    ('S', true) => Duration::try_seconds(n),
+                let unit = match (u, in_time) {
+                    ('W', _) => 7 * 86_400,
+                    ('D', _) => 86_400,
+                    ('H', true) => 3600,
+                    ('M', true) => 60,
+                    ('S', true) => 1,
                     _ => return None,
-                }?;
-                total = total.checked_add(&part)?;
+                };
+                total = total.checked_add(n.checked_mul(unit)?).filter(|t| *t <= MAX_DURATION)?;
             }
         }
     }
     if !num.is_empty() {
         return None;
     }
-    Some(if neg { -total } else { total })
+    Some(SignedDuration::from_secs(if neg { -total } else { total }))
 }
 
 /// Parse a CalDAV time-range attribute (UTC, "20060104T000000Z").
-pub fn parse_utc(s: &str) -> Option<DateTime<Utc>> {
+pub fn parse_utc(s: &str) -> Option<Utc> {
     match parse_when(s, None)? {
         When::Utc(t) => Some(t),
         w => Some(w.utc()),
     }
 }
 
-pub fn fmt_utc(t: DateTime<Utc>) -> String {
-    t.format("%Y%m%dT%H%M%SZ").to_string()
+pub fn fmt_utc(t: Utc) -> String {
+    t.strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
 /// [start, end) of one component instance per RFC 4791 9.9 (an RFC 7953
 /// AVAILABLE period, with DTEND or DURATION, as an event).
-pub fn span(c: &Comp, start: When) -> (DateTime<Utc>, DateTime<Utc>) {
+pub fn span(c: &Comp, start: When) -> (Utc, Utc) {
     let s = start.utc();
     match c.name.as_str() {
         "VEVENT" | "AVAILABLE" => {
@@ -822,7 +822,7 @@ pub fn span(c: &Comp, start: When) -> (DateTime<Utc>, DateTime<Utc>) {
                 return (s, plus(s, d));
             }
             if start.is_date() {
-                (s, s + Duration::days(1))
+                (s, s + days(1))
             } else {
                 (s, s)
             }
@@ -838,7 +838,7 @@ pub fn span(c: &Comp, start: When) -> (DateTime<Utc>, DateTime<Utc>) {
         }
         "VJOURNAL" => {
             if start.is_date() {
-                (s, s + Duration::days(1))
+                (s, s + days(1))
             } else {
                 (s, s)
             }
@@ -847,7 +847,7 @@ pub fn span(c: &Comp, start: When) -> (DateTime<Utc>, DateTime<Utc>) {
     }
 }
 
-fn overlaps(s: DateTime<Utc>, e: DateTime<Utc>, rs: DateTime<Utc>, re: DateTime<Utc>) -> bool {
+fn overlaps(s: Utc, e: Utc, rs: Utc, re: Utc) -> bool {
     if s == e {
         // Zero-length: inside [rs, re) or exactly at rs.
         (rs <= s && s < re) || s == rs
@@ -857,12 +857,12 @@ fn overlaps(s: DateTime<Utc>, e: DateTime<Utc>, rs: DateTime<Utc>, re: DateTime<
 }
 
 /// `t` plus `d`, or the last time there is.
-fn plus(t: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
-    t.checked_add_signed(d).unwrap_or(DateTime::<Utc>::MAX_UTC)
+fn plus(t: Utc, d: SignedDuration) -> Utc {
+    t + d
 }
 
 /// Instance start times of a component that may overlap [rs, re).
-pub fn instances(c: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>, max: u16) -> Vec<When> {
+pub fn instances(c: &Comp, rs: Utc, re: Utc, max: u16) -> Vec<When> {
     recurrence::occurrences(c, rs, re, max as usize).found.into_iter().map(|o| o.start).collect()
 }
 
@@ -896,7 +896,7 @@ const BUSY_TYPES: [&str; 3] = ["BUSY-TENTATIVE", "BUSY-UNAVAILABLE", "BUSY"];
 /// What availability says of a stretch of time: free (None), or busy of
 /// `BUSY_TYPES[i]`.
 type Said = Option<usize>;
-type Instant = DateTime<Utc>;
+type Instant = Utc;
 
 /// A VAVAILABILITY's BUSYTYPE as an index into `BUSY_TYPES`:
 /// BUSY-UNAVAILABLE when there's none (RFC 7953 3.2), and BUSY for values
@@ -924,7 +924,7 @@ pub fn availability_rank(va: &Comp) -> u8 {
 /// DTEND or DTSTART + DURATION; `None` where unbounded.
 pub fn availability_bounds(va: &Comp) -> (Option<Instant>, Option<Instant>) {
     let start = va.prop("DTSTART").and_then(prop_when).map(|w| w.utc());
-    let end = va.prop("DTEND").and_then(prop_when).map(|w| w.utc()).or_else(|| start?.checked_add_signed(parse_duration(&va.prop("DURATION")?.value)?));
+    let end = va.prop("DTEND").and_then(prop_when).map(|w| w.utc()).or_else(|| Some(start? + parse_duration(&va.prop("DURATION")?.value)?));
     (start, end)
 }
 
@@ -952,7 +952,7 @@ fn available_periods(va: &Comp, vs: Instant, ve: Instant, budget: &mut usize) ->
                 subs.iter()
                     .find(|m| m.prop("RECURRENCE-ID").is_none() && uid(m) == uid(av))
                     .and_then(|m| m.prop("DTSTART").and_then(prop_when).map(|ms| length(m, ms)))
-                    .unwrap_or_else(Duration::zero)
+                    .unwrap_or(SignedDuration::ZERO)
             };
             out.push((start.utc(), plus(start.utc(), len)));
             *budget -= 1;
@@ -1162,7 +1162,7 @@ pub fn validate_availability(va: &Comp, tzids: Option<&std::collections::HashSet
             if start.is_none() {
                 return Err(("valid-calendar-data", format!("{name} has DURATION without DTSTART")));
             }
-            if parse_duration(&d.value).is_none_or(|d| d < Duration::zero()) {
+            if parse_duration(&d.value).is_none_or(|d| d < SignedDuration::ZERO) {
                 return Err(("valid-calendar-data", format!("invalid {name} DURATION")));
             }
         }
@@ -1204,7 +1204,7 @@ pub fn validate_availability(va: &Comp, tzids: Option<&std::collections::HashSet
             let Some(rid) = prop_when(rid).map(|w| w.utc()) else { return bad("invalid RECURRENCE-ID") };
             let master = subs.iter().find(|m| m.prop("RECURRENCE-ID").is_none() && m.prop("UID").is_some_and(|u| u.value == uid));
             if let Some(m) = master {
-                let hit = m.prop("DTSTART").and_then(prop_when).is_some_and(|_| instances(m, rid - Duration::seconds(1), rid + Duration::seconds(1), 10).iter().any(|w| w.utc() == rid));
+                let hit = m.prop("DTSTART").and_then(prop_when).is_some_and(|_| instances(m, rid.add_secs(-1), rid.add_secs(1), 10).iter().any(|w| w.utc() == rid));
                 if !hit {
                     return bad("RECURRENCE-ID is not an instance of the AVAILABLE");
                 }
@@ -1233,15 +1233,15 @@ pub fn valid_availability_property(cal: &Comp) -> bool {
 }
 
 /// Does any instance of the component overlap [rs, re)?
-pub fn in_range(cal: &Comp, c: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> bool {
+pub fn in_range(cal: &Comp, c: &Comp, rs: Utc, re: Utc) -> bool {
     with_zones(cal, || in_range_in(cal, c, rs, re))
 }
 
-fn in_range_in(cal: &Comp, c: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> bool {
+fn in_range_in(cal: &Comp, c: &Comp, rs: Utc, re: Utc) -> bool {
     // RFC 7953 7.2.2: by the time it covers, unbounded where it says nothing.
     if c.name == "VAVAILABILITY" {
         let (start, end) = availability_bounds(c);
-        return rs < end.unwrap_or(DateTime::<Utc>::MAX_UTC) && re > start.unwrap_or(DateTime::<Utc>::MIN_UTC);
+        return rs < end.unwrap_or(Utc::MAX) && re > start.unwrap_or(Utc::MIN);
     }
     // VTODO special cases (RFC 4791 9.9 table).
     if c.name == "VTODO" && c.prop("DTSTART").is_none() {
@@ -1257,7 +1257,7 @@ fn in_range_in(cal: &Comp, c: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> bo
         };
     }
     let Some(start) = c.prop("DTSTART").and_then(prop_when) else { return false };
-    let overridden: Vec<DateTime<Utc>> = cal
+    let overridden: Vec<Utc> = cal
         .sub(&c.name)
         .filter(|o| o.prop("RECURRENCE-ID").is_some() && o.prop("UID").map(|u| &u.value) == c.prop("UID").map(|u| &u.value))
         .filter_map(|o| o.prop("RECURRENCE-ID").and_then(prop_when).map(|w| w.utc()))
@@ -1402,12 +1402,12 @@ fn validate_calendar_in(c: &Comp, allowed: &[String]) -> Result<(String, String)
     // Overridden instances must be instances of the recurrence set.
     if let Some((m, start)) = master.filter(|m| m.prop("RRULE").is_some() || m.prop("RDATE").is_some()).and_then(|m| Some((m, recurrence::start_of(m)?))) {
         let frame = recurrence::Frame(start);
-        let changed: Vec<DateTime<Utc>> = objs.iter().filter_map(|o| o.prop("RECURRENCE-ID").and_then(prop_when)).map(|w| frame.at(w)).collect();
+        let changed: Vec<Utc> = objs.iter().filter_map(|o| o.prop("RECURRENCE-ID").and_then(prop_when)).map(|w| frame.at(w)).collect();
         let rdates = recurrence::rdates(m, frame);
         let excluded = recurrence::exdates(m, frame);
         let (places, sure) = recurrence::places(m, start, &changed);
         // One an EXRULE leaves out is changed back in.
-        let known = |t: &DateTime<Utc>| rdates.contains(t) || (!excluded.contains(t) && (!sure || places.get(t) != Some(&recurrence::Place::Outside)));
+        let known = |t: &Utc| rdates.contains(t) || (!excluded.contains(t) && (!sure || places.get(t) != Some(&recurrence::Place::Outside)));
         if !changed.iter().all(known) {
             return Err(("valid-calendar-data", "RECURRENCE-ID is not an instance of the event".into()));
         }
@@ -1422,11 +1422,11 @@ pub const MAX_INSTANCES: usize = 20_000;
 pub const MIN_DATE_TIME: &str = "16010101T000000Z";
 pub const MAX_DATE_TIME: &str = "99991231T235959Z";
 
-pub fn min_date_time() -> DateTime<Utc> {
+pub fn min_date_time() -> Utc {
     parse_utc(MIN_DATE_TIME).expect("valid constant")
 }
 
-pub fn max_date_time() -> DateTime<Utc> {
+pub fn max_date_time() -> Utc {
     parse_utc(MAX_DATE_TIME).expect("valid constant")
 }
 
@@ -1484,9 +1484,9 @@ pub fn text_match(e: &Element, value: &str) -> bool {
     hit != negate
 }
 
-fn time_range(e: &Element) -> (DateTime<Utc>, DateTime<Utc>) {
-    let s = e.attr("start").and_then(parse_utc).unwrap_or(DateTime::<Utc>::MIN_UTC);
-    let en = e.attr("end").and_then(parse_utc).unwrap_or(DateTime::<Utc>::MAX_UTC);
+fn time_range(e: &Element) -> (Utc, Utc) {
+    let s = e.attr("start").and_then(parse_utc).unwrap_or(Utc::MIN);
+    let en = e.attr("end").and_then(parse_utc).unwrap_or(Utc::MAX);
     (s, en)
 }
 
@@ -1679,11 +1679,11 @@ fn prune(sel: &Element, c: &Comp) -> Comp {
 }
 
 /// Replace recurring components by their instances in [rs, re), in UTC.
-pub fn expand(cal: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> Comp {
+pub fn expand(cal: &Comp, rs: Utc, re: Utc) -> Comp {
     with_zones(cal, || expand_in(cal, rs, re))
 }
 
-fn expand_in(cal: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> Comp {
+fn expand_in(cal: &Comp, rs: Utc, re: Utc) -> Comp {
     let mut out = Comp { name: cal.name.clone(), props: cal.props.clone(), comps: vec![] };
     for c in &cal.comps {
         if c.name == "VTIMEZONE" {
@@ -1719,14 +1719,14 @@ fn expand_in(cal: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> Comp {
             if let Some(l) = length.filter(|_| c.name == "VEVENT") {
                 inst.props.retain(|p| !matches!(p.name.as_str(), "DTEND" | "DURATION"));
                 inst.props.push(match st {
-                    When::Date(d) => Prop { name: "DTEND".into(), params: vec![("VALUE".into(), "DATE".into())], value: (d + Duration::days(l.num_days().max(1))).format("%Y%m%d").to_string() },
+                    When::Date(d) => Prop { name: "DTEND".into(), params: vec![("VALUE".into(), "DATE".into())], value: d.saturating_add(days((l.as_secs() / 86_400).max(1))).strftime("%Y%m%d").to_string() },
                     _ => Prop { name: "DTEND".into(), params: vec![], value: fmt_utc(plus(su, l)) },
                 });
             }
             inst.props.retain(|p| !matches!(p.name.as_str(), "RRULE" | "RDATE" | "EXDATE" | "EXRULE"));
             if recurring {
                 let rid = if st.is_date() {
-                    Prop { name: "RECURRENCE-ID".into(), params: vec![("VALUE".into(), "DATE".into())], value: st.utc().format("%Y%m%d").to_string() }
+                    Prop { name: "RECURRENCE-ID".into(), params: vec![("VALUE".into(), "DATE".into())], value: st.utc().strftime("%Y%m%d").to_string() }
                 } else {
                     Prop { name: "RECURRENCE-ID".into(), params: vec![], value: fmt_utc(su) }
                 };
@@ -1769,7 +1769,7 @@ fn to_utc(c: &Comp, start: Option<When>) -> Comp {
                     p.value = fmt_utc(w.utc());
                     p.params.retain(|(k, _)| k != "TZID");
                 } else if let (When::Date(d), "DTSTART") = (w, p.name.as_str()) {
-                    p.value = d.format("%Y%m%d").to_string();
+                    p.value = d.strftime("%Y%m%d").to_string();
                 }
             }
         }
@@ -1805,7 +1805,7 @@ pub fn keep_attending(cal: &mut Comp, addrs: &[String]) {
 }
 
 /// Busy periods (start, end, FBTYPE) in [rs, re) for free-busy-query.
-pub fn busy(cal: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>, String)> {
+pub fn busy(cal: &Comp, rs: Utc, re: Utc) -> Vec<(Utc, Utc, String)> {
     let mut out = vec![];
     let exp = expand(cal, rs, re);
     for c in exp.sub("VEVENT") {
@@ -1847,9 +1847,9 @@ pub fn busy(cal: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> Vec<(DateTime<U
 
 /// Merge overlapping periods of the same FBTYPE (RFC 5545 FREEBUSY is a
 /// set), ordered by start time.
-pub fn merge_busy(mut out: Vec<(DateTime<Utc>, DateTime<Utc>, String)>) -> Vec<(DateTime<Utc>, DateTime<Utc>, String)> {
+pub fn merge_busy(mut out: Vec<(Utc, Utc, String)>) -> Vec<(Utc, Utc, String)> {
     out.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)));
-    let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>, String)> = vec![];
+    let mut merged: Vec<(Utc, Utc, String)> = vec![];
     for p in out {
         if let Some(last) = merged.last_mut() {
             if last.2 == p.2 && p.0 <= last.1 {
@@ -1981,10 +1981,10 @@ mod tests {
 
     #[test]
     fn durations() {
-        assert_eq!(parse_duration("P1W"), Some(Duration::weeks(1)));
-        assert_eq!(parse_duration("-PT15M"), Some(Duration::minutes(-15)));
-        assert_eq!(parse_duration("P1DT2H"), Some(Duration::hours(26)));
-        assert_eq!(parse_duration("PT"), Some(Duration::zero()));
+        assert_eq!(parse_duration("P1W"), Some(days(7)));
+        assert_eq!(parse_duration("-PT15M"), Some(SignedDuration::from_mins(-15)));
+        assert_eq!(parse_duration("P1DT2H"), Some(SignedDuration::from_hours(26)));
+        assert_eq!(parse_duration("PT"), Some(SignedDuration::ZERO));
     }
 
     #[test]

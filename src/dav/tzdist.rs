@@ -1,5 +1,5 @@
 //! A time zone data distribution service (TZDIST, RFC 7808) from the zone
-//! database built into the server (chrono-tz), for calendar clients that
+//! database built into the server (src/time.rs), for calendar clients that
 //! get standard time zones by reference (CalDAV-Timezones, RFC 7809): the
 //! calendar home's `timezone-service-set` names it.
 //!
@@ -15,7 +15,6 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use chrono::Datelike;
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -47,7 +46,7 @@ fn problem(status: StatusCode, kind: &str, detail: &str) -> Response {
 
 /// The zone database's version stands in for its sync token and ETags.
 fn version() -> String {
-    format!("chrono-tz-{}", env!("CARGO_PKG_VERSION"))
+    format!("tzdb-{}", crate::time::TZDB.0)
 }
 
 async fn capabilities() -> Response {
@@ -86,11 +85,11 @@ async fn zones(Query(q): Query<HashMap<String, String>>) -> Response {
     if q.contains_key("changedsince") && q.get("changedsince").is_some_and(|c| *c == version()) {
         return ([(header::CONTENT_TYPE, "application/json")], json!({"synctoken": version(), "timezones": []}).to_string()).into_response();
     }
-    let list: Vec<serde_json::Value> = chrono_tz::TZ_VARIANTS
-        .iter()
+    let modified = format!("{}T00:00:00Z", crate::time::TZDB.1);
+    let list: Vec<serde_json::Value> = crate::time::Tz::all()
         .map(|z| z.name())
         .filter(|n| pattern.as_deref().is_none_or(|p| glob(p, n)))
-        .map(|n| json!({"tzid": n, "last-modified": "2025-01-01T00:00:00Z", "etag": format!("\"{}\"", version()), "aliases": []}))
+        .map(|n| json!({"tzid": n, "last-modified": modified, "etag": format!("\"{}\"", version()), "aliases": []}))
         .collect();
     ([(header::CONTENT_TYPE, "application/json")], json!({"synctoken": version(), "timezones": list}).to_string()).into_response()
 }
@@ -112,14 +111,14 @@ pub fn vtimezone_range(tzid: &str, from: i32, to: i32) -> Option<Comp> {
 
 fn year_of(s: Option<&String>) -> Option<i32> {
     let s = s?;
-    chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.year()).or_else(|| s.get(..4).and_then(|y| y.parse().ok()))
+    crate::time::parse_rfc3339(s).map(|d| d.year()).or_else(|| s.get(..4).and_then(|y| y.parse().ok()))
 }
 
 async fn zone(Path(tzid): Path<String>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     let tzid = super::pct_decode(tzid.trim_end_matches('/'));
     let Some(tz) = super::ical::zone(&tzid) else { return problem(StatusCode::NOT_FOUND, "tzid-not-found", "No such time zone") };
     let name = tz.name().to_string();
-    let now = chrono::Utc::now().year();
+    let now = crate::time::Utc::now().year();
     let from = year_of(q.get("start")).unwrap_or(now - 2).clamp(1900, 2200);
     let to = year_of(q.get("end")).unwrap_or(now + 10).clamp(from, 2200);
     if to - from > 100 {
@@ -194,7 +193,7 @@ pub fn add_standard_zones(text: &str) -> String {
     if wanted.is_empty() {
         return text.to_string();
     }
-    let now = chrono::Utc::now().year();
+    let now = crate::time::Utc::now().year();
     let from = years.iter().copied().min().unwrap_or(now).clamp(1900, 2200);
     let to = (years.iter().copied().max().unwrap_or(now).max(now) + 10).clamp(from, from + 100);
     let mut added = Vec::new();

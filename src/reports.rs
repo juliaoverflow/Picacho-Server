@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 fn today() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    crate::time::Utc::now().strftime("%Y-%m-%d").to_string()
 }
 
 /// Count one DMARC evaluation for tomorrow's aggregate report.
@@ -100,8 +100,8 @@ async fn mark_sent(state: &State, kind: &str, domain: &str, day: &str) {
 }
 
 fn day_bounds(day: &str) -> (i64, i64) {
-    let d = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap_or_default();
-    let start = d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp();
+    let d = jiff::civil::Date::strptime("%Y-%m-%d", day).unwrap_or(jiff::civil::date(1970, 1, 1));
+    let start = crate::time::Utc::from(d).timestamp();
     (start, start + 86399)
 }
 
@@ -150,7 +150,7 @@ fn report_mail(state: &State, to: &str, subject: &str, report_type: &str, text: 
     let wrapped: Vec<String> = b64.as_bytes().chunks(76).map(|c| String::from_utf8_lossy(c).to_string()).collect();
     let body = format!(
         "From: <{contact}>\r\nTo: <{to}>\r\nSubject: {subject}\r\nDate: {}\r\nMessage-ID: <{}@{host}>\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: multipart/{}; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n--{boundary}\r\nContent-Type: {ctype}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\n\r\n{}\r\n--{boundary}--\r\n",
-        chrono::Utc::now().to_rfc2822(),
+        crate::time::rfc2822_now(),
         uuid::Uuid::new_v4().simple(),
         if report_type.is_empty() { "mixed".to_string() } else { format!("report; report-type={report_type}") },
         wrapped.join("\r\n"),
@@ -266,7 +266,7 @@ async fn send_dmarc_reports(state: &State) {
         mark_sent(state, "dmarc", &domain, &day).await;
     }
     let _g = state.db.wl().await;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
+    let cutoff = (crate::time::Utc::now() - crate::time::days(7)).strftime("%Y-%m-%d").to_string();
     let _ = sqlx::query("DELETE FROM dmarc_records WHERE day < $1").bind(&cutoff).execute(&state.db.pool).await;
     let _ = sqlx::query("DELETE FROM reports_sent WHERE day < $1").bind(&cutoff).execute(&state.db.pool).await;
 }
@@ -327,7 +327,7 @@ async fn send_tls_reports(state: &State) {
             }
         }
         let (begin, end) = day_bounds(&day);
-        let iso = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default();
+        let iso = |t: i64| crate::time::utc_date(t);
         let report_id = format!("{day}_{domain}_{}", uuid::Uuid::new_v4().simple().to_string().get(..8).unwrap_or(""));
         let report = json!({
             "organization-name": org_name,
@@ -380,7 +380,7 @@ async fn send_tls_reports(state: &State) {
         mark_sent(state, "tls", &domain, &day).await;
     }
     let _g = state.db.wl().await;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
+    let cutoff = (crate::time::Utc::now() - crate::time::days(7)).strftime("%Y-%m-%d").to_string();
     let _ = sqlx::query("DELETE FROM tls_results WHERE day < $1").bind(&cutoff).execute(&state.db.pool).await;
 }
 
@@ -500,7 +500,7 @@ pub async fn maybe_ingest(state: &State, rcpts: &[String], raw: &[u8]) {
             let org = v["organization-name"].as_str().unwrap_or("").to_string();
             let id = v["report-id"].as_str().unwrap_or("").to_string();
             let domain = v["policies"][0]["policy"]["policy-domain"].as_str().unwrap_or("").to_string();
-            let parse_t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).map(|d| d.timestamp()).unwrap_or(0);
+            let parse_t = |s: &str| crate::time::parse_rfc3339(s).map_or(0, |d| d.timestamp());
             let begin = parse_t(v["date-range"]["start-datetime"].as_str().unwrap_or(""));
             let end = parse_t(v["date-range"]["end-datetime"].as_str().unwrap_or(""));
             let (mut ok, mut bad) = (0, 0);

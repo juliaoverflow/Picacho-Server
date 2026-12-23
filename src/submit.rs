@@ -46,8 +46,7 @@ pub fn hold_time(state: &State, key: &str, value: &str) -> Result<i64, String> {
             }
             now() + s
         }
-        "HOLDUNTIL" => chrono::DateTime::parse_from_rfc3339(value.trim())
-            .map_err(|_| "HOLDUNTIL needs an RFC 3339 date-time".to_string())?
+        "HOLDUNTIL" => crate::time::parse_rfc3339(value.trim()).ok_or_else(|| "HOLDUNTIL needs an RFC 3339 date-time".to_string())?
             .timestamp(),
         _ => return Err(format!("unknown hold parameter {key}")),
     };

@@ -6,7 +6,7 @@ const DAY: i64 = 86_400;
 const NOW: i64 = 1_800_000_000;
 
 fn iso(t: i64) -> Value {
-    json!(chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339())
+    json!(crate::time::utc_date(t))
 }
 
 #[test]
@@ -20,7 +20,7 @@ fn send_at_within_the_hold_limit_is_kept() {
     assert_eq!(send_at(Some(&iso(NOW + DAY)), NOW, 30 * DAY), Ok(Some(NOW + DAY)));
     assert_eq!(send_at(Some(&iso(NOW + 30 * DAY)), NOW, 30 * DAY), Ok(Some(NOW + 30 * DAY)));
     // The app sends offsets as +00:00; other offsets name the same instant.
-    let utc = chrono::DateTime::parse_from_rfc3339("2027-01-15T08:00:00Z").unwrap().timestamp();
+    let utc = crate::time::parse_rfc3339("2027-01-15T08:00:00Z").unwrap().timestamp();
     assert_eq!(send_at(Some(&json!("2027-01-15T10:00:00+02:00")), utc - DAY, 30 * DAY), Ok(Some(utc)));
     // Already past: sent now.
     assert_eq!(send_at(Some(&iso(NOW - 60)), NOW, 0), Ok(Some(NOW - 60)));

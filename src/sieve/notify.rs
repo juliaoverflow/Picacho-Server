@@ -86,7 +86,7 @@ pub async fn send(state: &State, account: i64, sender: &str, hdrs: &[(String, St
     raw.push_str(&format!(
         "Subject: {}\r\nDate: {}\r\nMessage-ID: <{}@{}>\r\n",
         super::deliver::encode_header(&subject),
-        chrono::Utc::now().to_rfc2822(),
+        crate::time::rfc2822_now(),
         uuid::Uuid::new_v4().simple(),
         state.hostname()
     ));

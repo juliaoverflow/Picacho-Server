@@ -71,11 +71,13 @@ fn every_cldr_windows_zone_resolves() {
     assert!(WINDOWS_ZONES.len() >= 139, "{}", WINDOWS_ZONES.len());
     let mut seen = std::collections::HashSet::new();
     for (windows, tz) in WINDOWS_ZONES {
+        let tz = Tz::named(tz);
+        assert!(tz.is_some(), "{windows}");
         assert!(seen.insert(windows.to_ascii_lowercase()), "duplicate {windows}");
         assert!(windows.len() <= WINDOWS_ZONE_MAX_LEN, "{windows}");
-        assert_eq!(zone(windows), Some(*tz), "{windows}");
-        assert_eq!(zone(&windows.to_ascii_uppercase()), Some(*tz), "{windows} upper-case");
-        assert_eq!(zone(&format!("\"{windows}\"")), Some(*tz), "{windows} quoted");
+        assert_eq!(zone(windows), tz, "{windows}");
+        assert_eq!(zone(&windows.to_ascii_uppercase()), tz, "{windows} upper-case");
+        assert_eq!(zone(&format!("\"{windows}\"")), tz, "{windows} quoted");
     }
 }
 

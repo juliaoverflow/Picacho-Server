@@ -147,18 +147,18 @@ fn keep(props: &Map<String, Value>, k: &Kept, etag: &str) -> Map<String, Value> 
 }
 
 fn utc_ms(t: i64) -> String {
-    let d = chrono::DateTime::from_timestamp_millis(t).unwrap_or_default();
+    let d = crate::time::Utc::from_timestamp(t.div_euclid(1000));
     // RFC 8620 1.4: no fraction when it's zero.
     if t % 1000 == 0 {
-        d.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        d.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
     } else {
-        format!("{}.{}Z", d.format("%Y-%m-%dT%H:%M:%S"), format!("{:03}", t.rem_euclid(1000)).trim_end_matches('0'))
+        format!("{}.{}Z", d.strftime("%Y-%m-%dT%H:%M:%S"), format!("{:03}", t.rem_euclid(1000)).trim_end_matches('0'))
     }
 }
 
 /// A UTCDate in milliseconds.
 fn parse_ms(s: &str) -> Option<i64> {
-    s.ends_with('Z').then(|| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp_millis()))?
+    s.ends_with('Z').then(|| crate::time::parse_rfc3339_ms(s))?
 }
 
 /// `type/subtype` as RFC 6838 §4.2 writes one.

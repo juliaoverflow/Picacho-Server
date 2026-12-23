@@ -674,7 +674,7 @@ async fn append(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Jso
         let flags = app_flags(b.get("flags"))?;
         let msgid = b.get("messageIdHash").and_then(|v| v.as_str()).filter(|h| h.starts_with("z:")).unwrap_or("").to_string();
         let refs: Vec<String> = b.get("referenceHashes").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|r| r.as_str()).filter(|h| h.starts_with("z:")).map(String::from).collect();
-        let date = b.get("receivedAt").and_then(|v| v.as_str()).and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.timestamp()).unwrap_or_else(crate::util::now);
+        let date = b.get("receivedAt").and_then(|v| v.as_str()).and_then(crate::time::parse_rfc3339).map(|d| d.timestamp()).unwrap_or_else(crate::util::now);
         state.blobs.put_sealed(&key, stored).await.map_err(internal)?;
         let row = crate::za::row_for(a.id, &fk, &ek, idx);
         let nm = NewMessage { blob: &key, size, internal_date: date, flags: &flags.join(" "), envelope: &row, bodystructure: "", body: "", subject: "", from_addr: "", meta: "", msgid: &msgid, refs: &refs, thread_id: 0 };
@@ -925,7 +925,7 @@ fn send_at(v: Option<&Value>, now: i64, max_hold: i64) -> Result<Option<i64>, St
         Some(Value::String(s)) => s,
         Some(_) => return Err("sendAt is an RFC 3339 date-time.".into()),
     };
-    let at = chrono::DateTime::parse_from_rfc3339(s.trim()).map_err(|_| "sendAt is an RFC 3339 date-time.".to_string())?.timestamp();
+    let at = crate::time::parse_rfc3339(s.trim()).ok_or_else(|| "sendAt is an RFC 3339 date-time.".to_string())?.timestamp();
     if at - now > max_hold {
         return Err(if max_hold <= 0 {
             "This server doesn't hold messages to send later.".into()

@@ -5,20 +5,20 @@ fn cal(body: &str) -> Comp {
     parse(&format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTAMP:20260101T000000Z\r\n{body}END:VEVENT\r\nEND:VCALENDAR\r\n")).unwrap()
 }
 
-fn t(s: &str) -> DateTime<Utc> {
+fn t(s: &str) -> Utc {
     parse_utc(s).unwrap()
 }
 
 /// The starts and ends CalDAV expansion gives in 2026.
 fn expanded(c: &Comp) -> Vec<String> {
-    let mut v: Vec<String> = busy(c, t("20260101T000000Z"), t("20270101T000000Z")).iter().map(|(a, b, _)| format!("{}/{}", a.format("%m%dT%H%M"), b.format("%m%dT%H%M"))).collect();
+    let mut v: Vec<String> = busy(c, t("20260101T000000Z"), t("20270101T000000Z")).iter().map(|(a, b, _)| format!("{}/{}", a.strftime("%m%dT%H%M"), b.strftime("%m%dT%H%M"))).collect();
     v.sort();
     v
 }
 
 fn starts(c: &Comp, rs: &str, re: &str) -> Vec<String> {
     let found = occurrences(&c.comps[0], t(rs), t(re), 1000).found;
-    found.iter().map(|o| o.start.utc().format("%Y%m%dT%H%M%SZ").to_string()).collect()
+    found.iter().map(|o| o.start.utc().strftime("%Y%m%dT%H%M%SZ").to_string()).collect()
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn hostile_rules_are_bounded() {
     let quick = |c: &Comp| {
         let at = std::time::Instant::now();
         let found = starts(c, "20260101T000000Z", "20270101T000000Z").len();
-        let _ = (bounds(c), validate_calendar(c, &[]), in_range(c, &c.comps[0], DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC));
+        let _ = (bounds(c), validate_calendar(c, &[]), in_range(c, &c.comps[0], Utc::MIN, Utc::MAX));
         assert!(at.elapsed().as_secs() < 60, "{:?} for {}", at.elapsed(), c.comps[0].prop("RRULE").map_or("", |r| &r.value));
         found
     };
@@ -104,7 +104,7 @@ fn hostile_rules_are_bounded() {
     // Lengths and ranges past what a time can hold.
     let far = cal("DTSTART:20260101T000000Z\r\nDURATION:P90000000D\r\nRRULE:FREQ=DAILY\r\nRDATE;VALUE=PERIOD:20260110T000000Z/P90000000D\r\n");
     quick(&far);
-    busy(&far, DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+    busy(&far, Utc::MIN, Utc::MAX);
 }
 
 #[test]

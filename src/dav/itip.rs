@@ -140,7 +140,7 @@ fn bump_sequence(c: &mut Comp) {
 
 fn stamp(c: &mut Comp) {
     c.props.retain(|x| x.name != "DTSTAMP");
-    c.props.push(mk("DTSTAMP", ical::fmt_utc(chrono::Utc::now())));
+    c.props.push(mk("DTSTAMP", ical::fmt_utc(crate::time::Utc::now())));
 }
 
 /// What happened to one recipient (SCHEDULE-STATUS, RFC 6638 3.2.9).
@@ -399,7 +399,7 @@ async fn mail(state: &State, from: &Principal, from_addr: &str, to: &str, msg: &
          --{boundary}\r\nContent-Type: text/calendar; charset=utf-8; method={method}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
          --{boundary}--\r\n",
         base64::engine::general_purpose::STANDARD.encode(subject.as_bytes()),
-        chrono::Utc::now().to_rfc2822(),
+        crate::time::rfc2822_now(),
         uuid::Uuid::new_v4().simple(),
         b64(&text),
         b64(&ics),

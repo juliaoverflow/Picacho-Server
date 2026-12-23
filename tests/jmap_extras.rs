@@ -522,7 +522,7 @@ async fn forged_reports_change_nothing() {
 
     // Held, then canceled: never sent, so nothing can come back about it.
     let until = picacho_server::util::now() + 3600;
-    let (held, held_mid) = sent(&s, &[CY], "", json!({"HOLDUNTIL": chrono_utc(until)})).await;
+    let (held, held_mid) = sent(&s, &[CY], "", json!({"HOLDUNTIL": picacho_server::time::utc_date(until)})).await;
     let before = kept(&s).await;
     s.arrives(CY, BOB, &receipt("displayed", CY, &held_mid)).await;
     s.one(BOB, "EmailSubmission/set", json!({"accountId": s.acc(BOB).await, "update": {&held: {"undoStatus": "canceled"}}})).await;
@@ -536,10 +536,6 @@ async fn forged_reports_change_nothing() {
         picacho_server::smtp::deliver_local_from(&s.state, s.id(BOB).await, "", BOB, one.as_bytes(), false).await.unwrap();
         assert_eq!(kept(&s).await, before + 1);
     }
-}
-
-fn chrono_utc(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 #[tokio::test]

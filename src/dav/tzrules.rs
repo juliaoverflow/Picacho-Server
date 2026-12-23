@@ -5,7 +5,7 @@
 //! name) or names a Windows zone whose attached rules differ from the IANA
 //! zone CLDR maps it to (a custom or outdated Exchange definition), the
 //! VTIMEZONE decides. Its observances are evaluated for the years the
-//! object uses and matched against every zone chrono-tz knows; the zone
+//! object uses and matched against every zone there is; the zone
 //! with the same offsets stands for the TZID while the object is
 //! evaluated ([`with_zones`]). When no zone has those rules, the
 //! VTIMEZONE itself is evaluated, exactly, at every instant ([`Exact`]),
@@ -13,8 +13,9 @@
 //! trusted as they are: clients routinely send them with truncated
 //! VTIMEZONEs (RFC 7809).
 use super::ical::{iana_zone, zone, Comp};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
-use chrono_tz::Tz;
+use super::rrule::Rule;
+use crate::time::{date, parse_ical, parse_ical_date, Tz, Utc};
+use jiff::civil::DateTime;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -25,7 +26,7 @@ const MAX_OBSERVANCES: usize = 64;
 /// Most RDATE values read from one observance.
 const MAX_RDATES: usize = 256;
 /// Most onsets one observance's RRULE yields.
-const MAX_RULE_ONSETS: u16 = 600;
+const MAX_RULE_ONSETS: usize = 600;
 /// Most VTIMEZONEs of one object that are resolved.
 const MAX_VTIMEZONES: usize = 32;
 /// Most years sampled per VTIMEZONE.
@@ -33,8 +34,7 @@ const MAX_YEARS: usize = 8;
 /// Most samples compared per VTIMEZONE: each is looked up in every zone.
 const MAX_SAMPLES: usize = 512;
 /// Years outside these aren't sampled: before, offsets were mostly local
-/// mean time; after, chrono-tz's tables stop following DST rules (its
-/// zones keep their 2099 offset for good).
+/// mean time; after, zones go on as they do in the last.
 const FIRST_YEAR: i32 = 1900;
 const LAST_YEAR: i32 = 2099;
 /// Years of onsets an [`Exact`] zone remembers; emptied when full.
@@ -71,7 +71,7 @@ pub fn parse_offset(s: &str) -> Option<i32> {
 /// One STANDARD or DAYLIGHT subcomponent.
 struct Observance {
     /// First onset, in the local time in effect before it.
-    start: NaiveDateTime,
+    start: DateTime,
     from: i32,
     to: i32,
     rrule: Option<String>,
@@ -81,20 +81,20 @@ struct Observance {
 
 #[derive(Clone, Copy)]
 enum Onset {
-    Local(NaiveDateTime),
-    Utc(NaiveDateTime),
+    Local(DateTime),
+    Utc(DateTime),
 }
 
 fn local_time(v: &str) -> Option<Onset> {
     let v = v.trim();
     let v = v.split_once('/').map_or(v, |(a, _)| a);
     if let Some(u) = v.strip_suffix('Z') {
-        return NaiveDateTime::parse_from_str(u, "%Y%m%dT%H%M%S").ok().map(Onset::Utc);
+        return parse_ical(u).map(Onset::Utc);
     }
     if v.len() == 8 {
-        return NaiveDate::parse_from_str(v, "%Y%m%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0)).map(Onset::Local);
+        return parse_ical_date(v).map(|d| Onset::Local(d.at(0, 0, 0, 0)));
     }
-    NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok().map(Onset::Local)
+    parse_ical(v).map(Onset::Local)
 }
 
 fn observances(vtz: &Comp) -> Vec<Observance> {
@@ -113,8 +113,8 @@ fn observances(vtz: &Comp) -> Vec<Observance> {
 }
 
 /// The `UNTIL` of a rule as written, and the rule with it as a UTC
-/// DATE-TIME (what the rrule crate wants beside a UTC DTSTART).
-fn normalize_until(rule: &str) -> (Option<NaiveDateTime>, String) {
+/// DATE-TIME, as [`Rule::parse`] wants it.
+fn normalize_until(rule: &str) -> (Option<DateTime>, String) {
     let mut until = None;
     let parts: Vec<String> = rule
         .split(';')
@@ -122,14 +122,14 @@ fn normalize_until(rule: &str) -> (Option<NaiveDateTime>, String) {
             let Some(v) = part.strip_prefix("UNTIL=") else { return part.to_string() };
             let v = v.trim();
             let n = if v.len() == 8 {
-                NaiveDate::parse_from_str(v, "%Y%m%d").ok().and_then(|d| d.and_hms_opt(23, 59, 59))
+                parse_ical_date(v).map(|d| d.at(23, 59, 59, 0))
             } else {
-                NaiveDateTime::parse_from_str(v.trim_end_matches('Z'), "%Y%m%dT%H%M%S").ok()
+                parse_ical(v.trim_end_matches('Z'))
             };
             match n {
                 Some(n) => {
                     until = Some(n);
-                    format!("UNTIL={}Z", n.format("%Y%m%dT%H%M%S"))
+                    format!("UNTIL={}Z", n.strftime("%Y%m%dT%H%M%S"))
                 }
                 None => part.to_string(),
             }
@@ -141,12 +141,14 @@ fn normalize_until(rule: &str) -> (Option<NaiveDateTime>, String) {
 /// The onsets of `o` up to `end` (UTC) as (UTC instant, offset after),
 /// skipping a yearly rule's run-up: an endless rule is expanded from the
 /// year before `lo_year`, as its onsets before don't matter.
-fn onsets(o: &Observance, lo_year: i32, end: NaiveDateTime) -> Vec<(NaiveDateTime, i32)> {
-    let mut out = vec![(o.start - Duration::seconds(o.from as i64), o.to)];
+fn onsets(o: &Observance, lo_year: i32, end: Utc) -> Vec<(Utc, i32)> {
+    // The wall-clock onset, in the offset before it.
+    let before = |n: Utc| n.add_secs(-i64::from(o.from));
+    let mut out = vec![(before(o.start.into()), o.to)];
     for r in &o.rdates {
         let t = match *r {
-            Onset::Local(n) => n - Duration::seconds(o.from as i64),
-            Onset::Utc(n) => n,
+            Onset::Local(n) => before(n.into()),
+            Onset::Utc(n) => n.into(),
         };
         out.push((t, o.to));
     }
@@ -158,24 +160,19 @@ fn onsets(o: &Observance, lo_year: i32, end: NaiveDateTime) -> Vec<(NaiveDateTim
             // year before it, or before UNTIL when the rule ended earlier;
             // a whole number of INTERVALs on, so the rule keeps its years.
             let interval = rule.split(';').find_map(|x| x.strip_prefix("INTERVAL=")).and_then(|v| v.trim().parse::<i32>().ok()).filter(|n| *n > 0).unwrap_or(1);
-            let target = (lo_year - 1).min(until.map_or(i32::MAX, |u| u.year() - 1));
-            if start.year() < target {
-                let target = start.year() + (target - start.year()) / interval * interval;
-                if let Some(s) = start.with_year(target) {
-                    start = s;
+            let target = (lo_year - 1).min(until.map_or(i32::MAX, |u| i32::from(u.year()) - 1));
+            let first = i32::from(start.year());
+            if first < target {
+                let target = first + (target - first) / interval * interval;
+                if let Some(d) = date(target, start.month() as u8, start.day() as u8) {
+                    start = d.to_datetime(start.time());
                 }
             }
         }
-        let text = format!("DTSTART:{}Z\nRRULE:{rule}", start.format("%Y%m%dT%H%M%S"));
-        if let Ok(set) = text.parse::<rrule::RRuleSet>() {
-            let utc = rrule::Tz::Tz(chrono_tz::UTC);
-            let before = utc.from_utc_datetime(&(end + Duration::seconds(o.from as i64)));
-            // (The rrule crate yields DTSTART only where it fits the rule, so
-            // a moved one adds no onset.)
-            for d in set.before(before).all(MAX_RULE_ONSETS).dates {
-                // The wall-clock onset, in the offset before it.
-                out.push((d.naive_utc() - Duration::seconds(o.from as i64), o.to));
-            }
+        // (A rule gives its start only where it fits, so a moved one adds
+        // no onset.)
+        if let Some(dates) = Rule::parse(&rule).and_then(|r| r.dates(start, None)) {
+            out.extend(dates.map(before).take_while(|t| *t <= end).take(MAX_RULE_ONSETS).map(|t| (t, o.to)));
         }
     }
     out.retain(|(t, _)| *t <= end);
@@ -198,14 +195,14 @@ impl Rules {
 
     /// The onsets through `hi` that decide the offsets from `lo` on.
     fn of(obs: &[Observance], lo: i32, hi: i32) -> Option<Rules> {
-        let end = NaiveDate::from_ymd_opt(hi + 1, 1, 3)?.and_hms_opt(0, 0, 0)?;
-        let mut all: Vec<(NaiveDateTime, i32, i32)> = vec![];
+        let end = date(hi + 1, 1, 3).map_or(Utc::MAX, Utc::from);
+        let mut all: Vec<(Utc, i32, i32)> = vec![];
         for o in obs {
             all.extend(onsets(o, lo, end).into_iter().map(|(t, to)| (t, to, o.from)));
         }
         all.sort_by_key(|(t, _, _)| *t);
         let first = all.first()?.2;
-        Some(Rules { onsets: all.iter().map(|(t, to, _)| (t.and_utc().timestamp(), *to)).collect(), first })
+        Some(Rules { onsets: all.iter().map(|(t, to, _)| (t.timestamp(), *to)).collect(), first })
     }
 
     fn offset_at(&self, t: i64) -> i32 {
@@ -222,8 +219,8 @@ impl Rules {
         for &y in years {
             for m in 1..=12 {
                 for d in [1, 15] {
-                    if let Some(t) = NaiveDate::from_ymd_opt(y, m, d).and_then(|x| x.and_hms_opt(12, 0, 0)) {
-                        let t = t.and_utc().timestamp();
+                    if let Some(t) = date(y, m, d) {
+                        let t = Utc::from(t.at(12, 0, 0, 0)).timestamp();
                         out.push((t, self.offset_at(t)));
                     }
                 }
@@ -244,32 +241,22 @@ impl Rules {
 }
 
 fn year_start(y: i32) -> i64 {
-    NaiveDate::from_ymd_opt(y, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0)).map_or(0, |n| n.and_utc().timestamp())
-}
-
-fn offset_of(tz: Tz, t: i64) -> Option<i32> {
-    let at = DateTime::<Utc>::from_timestamp(t, 0)?;
-    Some(tz.offset_from_utc_datetime(&at.naive_utc()).fix().local_minus_utc())
+    date(y, 1, 1).map_or(0, |d| Utc::from(d).timestamp())
 }
 
 /// How far `tz` is from the samples: the sum of the offset differences in
 /// seconds, 0 when it agrees with every one.
 fn error(tz: Tz, samples: &[(i64, i32)]) -> i64 {
-    samples.iter().map(|(t, off)| offset_of(tz, *t).map_or(MAX_OFFSET as i64, |o| (o as i64 - *off as i64).abs())).sum()
+    samples.iter().map(|(t, off)| i64::from((tz.offset_at(Utc::from_timestamp(*t)) - off).abs())).sum()
 }
 
 /// Zones tried, in order: the Windows table's (canonical, and what Outlook
-/// and Exchange mean), then every other zone chrono-tz knows.
+/// and Exchange mean), then every other zone.
 static CANDIDATES: LazyLock<Vec<Tz>> = LazyLock::new(|| {
     let mut out: Vec<Tz> = vec![];
-    for (_, z) in super::ical::WINDOWS_ZONES {
-        if !out.contains(z) {
-            out.push(*z);
-        }
-    }
-    for z in chrono_tz::TZ_VARIANTS.iter() {
-        if !out.contains(z) {
-            out.push(*z);
+    for z in super::ical::WINDOWS_ZONES.iter().filter_map(|(_, z)| Tz::named(z)).chain(Tz::all()) {
+        if !out.contains(&z) {
+            out.push(z);
         }
     }
     out
@@ -294,7 +281,7 @@ impl Match {
     }
 }
 
-/// Every zone chrono-tz knows, the Windows table's first.
+/// Every zone, the Windows table's first.
 pub fn candidates() -> &'static [Tz] {
     &CANDIDATES
 }
@@ -412,15 +399,15 @@ impl Exact {
 
     /// The offset in seconds east of UTC at `t` (UTC seconds).
     pub fn offset_at(&self, t: i64) -> Option<i32> {
-        let year = DateTime::<Utc>::from_timestamp(t, 0)?.year();
+        let year = Utc::from_timestamp(t).year();
         Some(self.rules(year)?.offset_at(t))
     }
 
     /// The instant of a local time. Where it happens twice (clocks going
     /// back), the first; where it doesn't happen (clocks going forward),
     /// read with the offset before the change (RFC 5545 3.3.5).
-    pub fn to_utc(&self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-        let base = local.and_utc().timestamp();
+    pub fn to_utc(&self, local: DateTime) -> Option<Utc> {
+        let base = Utc::from(local).timestamp();
         let mut offsets: Vec<i32> = [base - 86_400, base, base + 86_400].iter().filter_map(|t| self.offset_at(*t)).collect();
         offsets.dedup();
         let valid = offsets.iter().map(|o| base - *o as i64).filter(|u| self.offset_at(*u).is_some_and(|o| base - o as i64 == *u)).min();
@@ -428,12 +415,12 @@ impl Exact {
             Some(u) => u,
             None => base - self.offset_at(base - 86_400)? as i64,
         };
-        DateTime::<Utc>::from_timestamp(u, 0)
+        Some(Utc::from_timestamp(u))
     }
 
     /// The local time at an instant.
-    pub fn local_of(&self, t: DateTime<Utc>) -> Option<NaiveDateTime> {
-        Some(t.naive_utc() + Duration::seconds(self.offset_at(t.timestamp())? as i64))
+    pub fn local_of(&self, t: Utc) -> Option<DateTime> {
+        Some(t.add_secs(self.offset_at(t.timestamp())?.into()).civil())
     }
 }
 
@@ -598,16 +585,13 @@ impl ZoneRef {
     }
 
     /// The instant of a local time in these rules.
-    pub fn to_utc(&self, local: NaiveDateTime) -> DateTime<Utc> {
-        self.exact()
-            .and_then(|e| e.to_utc(local))
-            .or_else(|| self.approx.from_local_datetime(&local).earliest().map(|t| t.with_timezone(&Utc)))
-            .unwrap_or_else(|| Utc.from_utc_datetime(&local))
+    pub fn to_utc(&self, local: DateTime) -> Utc {
+        self.exact().and_then(|e| e.to_utc(local)).unwrap_or_else(|| self.approx.utc(local))
     }
 
     /// The local time at an instant in these rules.
-    pub fn local_of(&self, t: DateTime<Utc>) -> NaiveDateTime {
-        self.exact().and_then(|e| e.local_of(t)).unwrap_or_else(|| t.with_timezone(&self.approx).naive_local())
+    pub fn local_of(&self, t: Utc) -> DateTime {
+        self.exact().and_then(|e| e.local_of(t)).unwrap_or_else(|| self.approx.local(t))
     }
 }
 

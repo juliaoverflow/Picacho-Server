@@ -100,7 +100,7 @@ async fn ocs(s: &Srv, auth: Auth<'_>, method: &str, path: &str, form: &[(&str, &
 }
 
 fn days_ahead(n: u64) -> String {
-    (chrono::Utc::now().date_naive() + chrono::Days::new(n)).format("%Y-%m-%d").to_string()
+    (picacho_server::time::Utc::now() + picacho_server::time::days(n as i64)).strftime("%Y-%m-%d").to_string()
 }
 
 fn content(n: usize, seed: u8) -> Vec<u8> {
@@ -302,7 +302,7 @@ async fn links_refuse_what_they_cant_be() {
     assert_eq!(fail_message(&make(with("path", "/Mail/../../calendars/default")).await, 404).await, "Wrong path, file/folder doesn't exist");
     assert_eq!(fail_message(&make(vec![("shareType", "3".into())]).await, 404).await, "Please specify a file or folder path");
     assert_eq!(fail_message(&make(with("expireDate", &days_ahead(40))).await, 400).await, "Cannot set expiration date more than 30 days in the future");
-    let past = (chrono::Utc::now().date_naive() - chrono::Days::new(2)).format("%Y-%m-%d").to_string();
+    let past = (picacho_server::time::Utc::now() - picacho_server::time::days(2)).strftime("%Y-%m-%d").to_string();
     assert_eq!(fail_message(&make(with("expireDate", &past)).await, 400).await, "Expiration date is in the past");
     assert_eq!(fail_message(&make(with("expireDate", "next week")).await, 400).await, "Invalid date, date format must be YYYY-MM-DD");
     // permissions 17 (read + share) is still read-only; a JSON body works too.
@@ -381,7 +381,7 @@ async fn links_expire_change_and_stop() {
     assert_eq!(send(&s, Auth::None, "GET", &url, &[], vec![]).await.body, b"first");
 
     // Expired: 410, no longer listed, and pruned.
-    sqlx::query("UPDATE dav_links SET expires_at = $1").bind(chrono::Utc::now().timestamp() - 1).execute(&s.state.db.pool).await.unwrap();
+    sqlx::query("UPDATE dav_links SET expires_at = $1").bind(picacho_server::time::Utc::now().timestamp() - 1).execute(&s.state.db.pool).await.unwrap();
     let g = send(&s, Auth::None, "GET", &url, &[], vec![]).await;
     assert_eq!((g.status, g.text().as_str()), (410, "This link has expired.\n"));
     assert_eq!(ocs(&s, Auth::Basic(BOB), "GET", SHARES, &[]).await.json()["ocs"]["data"].as_array().unwrap().len(), 0);

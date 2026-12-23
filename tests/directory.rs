@@ -48,7 +48,7 @@ async fn idp_token(AxState(s): AxState<IdpState>, Form(f): Form<HashMap<String, 
     o.insert("aud".into(), json!(client));
     o.insert("nonce".into(), json!(nonce));
     o.insert("email_verified".into(), json!(true));
-    o.insert("exp".into(), json!(chrono::Utc::now().timestamp() + 300));
+    o.insert("exp".into(), json!(picacho_server::time::Utc::now().timestamp() + 300));
     let b64 = |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
     let id_token = format!("{}.{}.sig", b64(&json!({"alg": "RS256"})), b64(&claims));
     Json(json!({"access_token": "idp-at", "token_type": "Bearer", "id_token": id_token}))

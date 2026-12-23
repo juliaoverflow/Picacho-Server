@@ -508,7 +508,8 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/dav/share.rs`, `src/dav/jcal.rs`, `src/dav/tzdist.rs`, `src/dav/rscale.rs` | DAV sharing (ACL); jCal/xCal/jCard/xCard; time-zone service; RSCALE recurrence |
 | `src/dav/jscal.rs`, `src/jmap/dav.rs` | JSCalendar/JSContact conversion; JMAP Calendars, Contacts and Principals |
 | `src/dav/jscal/card_fields.rs` | contacts' further fields, `vCardProps` and JSPROP |
-| `src/dav/recurrence.rs`, `src/dav/proxy.rs` | recurrence expansion; calendar delegates |
+| `src/dav/recurrence.rs`, `src/dav/rrule.rs`, `src/dav/proxy.rs` | recurrence expansion; recurrence rules; calendar delegates |
+| `src/time.rs` | dates and time zones (jiff), with the IANA database built in |
 | `src/dav/participant.rs`, `src/jmap/participants.rs` | who a person is in events |
 | `src/jmap/filenode.rs`, `src/jmap/filenode_plan.rs` | JMAP FileNode; the order its changes are made in |
 | `src/jmap/shared_mailbox.rs`, `src/submission_reports.rs` | Mailbox/set in shared accounts; bounces and read receipts linked to sent mail |

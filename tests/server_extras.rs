@@ -909,7 +909,7 @@ async fn calendar_changes_are_pushed_over_webdav() {
     let r = dav("POST", bob, cal.clone(), &xml, body("one", &p1, BOTH)).await;
     assert_eq!(r.status().as_u16(), 204);
     let at = r.headers()["location"].to_str().unwrap().to_string();
-    let until = chrono::DateTime::parse_from_rfc2822(r.headers()["expires"].to_str().unwrap()).unwrap().timestamp() - chrono::Utc::now().timestamp();
+    let until = picacho_server::time::parse_rfc2822(r.headers()["expires"].to_str().unwrap()).unwrap().timestamp().as_second() - picacho_server::time::Utc::now().timestamp();
     assert!((29 * 86400..=30 * 86400).contains(&until), "kept to the server's limit: {until}");
     let r = dav("POST", bob, cal.clone(), &xml, body("one", &p1, BOTH)).await;
     assert_eq!(r.headers()["location"], at.as_str(), "renewed, not registered twice");
@@ -2683,7 +2683,7 @@ async fn zero_access_send_checks_recipients_and_hold_time() {
     let base = format!("http://{}", s.web);
     let msg = base64::engine::general_purpose::STANDARD.encode("From: bob@example.test\r\nTo: x@example.test\r\nSubject: s\r\n\r\nhi\r\n");
     let send = |body: Value| c.post(format!("{base}/v1/mail/za/send")).bearer_auth(&tok).json(&body).send();
-    let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
+    let at = |secs: i64| picacho_server::time::utc_date(picacho_server::util::now() + secs);
     let submissions = || async { s.state.db.submissions(bob.id).await.unwrap().len() };
     // A local mailbox that doesn't exist: refused, nothing submitted.
     let r = send(json!({"rcptTo": ["amy@example.test", "nobody@example.test"], "message": msg})).await.unwrap();
@@ -2770,12 +2770,12 @@ async fn zero_access_send_refusals_submit_nothing() {
 
     // Within the hourly limit of 2 even after all of those: repeats are sent
     // to once, and a time already past sends now.
-    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let past = picacho_server::time::utc_date(picacho_server::util::now() - 3600);
     let r = send(json!({"rcptTo": ["amy@example.test", "AMY@example.test"], "message": ok, "sendAt": past})).await.unwrap();
     assert_eq!(r.status().as_u16(), 202, "{}", r.text().await.unwrap());
     let list = s.state.db.submissions(bob.id).await.unwrap();
     assert_eq!(list.len(), 1);
-    assert!(list[0].send_at <= chrono::Utc::now().timestamp(), "not held");
+    assert!(list[0].send_at <= picacho_server::time::Utc::now().timestamp(), "not held");
     let mut delivered = false;
     for _ in 0..50 {
         let amy = s.state.db.account_by_email("amy@example.test").await.unwrap().unwrap();

@@ -3,6 +3,8 @@
 //! file, according to `storage.settings` in config.toml.
 use crate::config::{Config, SettingsKind};
 use crate::db::Db;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -516,7 +518,7 @@ impl LdapSettings {
         if self.email_attr.trim().is_empty() {
             return Err("Enter the attribute holding email addresses (usually mail).".into());
         }
-        if !self.ca_cert.trim().is_empty() && rustls_pemfile::certs(&mut self.ca_cert.as_bytes()).filter_map(Result::ok).next().is_none() {
+        if !self.ca_cert.trim().is_empty() && CertificateDer::pem_slice_iter(self.ca_cert.as_bytes()).filter_map(Result::ok).next().is_none() {
             return Err("The CA certificate must be PEM (-----BEGIN CERTIFICATE-----).".into());
         }
         if !self.web_login && !self.mail_login {

@@ -111,7 +111,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                 scripts: HashMap::new(),
                 spamtest: 0,
                 virustest: 0,
-                now: chrono::Utc::now(),
+                now: jiff::Timestamp::now(),
                 environment,
                 initial_flags: initial,
                 mailbox_ids: ids,

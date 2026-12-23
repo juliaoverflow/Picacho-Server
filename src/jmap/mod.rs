@@ -397,8 +397,8 @@ fn submission_caps(state: &State) -> Value {
     ext.insert("MT-PRIORITY".into(), json!(["MIXER"]));
     ext.insert("SIZE".into(), json!([state.settings().limits.max_message_bytes.to_string()]));
     if hold > 0 {
-        let until = chrono::Utc::now() + chrono::Duration::seconds(hold);
-        ext.insert("FUTURERELEASE".into(), json!([hold.to_string(), until.format("%Y-%m-%dT%H:%M:%SZ").to_string()]));
+        let until = crate::time::Utc::now() + jiff::SignedDuration::from_secs(hold);
+        ext.insert("FUTURERELEASE".into(), json!([hold.to_string(), until.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()]));
     }
     json!({"maxDelayedSend": hold, "submissionExtensions": ext})
 }

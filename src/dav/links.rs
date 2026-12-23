@@ -24,6 +24,7 @@
 //!   few at once.
 use super::{node_from, read_blob, Node, Principal, N_COLS};
 use crate::state::State;
+use crate::time::{days, Utc};
 use crate::util::now;
 use anyhow::Result;
 use axum::body::{Body, Bytes};
@@ -31,6 +32,7 @@ use axum::extract::{ConnectInfo, Path, State as AxState};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use jiff::civil::Date;
 use sqlx::Row;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -250,38 +252,38 @@ pub fn api_path(node_path: &str) -> String {
 
 /// The date in an `expireDate` (`2026-12-31`, also with a time or zone
 /// after it, which is ignored).
-pub fn parse_date(s: &str) -> Option<chrono::NaiveDate> {
+pub fn parse_date(s: &str) -> Option<Date> {
     let s = s.trim();
     let day = s.get(..10)?;
     if s.len() > 10 && !matches!(s.as_bytes()[10], b' ' | b'T' | b't') {
         return None;
     }
-    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+    Date::strptime("%Y-%m-%d", day).ok()
 }
 
 /// The first second after `last_day` (UTC): when a link that works through
 /// that day expires.
-pub fn end_of(last_day: chrono::NaiveDate) -> i64 {
-    last_day.succ_opt().unwrap_or(last_day).and_hms_opt(0, 0, 0).map(|d| d.and_utc().timestamp()).unwrap_or(i64::MAX)
+pub fn end_of(last_day: Date) -> i64 {
+    (Utc::from(last_day) + days(1)).timestamp()
 }
 
 /// The last day a link expiring at `expires_at` works.
-pub fn last_day(expires_at: i64) -> chrono::NaiveDate {
-    chrono::DateTime::from_timestamp(expires_at - 1, 0).map(|d| d.date_naive()).unwrap_or_default()
+pub fn last_day(expires_at: i64) -> Date {
+    Utc::from_timestamp(expires_at.saturating_sub(1)).civil().date()
 }
 
 /// When a link asked to work through `asked` (None: the default) expires,
 /// given today's date (UTC) and the settings; or why it can't. A day more
 /// than the most is allowed, for apps a time zone ahead of UTC.
-pub fn expiry(asked: Option<chrono::NaiveDate>, today: chrono::NaiveDate, default_days: u32, max_days: u32) -> Result<i64, String> {
+pub fn expiry(asked: Option<Date>, today: Date, default_days: u32, max_days: u32) -> Result<i64, String> {
     let max_days = max_days.clamp(1, crate::settings::DavSettings::LINK_DAYS_LIMIT);
     let Some(day) = asked else {
-        return Ok(end_of(today + chrono::Days::new(u64::from(default_days.clamp(1, max_days)))));
+        return Ok(end_of(today.saturating_add(days(default_days.clamp(1, max_days).into()))));
     };
     if day < today {
         return Err("Expiration date is in the past".into());
     }
-    if day > today + chrono::Days::new(u64::from(max_days) + 1) {
+    if day > today.saturating_add(days(i64::from(max_days) + 1)) {
         return Err(format!("Cannot set expiration date more than {max_days} days in the future"));
     }
     Ok(end_of(day))
@@ -552,7 +554,7 @@ async fn serve(state: &State, link: &Link, h: &HeaderMap, head: bool, ip: IpAddr
         return Ok(text(StatusCode::NOT_FOUND, NOT_FOUND));
     };
     let len = n.size.max(0) as u64;
-    let modified = chrono::DateTime::from_timestamp(n.updated_at, 0).map(|d| d.format("%a, %d %b %Y %H:%M:%S GMT").to_string()).unwrap_or_default();
+    let modified = crate::time::http_date(n.updated_at);
     let header = |name: &str| h.get(name).and_then(|v| v.to_str().ok());
     let not_modified = match header("if-none-match") {
         Some(m) => m.split(',').any(|x| x.trim().trim_start_matches("W/") == n.etag || x.trim() == "*"),

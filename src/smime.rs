@@ -12,6 +12,8 @@
 use crate::db::Db;
 use crate::state::State;
 use anyhow::Result;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use sqlx::Row;
 use std::sync::OnceLock;
 use x509_parser::prelude::*;
@@ -121,8 +123,8 @@ fn asn1_time(t: &Tlv<'_>) -> Option<ASN1Time> {
         0x18 if s.len() >= 14 => s[..14].to_string(),
         _ => return None,
     };
-    let dt = chrono::NaiveDateTime::parse_from_str(&full, "%Y%m%d%H%M%S").ok()?;
-    ASN1Time::from_timestamp(dt.and_utc().timestamp()).ok()
+    let dt = jiff::civil::DateTime::strptime("%Y%m%d%H%M%S", &full).ok()?;
+    ASN1Time::from_timestamp(crate::time::Utc::from(dt).timestamp()).ok()
 }
 
 /// An OCTET STRING's bytes, joining the chunks of a constructed one.
@@ -177,8 +179,7 @@ pub fn load_anchors(files: &[std::path::PathBuf]) -> usize {
     let mut out = vec![];
     for p in paths {
         let Ok(data) = std::fs::read(&p) else { continue };
-        let mut r = std::io::BufReader::new(&data[..]);
-        for c in rustls_pemfile::certs(&mut r).flatten() {
+        for c in CertificateDer::pem_slice_iter(&data).flatten() {
             out.push(c.as_ref().to_vec());
         }
         if data.first() == Some(&0x30) {

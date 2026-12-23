@@ -737,7 +737,7 @@ async fn migrate(state: &State, account_id: i64, req: &MigrateRequest, job: &str
                     .captures(&l.text)
                     .map(|c| c[1].split_whitespace().filter(|f| *f != "\\Recent").collect::<Vec<_>>().join(" "))
                     .unwrap_or_default();
-                let date = re_date.captures(&l.text).and_then(|c| chrono::DateTime::parse_from_str(&c[1], "%d-%b-%Y %H:%M:%S %z").ok()).map(|d| d.timestamp());
+                let date = re_date.captures(&l.text).and_then(|c| jiff::Timestamp::strptime("%d-%b-%Y %H:%M:%S %z", &c[1]).ok()).map(|t| t.as_second());
                 import_one(state, account_id, &mb, &l.literals[0], &flags, date, &mut stats).await;
             }
             if let Some(mut m) = MIGRATIONS.get_mut(job) {

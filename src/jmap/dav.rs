@@ -717,7 +717,7 @@ async fn object_json(ctx: &Ctx, kind: Kind, colls: &[i64], n: &Node) -> Option<M
 }
 
 fn utc(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    crate::time::utc_date(t)
 }
 
 pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
@@ -1024,10 +1024,10 @@ fn matches(o: &Map<String, Value>, f: &Value, ctx: &Ctx) -> Result<bool, MethodE
 }
 
 /// The UTC range a time filter asks about.
-fn time_range(f: &Value) -> (Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>) {
+fn time_range(f: &Value) -> (Option<crate::time::Utc>, Option<crate::time::Utc>) {
     let parse = |k: &str| {
         let s = f.get(k)?.as_str()?;
-        chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&chrono::Utc)).or_else(|| jscal::to_utc(s.trim_end_matches('Z'), None))
+        crate::time::parse_rfc3339(s).or_else(|| jscal::to_utc(s.trim_end_matches('Z'), None))
     };
     (parse("after"), parse("before"))
 }
@@ -1040,8 +1040,8 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
     let mut hits: Vec<(String, String, i64)> = vec![];
     for (c, n) in objects(ctx, &p, kind).await? {
         if kind == Kind::Event && (after.is_some() || before.is_some()) {
-            let rs = after.unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
-            let re = before.unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+            let rs = after.unwrap_or(crate::time::Utc::MIN);
+            let re = before.unwrap_or(crate::time::Utc::MAX);
             // Prefilter on stored bounds, then check occurrences.
             if n.dtstart.is_some_and(|s| s >= re.timestamp()) || n.dtend.is_some_and(|e| e <= rs.timestamp()) {
                 continue;
@@ -2032,9 +2032,9 @@ async fn principal_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
 async fn availability(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let n = num_id(id, 'P').ok_or(MethodError("notFound", "No such principal".into()))?;
-    let parse = |k: &str| args.get(k).and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+    let parse = |k: &str| args.get(k).and_then(|v| v.as_str()).and_then(crate::time::parse_rfc3339);
     let (Some(rs), Some(re)) = (parse("utcStart"), parse("utcEnd")) else { return Err(MethodError::invalid("utcStart and utcEnd are required")) };
-    if re <= rs || re - rs > chrono::Duration::days(370) {
+    if re <= rs || re - rs > crate::time::days(370) {
         return Err(MethodError::invalid("The range must be positive and at most a year"));
     }
     // Lookups off: one answer for "no such account" and "not shared with
@@ -2073,8 +2073,8 @@ fn busy_status(fbtype: &str) -> &'static str {
     }
 }
 
-fn busy_json(s: chrono::DateTime<chrono::Utc>, e: chrono::DateTime<chrono::Utc>, status: &str) -> Value {
-    json!({"utcStart": s.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "utcEnd": e.format("%Y-%m-%dT%H:%M:%SZ").to_string(), "busyStatus": status, "event": Value::Null})
+fn busy_json(s: crate::time::Utc, e: crate::time::Utc, status: &str) -> Value {
+    json!({"utcStart": s.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(), "utcEnd": e.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(), "busyStatus": status, "event": Value::Null})
 }
 
 #[cfg(test)]

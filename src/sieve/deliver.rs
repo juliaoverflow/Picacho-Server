@@ -185,7 +185,7 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
             scripts,
             spamtest: spam,
             virustest: virus,
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             environment: [("location".to_string(), "MDA".to_string()), ("phase".to_string(), "during".to_string())].into_iter().collect(),
             initial_flags: vec![],
             mailbox_ids,
@@ -353,7 +353,7 @@ async fn vacation_reply(state: &State, account_id: i64, sender: &str, rcpt: &str
     let mut m = format!(
         "From: {from}\r\nTo: <{sender}>\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <{}@{host}>\r\nAuto-Submitted: auto-replied (vacation)\r\nPrecedence: bulk\r\nMIME-Version: 1.0\r\n",
         encode_header(&subject),
-        chrono::Utc::now().to_rfc2822(),
+        crate::time::rfc2822_now(),
         uuid::Uuid::new_v4().simple()
     );
     if let Some(id) = &msgid {

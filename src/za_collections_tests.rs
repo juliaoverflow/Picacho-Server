@@ -51,7 +51,7 @@ fn published_free_busy_is_clipped_sorted_and_merged() {
     )
     .unwrap();
     assert_eq!(p.busy, vec![(100, 200, "BUSY".to_string()), (300, 400, "BUSY-TENTATIVE".to_string()), (900, 1000, "BUSY".to_string())]);
-    let at = |t: i64| DateTime::from_timestamp(t, 0).unwrap();
+    let at = Utc::from_timestamp;
     let w = p.within(at(150), at(350));
     assert_eq!(w, vec![(at(150), at(200), "BUSY".to_string()), (at(300), at(350), "BUSY-TENTATIVE".to_string())]);
     assert!(p.within(at(1000), at(5000)).is_empty());

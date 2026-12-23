@@ -1,7 +1,7 @@
 //! SEARCH: key parsing and evaluation.
 use super::proto::{Arg, MAX_NESTING};
 use super::seq::{has_flag, SeqSet};
-use chrono::{NaiveDate, TimeZone};
+use jiff::civil::Date;
 
 #[derive(Debug, Clone)]
 pub enum Key {
@@ -14,12 +14,12 @@ pub enum Key {
     Header(String, Vec<u8>),
     Body(Vec<u8>),
     Text(Vec<u8>),
-    Before(NaiveDate),
-    On(NaiveDate),
-    Since(NaiveDate),
-    SentBefore(NaiveDate),
-    SentOn(NaiveDate),
-    SentSince(NaiveDate),
+    Before(Date),
+    On(Date),
+    Since(Date),
+    SentBefore(Date),
+    SentOn(Date),
+    SentSince(Date),
     Larger(i64),
     Smaller(i64),
     Uid(SeqSet),
@@ -38,9 +38,9 @@ pub enum Key {
     EmailId(i64),
     ThreadId(i64),
     /// SAVEDATE (RFC 8514): when the message was put in the mailbox.
-    SavedBefore(NaiveDate),
-    SavedOn(NaiveDate),
-    SavedSince(NaiveDate),
+    SavedBefore(Date),
+    SavedOn(Date),
+    SavedSince(Date),
     /// SEARCH=FUZZY (RFC 6203): text keys inside match loosely.
     Fuzzy(Box<Key>),
     /// ANNOTATE (RFC 5257): `ANNOTATION entry attribute value`.
@@ -178,8 +178,8 @@ impl Comparator {
     }
 }
 
-pub fn parse_date(s: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(s, "%d-%b-%Y").ok()
+pub fn parse_date(s: &str) -> Option<Date> {
+    Date::strptime("%d-%b-%Y", s).ok()
 }
 
 pub struct KeyParser<'a> {
@@ -203,7 +203,7 @@ impl<'a> KeyParser<'a> {
         self.next()?.bytes().ok_or_else(|| "Expected string".to_string())
     }
 
-    fn date(&mut self) -> Result<NaiveDate, String> {
+    fn date(&mut self) -> Result<Date, String> {
         let s = self.next()?.string().ok_or("Expected date")?;
         parse_date(&s).ok_or_else(|| "Invalid date".to_string())
     }
@@ -359,7 +359,7 @@ pub struct Ctx<'a> {
 pub struct Content {
     pub raw: std::sync::Arc<Vec<u8>>,
     /// The Date header's calendar day in its own time zone.
-    pub sent: Option<NaiveDate>,
+    pub sent: Option<Date>,
     pub headers: Vec<(String, String)>,
     pub body: String,
     /// The body as written (for the i;octet comparator).
@@ -424,8 +424,8 @@ fn cmp_contains(cmp: Option<Comparator>, hay: &str, needle: &[u8]) -> bool {
     }
 }
 
-fn day_of(ts: i64) -> NaiveDate {
-    chrono::Utc.timestamp_opt(ts, 0).single().map(|d| d.date_naive()).unwrap_or_default()
+fn day_of(ts: i64) -> Date {
+    crate::time::Utc::from_timestamp(ts).civil().date()
 }
 
 /// Lowercase, without accents (é -> e), words split on non-alphanumerics.

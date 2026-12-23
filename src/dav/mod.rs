@@ -26,6 +26,7 @@
 pub mod attach;
 mod bind;
 pub mod ical;
+pub mod rrule;
 pub mod rscale;
 pub mod imip;
 pub mod itip;
@@ -1892,9 +1893,7 @@ async fn get(ctx: &Ctx, t: &Target, h: &HeaderMap, head: bool) -> Result<Respons
         hd.insert("schedule-tag", t);
     }
     hd.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    if let Some(d) = chrono::DateTime::from_timestamp(n.updated_at, 0) {
-        hd.insert(header::LAST_MODIFIED, HeaderValue::from_str(&d.format("%a, %d %b %Y %H:%M:%S GMT").to_string())?);
-    }
+    hd.insert(header::LAST_MODIFIED, HeaderValue::from_str(&crate::time::http_date(n.updated_at))?);
     attach::decorate(&n, &mut r);
     Ok(r)
 }
@@ -1902,8 +1901,8 @@ async fn get(ctx: &Ctx, t: &Target, h: &HeaderMap, head: bool) -> Result<Respons
 /// If-Modified-Since: true when the resource hasn't changed since.
 fn not_modified_since(h: &HeaderMap, modified: i64) -> bool {
     header_str(h, "if-modified-since")
-        .and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim().replace("GMT", "+0000").as_str()).ok())
-        .is_some_and(|d| modified <= d.timestamp())
+        .and_then(|v| crate::time::parse_rfc2822(v.trim()))
+        .is_some_and(|d| modified <= d.timestamp().as_second())
 }
 
 fn base_type(ct: &str) -> &str {
@@ -1986,7 +1985,7 @@ async fn get_collection(ctx: &Ctx, user: &str, n: &Node, h: &HeaderMap, head: bo
                 if c.collection { "/" } else { "" },
                 ty,
                 if c.collection { "-".to_string() } else { c.size.to_string() },
-                chrono::DateTime::from_timestamp(c.updated_at, 0).map(|d| d.to_rfc2822()).unwrap_or_default()
+                crate::time::rfc2822(c.updated_at)
             ));
         }
         html.push_str("</table>");
@@ -1998,9 +1997,7 @@ async fn get_collection(ctx: &Ctx, user: &str, n: &Node, h: &HeaderMap, head: bo
     hd.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
     hd.insert(header::ETAG, HeaderValue::from_str(&etag)?);
     hd.insert(header::CONTENT_LENGTH, HeaderValue::from(len as u64));
-    if let Some(d) = chrono::DateTime::from_timestamp(modified, 0) {
-        hd.insert(header::LAST_MODIFIED, HeaderValue::from_str(&d.format("%a, %d %b %Y %H:%M:%S GMT").to_string())?);
-    }
+    hd.insert(header::LAST_MODIFIED, HeaderValue::from_str(&crate::time::http_date(modified))?);
     Ok(r)
 }
 

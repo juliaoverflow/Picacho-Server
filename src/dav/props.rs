@@ -139,7 +139,7 @@ async fn refresh_if_alarms_changed(ctx: &Ctx, n: &Node, props: &Map<String, Valu
 /// A calendar's `calendar-timezone` for an IANA zone (RFC 7809 5.2: the
 /// VTIMEZONE comes from the zone database), or None for an unknown zone.
 pub fn calendar_timezone(id: &str) -> Option<String> {
-    let year = chrono::Datelike::year(&chrono::Utc::now());
+    let year = crate::time::Utc::now().year();
     let z = tzdist::vtimezone_range(id, year - 1, year + 5)?;
     let cal = ical::Comp { name: "VCALENDAR".into(), props: vec![ical::Prop { name: "VERSION".into(), params: vec![], value: "2.0".into() }, ical::Prop { name: "PRODID".into(), params: vec![], value: "-//Picacho Server//DAV//EN".into() }], comps: vec![z] };
     Some(ical::serialize(&cal))
@@ -241,11 +241,11 @@ pub fn apply_set(kind: &str, props: &mut Map<String, Value>, set: &[Element]) ->
 }
 
 fn http_date(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).map(|d| d.format("%a, %d %b %Y %H:%M:%S GMT").to_string()).unwrap_or_default()
+    crate::time::http_date(t)
 }
 
 fn iso_date(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default()
+    crate::time::utc_date(t)
 }
 
 /// Write one property's value into `w`. Returns false when the resource

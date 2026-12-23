@@ -559,8 +559,7 @@ fn build_dsn_for(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice
     if !dsn.envid.is_empty() {
         status.push_str(&format!("Original-Envelope-Id: {}\r\n", crate::outbound::xtext(&dsn.envid)));
     }
-    // chrono panics on years RFC 5322 can't write, which a relay peer could name.
-    let date = |t: i64| chrono::DateTime::from_timestamp(t.clamp(0, 253_402_300_799), 0).unwrap_or_default().to_rfc2822();
+    let date = crate::time::rfc2822;
     status.push_str(&format!("Arrival-Date: {}\r\n", date(arrived)));
     // RFC 2852 5.
     if let Some(by) = dsn.by {
@@ -587,7 +586,7 @@ fn build_dsn_for(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice
     };
     let msg = format!(
         "From: Mail Delivery System <MAILER-DAEMON@{host}>\r\nTo: <{to}>\r\nSubject: {subject}\r\nDate: {date}\r\nMessage-ID: <{id}@{host}>\r\nAuto-Submitted: auto-replied\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n--{boundary}\r\nContent-Type: message/delivery-status\r\n\r\n{status}\r\n--{boundary}\r\nContent-Type: {ctype}\r\n\r\n{original}\r\n--{boundary}--\r\n",
-        date = chrono::Utc::now().to_rfc2822(),
+        date = crate::time::rfc2822_now(),
         id = uuid::Uuid::new_v4().simple(),
     );
     msg.into_bytes()

@@ -144,7 +144,7 @@ pub async fn register(state: &State, me: &Principal, base: &str, user: &str, pat
         return Ok(refused("no-supported-trigger"));
     }
     let now = crate::util::now();
-    let asked = doc.child(PUSH, "expires").and_then(|e| chrono::DateTime::parse_from_rfc2822(e.text().trim()).ok()).map(|t| t.timestamp() - now);
+    let asked = doc.child(PUSH, "expires").and_then(|e| crate::time::parse_rfc2822(e.text().trim())).map(|t| t.timestamp().as_second() - now);
     let expires = now + asked.unwrap_or(DEFAULT_LIFETIME).clamp(MIN_LIFETIME, MAX_LIFETIME);
     let told = state.db.dav_sync_token(node.id).await?;
     let token = {
@@ -190,7 +190,7 @@ pub async fn register(state: &State, me: &Principal, base: &str, user: &str, pat
             }
         }
     };
-    let until = chrono::DateTime::from_timestamp(expires, 0).unwrap_or_default().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let until = crate::time::http_date(expires);
     Ok((StatusCode::NO_CONTENT, [(header::LOCATION, format!("{base}{REGISTRATIONS}{token}")), (header::EXPIRES, until)]).into_response())
 }
 

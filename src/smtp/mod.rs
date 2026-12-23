@@ -314,8 +314,8 @@ impl Session {
         // RFC 4865: submissions may be held at the server and released later.
         let hold = crate::submit::max_hold_secs(&self.state);
         if self.mode == Mode::Submission && hold > 0 {
-            let until = chrono::Utc::now() + chrono::Duration::seconds(hold);
-            lines.push(format!("FUTURERELEASE {hold} {}", until.format("%Y-%m-%dT%H:%M:%SZ")));
+            let until = crate::time::Utc::now() + jiff::SignedDuration::from_secs(hold);
+            lines.push(format!("FUTURERELEASE {hold} {}", until.strftime("%Y-%m-%dT%H:%M:%SZ")));
         }
         if self.account.is_none() && self.auth_allowed() {
             let mut auth = String::from("AUTH PLAIN LOGIN XOAUTH2 OAUTHBEARER");
@@ -947,7 +947,7 @@ impl Session {
                 // RFC 7293: the mailbox must have had the same owner since then.
                 "RRVS" => {
                     let (t, mode) = v.split_once(';').unwrap_or((v.as_str(), "R"));
-                    let Some(since) = chrono::DateTime::parse_from_rfc3339(t).ok().map(|d| d.timestamp()) else {
+                    let Some(since) = crate::time::parse_rfc3339(t).map(|d| d.timestamp()) else {
                         self.reply(501, "5.5.4 Invalid RRVS date-time");
                         return;
                     };
@@ -1250,7 +1250,7 @@ impl Session {
         };
         let helo = self.helo.clone().unwrap_or_default();
         let rdns = self.rdns.clone().unwrap_or_else(|| "unknown".into());
-        let date = chrono::Utc::now().to_rfc2822();
+        let date = crate::time::rfc2822_now();
         let mut received = format!(
             "Received: from {helo} ({rdns} [{}])\r\n\tby {} (Picacho Server) with {with} id {id}",
             self.peer, self.hostname

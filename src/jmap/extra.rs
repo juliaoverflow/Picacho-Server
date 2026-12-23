@@ -13,13 +13,13 @@ fn need(ctx: &Ctx, cap: &str) -> Result<(), MethodError> {
 }
 
 fn utc(t: Option<i64>) -> Value {
-    t.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| json!(d.format("%Y-%m-%dT%H:%M:%SZ").to_string())).unwrap_or(Value::Null)
+    t.map_or(Value::Null, |t| json!(crate::time::utc_date(t)))
 }
 
 fn parse_utc(v: &Value) -> Result<Option<i64>, String> {
     match v {
         Value::Null => Ok(None),
-        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s).map(|d| Some(d.timestamp())).map_err(|_| "invalid UTCDate".into()),
+        Value::String(s) => crate::time::parse_rfc3339(s).map(|d| Some(d.timestamp())).ok_or_else(|| "invalid UTCDate".into()),
         _ => Err("invalid UTCDate".into()),
     }
 }

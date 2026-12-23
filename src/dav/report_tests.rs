@@ -1,8 +1,8 @@
 use super::*;
-use chrono::{TimeZone, Utc};
+use crate::time::Utc;
 
-fn at(h: u32) -> chrono::DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 1, h, 0, 0).unwrap()
+fn at(h: i8) -> Utc {
+    jiff::civil::date(2026, 12, 1).at(h, 0, 0, 0).into()
 }
 
 fn node(props: serde_json::Value) -> Node {
@@ -88,7 +88,7 @@ BEGIN:VEVENT\r\nUID:s\r\nDTSTAMP:20261101T000000Z\r\nRECURRENCE-ID:20261201T1500
 #[test]
 fn attending_calendars_count_only_attended_events() {
     let me = vec!["me@x.test".to_string()];
-    let hours = |data: &str, a: Option<&[String]>| object_busy(data.as_bytes(), None, a, at(0), at(23), &mut vec![]).iter().map(|p| chrono::Timelike::hour(&p.0)).collect::<Vec<_>>();
+    let hours = |data: &str, a: Option<&[String]>| object_busy(data.as_bytes(), None, a, at(0), at(23), &mut vec![]).iter().map(|p| p.0.civil().hour()).collect::<Vec<_>>();
     // "all": everything is busy.
     assert_eq!(hours(INVITES, None), vec![9]);
     assert_eq!(hours(DECLINED, None), vec![11]);
