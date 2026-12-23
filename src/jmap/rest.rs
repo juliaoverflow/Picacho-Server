@@ -48,7 +48,7 @@ pub(super) const CORS_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 /// optimistic concurrency, `Range` for partial blob reads, `Last-Event-ID`
 /// to resume the zero-access event stream, `ZA-Proof` to register a
 /// zero-access folder key.
-pub(super) const CORS_REQUEST_HEADERS: &str = "Authorization, Content-Type, If-Match, If-None-Match, Range, Last-Event-ID, ZA-Proof";
+pub(super) const CORS_REQUEST_HEADERS: &str = "Authorization, Content-Type, If-Match, If-None-Match, Range, Last-Event-ID, ZA-Proof, DPoP";
 /// Response headers apps may read: entity tags and byte ranges.
 pub(super) const CORS_EXPOSED_HEADERS: &str = "WWW-Authenticate, ETag, Content-Range, Accept-Ranges";
 

@@ -88,7 +88,7 @@ fn cors_allows_what_the_ciphertext_routes_use() {
         assert!(methods.contains(&m), "{m}");
     }
     let headers: Vec<String> = super::super::rest::CORS_REQUEST_HEADERS.split(", ").map(|h| h.to_ascii_lowercase()).collect();
-    for h in ["authorization", "content-type", "if-match", "range", "za-proof"] {
+    for h in ["authorization", "content-type", "if-match", "range", "za-proof", "dpop"] {
         assert!(headers.iter().any(|x| x == h), "{h}");
     }
     let exposed = super::super::rest::CORS_EXPOSED_HEADERS.to_ascii_lowercase();

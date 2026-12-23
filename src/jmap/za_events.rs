@@ -616,6 +616,7 @@ struct Live {
     account: i64,
     /// The request's `Authorization`, to check it again now and then.
     auth: HeaderMap,
+    proof: Option<Arc<crate::dpop::Proof>>,
     key: [u8; 32],
     types: Types,
     /// Mailbox changes (when mail is followed), and calendar and contact
@@ -713,7 +714,7 @@ impl Live {
         if self.ticks.is_multiple_of(ZA_RECHECK) && !crate::za::is_zero_access(&self.state, self.account).await {
             return (true, false);
         }
-        if self.ticks.is_multiple_of(AUTH_RECHECK) && !caller(&self.state, &self.auth, SCOPES).await.is_ok_and(|c| c.ctx.account.id == self.account && self.types.allowed(&c)) {
+        if self.ticks.is_multiple_of(AUTH_RECHECK) && !crate::dpop::with(self.proof.clone(), caller(&self.state, &self.auth, SCOPES)).await.is_ok_and(|c| c.ctx.account.id == self.account && self.types.allowed(&c)) {
             return (true, false);
         }
         match self.ping {
@@ -771,6 +772,8 @@ impl Live {
 struct Ticket {
     account: i64,
     auth: HeaderValue,
+    /// The proof it was asked for with, which its use needs too.
+    proof: Option<Arc<crate::dpop::Proof>>,
     expires: Instant,
 }
 
@@ -786,17 +789,17 @@ pub(super) fn issue_ticket(account: i64, auth: HeaderValue) -> Option<String> {
         return None;
     }
     let value = crate::util::random_token();
-    TICKETS.insert(crate::util::sha256_hex(value.as_bytes()), Ticket { account, auth, expires: now + TICKET_TTL });
+    TICKETS.insert(crate::util::sha256_hex(value.as_bytes()), Ticket { account, auth, proof: crate::dpop::current(), expires: now + TICKET_TTL });
     Some(value)
 }
 
 /// Uses a ticket up: its account and credential, if it's valid.
-pub(super) fn redeem_ticket(value: &str) -> Option<(i64, HeaderValue)> {
+pub(super) fn redeem_ticket(value: &str) -> Option<(i64, HeaderValue, Option<Arc<crate::dpop::Proof>>)> {
     if value.is_empty() || value.len() > 128 {
         return None;
     }
     let (_, t) = TICKETS.remove(&crate::util::sha256_hex(value.as_bytes()))?;
-    (t.expires > Instant::now()).then_some((t.account, t.auth))
+    (t.expires > Instant::now()).then_some((t.account, t.auth, t.proof))
 }
 
 /// The caller, whose account must be zero-access.
@@ -843,18 +846,20 @@ async fn events(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Qu
         // The credential: the request's own, or the one its ticket stands for.
         let mut auth = HeaderMap::new();
         let mut ticketed = None;
+        let mut proof = crate::dpop::current();
         match (headers.get(header::AUTHORIZATION), q.get("ticket")) {
             (Some(v), _) => {
                 auth.insert(header::AUTHORIZATION, v.clone());
             }
             (None, Some(t)) => {
-                let (account, v) = redeem_ticket(t).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid_ticket", "The ticket is unknown, used or expired; get a new one."))?;
+                let (account, v, p) = redeem_ticket(t).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid_ticket", "The ticket is unknown, used or expired; get a new one."))?;
                 auth.insert(header::AUTHORIZATION, v);
                 ticketed = Some(account);
+                proof = p;
             }
             (None, None) => {}
         }
-        let c = za_caller(&state, &auth).await?;
+        let c = crate::dpop::with(proof.clone(), za_caller(&state, &auth)).await?;
         let a = c.ctx.account.clone();
         if ticketed.is_some_and(|t| t != a.id) {
             return Err(err(StatusCode::UNAUTHORIZED, "invalid_ticket", "The ticket is for another account."));
@@ -885,6 +890,7 @@ async fn events(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Qu
             state: state.clone(),
             account: a.id,
             auth,
+            proof,
             key,
             types: opts.types,
             rx,

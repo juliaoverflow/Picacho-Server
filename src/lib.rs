@@ -22,6 +22,7 @@ pub mod db;
 pub mod dbx;
 pub mod delegation;
 pub mod directory;
+pub mod dpop;
 pub mod encryption;
 pub mod events;
 pub mod external;

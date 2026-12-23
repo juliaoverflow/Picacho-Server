@@ -216,11 +216,11 @@ fn tickets_work_once_for_their_account() {
     let account = -5151;
     let auth = HeaderValue::from_static("Bearer t");
     let t = issue_ticket(account, auth.clone()).unwrap();
-    assert_eq!(redeem_ticket(&t), Some((account, auth.clone())));
-    assert_eq!(redeem_ticket(&t), None, "used up");
-    assert_eq!(redeem_ticket("nope"), None);
-    assert_eq!(redeem_ticket(""), None);
-    assert_eq!(redeem_ticket(&"x".repeat(129)), None);
+    assert_eq!(redeem_ticket(&t).map(|(a, h, _)| (a, h)), Some((account, auth.clone())));
+    assert!(redeem_ticket(&t).is_none(), "used up");
+    assert!(redeem_ticket("nope").is_none());
+    assert!(redeem_ticket("").is_none());
+    assert!(redeem_ticket(&"x".repeat(129)).is_none());
     // Unused tickets per account are capped.
     let held: Vec<String> = (0..MAX_TICKETS_PER_ACCOUNT).map(|_| issue_ticket(account, auth.clone()).unwrap()).collect();
     assert!(issue_ticket(account, auth.clone()).is_none());
@@ -234,7 +234,7 @@ fn expired_tickets_are_refused() {
     let auth = HeaderValue::from_static("Bearer t");
     let t = issue_ticket(-5153, auth).unwrap();
     TICKETS.get_mut(&crate::util::sha256_hex(t.as_bytes())).unwrap().expires = Instant::now() - Duration::from_secs(1);
-    assert_eq!(redeem_ticket(&t), None);
+    assert!(redeem_ticket(&t).is_none());
 }
 
 #[test]

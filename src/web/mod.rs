@@ -34,6 +34,7 @@ pub fn router(state: State) -> Router {
         .merge(crate::dav::routes(state.clone()))
         .fallback(static_file)
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), crate::dpop::layer))
         .layer(middleware::from_fn_with_state(state, guard))
 }
 

@@ -144,7 +144,7 @@ pub struct Principal {
 
 pub async fn bearer_principal(state: &State, token: &str) -> Option<Principal> {
     if token.starts_with(TOKEN_PREFIX) {
-        if token.len() > 200 {
+        if token.len() > 200 || !crate::dpop::binds(None) {
             return None;
         }
         let (account, t) = token_auth(state, token).await?;

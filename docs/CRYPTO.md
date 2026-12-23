@@ -26,6 +26,7 @@ The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/confi
 | Outgoing TLS (SMTP delivery, LDAP, PostgreSQL, HTTP clients, ACME, relays) | offers X25519MLKEM768, ML-KEM-1024, X25519, P-384, P-256, in this order | same | The remote server chooses. Same `provider` (`src/outbound/mod.rs`, `src/ldap.rs`, `src/ops.rs`). The process default is installed for libraries that build their own clients (reqwest, lettre, hyper-rustls). sqlx uses AWS-LC's default groups, which put X25519MLKEM768 first. |
 | Zero-access sealing (`src/za.rs`) | HPKE X25519 + HKDF-SHA256 + AES-256-GCM | ✗ unchanged | The format is shared with Pinal's apps (`za.js`). Moving to a hybrid ML-KEM KEM needs a new format version, agreed with Pinal Accounts and the apps, plus resealing stored keys. **This is the most important open item:** this ciphertext is kept for a long time. |
 | OpenPGP keys made for accounts (`src/encryption.rs`) | Curve25519 ECDH | ✗ unchanged | Must stay what mail apps read until OpenPGP's post-quantum keys (draft-ietf-openpgp-pqc) are deployed in them. |
+| DPoP proofs (`src/dpop.rs`) | ES256, ES384, EdDSA, PS256, PS384, RS256 | same | The app picks the key (the Picacho app: ES256). With `cnsa` the access token's own signature still has to be CNSA's; the proof only adds to it. |
 | Web Push (`src/jmap/push.rs`) | P-256 ECDH, AES-128-GCM (RFC 8291) | off | The standard requires these algorithms, so `cnsa` turns Web Push off. EventSource and WebSocket push work over TLS instead. |
 
 ## Signatures and certificates

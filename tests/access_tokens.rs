@@ -993,3 +993,104 @@ async fn apple_profile_carries_an_app_password() {
     let r = http.post(format!("{}/api/v1/me/apple-profile", s.base)).bearer_auth(app).header("x-picacho", "1").send().await.unwrap();
     assert!(r.status().is_client_error(), "{}", r.status());
 }
+
+/// A DPoP key and its proofs, as the Picacho app makes them (sync/oauth/dpop.rs).
+struct DpopKey {
+    key: EcdsaKeyPair,
+    jwk: Value,
+    jkt: String,
+}
+
+impl DpopKey {
+    fn new() -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pt = key.public_key().as_ref().to_vec();
+        let (x, y) = (b64(&pt[1..33]), b64(&pt[33..]));
+        let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+        let jkt = b64(ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes()).as_ref());
+        DpopKey { key, jwk: json!({"crv": "P-256", "kty": "EC", "x": x, "y": y}), jkt }
+    }
+    fn proof(&self, claims: Value) -> String {
+        let head = json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.jwk});
+        let msg = format!("{}.{}", b64(head.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+        format!("{msg}.{}", b64(self.key.sign(&SystemRandom::new(), msg.as_bytes()).unwrap().as_ref()))
+    }
+    fn claims(&self, method: &str, url: &str, token: &str) -> Value {
+        json!({"jti": uuid::Uuid::new_v4().to_string(), "htm": method, "htu": url, "iat": chrono::Utc::now().timestamp(),
+            "ath": b64(ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref())})
+    }
+}
+
+#[tokio::test]
+async fn dpop_bound_tokens_need_their_keys_proof() {
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    let http = reqwest::Client::new();
+    let r = http.post(format!("{}/api/v1/accounts", s.base)).bearer_auth(&s.admin).json(&json!({"email": "sam@sonoran.exchange", "display_name": "Sam", "oidc_subject": "user-sam"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let (key, other) = (DpopKey::new(), DpopKey::new());
+    let now = chrono::Utc::now().timestamp();
+    let bound = idp.sign(
+        json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"}),
+        json!({"iss": idp.issuer, "aud": RESOURCE, "sub": "user-sam", "scope": "mail.read calendar.write mail.settings", "iat": now, "exp": now + 600, "cnf": {"jkt": key.jkt}}),
+    );
+    let url = format!("{}/.well-known/jmap", s.base);
+    let get = |scheme: &str, token: &str, proof: Option<String>| {
+        let r = http.get(&url).header("Authorization", format!("{scheme} {token}"));
+        match proof {
+            Some(p) => r.header("DPoP", p),
+            None => r,
+        }
+        .send()
+    };
+    let claims = || key.claims("GET", &url, &bound);
+    let good = key.proof(claims());
+    let r = get("DPoP", &bound, Some(good.clone())).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    // Every other use is refused, and says what to do.
+    let with = |k: &str, v: Value| {
+        let mut c = claims();
+        c[k] = v;
+        key.proof(c)
+    };
+    let plain = idp.token("user-sam", "mail.read");
+    for (what, scheme, token, proof) in [
+        ("replayed", "DPoP", &bound, Some(good)),
+        ("no proof", "DPoP", &bound, None),
+        ("as Bearer", "Bearer", &bound, None),
+        ("as Bearer with a proof", "Bearer", &bound, Some(key.proof(claims()))),
+        ("another key", "DPoP", &bound, Some(other.proof(claims()))),
+        ("another method", "DPoP", &bound, Some(with("htm", json!("POST")))),
+        ("another address", "DPoP", &bound, Some(with("htu", json!("https://evil.test/.well-known/jmap")))),
+        ("old", "DPoP", &bound, Some(with("iat", json!(now - 3600)))),
+        ("another token's", "DPoP", &bound, Some(with("ath", json!("x")))),
+        ("no jti", "DPoP", &bound, Some(with("jti", json!("")))),
+        ("an unbound token", "DPoP", &plain, Some(key.proof(key.claims("GET", &url, &plain)))),
+        ("an API token", "DPoP", &s.admin, Some(key.proof(key.claims("GET", &url, &s.admin)))),
+    ] {
+        let r = get(scheme, token, proof).await.unwrap();
+        assert_eq!(r.status(), 401, "{what}");
+        let offered: Vec<&str> = r.headers().get_all("www-authenticate").iter().map(|v| v.to_str().unwrap()).collect();
+        assert!(offered.iter().any(|v| v.starts_with("DPoP ") && v.contains("ES256")), "{what}: {offered:?}");
+    }
+    // An unbound token stays a Bearer token.
+    assert_eq!(get("Bearer", &plain, None).await.unwrap().status(), 200);
+
+    // CalDAV, with an escaped address and a method of its own.
+    let dav = format!("{}/dav/calendars/sam@sonoran.exchange/default/", s.base);
+    let proof = key.proof(key.claims("PROPFIND", &dav, &bound));
+    let r = http.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &dav).header("Authorization", format!("DPoP {bound}")).header("DPoP", proof).header("Depth", "0").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 207);
+    // A changing request, whose audit entry reads the token once more.
+    let vac = format!("{}/api/v1/me/vacation", s.base);
+    let proof = key.proof(key.claims("GET", &vac, &bound));
+    let r = http.get(&vac).header("Authorization", format!("DPoP {bound}")).header("DPoP", proof).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    // SASL has nowhere for a proof.
+    use picacho_server::auth::{login_service, Service};
+    assert!(login_service(&s.state, "sam@sonoran.exchange", &bound, "127.0.0.1".parse().unwrap(), Service::Imap).await.is_err());
+    let m: Value = http.get(format!("{}/.well-known/oauth-protected-resource", s.base)).send().await.unwrap().json().await.unwrap();
+    assert!(m["dpop_signing_alg_values_supported"].as_array().unwrap().contains(&json!("ES256")), "{m}");
+}

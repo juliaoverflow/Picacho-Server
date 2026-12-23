@@ -91,7 +91,7 @@ pub fn map_scopes(raw: &str) -> String {
 }
 
 #[derive(Clone)]
-struct Jwk {
+pub(crate) struct Jwk {
     kid: Option<String>,
     kty: String,
     alg: Option<String>,
@@ -100,6 +100,23 @@ struct Jwk {
     e: Vec<u8>,
     x: Vec<u8>,
     y: Vec<u8>,
+}
+
+impl Jwk {
+    pub(crate) fn read(k: &Value) -> Jwk {
+        let s = |f: &str| k.get(f).and_then(|x| x.as_str()).map(String::from);
+        let bin = |f: &str| s(f).and_then(|x| b64(&x).ok()).unwrap_or_default();
+        Jwk {
+            kid: s("kid"),
+            kty: s("kty").unwrap_or_default(),
+            alg: s("alg"),
+            crv: s("crv"),
+            n: bin("n"),
+            e: bin("e"),
+            x: bin("x"),
+            y: bin("y"),
+        }
+    }
 }
 
 struct KeySet {
@@ -112,9 +129,11 @@ fn jwks_cache() -> &'static DashMap<String, KeySet> {
     C.get_or_init(DashMap::new)
 }
 
-/// Verified tokens, keyed by SHA-256 of the token: (account id, scopes, exp).
-fn token_cache() -> &'static DashMap<String, (i64, String, i64)> {
-    static C: OnceLock<DashMap<String, (i64, String, i64)>> = OnceLock::new();
+/// Verified tokens, keyed by SHA-256 of the token: (account id, scopes,
+/// exp, the DPoP key it's bound to).
+type Verified = (i64, String, i64, Option<String>);
+fn token_cache() -> &'static DashMap<String, Verified> {
+    static C: OnceLock<DashMap<String, Verified>> = OnceLock::new();
     C.get_or_init(DashMap::new)
 }
 
@@ -136,24 +155,13 @@ async fn fetch_jwks(issuer: &str) -> Result<Vec<Jwk>, String> {
         return Err(format!("{uri} answered HTTP {}", r.status()));
     }
     let v: Value = r.json().await.map_err(|e| format!("Invalid JWKS: {e}"))?;
-    let s = |k: &Value, f: &str| k.get(f).and_then(|x| x.as_str()).map(String::from);
-    let bin = |k: &Value, f: &str| s(k, f).and_then(|x| b64(&x).ok()).unwrap_or_default();
     let keys = v
         .get("keys")
         .and_then(|k| k.as_array())
         .ok_or("JWKS has no keys")?
         .iter()
-        .filter(|k| s(k, "use").map(|u| u == "sig").unwrap_or(true))
-        .map(|k| Jwk {
-            kid: s(k, "kid"),
-            kty: s(k, "kty").unwrap_or_default(),
-            alg: s(k, "alg"),
-            crv: s(k, "crv"),
-            n: bin(k, "n"),
-            e: bin(k, "e"),
-            x: bin(k, "x"),
-            y: bin(k, "y"),
-        })
+        .filter(|k| k["use"].as_str().is_none_or(|u| u == "sig"))
+        .map(Jwk::read)
         .collect();
     Ok(keys)
 }
@@ -180,7 +188,7 @@ async fn keys_for(issuer: &str, kid: Option<&str>) -> Result<Vec<Jwk>, String> {
     Ok(keys)
 }
 
-fn verify_sig(alg: &str, k: &Jwk, msg: &[u8], sig: &[u8]) -> bool {
+pub(crate) fn verify_sig(alg: &str, k: &Jwk, msg: &[u8], sig: &[u8]) -> bool {
     use ring::signature as sg;
     if k.alg.as_deref().is_some_and(|a| a != alg) {
         return false;
@@ -352,8 +360,8 @@ pub async fn principal(state: &State, token: &str) -> Option<Principal> {
     let key = crate::util::sha256_hex(token.as_bytes());
     let t = now();
     let cached = token_cache().get(&key).map(|c| c.clone());
-    let (account_id, scopes) = match cached {
-        Some((id, scopes, exp)) if exp + 30 >= t => (id, scopes),
+    let (account_id, scopes, jkt) = match cached {
+        Some((id, scopes, exp, jkt)) if exp + 30 >= t => (id, scopes, jkt),
         _ => {
             let claims = match verify_with(&cfg, token, state.config.crypto.cnsa).await {
                 Ok(c) => c,
@@ -389,10 +397,15 @@ pub async fn principal(state: &State, token: &str) -> Option<Principal> {
             if token_cache().len() > 50_000 {
                 token_cache().retain(|_, v| v.2 + 30 >= t);
             }
-            token_cache().insert(key, (account.id, scopes.clone(), claims.exp));
-            (account.id, scopes)
+            let jkt = claims.raw["cnf"]["jkt"].as_str().map(String::from);
+            token_cache().insert(key, (account.id, scopes.clone(), claims.exp, jkt.clone()));
+            (account.id, scopes, jkt)
         }
     };
+    if !crate::dpop::binds(jkt.as_deref()) {
+        tracing::debug!("access token refused: not sent as it's bound (DPoP)");
+        return None;
+    }
     // The account is re-read every time, so disabling it takes effect at once.
     let account = state.db.get_account(account_id).await.ok()??;
     account.active.then_some(Principal {
@@ -413,6 +426,7 @@ pub fn metadata(state: &State) -> Option<Value> {
         "authorization_servers": [o.issuer.trim().trim_end_matches('/')],
         "scopes_supported": SCOPES,
         "bearer_methods_supported": ["header"],
+        "dpop_signing_alg_values_supported": crate::dpop::ALGS,
         "resource_name": state.settings().branding.name.clone().unwrap_or_else(|| "Picacho Server".into()),
     }))
 }
