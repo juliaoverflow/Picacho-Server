@@ -155,7 +155,7 @@ pub(super) async fn caller(state: &State, headers: &HeaderMap, any_of: &[&str]) 
             "The access token is invalid, expired or revoked.",
         ));
     };
-    let c = Caller {
+    let mut c = Caller {
         ctx: Ctx {
             state: state.clone(),
             account: p.account,
@@ -168,6 +168,7 @@ pub(super) async fn caller(state: &State, headers: &HeaderMap, any_of: &[&str]) 
         scopes: p.scopes,
         external: p.external,
     };
+    c.ctx.reach.send = c.grants("mail.send");
     if !any_of.iter().any(|s| c.grants(s)) {
         return Err(err(
             StatusCode::FORBIDDEN,
@@ -199,7 +200,7 @@ async fn signed_in(state: &State, headers: &HeaderMap, cert: &crate::external::P
             created: HashMap::new(),
             using: vec![CORE.into(), MAIL.into(), SUBMISSION.into()],
             read_only: false,
-            reach: crate::auth::Reach::MAIL,
+            reach: crate::auth::Reach::ALL,
             view: None,
         },
         scopes: "jmap".into(),

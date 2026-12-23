@@ -29,6 +29,12 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     if name == "Core/echo" {
         return Ok(vec![(name.into(), args.clone())]);
     }
+    if !ctx.reach.settings && (name == "Identity/set" || ["VacationResponse/", "SieveScript/", "MaskedEmail/"].iter().any(|t| name.starts_with(t))) {
+        return Err(MethodError("forbidden", "This app wasn't given access to mail settings.".into()));
+    }
+    if !ctx.reach.send && matches!(name, "EmailSubmission/set" | "MDN/send") {
+        return Err(MethodError("forbidden", "This app wasn't given permission to send mail.".into()));
+    }
     if name.starts_with("VacationResponse/") || name.starts_with("SieveScript/") {
         return super::extra::call(ctx, name, args).await;
     }
@@ -1749,6 +1755,9 @@ async fn snippets(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
 /// Bytes for a JMAP blob id, if the account may read it.
 pub async fn blob_bytes(state: &State, a: &Account, reach: crate::auth::Reach, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
     if let Some(id) = num_id(blob, 'S') {
+        if !reach.settings {
+            return Ok(None);
+        }
         return Ok(state.db.sieve_script_by_id(a.id, id).await?.map(|s| s.content.into_bytes()));
     }
     if let Some(id) = num_id(blob, 'u') {

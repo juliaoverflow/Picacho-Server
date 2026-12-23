@@ -138,26 +138,36 @@ pub fn dav_access(scopes: &str, section: &str) -> Access {
     }
 }
 
-/// What a sign-in may reach over JMAP besides mail. Tokens made here with
-/// `jmap` reach all of it, as a password does. The identity provider's are
-/// held to their calendar and contacts scopes, as over DAV; it has none for
-/// files, so nobody consented to its tokens reading any.
+/// What a sign-in may do over JMAP besides reading and filing mail. Tokens
+/// made here with `jmap` may do all of it, as a password may. The identity
+/// provider's are held to their own scopes, as over SMTP, ManageSieve and
+/// DAV; it has none for files, so nobody consented to its tokens reading any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reach {
     pub calendars: Access,
     pub contacts: Access,
     pub files: Access,
+    /// Sending mail.
+    pub send: bool,
+    /// Filters, automatic replies, identities and masked addresses.
+    pub settings: bool,
 }
 
 impl Reach {
-    pub const ALL: Reach = Reach { calendars: Access::Write, contacts: Access::Write, files: Access::Write };
-    pub const MAIL: Reach = Reach { calendars: Access::None, contacts: Access::None, files: Access::None };
+    pub const ALL: Reach = Reach { calendars: Access::Write, contacts: Access::Write, files: Access::Write, send: true, settings: true };
+    pub const MAIL: Reach = Reach { calendars: Access::None, contacts: Access::None, files: Access::None, send: false, settings: false };
 
     pub fn of(scopes: &str) -> Reach {
         if !scopes.split([',', ' ']).any(|s| s == crate::resource::EXTERNAL) {
             return Reach::ALL;
         }
-        Reach { calendars: dav_access(scopes, "calendars"), contacts: dav_access(scopes, "addressbooks"), files: Access::None }
+        Reach {
+            calendars: dav_access(scopes, "calendars"),
+            contacts: dav_access(scopes, "addressbooks"),
+            files: Access::None,
+            send: access(scopes, Service::Smtp) == Access::Write,
+            settings: access(scopes, Service::Sieve) == Access::Write,
+        }
     }
 
     /// Access to what's in one DAV section.

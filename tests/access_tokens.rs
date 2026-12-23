@@ -497,6 +497,38 @@ async fn provisioning_and_protocol_access() {
         }
     }
 
+    // Sending and mail settings: each by its own scope, as over SMTP and ManageSieve.
+    let uses = ["core", "mail", "submission", "vacationresponse", "sieve", "mdn"].map(|c| format!("urn:ietf:params:jmap:{c}")).into_iter().chain(["https://www.fastmail.com/dev/maskedemail".to_string()]).collect::<Vec<_>>();
+    let script = s.state.db.sieve_put(person.id, "mine", "keep;").await.unwrap();
+    for (scopes, send, settings) in [(mail.to_string(), false, false), (format!("{mail} mail.send"), true, false), (format!("{mail} mail.settings"), false, true), (format!("{mail} mail.send mail.settings"), true, true)] {
+        let t = idp.token("user-sam", &scopes);
+        let post = |calls: Value| http.post(&url).bearer_auth(&t).json(&json!({"using": uses, "methodCalls": calls})).send();
+        let r: Value = post(json!([["Mailbox/get", {"accountId": aid}, "0"]])).await.unwrap().json().await.unwrap();
+        let mb = r["methodResponses"][0][1]["list"][0]["id"].as_str().unwrap().to_string();
+        let r: Value = post(json!([
+            ["Email/set", {"accountId": aid, "create": {"d": {"mailboxIds": {mb: true}, "from": [{"email": "sam@sonoran.exchange"}], "to": [{"email": "sam@sonoran.exchange"}], "subject": "x", "bodyValues": {"1": {"value": "x"}}, "textBody": [{"partId": "1", "type": "text/plain"}]}}}, "0"],
+            ["EmailSubmission/set", {"accountId": aid, "create": {"s": {"emailId": "#d", "identityId": format!("i{}", person.id)}}}, "1"],
+            ["MDN/send", {"accountId": aid, "identityId": format!("i{}", person.id), "send": {}}, "2"],
+            ["VacationResponse/set", {"accountId": aid, "update": {"singleton": {"isEnabled": true, "textBody": "x"}}}, "3"],
+            ["SieveScript/get", {"accountId": aid}, "4"],
+            ["MaskedEmail/get", {"accountId": aid}, "5"],
+            ["Identity/set", {"accountId": aid, "update": {}}, "6"],
+            ["Identity/get", {"accountId": aid}, "7"],
+        ])).await.unwrap().json().await.unwrap();
+        for (i, may) in [(0, true), (1, send), (2, send), (3, settings), (4, settings), (5, settings), (6, settings), (7, true)] {
+            let a = &r["methodResponses"][i];
+            assert_eq!(a[0] != "error", may, "{scopes}: {a}");
+            assert!(may || a[1]["type"] == "forbidden", "{scopes}: {a}");
+        }
+        assert_eq!(r["methodResponses"][1][1]["created"]["s"].is_object(), send, "{scopes}: {r}");
+        let got = http.get(format!("{}/jmap/download/{aid}/S{script}/x", s.base)).bearer_auth(&t).send().await.unwrap();
+        assert_eq!(got.status().as_u16(), if settings { 200 } else { 404 }, "{scopes}");
+        let session: Value = http.get(format!("{}/.well-known/jmap", s.base)).bearer_auth(&t).send().await.unwrap().json().await.unwrap();
+        for (cap, may) in [(&uses[2], send), (&uses[3], settings), (&uses[4], settings), (&uses[6], settings)] {
+            assert_eq!(session["accounts"][&aid]["accountCapabilities"].get(cap).is_some(), may, "{scopes}: {cap}");
+        }
+    }
+
     // A calendar someone shares: the same scope, and without it, no account.
     let boss = "postmaster@sonoran.exchange";
     let theirs = |m: &str, path: &str| http.request(reqwest::Method::from_bytes(m.as_bytes()).unwrap(), format!("{}/dav/{path}", s.base)).basic_auth(boss, Some("Correct-Horse-9"));

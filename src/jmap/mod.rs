@@ -355,8 +355,10 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         session["accounts"][&own]["accountCapabilities"][FILENODE] = f;
         session["primaryAccounts"][FILENODE] = json!(own);
     }
-    let hidden = [(reach.calendars, CALENDARS), (reach.calendars, TASKS), (reach.calendars, PRINCIPALS_AVAILABILITY), (reach.contacts, CONTACTS)];
-    for (_, cap) in hidden.iter().filter(|(a, _)| *a == crate::auth::Access::None) {
+    let none = crate::auth::Access::None;
+    let (calendars, contacts) = (reach.calendars > none, reach.contacts > none);
+    let offered = [(calendars, CALENDARS), (calendars, TASKS), (calendars, PRINCIPALS_AVAILABILITY), (contacts, CONTACTS), (reach.send, SUBMISSION), (reach.settings, VACATION), (reach.settings, SIEVE), (reach.settings, MASKED_EMAIL)];
+    for (_, cap) in offered.iter().filter(|(on, _)| !on) {
         let own = account_id(&a);
         for listed in ["/capabilities".to_string(), "/primaryAccounts".into(), format!("/accounts/{own}/accountCapabilities")] {
             if let Some(o) = session.pointer_mut(&listed).and_then(Value::as_object_mut) {

@@ -330,7 +330,7 @@ pub async fn email_copy(ctx: &mut Ctx, args: &Value) -> R {
 /// where that can be avoided.
 async fn blob_exists(ctx: &Ctx, a: &Account, blob: &str) -> anyhow::Result<bool> {
     if let Some(id) = num_id(blob, 'S') {
-        return Ok(ctx.state.db.sieve_script_by_id(a.id, id).await?.is_some());
+        return Ok(ctx.reach.settings && ctx.state.db.sieve_script_by_id(a.id, id).await?.is_some());
     }
     if let Some(id) = num_id(blob, 'u') {
         return Ok(ctx.state.db.upload(a.id, id).await?.is_some());
