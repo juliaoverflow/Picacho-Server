@@ -418,7 +418,7 @@ pub fn ctx_for(ctx: &Ctx, owner: Account, view: SharedView) -> Ctx {
 
 /// A Ctx for `account`: the sign-in's own (no `view`), or a shared one.
 pub fn ctx_in(ctx: &Ctx, account: Account, view: Option<SharedView>) -> Ctx {
-    Ctx { state: ctx.state.clone(), account, created: ctx.created.clone(), using: ctx.using.clone(), read_only: ctx.read_only, view: view.map(Arc::new) }
+    Ctx { state: ctx.state.clone(), account, created: ctx.created.clone(), using: ctx.using.clone(), read_only: ctx.read_only, files: ctx.files, view: view.map(Arc::new) }
 }
 
 /// A method called on a shared account; what isn't here isn't offered.

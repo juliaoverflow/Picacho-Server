@@ -43,6 +43,9 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     if name.starts_with("FileNode/") {
         need(super::FILENODE)?;
         ctx.check_account(args)?;
+        if !ctx.files {
+            return Err(MethodError("accountNotSupportedByMethod", "This app wasn't given access to files.".into()));
+        }
         if ctx.read_only && matches!(name, "FileNode/set" | "FileNode/copy") {
             return Err(MethodError("forbidden", "This token has read-only access.".into()));
         }
@@ -2201,7 +2204,9 @@ async fn quota_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
         all.push(json!({"id": "q1", "resourceType": "count", "used": count, "hardLimit": limit,
             "scope": "account", "name": "Mail messages", "types": ["Email"], "warnLimit": Value::Null, "softLimit": Value::Null}));
     }
-    all.extend(super::filenode::quota(&ctx.state, &a).await?);
+    if ctx.files {
+        all.extend(super::filenode::quota(&ctx.state, &a).await?);
+    }
     let ids = ids_arg(ctx, args)?;
     let (list, not_found): (Vec<Value>, Vec<String>) = match ids {
         None => (all, vec![]),

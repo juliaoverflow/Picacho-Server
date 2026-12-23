@@ -272,10 +272,14 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
     if let Some(k) = push::application_server_key(&state).await {
         caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
     }
-    let files = filenode::capability(&state, &a).await.unwrap_or_else(|e| {
-        tracing::warn!("jmap: files of {}: {e:#}", a.id);
+    let files = if filenode::allowed(&headers) {
+        filenode::capability(&state, &a).await.unwrap_or_else(|e| {
+            tracing::warn!("jmap: files of {}: {e:#}", a.id);
+            None
+        })
+    } else {
         None
-    });
+    };
     if files.is_some() {
         caps[FILENODE] = json!({});
     }
@@ -403,6 +407,8 @@ pub struct Ctx {
     pub using: Vec<String>,
     /// `jmap:read` tokens may not change anything.
     pub read_only: bool,
+    /// The sign-in reaches the person's files (`filenode::allowed`).
+    pub files: bool,
     /// Set when `account` is another's, shared with the sign-in: the
     /// mailboxes it may see and what it may do in them (`shared.rs`).
     pub view: Option<std::sync::Arc<shared::SharedView>>,
@@ -490,7 +496,7 @@ async fn api(
         Ok(v) => v,
         Err(e) => return problem(StatusCode::BAD_REQUEST, "urn:ietf:params:jmap:error:notJSON", &e.to_string()),
     };
-    match process(&state, account, level, &req).await {
+    match process(&state, account, level, filenode::allowed(&headers), &req).await {
         Ok(out) => Json(out).into_response(),
         Err((kind, detail)) => problem(StatusCode::BAD_REQUEST, kind, &detail),
     }
@@ -498,7 +504,7 @@ async fn api(
 
 /// Run a JMAP request object (HTTP POST or a WebSocket Request). An error
 /// is a request-level problem: (type, detail).
-pub async fn process(state: &State, account: Account, level: crate::auth::Access, req: &Value) -> Result<Value, (&'static str, String)> {
+pub async fn process(state: &State, account: Account, level: crate::auth::Access, files: bool, req: &Value) -> Result<Value, (&'static str, String)> {
     let (Some(using), Some(calls)) = (req.get("using").and_then(|v| v.as_array()), req.get("methodCalls").and_then(|v| v.as_array())) else {
         return Err(("urn:ietf:params:jmap:error:notRequest", "using and methodCalls are required".into()));
     };
@@ -511,7 +517,7 @@ pub async fn process(state: &State, account: Account, level: crate::auth::Access
     if calls.len() > MAX_CALLS {
         return Err(("urn:ietf:params:jmap:error:limit", "Too many method calls".into()));
     }
-    let mut ctx = Ctx { state: state.clone(), account, created: HashMap::new(), using, read_only: level == crate::auth::Access::Read, view: None };
+    let mut ctx = Ctx { state: state.clone(), account, created: HashMap::new(), using, read_only: level == crate::auth::Access::Read, files, view: None };
     if let Some(c) = req.get("createdIds").and_then(|v| v.as_object()) {
         for (k, v) in c {
             if let Some(v) = v.as_str() {

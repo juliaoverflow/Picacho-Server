@@ -421,6 +421,18 @@ async fn provisioning_and_protocol_access() {
         .unwrap()
         .contains("oauth-protected-resource"));
 
+    // Files: no scope of the provider's covers them, as a bearer token or as a password.
+    let files = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:filenode"], "methodCalls": [["FileNode/query", {"accountId": aid}, "0"]]});
+    let whole = idp.token("user-sam", "mail.read mail.labels mail.compose mail.send mail.settings calendar.write contacts.write");
+    let url = format!("{}/jmap/api", s.base);
+    for r in [http.post(&url).bearer_auth(&whole), http.post(&url).basic_auth("sam@sonoran.exchange", Some(&whole))] {
+        let r: Value = r.json(&files).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["methodResponses"][0][1]["type"], "accountNotSupportedByMethod", "{r}");
+    }
+    let session: Value = http.get(format!("{}/.well-known/jmap", s.base)).bearer_auth(&whole).send().await.unwrap().json().await.unwrap();
+    assert!(session["capabilities"]["urn:ietf:params:jmap:mail"].is_object(), "{session}");
+    assert!(session["capabilities"].get("urn:ietf:params:jmap:filenode").is_none(), "{session}");
+
     // DAV: calendar scope reaches calendars only.
     let cal = idp.token("user-sam", "calendar.write contacts.read");
     let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:ev1\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270105T100000Z\r\nDURATION:PT1H\r\nSUMMARY:Planning\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
