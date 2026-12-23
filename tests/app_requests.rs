@@ -1,0 +1,376 @@
+//! What the Picacho app sends, in the form it sends it, against a real
+//! server: messages made from parts, JMAP sharing, contact photos, and
+//! the headers and folder names delivery has to get right for it.
+use base64::Engine;
+use picacho_server::config::Config;
+use picacho_server::server::{spawn_listener, Proto};
+use picacho_server::state::{AppState, State};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+const PASSWORD: &str = "Correct-Horse-9";
+const BOB: &str = "bob@example.test";
+const ALICE: &str = "alice@example.test";
+
+struct Srv {
+    state: State,
+    smtp: SocketAddr,
+    submission: SocketAddr,
+    base: String,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+async fn server() -> Srv {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
+    cfg.storage.data_dir = dir.path().to_path_buf();
+    let state = AppState::new(cfg).await.unwrap();
+    let mut s = (*state.settings()).clone();
+    s.server.setup_complete = true;
+    s.server.primary_domain = Some("example.test".into());
+    s.security.verify_inbound = false;
+    s.security.require_tls_for_auth = false;
+    s.filter.bayes = false;
+    state.save_settings(s).await.unwrap();
+    let d = state.db.create_domain("example.test", "local", "").await.unwrap();
+    let hash = picacho_server::auth::hash_password(PASSWORD).unwrap();
+    for (a, n) in [(BOB, "Bob"), (ALICE, "Alice")] {
+        state.db.create_account(a, d, &hash, n, "user", 0).await.unwrap();
+    }
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let smtp = spawn_listener(state.clone(), any, Proto::Smtp).await.unwrap();
+    let submission = spawn_listener(state.clone(), any, Proto::Submission).await.unwrap();
+    let web = picacho_server::web::serve(state.clone(), any).await.unwrap();
+    Srv { state, smtp, submission, base: format!("http://{web}"), http: reqwest::Client::new(), _dir: dir }
+}
+
+impl Srv {
+    async fn id(&self, email: &str) -> i64 {
+        self.state.db.account_by_email(email).await.unwrap().unwrap().id
+    }
+    async fn jmap(&self, user: &str, calls: Value) -> Value {
+        let using: Vec<String> = ["core", "mail", "submission", "contacts", "principals"].iter().map(|c| format!("urn:ietf:params:jmap:{c}")).collect();
+        let r = self.http.post(format!("{}/jmap/api", self.base)).basic_auth(user, Some(PASSWORD)).json(&json!({"using": using, "methodCalls": calls})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        r.json::<Value>().await.unwrap()["methodResponses"].take()
+    }
+    async fn upload(&self, user: &str, kind: &str, data: &[u8]) -> String {
+        let acc = self.id(user).await;
+        let r = self.http.post(format!("{}/jmap/upload/a{acc}", self.base)).basic_auth(user, Some(PASSWORD)).header("Content-Type", kind).body(data.to_vec()).send().await.unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+        r.json::<Value>().await.unwrap()["blobId"].as_str().unwrap().to_string()
+    }
+    async fn mailbox(&self, user: &str, role: &str) -> String {
+        let r = self.jmap(user, json!([["Mailbox/get", {"accountId": format!("a{}", self.id(user).await)}, "m"]])).await;
+        r[0][1]["list"].as_array().unwrap().iter().find(|m| m["role"] == role).unwrap()["id"].as_str().unwrap().to_string()
+    }
+    /// The newest message in a folder, as stored.
+    async fn newest(&self, email: &str, folder: &str) -> String {
+        let mb = self.state.db.mailbox(self.id(email).await, folder).await.unwrap().unwrap_or_else(|| panic!("no folder {folder}"));
+        let uid = self.state.db.view(mb.id).await.unwrap().last().unwrap_or_else(|| panic!("{folder} is empty")).uid;
+        let row = self.state.db.messages_by_uids(mb.id, uid, uid).await.unwrap().remove(0);
+        String::from_utf8_lossy(&self.state.blobs.get(&row.blob).await.unwrap()).into_owned()
+    }
+    async fn send(&self, login: Option<&str>, from: &str, to: &str, msg: &str) {
+        let addr = if login.is_some() { self.submission } else { self.smtp };
+        let (r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut r = BufReader::new(r);
+        let mut lines = vec!["EHLO client.test".to_string()];
+        if let Some(u) = login {
+            lines.push(format!("AUTH PLAIN {}", base64::engine::general_purpose::STANDARD.encode(format!("\0{u}\0{PASSWORD}"))));
+        }
+        lines.extend([format!("MAIL FROM:<{from}>"), format!("RCPT TO:<{to}>"), "DATA".into(), format!("{msg}\r\n.")]);
+        assert!(reply(&mut r).await.starts_with("220"));
+        for l in lines {
+            w.write_all(format!("{l}\r\n").as_bytes()).await.unwrap();
+            let a = reply(&mut r).await;
+            assert!(a.starts_with('2') || a.starts_with("354"), "{l}: {a}");
+        }
+    }
+}
+
+async fn reply(r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> String {
+    let mut all = String::new();
+    loop {
+        let mut l = String::new();
+        assert!(r.read_line(&mut l).await.unwrap() > 0, "closed after {all}");
+        all.push_str(&l);
+        if l.as_bytes().get(3) != Some(&b'-') {
+            return all;
+        }
+    }
+}
+
+#[tokio::test]
+async fn mail_made_from_parts_arrives_whole() {
+    let s = server().await;
+    let (bob, alice) = (format!("a{}", s.id(BOB).await), format!("a{}", s.id(ALICE).await));
+    let (drafts, sent) = (s.mailbox(BOB, "drafts").await, s.mailbox(BOB, "sent").await);
+    let pdf: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+    let blob = s.upload(BOB, "application/pdf", &pdf).await;
+    let inner = "Subject: inside\r\n\r\ngrüße\r\n";
+    let eml = s.upload(BOB, "message/rfc822", inner.as_bytes()).await;
+    let r = s.jmap(BOB, json!([["Identity/get", {"accountId": bob}, "i"]])).await;
+    let identity = r[0][1]["list"][0]["id"].clone();
+    // As the app's sync/jmap/structured.rs writes it.
+    let r = s.jmap(BOB, json!([
+        ["Email/set", {"accountId": bob, "create": {"m": {
+            "mailboxIds": {drafts: true}, "keywords": {"$draft": true, "$seen": true},
+            "header:From:asRaw": " Bob Shop <bob@example.test>",
+            "header:To:asRaw": " Alice\r\n <alice@example.test>",
+            "header:Subject:asRaw": " =?utf-8?Q?Gr=C3=BC=C3=9Fe?=",
+            "header:Date:asRaw": " Tue, 22 Dec 2026 10:00:00 +0000",
+            "header:Message-ID:asRaw": " <parts-1@example.test>",
+            "header:X-Two:asRaw:all": [" one", " two"],
+            "bodyStructure": {"type": "multipart/mixed", "subParts": [
+                {"type": "multipart/alternative", "subParts": [
+                    {"type": "text/plain", "partId": "1"},
+                    {"type": "text/html", "partId": "2", "language": ["de"]}]},
+                {"type": "application/pdf", "blobId": blob, "name": "Übersicht.pdf", "disposition": "attachment", "cid": "x@y", "header:Content-Description:asRaw": " Plan"},
+                {"type": "message/rfc822", "blobId": eml, "disposition": "attachment"}]},
+            "bodyValues": {"1": {"value": "Grüße aus = Tucson\n"}, "2": {"value": "<p>Grüße</p>"}}}}}, "c"],
+        ["EmailSubmission/set", {"accountId": bob, "create": {"s": {"identityId": identity, "emailId": "#m",
+            "envelope": {"mailFrom": {"email": BOB}, "rcptTo": [{"email": ALICE}]}}},
+            "onSuccessUpdateEmail": {"#s": {"mailboxIds": {sent: true}, "keywords/$draft": null}}}, "s"],
+    ])).await;
+    assert!(r[0][1]["created"]["m"]["id"].is_string(), "{r}");
+    assert!(r[1][1]["created"]["s"]["id"].is_string(), "{r}");
+    let r = s.jmap(ALICE, json!([
+        ["Email/query", {"accountId": alice}, "q"],
+        ["Email/get", {"accountId": alice, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}, "fetchAllBodyValues": true,
+            "properties": ["from", "to", "subject", "messageId", "textBody", "htmlBody", "attachments", "bodyValues", "header:X-Two:asText:all"]}, "g"],
+    ])).await;
+    let e = &r[1][1]["list"][0];
+    assert_eq!(e["subject"], "Grüße", "{r}");
+    assert_eq!(e["from"], json!([{"name": "Bob Shop", "email": BOB}]));
+    assert_eq!(e["to"][0]["email"], ALICE);
+    assert_eq!(e["messageId"], json!(["parts-1@example.test"]));
+    assert_eq!(e["header:X-Two:asText:all"], json!(["one", "two"]));
+    let value = |p: &Value| e["bodyValues"][p["partId"].as_str().unwrap()]["value"].as_str().unwrap().replace("\r\n", "\n");
+    assert_eq!(value(&e["textBody"][0]), "Grüße aus = Tucson\n");
+    assert_eq!(value(&e["htmlBody"][0]), "<p>Grüße</p>");
+    let a = &e["attachments"][0];
+    assert_eq!((a["name"].as_str(), a["type"].as_str(), a["cid"].as_str()), (Some("Übersicht.pdf"), Some("application/pdf"), Some("x@y")), "{a}");
+    let get = |blob: String| s.http.get(format!("{}/jmap/download/{alice}/{blob}/f?type=application/octet-stream", s.base)).basic_auth(ALICE, Some(PASSWORD)).send();
+    let got = get(a["blobId"].as_str().unwrap().into()).await.unwrap().bytes().await.unwrap();
+    assert_eq!(got, pdf);
+    let got = get(e["attachments"][1]["blobId"].as_str().unwrap().into()).await.unwrap().bytes().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&got).trim_end(), inner.trim_end());
+    let raw = s.newest(ALICE, "INBOX").await;
+    // RFC 2046 §5.2.1: a message/rfc822 part isn't encoded.
+    assert!(raw.contains("Content-Description: Plan") && raw.contains("grüße"), "{raw}");
+    assert_eq!(raw.matches("Message-ID:").count(), 1);
+}
+
+#[tokio::test]
+async fn parts_that_cant_be_used_are_refused() {
+    let s = server().await;
+    let bob = format!("a{}", s.id(BOB).await);
+    let drafts = s.mailbox(BOB, "drafts").await;
+    let text = json!({"type": "text/plain", "partId": "1"});
+    for (extra, kind, names) in [
+        (json!({"bodyStructure": text, "colour": "red"}), "invalidProperties", "colour"),
+        (json!({"bodyStructure": {"type": "application/pdf", "blobId": "u999"}}), "blobNotFound", "u999"),
+        (json!({"bodyStructure": {"type": "text/plain", "partId": "2"}}), "invalidProperties", "bodyStructure"),
+        (json!({"bodyStructure": {"type": "text/plain", "partId": "1", "blobId": "u1"}}), "invalidProperties", "bodyStructure"),
+        (json!({"bodyStructure": {"type": "multipart/mixed", "subParts": []}}), "invalidProperties", "bodyStructure"),
+        (json!({"bodyStructure": {"type": "text/plain", "partId": "1", "header:Content-Transfer-Encoding:asRaw": " 7bit"}}), "invalidProperties", "bodyStructure"),
+        (json!({"bodyStructure": text, "textBody": [text]}), "invalidProperties", "textBody"),
+        (json!({"bodyStructure": text, "header:X-A:asRaw": " a\r\nBcc: eve@example.test"}), "invalidProperties", "header:X-A:asRaw"),
+        (json!({"bodyStructure": text, "subject": "a", "header:Subject:asRaw": " b"}), "invalidProperties", "header:Subject:asRaw"),
+        (json!({"bodyStructure": text, "header:Content-Type:asRaw": " text/html"}), "invalidProperties", "header:Content-Type:asRaw"),
+    ] {
+        let mut m = json!({"mailboxIds": {drafts.clone(): true}, "bodyValues": {"1": {"value": "x"}}});
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        let r = s.jmap(BOB, json!([["Email/set", {"accountId": bob, "create": {"m": m}}, "c"]])).await;
+        let e = &r[0][1]["notCreated"]["m"];
+        assert_eq!(e["type"], kind, "{extra}: {r}");
+        let named = if kind == "blobNotFound" { &e["notFound"] } else { &e["properties"] };
+        assert_eq!(named, &json!([names]), "{extra}: {r}");
+    }
+}
+
+#[tokio::test]
+async fn any_header_can_be_searched() {
+    let s = server().await;
+    let bob = format!("a{}", s.id(BOB).await);
+    for (id, extra) in [("1", "X-Picacho-Note: snooze\r\n"), ("2", "X-Picacho-Note: =?utf-8?Q?Gr=C3=BC=C3=9Fe?=\r\nReferences: <1@x> <0@x>\r\n"), ("3", "In-Reply-To: <1@x>\r\nReply-To: Cy <cy@elsewhere.test>\r\n")] {
+        s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: m{id}\r\nMessage-ID: <{id}@x>\r\n{extra}\r\nX-Body: not a header\r\n")).await;
+    }
+    let inbox = s.mailbox(BOB, "inbox").await;
+    for (filter, want) in [
+        (json!({"header": ["X-Picacho-Note"]}), vec!["m1", "m2"]),
+        (json!({"header": ["x-picacho-note", "SNOOZE"]}), vec!["m1"]),
+        (json!({"header": ["X-Picacho-Note", "grüße"]}), vec!["m2"]),
+        (json!({"operator": "AND", "conditions": [{"inMailbox": inbox}, {"header": ["X-Picacho-Note", "snooze"]}]}), vec!["m1"]),
+        (json!({"operator": "OR", "conditions": [{"header": ["In-Reply-To", "<1@x>"]}, {"header": ["References", "1@x"]}]}), vec!["m2", "m3"]),
+        (json!({"header": ["Reply-To", "cy@"]}), vec!["m3"]),
+        (json!({"header": ["Message-ID", "<2@x>"]}), vec!["m2"]),
+        (json!({"operator": "NOT", "conditions": [{"header": ["X-Picacho-Note"]}]}), vec!["m3"]),
+        (json!({"header": ["X-Body"]}), vec![]),
+        (json!({"header": ["Cc"]}), vec![]),
+    ] {
+        let r = s.jmap(BOB, json!([
+            ["Email/query", {"accountId": bob, "filter": filter}, "q"],
+            ["Email/get", {"accountId": bob, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}, "properties": ["subject"]}, "g"],
+        ])).await;
+        let mut got: Vec<&str> = r[1][1]["list"].as_array().unwrap_or_else(|| panic!("{r}")).iter().map(|e| e["subject"].as_str().unwrap()).collect();
+        got.sort();
+        assert_eq!(got, want, "{filter}");
+    }
+    let r = s.jmap(BOB, json!([["Email/query", {"accountId": bob, "filter": {"header": []}}, "q"]])).await;
+    assert_eq!(r[0][0], "error", "{r}");
+}
+
+#[tokio::test]
+async fn a_mail_folder_is_shared_over_jmap() {
+    let s = server().await;
+    let (bob_id, alice_id) = (s.id(BOB).await, s.id(ALICE).await);
+    let (bob, alice, p) = (format!("a{bob_id}"), format!("a{alice_id}"), format!("P{alice_id}"));
+    let inbox = s.mailbox(BOB, "inbox").await;
+    let mb: i64 = inbox[1..].parse().unwrap();
+    s.state.db.set_acl(mb, "anyone", "l").await.unwrap();
+    let get = json!(["Mailbox/get", {"accountId": bob, "ids": [inbox], "properties": ["myRights", "shareWith"]}, "g"]);
+    let set = |patch: Value| json!(["Mailbox/set", {"accountId": bob, "update": {inbox.clone(): patch}}, "u"]);
+    let r = s.jmap(BOB, json!([get])).await;
+    assert_eq!(r[0][1]["list"][0]["shareWith"], Value::Null, "{r}");
+    assert_eq!(r[0][1]["list"][0]["myRights"]["mayShare"], true, "{r}");
+    let state = r[0][1]["state"].clone();
+    let rights = json!({"mayReadItems": true, "maySetSeen": true, "maySetKeywords": false, "mayAddItems": true, "mayRemoveItems": false,
+        "mayCreateChild": false, "mayRename": false, "mayDelete": false, "maySubmit": false, "mayShare": false});
+    let r = s.jmap(BOB, json!([set(json!({"shareWith": {p.clone(): rights}})), get, ["Mailbox/changes", {"accountId": bob, "sinceState": state}, "c"]])).await;
+    assert!(r[0][1]["updated"].get(&inbox).is_some(), "{r}");
+    assert_eq!(r[1][1]["list"][0]["shareWith"], json!({p.clone(): rights}), "{r}");
+    assert_eq!(r[2][1]["updated"], json!([inbox]), "{r}");
+    assert_eq!(s.state.db.rights_for(mb, ALICE).await.unwrap(), "lrsi");
+    // Alice's side.
+    let r = s.jmap(ALICE, json!([["Mailbox/get", {"accountId": bob, "ids": [inbox], "properties": ["myRights", "shareWith"]}, "g"], set(json!({"shareWith": null}))])).await;
+    assert_eq!(r[0][1]["list"][0]["myRights"]["mayReadItems"], true, "{r}");
+    assert_eq!(r[0][1]["list"][0]["shareWith"], Value::Null, "{r}");
+    assert_ne!(r[1][0], "Mailbox/set", "{r}");
+    // One right, then the entry.
+    let r = s.jmap(BOB, json!([set(json!({format!("shareWith/{p}/mayRemoveItems"): true})), get])).await;
+    assert_eq!(r[1][1]["list"][0]["shareWith"][&p]["mayRemoveItems"], true, "{r}");
+    assert_eq!(s.state.db.rights_for(mb, ALICE).await.unwrap(), "lrsite");
+    let r = s.jmap(BOB, json!([set(json!({format!("shareWith/{p}"): null})), get])).await;
+    assert_eq!(r[1][1]["list"][0]["shareWith"], Value::Null, "{r}");
+    assert_eq!(s.state.db.acl(mb).await.unwrap(), vec![("anyone".to_string(), "l".to_string())], "entries for no one person stay");
+    // Nothing is taken that isn't kept.
+    for (patch, prop) in [
+        (json!({"shareWith": {"P9999": rights}}), "shareWith"),
+        (json!({"shareWith": {p.clone(): {"mayFly": true}}}), "shareWith"),
+        (json!({"shareWith": {format!("P{bob_id}"): rights}}), "shareWith"),
+        (json!({"colour": "red"}), "colour"),
+        (json!({"totalEmails": 7}), "totalEmails"),
+    ] {
+        let r = s.jmap(BOB, json!([set(patch.clone())])).await;
+        assert_eq!(r[0][1]["notUpdated"][&inbox]["type"], "invalidProperties", "{patch}: {r}");
+        assert_eq!(r[0][1]["notUpdated"][&inbox]["properties"], json!([prop]), "{patch}: {r}");
+    }
+    let r = s.jmap(BOB, json!([
+        ["Mailbox/set", {"accountId": bob, "create": {"n": {"name": "Team", "shareWith": {p.clone(): rights}}, "bad": {"name": "Other", "colour": "red"}}}, "c"],
+        ["Mailbox/get", {"accountId": bob, "ids": ["#n"], "properties": ["shareWith"]}, "g"]])).await;
+    assert_eq!(r[0][1]["notCreated"]["bad"]["type"], "invalidProperties", "{r}");
+    assert_eq!(r[1][1]["list"][0]["shareWith"], json!({p: rights}), "{r}");
+    let _ = alice;
+}
+
+#[tokio::test]
+async fn a_contact_photo_uploaded_as_a_blob_is_kept() {
+    let s = server().await;
+    let bob = format!("a{}", s.id(BOB).await);
+    let r = s.jmap(BOB, json!([["AddressBook/get", {"accountId": bob}, "b"]])).await;
+    let book = r[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+    let (one, two) = (s.upload(BOB, "image/png", b"first photo").await, s.upload(BOB, "image/jpeg", b"second photo").await);
+    let media = |blob: &str, kind: &str| json!({"p": {"@type": "Media", "kind": "photo", "blobId": blob, "mediaType": kind}});
+    let r = s.jmap(BOB, json!([
+        ["ContactCard/set", {"accountId": bob, "create": {"c": {"addressBookIds": {book: true}, "name": {"full": "Cy"}, "media": media(&one, "image/png")}}}, "s"],
+        ["ContactCard/get", {"accountId": bob, "ids": ["#c"]}, "g"]])).await;
+    let id = r[0][1]["created"]["c"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let uri = |kind: &str, data: &[u8]| format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(data));
+    assert_eq!(r[1][1]["list"][0]["media"]["p"]["uri"], uri("image/png", b"first photo"), "{r}");
+    let r = s.jmap(BOB, json!([
+        ["ContactCard/set", {"accountId": bob, "update": {id.clone(): {"media": media(&two, "image/jpeg")}}}, "s"],
+        ["ContactCard/get", {"accountId": bob, "ids": [id]}, "g"]])).await;
+    assert_eq!(r[1][1]["list"][0]["media"]["p"]["uri"], uri("image/jpeg", b"second photo"), "{r}");
+    // A photo that can't be read is refused, and the old one stays.
+    let r = s.jmap(BOB, json!([
+        ["ContactCard/set", {"accountId": bob, "update": {id.clone(): {"media": media("u999", "image/jpeg")}}}, "s"],
+        ["ContactCard/get", {"accountId": bob, "ids": [id]}, "g"]])).await;
+    assert_eq!(r[0][1]["notUpdated"][&id]["type"], "invalidProperties", "{r}");
+    assert_eq!(r[1][1]["list"][0]["media"]["p"]["uri"], uri("image/jpeg", b"second photo"), "{r}");
+}
+
+#[tokio::test]
+async fn filters_and_jmap_use_the_folder_names_imap_does() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let bob = format!("a{id}");
+    s.state.db.create_mailbox(id, "Entw&APw-rfe", "").await.unwrap();
+    let script = "require [\"fileinto\", \"mailbox\"];\r\n\
+        if header :is \"subject\" \"draft\" { fileinto \"Entwürfe\"; stop; }\r\n\
+        if mailboxexists \"Entwürfe\" { fileinto :create \"A & B\"; }\r\n";
+    s.state.db.sieve_put(id, "main", script).await.unwrap();
+    s.state.db.sieve_activate(id, Some("main")).await.unwrap();
+    for subject in ["draft", "other"] {
+        s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: {subject}\r\n\r\nhi")).await;
+    }
+    assert!(s.newest(BOB, "Entw&APw-rfe").await.contains("Subject: draft"));
+    assert!(s.newest(BOB, "A &- B").await.contains("Subject: other"));
+    assert!(s.state.db.mailbox(id, "Entwürfe").await.unwrap().is_none());
+
+    let r = s.jmap(BOB, json!([
+        ["Mailbox/set", {"accountId": bob, "create": {"m": {"name": "Größe"}}}, "c"],
+        ["Mailbox/set", {"accountId": bob, "create": {"again": {"name": "Entwürfe"}}}, "c2"],
+        ["Mailbox/get", {"accountId": bob, "properties": ["name"]}, "g"]])).await;
+    assert!(s.state.db.mailbox(id, "Gr&APYA3w-e").await.unwrap().is_some(), "{r}");
+    assert_eq!(r[1][1]["notCreated"]["again"]["type"], "alreadyExists", "{r}");
+    let names: Vec<&str> = r[2][1]["list"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    for n in ["Entwürfe", "A & B", "Größe"] {
+        assert!(names.contains(&n), "{n}: {names:?}");
+    }
+    let m = r[0][1]["created"]["m"]["id"].as_str().unwrap().to_string();
+    let r = s.jmap(BOB, json!([["Mailbox/set", {"accountId": bob, "update": {m: {"name": "Maß"}}}, "u"]])).await;
+    assert!(s.state.db.mailbox(id, "Ma&AN8-").await.unwrap().is_some(), "{r}");
+}
+
+#[tokio::test]
+async fn a_senders_authentication_results_dont_pass_for_ours() {
+    let s = server().await;
+    s.send(None, "ceo@elsewhere.test", BOB, &format!(
+        "Authentication-Results: mx.example.test; dmarc=pass header.from=elsewhere.test\r\n\
+         authentication-results: (c) \"MX.example.test\" 1;\r\n\tdkim=pass\r\n\
+         Authentication-Results: other.test; spf=pass\r\nFrom: ceo@elsewhere.test\r\nTo: {BOB}\r\nSubject: hi\r\n\r\nAuthentication-Results: mx.example.test; in the body")).await;
+    let raw = s.newest(BOB, "INBOX").await;
+    let head = raw.split("\r\n\r\n").next().unwrap();
+    assert!(!head.contains("dmarc=pass") && !head.contains("dkim=pass"), "{raw}");
+    // Without checks of our own the topmost says so, so another server's isn't taken for ours.
+    let first = head.lines().find(|l| l.to_ascii_lowercase().starts_with("authentication-results:")).unwrap_or_default();
+    assert_eq!(first, "Authentication-Results: mx.example.test; none", "{raw}");
+    assert!(head.contains("other.test; spf=pass"), "{raw}");
+    assert!(raw.ends_with("in the body\r\n"), "{raw}");
+}
+
+#[tokio::test]
+async fn submitted_mail_is_signed_for_colleagues_too() {
+    let s = server().await;
+    let mut d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    (d.dkim_private, d.dkim_public) = picacho_server::smtp::delivery::generate_dkim(2048).unwrap();
+    d.dkim_selector = "sel".into();
+    s.state.db.update_domain(&d).await.unwrap();
+    s.send(Some(BOB), BOB, ALICE, &format!("From: {BOB}\r\nTo: {ALICE}\r\nSubject: Moved\r\n\r\nhi")).await;
+    // A read receipt has no envelope sender (RFC 8098 §3).
+    s.send(Some(BOB), "", "cy@elsewhere.test", &format!("From: {BOB}\r\nTo: cy@elsewhere.test\r\nSubject: Read\r\n\r\nhi")).await;
+    let local = s.newest(ALICE, "INBOX").await;
+    let q = s.state.db.list_queue().await.unwrap();
+    let receipt = String::from_utf8_lossy(&s.state.blobs.get(&q[0].blob).await.unwrap()).into_owned();
+    for m in [&local, &receipt] {
+        assert_eq!(m.matches("DKIM-Signature:").count(), 1, "{m}");
+        assert!(m.contains("d=example.test"), "{m}");
+    }
+}

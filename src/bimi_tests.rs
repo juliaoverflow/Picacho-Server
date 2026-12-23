@@ -465,3 +465,11 @@ async fn mail_through_cloudflare_gets_a_bimi_result() {
     let raw = b"From: <a@example.net>\r\n\r\nHi\r\n";
     assert_eq!(evaluate_relayed(&auth, raw, "a@example.net", "pass", "pass").await.verdict, Verdict::Skipped);
 }
+
+#[test]
+fn only_results_in_our_name_are_stripped() {
+    let raw = b"Authentication-Results: mx.a.test; dmarc=pass\r\nAUTHENTICATION-RESULTS: (a (b;) \\)) \"MX.a.test\" 1;\r\n\tspf=pass\r\nAuthentication-Results: mx.a.test.evil.test; dkim=pass\r\nAuthentication-Results: evil.test (mx.a.test); dkim=pass\r\nTo: b\r\n\r\nAuthentication-Results: mx.a.test; x";
+    let out = String::from_utf8(strip_own_results(raw, "mx.a.test").unwrap()).unwrap();
+    assert_eq!(out, "Authentication-Results: mx.a.test.evil.test; dkim=pass\r\nAuthentication-Results: evil.test (mx.a.test); dkim=pass\r\nTo: b\r\n\r\nAuthentication-Results: mx.a.test; x");
+    assert!(strip_own_results(b"To: b\r\n\r\nx", "mx.a.test").is_none());
+}

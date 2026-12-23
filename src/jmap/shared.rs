@@ -138,7 +138,7 @@ impl SharedView {
     pub fn my_rights(&self, mailbox: i64) -> Value {
         let read = self.can_read(mailbox);
         json!({"mayReadItems": read, "mayAddItems": false, "mayRemoveItems": self.can_remove(mailbox), "maySetSeen": false,
-            "maySetKeywords": false, "mayCreateChild": false, "mayRename": false, "mayDelete": false, "maySubmit": false})
+            "maySetKeywords": false, "mayCreateChild": false, "mayRename": false, "mayDelete": false, "maySubmit": false, "mayShare": false})
     }
 }
 

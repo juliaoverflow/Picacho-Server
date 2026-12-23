@@ -1336,6 +1336,54 @@ pub fn parse_rfc2822_date(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc2822(&clean).ok().map(|d| d.timestamp())
 }
 
+/// Parameter `name` as text: RFC 2231's extended form (`name*`, and in
+/// sections `name*0*`), else the plain one with any encoded words decoded.
+pub fn param_text(params: &[(String, String)], name: &str) -> Option<String> {
+    let get = |n: &str| params.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+    let mut sections: Vec<(&str, bool)> = vec![];
+    if let Some(v) = get(&format!("{name}*")) {
+        sections.push((v, true));
+    } else {
+        for i in 0..params.len() {
+            match (get(&format!("{name}*{i}*")), get(&format!("{name}*{i}"))) {
+                (Some(v), _) => sections.push((v, true)),
+                (None, Some(v)) => sections.push((v, false)),
+                (None, None) => break,
+            }
+        }
+    }
+    if sections.is_empty() {
+        return get(name).map(|v| decode_rfc2047(v.as_bytes()));
+    }
+    let mut charset = "utf-8";
+    let mut bytes = vec![];
+    for (i, (mut v, extended)) in sections.into_iter().enumerate() {
+        if !extended {
+            bytes.extend_from_slice(v.as_bytes());
+            continue;
+        }
+        if i == 0 {
+            // charset'language'text
+            let mut it = v.splitn(3, '\'');
+            if let (Some(c), Some(_), Some(t)) = (it.next(), it.next(), it.next()) {
+                if !c.is_empty() {
+                    charset = c;
+                }
+                v = t;
+            }
+        }
+        let b = v.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let hex = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten().and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+            bytes.push(hex.unwrap_or(b[i]));
+            i += if hex.is_some() { 3 } else { 1 };
+        }
+    }
+    Some(decode_charset(charset, &bytes))
+}
+
+
 fn decode_charset(charset: &str, bytes: &[u8]) -> String {
     let cs = charset.to_ascii_lowercase();
     let cs = cs.split('*').next().unwrap_or("");
@@ -1421,6 +1469,15 @@ pub fn decode_rfc2047(v: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parameters_as_text() {
+        let get = |v: &str| param_text(&parse_disposition(v.as_bytes()).unwrap().1, "filename");
+        assert_eq!(get("attachment; filename=\"a.pdf\"").as_deref(), Some("a.pdf"));
+        assert_eq!(get("attachment; filename=\"=?utf-8?Q?=C3=9Cb.pdf?=\"").as_deref(), Some("Üb.pdf"));
+        assert_eq!(get("attachment; filename=\"U.pdf\"; filename*=UTF-8''%C3%9Cb%zz.pdf").as_deref(), Some("Üb%zz.pdf"));
+        assert_eq!(get("attachment; filename*0*=iso-8859-1'de'%DCber; filename*1=\" 100%25\"; filename*2*=%2epdf").as_deref(), Some("Über 100%25.pdf"));
+        assert_eq!(get("attachment"), None);
+    }
 
     #[test]
     fn simple_structure() {

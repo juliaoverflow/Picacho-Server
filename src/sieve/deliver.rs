@@ -1,6 +1,7 @@
 //! Local delivery through Sieve: decide where a message goes (plan), then
 //! do it (execute): store, redirect, reject, discard and vacation replies.
 use super::interp::{self, Action, Env, Vacation};
+use crate::imap::utf7::{script_names, stored_name};
 use crate::state::State;
 use std::collections::HashMap;
 
@@ -36,11 +37,14 @@ impl Store {
 /// made by `:specialuse ... :create` is given.
 const SPECIAL_USES: [&str; 7] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Sent", "\\Trash"];
 
-/// RFC 8579 §4: the owner's folder with `special_use`, else `folder`. With
-/// `create`, a missing `folder` is made with that special use.
+/// RFC 8579 §4: the owner's folder with `special_use`, else `folder`, by
+/// its stored name. With `create`, a missing `folder` is made with that
+/// special use.
 async fn special_use_folder(state: &State, account_id: i64, folder: &str, special_use: Option<&str>, create: bool) -> anyhow::Result<String> {
-    let Some(special_use) = special_use else { return Ok(folder.to_string()) };
     let boxes = state.db.list_mailboxes(account_id).await?;
+    let stored = stored_name(&boxes, folder);
+    let folder = stored.as_str();
+    let Some(special_use) = special_use else { return Ok(stored) };
     if let Some(m) = boxes.iter().find(|m| m.special_use.split_whitespace().any(|u| u.eq_ignore_ascii_case(special_use))) {
         return Ok(m.name.clone());
     }
@@ -129,8 +133,8 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
     }
     let mailboxes = state.db.list_mailboxes(account_id).await.unwrap_or_default();
     let special_uses: Vec<(String, String)> =
-        mailboxes.iter().flat_map(|m| m.special_use.split_whitespace().map(|u| (m.name.clone(), u.to_string()))).collect();
-    let folders: Vec<String> = mailboxes.into_iter().map(|m| m.name).collect();
+        mailboxes.iter().flat_map(|m| script_names(&m.name).into_iter().flat_map(|n| m.special_use.split_whitespace().map(move |u| (n.clone(), u.to_string())))).collect();
+    let folders: Vec<String> = mailboxes.iter().flat_map(|m| script_names(&m.name)).collect();
     let raw_owned = raw.to_vec();
     let hdrs = headers(raw);
     let spam = spamtest(state, &hdrs);

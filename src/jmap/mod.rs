@@ -10,10 +10,12 @@
 //! (without an `Authorization` header, or with Basic and an empty password
 //! naming the account), except on requests other sites make.
 mod blob;
+mod compose;
 mod copy;
 mod dav;
 mod extra;
 mod mail;
+mod mail_sharing;
 mod mailbox_query;
 mod masked;
 mod search;

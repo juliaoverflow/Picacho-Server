@@ -7,6 +7,7 @@
 use super::mailbox_query::{self, query_state, Query, Tree, TreeFlags};
 use super::{account_id, search, Ctx, MethodError, MAX_OBJECTS};
 use crate::db::{Account, Mailbox, MessageRow};
+use crate::imap::utf7;
 use crate::mime::{self, EmailAddr, Meta, Part};
 use crate::state::State;
 use base64::Engine;
@@ -325,14 +326,21 @@ pub(super) fn parent_name(name: &str) -> Option<&str> {
     name.rsplit_once('/').map(|(p, _)| p)
 }
 
-/// A mailbox's JMAP `name`: the last level of its full name, and "Inbox"
-/// for INBOX.
-pub(super) fn display_name(m: &Mailbox) -> &str {
+/// A mailbox's JMAP `name`: the last level of its full name (stored in
+/// modified UTF-7, as IMAP has it), and "Inbox" for INBOX.
+pub(super) fn display_name(m: &Mailbox) -> String {
     if m.name == "INBOX" {
-        "Inbox"
-    } else {
-        m.name.rsplit('/').next().unwrap_or(&m.name)
+        return "Inbox".into();
     }
+    let last = m.name.rsplit('/').next().unwrap_or(&m.name);
+    utf7::decode(last).unwrap_or_else(|| last.to_string())
+}
+
+/// Whether a mailbox has the (stored) name `full`. Names JMAP and Sieve
+/// once stored as plain UTF-8 count as what they show.
+fn name_taken(all: &[Mailbox], full: &str) -> bool {
+    let shown = |n: &str| utf7::decode(n).unwrap_or_else(|| n.to_string());
+    all.iter().any(|m| m.name.eq_ignore_ascii_case(full) || shown(&m.name).eq_ignore_ascii_case(&shown(full)))
 }
 
 async fn mailbox_json(ctx: &Ctx, m: &Mailbox, all: &[Mailbox], subs: &HashSet<String>) -> Result<Map<String, Value>, MethodError> {
@@ -361,9 +369,12 @@ async fn mailbox_json(ctx: &Ctx, m: &Mailbox, all: &[Mailbox], subs: &HashSet<St
     let rights = match &ctx.view {
         Some(v) => v.my_rights(m.id),
         None => json!({"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "maySetSeen": true,
-               "maySetKeywords": true, "mayCreateChild": true, "mayRename": !inbox, "mayDelete": !inbox, "maySubmit": true}),
+               "maySetKeywords": true, "mayCreateChild": true, "mayRename": !inbox, "mayDelete": !inbox, "maySubmit": true, "mayShare": true}),
     };
     o.insert("myRights".into(), rights);
+    // RFC 9670 §4: only someone who may share it sees with whom.
+    let shared = if ctx.view.is_some() { Value::Null } else { super::mail_sharing::share_with(&ctx.state, m).await? };
+    o.insert("shareWith".into(), shared);
     o.insert("isSubscribed".into(), json!(subs.contains(&m.name)));
     Ok(o)
 }
@@ -373,7 +384,7 @@ async fn mailbox_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
     let subs = subscribed(ctx).await?;
     let props = props_arg(
         args,
-        &["id", "name", "parentId", "role", "sortOrder", "totalEmails", "unreadEmails", "totalThreads", "unreadThreads", "myRights", "isSubscribed"],
+        &["id", "name", "parentId", "role", "sortOrder", "totalEmails", "unreadEmails", "totalThreads", "unreadThreads", "myRights", "isSubscribed", "shareWith"],
     );
     let mut list = vec![];
     let mut not_found = vec![];
@@ -574,6 +585,14 @@ pub(super) fn set_error(kind: &str, desc: impl Into<String>) -> Value {
     json!({"type": kind, "description": desc.into()})
 }
 
+const MAILBOX_SETTABLE: [&str; 6] = ["name", "parentId", "role", "sortOrder", "isSubscribed", "shareWith"];
+
+fn unsettable(property: &str) -> Value {
+    let mut e = set_error("invalidProperties", format!("{property} can't be set"));
+    e["properties"] = json!([property]);
+    e
+}
+
 async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let old_state = state_str(ctx).await?;
     if let Some(s) = args.get("ifInState").and_then(|v| v.as_str()) {
@@ -595,6 +614,17 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
                 not_created.insert(cid.clone(), set_error("invalidProperties", "name must be non-empty and not contain '/'"));
                 continue;
             }
+            if let Some(k) = obj.as_object().into_iter().flatten().find(|(k, v)| !v.is_null() && !MAILBOX_SETTABLE.contains(&k.as_str())).map(|(k, _)| k) {
+                not_created.insert(cid.clone(), unsettable(k));
+                continue;
+            }
+            let grants = match super::mail_sharing::plan(&ctx.state, acc, None, obj.as_object().unwrap_or(&Map::new())).await? {
+                Ok(g) => g,
+                Err(e) => {
+                    not_created.insert(cid.clone(), e);
+                    continue;
+                }
+            };
             let subscribed = match obj.get("isSubscribed") {
                 None => true,
                 Some(v) => match v.as_bool() {
@@ -615,11 +645,12 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
                 },
                 None => None,
             };
+            let name = utf7::encode(&name);
             let full = match parent {
                 Some(p) => format!("{p}/{name}"),
                 None => name,
             };
-            if all.iter().any(|m| m.name.eq_ignore_ascii_case(&full)) {
+            if name_taken(&all, &full) {
                 not_created.insert(cid.clone(), set_error("alreadyExists", "A mailbox with that name exists"));
                 continue;
             }
@@ -632,11 +663,12 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
             } else {
                 db.unsubscribe(acc, &full).await?;
             }
+            super::mail_sharing::apply(&ctx.state, acc, id, &grants).await?;
             let sid = format!("m{id}");
             ctx.created.insert(cid.clone(), sid.clone());
             created.insert(cid.clone(), json!({"id": sid, "totalEmails": 0, "unreadEmails": 0, "totalThreads": 0, "unreadThreads": 0,
                 "sortOrder": 10, "myRights": {"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "maySetSeen": true,
-                "maySetKeywords": true, "mayCreateChild": true, "mayRename": true, "mayDelete": true, "maySubmit": true}}));
+                "maySetKeywords": true, "mayCreateChild": true, "mayRename": true, "mayDelete": true, "maySubmit": true, "mayShare": true}}));
         }
     }
     if let Some(u) = args.get("update").and_then(|v| v.as_object()) {
@@ -645,6 +677,29 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
             let Some(m) = num_id(&ctx.id(id), 'm').and_then(|n| all.iter().find(|m| m.id == n)).cloned() else {
                 not_updated.insert(id.clone(), set_error("notFound", "No such mailbox"));
                 continue;
+            };
+            let patch = match patch.as_object() {
+                Some(p) => p,
+                None => {
+                    not_updated.insert(id.clone(), set_error("invalidPatch", "Patch must be an object"));
+                    continue;
+                }
+            };
+            // RFC 8620 §5.3: server-set properties may be sent back as they are.
+            let others: Vec<&String> = patch.keys().filter(|k| !MAILBOX_SETTABLE.contains(&k.as_str()) && !k.starts_with("shareWith/")).collect();
+            if !others.is_empty() {
+                let now = mailbox_json(ctx, &m, &all, &subscribed(ctx).await?).await?;
+                if let Some(k) = others.into_iter().find(|k| now.get(k.as_str()) != patch.get(k.as_str())) {
+                    not_updated.insert(id.clone(), unsettable(k));
+                    continue;
+                }
+            }
+            let grants = match super::mail_sharing::plan(&ctx.state, acc, Some(&m), patch).await? {
+                Ok(g) => g,
+                Err(e) => {
+                    not_updated.insert(id.clone(), e);
+                    continue;
+                }
             };
             let mut new_name = m.name.clone();
             let mut err = None;
@@ -656,9 +711,10 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
                 if n.is_empty() || n.contains('/') {
                     err = Some("invalid name");
                 } else {
+                    let n = utf7::encode(n);
                     new_name = match parent_name(&m.name) {
                         Some(p) => format!("{p}/{n}"),
-                        None => n.to_string(),
+                        None => n,
                     };
                 }
             }
@@ -701,6 +757,7 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
                 let special = r.as_str().and_then(special_of).unwrap_or("");
                 db.set_special_use(acc, m.id, special).await?;
             }
+            super::mail_sharing::apply(&ctx.state, acc, m.id, &grants).await?;
             updated.insert(id.clone(), Value::Null);
         }
     }
@@ -776,9 +833,7 @@ fn part_blob_id(email: i64, path: &[usize]) -> String {
 
 fn part_name(data: &[u8], p: &Part) -> Option<String> {
     let disp = p.header(data, "content-disposition").and_then(|v| mime::parse_disposition(&v));
-    disp.and_then(|(_, params)| params.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("filename") || k.eq_ignore_ascii_case("filename*")).map(|x| x.1))
-        .or_else(|| p.param("name").map(String::from))
-        .map(|n| mime::decode_rfc2047(n.as_bytes()))
+    disp.and_then(|(_, params)| mime::param_text(&params, "filename")).or_else(|| mime::param_text(&p.params, "name"))
 }
 
 pub(super) fn decoded(data: &[u8], p: &Part) -> Vec<u8> {
@@ -1200,24 +1255,39 @@ fn check_filter(f: &Value) -> Result<(), MethodError> {
         }
         return Ok(());
     }
+    // RFC 8621 §4.4.1: a field name, and text to look for or not.
+    if let Some(h) = o.get("header") {
+        if !h.as_array().is_some_and(|a| matches!(a.len(), 1 | 2) && a.iter().all(Value::is_string)) {
+            return Err(MethodError::invalid("header takes a field name and, optionally, text"));
+        }
+    }
     match o.keys().find(|k| !FILTER_KEYS.contains(&k.as_str())) {
         Some(k) => Err(MethodError("unsupportedFilter", format!("Unsupported filter {k}"))),
         None => Ok(()),
     }
 }
 
-/// Evaluate an Email/query filter against a message. `body` is the
-/// message's body text, lowercased, where it has been read; without it,
-/// `body` and `text` conditions the full-text index can't settle are
-/// unknown, and so may be the result: `Ok(None)` means "read the body and
+/// What a filter can look at once a message has been read.
+#[derive(Default)]
+struct Content {
+    /// Its body text, lowercased.
+    body: String,
+    /// Its header fields, decoded, by lowercase name.
+    headers: Vec<(String, String)>,
+}
+
+/// Evaluate an Email/query filter against a message. `content` is what the
+/// message says, where it has been read; without it, `body` and `text`
+/// conditions the full-text index can't settle and `header` ones on fields
+/// that aren't in its metadata are unknown, and so may be the result: `Ok(None)` means "read the body and
 /// ask again". Operators combine unknowns as three-valued logic does, so a
 /// body is read only when the answer depends on it.
-fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, env: &FilterEnv, body: Option<&str>) -> Result<Option<bool>, MethodError> {
+fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, env: &FilterEnv, content: Option<&Content>) -> Result<Option<bool>, MethodError> {
     if let Some(op) = f.get("operator").and_then(|v| v.as_str()) {
         let conds = f.get("conditions").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
         let (mut any_true, mut any_false, mut any_unknown) = (false, false, false);
         for c in conds {
-            match email_matches(ctx, c, row, m, env, body)? {
+            match email_matches(ctx, c, row, m, env, content)? {
                 Some(true) => any_true = true,
                 Some(false) => any_false = true,
                 None => any_unknown = true,
@@ -1237,8 +1307,8 @@ fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, env: &FilterE
     // A term in the body: known from the body text, or ruled out by the index.
     let in_body = |needle: &str| -> Option<bool> {
         let needle = needle.to_lowercase();
-        match body {
-            Some(b) => Some(b.contains(&needle)),
+        match content {
+            Some(c) => Some(c.body.contains(&needle)),
             None if env.fts.get(&needle).is_some_and(|c| !c.contains(&row.id)) => Some(false),
             None => None,
         }
@@ -1306,18 +1376,26 @@ fn email_matches(ctx: &Ctx, f: &Value, row: &MessageRow, m: &Meta, env: &FilterE
                 let arr = v.as_array().cloned().unwrap_or_default();
                 let name = arr.first().and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
                 let val = arr.get(1).and_then(|x| x.as_str());
-                let hv = match name.as_str() {
+                let ids = |l: &[String]| l.iter().map(|i| format!("<{i}>")).collect::<Vec<_>>().join(" ");
+                let known = match name.as_str() {
                     "subject" => Some(m.subject.clone()),
                     "from" => Some(addr_text(&m.from)),
                     "to" => Some(addr_text(&m.to)),
                     "cc" => Some(addr_text(&m.cc)),
-                    "message-id" => m.msgid.clone(),
+                    "bcc" => Some(addr_text(&m.bcc)),
+                    "reply-to" => Some(addr_text(&m.reply_to)),
+                    "message-id" => Some(ids(m.msgid.as_slice())),
+                    "in-reply-to" => Some(ids(&m.in_reply_to)),
+                    "references" => Some(ids(&m.references)),
                     _ => None,
                 };
-                match (hv, val) {
-                    (Some(h), Some(v)) => text_in(&h, v),
-                    (Some(_), None) => true,
-                    (None, _) => false,
+                match (known, content) {
+                    (Some(h), _) => !h.is_empty() && val.is_none_or(|v| text_in(&h, v)),
+                    (None, Some(c)) => c.headers.iter().any(|(n, h)| *n == name && val.is_none_or(|v| text_in(h, v))),
+                    (None, None) => {
+                        unknown = true;
+                        continue;
+                    }
                 }
             }
             _ => return Err(MethodError("unsupportedFilter", format!("Unsupported filter {k}"))),
@@ -1348,6 +1426,7 @@ async fn email_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
         }
     }
     let no_index = HashMap::new();
+    let nothing = Content::default();
     let mut env = FilterEnv { thread_flags: &thread_flags, smime: &smime, fts: &no_index };
     let mut hits: Vec<&MessageRow> = vec![];
     // Messages the filter can't settle without their bodies.
@@ -1358,8 +1437,8 @@ async fn email_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
             continue;
         }
         // Zero-access bodies are ciphertext: there's no text to search.
-        let body = r.blob.starts_with("z/").then_some("");
-        match email_matches(ctx, &filter, r, &metas[&r.id], &env, body)? {
+        let sealed = r.blob.starts_with("z/").then_some(&nothing);
+        match email_matches(ctx, &filter, r, &metas[&r.id], &env, sealed)? {
             Some(true) => hits.push(r),
             Some(false) => {}
             None => unsettled.push(i),
@@ -1388,15 +1467,16 @@ async fn email_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
     }
     // The rest depend on their bodies: read a few at a time.
     let state = ctx.state.clone();
+    let with_body = !search::body_terms(&filter).is_empty();
     let mut bodies = futures::stream::iter(to_read)
         .map(move |(i, blob)| {
             let state = state.clone();
-            async move { (i, search_body(&state, &blob).await) }
+            async move { (i, search_content(&state, &blob, with_body).await) }
         })
         .buffer_unordered(BODY_READS);
-    while let Some((i, body)) = bodies.next().await {
+    while let Some((i, content)) = bodies.next().await {
         let r = &rows[i];
-        if email_matches(ctx, &filter, r, &metas[&r.id], &env, Some(&body))?.unwrap_or(false) {
+        if email_matches(ctx, &filter, r, &metas[&r.id], &env, Some(&content))?.unwrap_or(false) {
             hits.push(r);
         }
     }
@@ -1537,17 +1617,22 @@ async fn thread_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
 /// Bodies read at once when a search or its snippets need them.
 const BODY_READS: usize = 8;
 
-/// A message's body text, lowercased, as `body` and `text` filters search
-/// it; empty where there's none to read (zero-access, missing blob).
-async fn search_body(state: &State, blob: &str) -> String {
+/// A message's headers and, for `body` and `text` filters, its body text;
+/// empty where there's none to read (zero-access, missing blob).
+async fn search_content(state: &State, blob: &str, with_body: bool) -> Content {
     if blob.starts_with("z/") {
-        return String::new();
+        return Content::default();
     }
     match state.blobs.get(blob).await {
-        Ok(raw) => tokio::task::spawn_blocking(move || search::body_text(&raw).to_lowercase()).await.unwrap_or_default(),
+        Ok(raw) => tokio::task::spawn_blocking(move || Content {
+            body: if with_body { search::body_text(&raw).to_lowercase() } else { String::new() },
+            headers: crate::sieve::deliver::headers(&raw),
+        })
+        .await
+        .unwrap_or_default(),
         Err(e) => {
             tracing::debug!("search: can't read {blob}: {e:#}");
-            String::new()
+            Content::default()
         }
     }
 }
@@ -1810,131 +1895,6 @@ pub(super) fn encode_header_text(s: &str) -> String {
     format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(clean.as_bytes()))
 }
 
-fn format_addrs(v: Option<&Value>) -> Result<Option<String>, String> {
-    let Some(Value::Array(a)) = v else { return Ok(None) };
-    let mut out = vec![];
-    for x in a {
-        let email = x.get("email").and_then(|e| e.as_str()).ok_or("address needs an email")?;
-        let email = crate::util::normalize_address(email).ok_or_else(|| format!("invalid address {email}"))?;
-        match x.get("name").and_then(|n| n.as_str()).filter(|n| !n.trim().is_empty()) {
-            Some(n) if n.is_ascii() => out.push(format!("\"{}\" <{email}>", n.replace(['"', '\\', '\r', '\n'], ""))),
-            Some(n) => out.push(format!("{} <{email}>", encode_header_text(n))),
-            None => out.push(email),
-        }
-    }
-    Ok(if out.is_empty() { None } else { Some(out.join(", ")) })
-}
-
-fn qp_encode(s: &str) -> String {
-    let mut out = String::new();
-    for line in s.replace("\r\n", "\n").split('\n') {
-        let mut cur = String::new();
-        let bytes = line.as_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            let last = i + 1 == bytes.len();
-            let enc = if ((b == b' ' || b == b'\t') && last) || b == b'=' || b >= 0x7f || (b < 0x20 && b != b'\t') {
-                format!("={b:02X}")
-            } else {
-                (b as char).to_string()
-            };
-            if cur.len() + enc.len() > 75 {
-                out.push_str(&cur);
-                out.push_str("=\r\n");
-                cur.clear();
-            }
-            cur.push_str(&enc);
-        }
-        out.push_str(&cur);
-        out.push_str("\r\n");
-    }
-    out
-}
-
-/// Build a MIME message from an Email/set create object.
-async fn build_email(ctx: &Ctx, obj: &Map<String, Value>) -> Result<Vec<u8>, String> {
-    let host = ctx.state.hostname();
-    let mut h = String::new();
-    let from = format_addrs(obj.get("from"))?.unwrap_or_else(|| ctx.account.email.clone());
-    h.push_str(&format!("From: {from}\r\n"));
-    for (k, name) in [("to", "To"), ("cc", "Cc"), ("bcc", "Bcc"), ("replyTo", "Reply-To"), ("sender", "Sender")] {
-        if let Some(v) = format_addrs(obj.get(k))? {
-            h.push_str(&format!("{name}: {v}\r\n"));
-        }
-    }
-    if let Some(s) = obj.get("subject").and_then(|v| v.as_str()) {
-        h.push_str(&format!("Subject: {}\r\n", encode_header_text(s)));
-    }
-    let date = obj.get("sentAt").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.to_rfc2822()).unwrap_or_else(|| chrono::Utc::now().to_rfc2822());
-    h.push_str(&format!("Date: {date}\r\n"));
-    let mid = obj.get("messageId").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| format!("{}@{host}", uuid::Uuid::new_v4().simple()));
-    h.push_str(&format!("Message-ID: <{}>\r\n", mid.replace(['<', '>', '\r', '\n'], "")));
-    for (k, name) in [("inReplyTo", "In-Reply-To"), ("references", "References")] {
-        if let Some(a) = obj.get(k).and_then(|v| v.as_array()) {
-            let ids: Vec<String> = a.iter().filter_map(|x| x.as_str()).map(|x| format!("<{}>", x.replace(['<', '>', '\r', '\n', ' '], ""))).collect();
-            if !ids.is_empty() {
-                h.push_str(&format!("{name}: {}\r\n", ids.join(" ")));
-            }
-        }
-    }
-    if let Some(hs) = obj.get("headers").and_then(|v| v.as_array()) {
-        for x in hs {
-            if let (Some(n), Some(v)) = (x.get("name").and_then(|v| v.as_str()), x.get("value").and_then(|v| v.as_str())) {
-                let n: String = n.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-                if !n.is_empty() && !["from", "to", "cc", "bcc", "subject", "date", "message-id", "mime-version", "content-type"].contains(&n.to_ascii_lowercase().as_str()) {
-                    h.push_str(&format!("{n}: {}\r\n", v.replace(['\r', '\n'], " ")));
-                }
-            }
-        }
-    }
-    h.push_str("MIME-Version: 1.0\r\n");
-    let values = obj.get("bodyValues").and_then(|v| v.as_object()).cloned().unwrap_or_default();
-    let body_text = |key: &str| -> Option<String> {
-        let parts = obj.get(key)?.as_array()?;
-        let pid = parts.first()?.get("partId")?.as_str()?;
-        values.get(pid)?.get("value")?.as_str().map(String::from)
-    };
-    let text = body_text("textBody");
-    let html = body_text("htmlBody");
-    let text_part = |t: &str, sub: &str| format!("Content-Type: text/{sub}; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{}", qp_encode(t));
-    let boundary = |n: &str| format!("=_picacho_{n}_{}", uuid::Uuid::new_v4().simple());
-    let main = match (&text, &html) {
-        (Some(t), Some(hh)) => {
-            let b = boundary("alt");
-            format!("Content-Type: multipart/alternative; boundary=\"{b}\"\r\n\r\n--{b}\r\n{}\r\n--{b}\r\n{}\r\n--{b}--\r\n", text_part(t, "plain"), text_part(hh, "html"))
-        }
-        (None, Some(hh)) => text_part(hh, "html"),
-        (Some(t), None) => text_part(t, "plain"),
-        (None, None) => text_part("", "plain"),
-    };
-    let mut atts = vec![];
-    if let Some(a) = obj.get("attachments").and_then(|v| v.as_array()) {
-        for x in a {
-            let blob = x.get("blobId").and_then(|v| v.as_str()).map(|s| ctx.id(s)).ok_or("attachment needs a blobId")?;
-            let data = blob_bytes(&ctx.state, &ctx.account, &blob).await.map_err(|e| e.to_string())?.ok_or("attachment blob not found")?;
-            let ctype = x.get("type").and_then(|v| v.as_str()).filter(|t| t.contains('/') && t.is_ascii() && !t.contains(['\r', '\n', ';'])).unwrap_or("application/octet-stream");
-            let name = x.get("name").and_then(|v| v.as_str()).map(|n| n.replace(['"', '\r', '\n', '\\'], "")).unwrap_or_else(|| "attachment".into());
-            let disp = if x.get("disposition").and_then(|v| v.as_str()) == Some("inline") { "inline" } else { "attachment" };
-            let enc = base64::engine::general_purpose::STANDARD.encode(&data);
-            let lines: Vec<&str> = enc.as_bytes().chunks(76).map(|c| std::str::from_utf8(c).unwrap()).collect();
-            let fname = encode_header_text(&name);
-            let cid = x.get("cid").and_then(|v| v.as_str()).map(|c| format!("Content-ID: <{}>\r\n", c.replace(['<', '>', '\r', '\n'], ""))).unwrap_or_default();
-            atts.push(format!("Content-Type: {ctype}; name=\"{fname}\"\r\nContent-Disposition: {disp}; filename=\"{fname}\"\r\n{cid}Content-Transfer-Encoding: base64\r\n\r\n{}\r\n", lines.join("\r\n")));
-        }
-    }
-    let body = if atts.is_empty() {
-        main
-    } else {
-        let b = boundary("mix");
-        let mut s = format!("Content-Type: multipart/mixed; boundary=\"{b}\"\r\n\r\n--{b}\r\n{main}");
-        for a in atts {
-            s.push_str(&format!("\r\n--{b}\r\n{a}"));
-        }
-        s.push_str(&format!("\r\n--{b}--\r\n"));
-        s
-    };
-    Ok(format!("{h}{body}").into_bytes())
-}
-
 pub(super) async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let old_state = state_str(ctx).await?;
     if let Some(s) = args.get("ifInState").and_then(|v| v.as_str()) {
@@ -1960,10 +1920,10 @@ pub(super) async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, Meth
                 not_created.insert(cid.clone(), set_error("invalidProperties", "mailboxIds must name one of your mailboxes"));
                 continue;
             };
-            let raw = match build_email(ctx, obj).await {
+            let raw = match super::compose::build(ctx, obj).await? {
                 Ok(r) => r,
                 Err(e) => {
-                    not_created.insert(cid.clone(), set_error("invalidProperties", e));
+                    not_created.insert(cid.clone(), e);
                     continue;
                 }
             };

@@ -1282,7 +1282,39 @@ async fn place(ctx: &Ctx, p: &Principal, kind: Kind, n: &Node, wanted: &[Node]) 
     Ok(Ok(()))
 }
 
+/// A card's uploaded photo (RFC 9610 §3: `media` with a `blobId`) as the
+/// `data:` URI a vCard keeps it in. One that can't be read is refused: the
+/// card would lose the photo it has.
+async fn embed_photos(ctx: &Ctx, o: &mut Map<String, Value>) -> Result<Result<(), Value>, MethodError> {
+    use base64::Engine;
+    let refuse = |why: &str| Ok(Err(invalid_props(vec!["media".into()], vec![why.into()])));
+    for m in o.get_mut("media").and_then(Value::as_object_mut).into_iter().flat_map(|m| m.values_mut()) {
+        if m["kind"] != "photo" || m["uri"].is_string() {
+            continue;
+        }
+        let Some(blob) = m["blobId"].as_str().map(|b| ctx.id(b)) else { return refuse("A photo needs a uri or blobId") };
+        let kind = m["mediaType"].as_str().unwrap_or("image/jpeg").to_ascii_lowercase();
+        if !kind.strip_prefix("image/").is_some_and(|k| !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))) {
+            return refuse("A photo's mediaType is an image's");
+        }
+        let data = match &ctx.view {
+            Some(v) => super::shared::blob_bytes(&ctx.state, &ctx.account, v, &blob).await?,
+            None => super::mail::blob_bytes(&ctx.state, &ctx.account, &blob).await?,
+        };
+        let Some(data) = data else { return refuse("The photo's blob wasn't found") };
+        m["uri"] = json!(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)));
+    }
+    Ok(Ok(()))
+}
+
 async fn write_object(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node, existing: Option<&Node>, o: &Map<String, Value>, schedule: bool) -> Result<Result<Node, Value>, MethodError> {
+    let mut o = std::borrow::Cow::Borrowed(o);
+    if kind == Kind::Card && o.contains_key("media") {
+        if let Err(e) = embed_photos(ctx, o.to_mut()).await? {
+            return Ok(Err(e));
+        }
+    }
+    let o = o.as_ref();
     let current = match existing {
         Some(n) => ical::parse(&store::read(&ctx.state, n).await?).ok(),
         None => None,

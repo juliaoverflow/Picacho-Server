@@ -268,7 +268,8 @@ fn matches(tree: &Tree, i: usize, subs: &HashSet<String>, f: &Value, resolve: &d
         }
     }
     if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
-        if !m.name.to_lowercase().contains(&n.to_lowercase()) {
+        let full = crate::imap::utf7::decode(&m.name).unwrap_or_else(|| m.name.clone());
+        if !full.to_lowercase().contains(&n.to_lowercase()) {
             return false;
         }
     }

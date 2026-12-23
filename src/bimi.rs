@@ -631,7 +631,60 @@ pub fn strip_receiver_headers(raw: &[u8]) -> Option<Vec<u8>> {
         let n = field_name(&h[f.0..f.1]);
         n.eq_ignore_ascii_case(b"BIMI-Location") || n.eq_ignore_ascii_case(b"BIMI-Indicator")
     };
-    if !fs.iter().any(bad) {
+    without(raw, &fs, bad)
+}
+
+/// Removes `Authentication-Results` fields that claim to be this server's
+/// (`authserv_id`; RFC 8601 §5). `None` when there were none.
+pub fn strip_own_results(raw: &[u8], authserv_id: &str) -> Option<Vec<u8>> {
+    let h = head(raw);
+    let own = |f: &(usize, usize)| {
+        let field = &h[f.0..f.1];
+        field_name(field).eq_ignore_ascii_case(b"Authentication-Results") && authserv(&field_value(field)).eq_ignore_ascii_case(authserv_id)
+    };
+    without(raw, &fields(h), own)
+}
+
+/// The authserv-id an `Authentication-Results` value starts with (RFC 8601
+/// §2.2): a token or quoted string, comments before it allowed.
+fn authserv(value: &str) -> String {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut out = String::new();
+    let mut it = value.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' if quoted || depth > 0 => {
+                let next = it.next();
+                if quoted {
+                    out.extend(next);
+                }
+            }
+            '"' if depth == 0 => {
+                if quoted {
+                    break;
+                }
+                quoted = true;
+            }
+            _ if quoted => out.push(c),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            ';' => break,
+            c if c.is_whitespace() => {
+                if !out.is_empty() {
+                    break;
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.trim().trim_end_matches('.').to_string()
+}
+
+/// `raw` without the header fields `bad` picks; `None` when it picks none.
+fn without(raw: &[u8], fs: &[(usize, usize)], bad: impl Fn(&(usize, usize)) -> bool) -> Option<Vec<u8>> {
+    if !fs.iter().any(&bad) {
         return None;
     }
     let mut out = Vec::with_capacity(raw.len());

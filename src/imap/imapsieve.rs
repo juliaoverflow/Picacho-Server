@@ -66,8 +66,8 @@ pub async fn run(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], caus
 async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], cause: &str, changed_flags: &[String], script: &crate::sieve::parse::Script) -> anyhow::Result<()> {
     let owner = mb.account_id;
     let boxes = state.db.list_mailboxes(owner).await?;
-    let folders: Vec<String> = boxes.iter().map(|m| m.name.clone()).collect();
-    let special_uses: Vec<(String, String)> = boxes.iter().flat_map(|m| m.special_use.split_whitespace().map(|u| (m.name.clone(), u.to_string()))).collect();
+    let folders: Vec<String> = boxes.iter().flat_map(|m| super::utf7::script_names(&m.name)).collect();
+    let special_uses: Vec<(String, String)> = boxes.iter().flat_map(|m| super::utf7::script_names(&m.name).into_iter().flat_map(|n| m.special_use.split_whitespace().map(move |u| (n.clone(), u.to_string())))).collect();
     let real = state.db.mailbox_by_id(mb.id).await?.unwrap_or_else(|| mb.clone());
     let lo = *uids.iter().min().unwrap_or(&0);
     let hi = *uids.iter().max().unwrap_or(&0);
@@ -130,6 +130,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                     }
                 }
                 Action::FileInto { folder, flags: f, create, special_use } => {
+                    let folder = super::utf7::stored_name(&boxes, &folder);
                     let target = match special_use.as_deref().and_then(|u| boxes.iter().find(|m| m.special_use.split_whitespace().any(|x| x.eq_ignore_ascii_case(u)))) {
                         Some(m) => Some(m.clone()),
                         None => match state.db.mailbox(owner, &folder).await? {

@@ -69,6 +69,26 @@ pub fn decode(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// The stored name of the mailbox a Sieve script calls `name` (UTF-8, RFC
+/// 5228 §4.1). A mailbox stored under `name` itself is used where there's
+/// no other: scripts written with IMAP's form, and folders made before
+/// names were converted.
+pub fn stored_name(boxes: &[crate::db::Mailbox], name: &str) -> String {
+    let stored = encode(name);
+    let has = |n: &str| boxes.iter().any(|m| m.name == n);
+    if !has(&stored) && has(name) {
+        return name.to_string();
+    }
+    stored
+}
+
+/// The names a Sieve script may know a mailbox by.
+pub fn script_names(stored: &str) -> Vec<String> {
+    let mut out = vec![stored.to_string()];
+    out.extend(decode(stored).filter(|n| n != stored));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1356,6 +1356,14 @@ impl Session {
             if let Some(stripped) = crate::bimi::strip_receiver_headers(&body) {
                 body = stripped;
             }
+            // Without a result of ours, the sender's topmost one would be
+            // read as this server's.
+            if auth_header.is_empty() {
+                auth_header = format!("Authentication-Results: {}; none\r\n", self.hostname);
+            }
+        }
+        if let Some(stripped) = crate::bimi::strip_own_results(&body, &self.hostname) {
+            body = stripped;
         }
         // Content filter.
         let ctx = crate::filter::Context {
@@ -1381,6 +1389,12 @@ impl Session {
         junk |= verdict.junk;
         let spam_headers = crate::filter::apply_headers(&verdict, Vec::new());
 
+        if authed {
+            // A null sender (a read receipt, RFC 8098 §3) has no domain; its
+            // author's has to be signed for DMARC.
+            let author = if sender.is_empty() { crate::submit::authors(&body).from.into_iter().next().unwrap_or_default() } else { sender.clone() };
+            body = delivery::dkim_sign(&self.state, crate::util::domain_of(&author), body).await;
+        }
         let mut message = Vec::with_capacity(body.len() + received.len() + auth_header.len() + 256);
         message.extend_from_slice(format!("Return-Path: <{sender}>\r\n").as_bytes());
         message.extend_from_slice(&spam_headers);
@@ -1400,9 +1414,8 @@ impl Session {
         if !remote.is_empty() {
             let rcpts: Vec<String> = remote.into_iter().collect();
             let (env_from, payload) = if authed {
-                let signed = delivery::dkim_sign(&self.state, crate::util::domain_of(&sender), body.clone()).await;
                 let mut m = received.clone().into_bytes();
-                m.extend_from_slice(&signed);
+                m.extend_from_slice(&body);
                 (sender.clone(), m)
             } else {
                 // Forwarded inbound mail: rewrite the envelope sender (SRS).

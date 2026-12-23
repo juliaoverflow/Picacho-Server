@@ -236,6 +236,12 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
         }
     }
     let raw = crate::bimi::strip_receiver_headers(&raw).unwrap_or(raw);
+    let raw = crate::bimi::strip_own_results(&raw, &state.hostname()).unwrap_or(raw);
+    // Neither Cloudflare's result nor one of ours on top: a sender's own
+    // would be read as this server's.
+    if auth.is_none() && bimi_header.is_empty() {
+        bimi_header = format!("Authentication-Results: {}; none\r\n", state.hostname());
+    }
     let accounts: Vec<i64> = targets.iter().filter_map(|t| if let Target::Local(a) = t { Some(*a) } else { None }).collect();
     let ctx = crate::filter::Context {
         sender: sender.to_string(),
