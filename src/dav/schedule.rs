@@ -229,7 +229,12 @@ pub async fn outbox_post(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<
         w.open(CALDAV, "recipient");
         w.text_el(DAV, "href", &format!("mailto:{a}"));
         w.close(CALDAV, "recipient");
-        let principal = match super::participant::account_at(&ctx.state, a).await? {
+        // Whose a masked address is, is only its owner's to know.
+        let found = match super::participant::account_at(&ctx.state, a).await? {
+            Some(acc) if ctx.principal.account_id != Some(acc.id) && ctx.state.db.is_masked(a).await? => None,
+            found => found,
+        };
+        let principal = match found {
             Some(acc) if lookups || ctx.principal.account_id == Some(acc.id) => super::principal_for_account(&ctx.state, &acc).await?,
             // RFC 3744 / RFC 4791 6.1.1: someone who shared a calendar with this user.
             Some(acc) => match super::principal_for_account(&ctx.state, &acc).await? {

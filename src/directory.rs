@@ -325,7 +325,8 @@ pub async fn load_entries(state: &State) -> Result<Vec<Entry>> {
     let accounts = state.db.list_accounts().await?;
     let mut groups = state.db.all_account_groups().await?;
     let mut profiles = state.db.all_account_profiles().await?;
-    let aliases = state.db.list_aliases().await?;
+    let masked = state.db.masked_aliases().await?;
+    let aliases: Vec<_> = state.db.list_aliases().await?.into_iter().filter(|x| !masked.contains(&x.id)).collect();
     Ok(accounts
         .into_iter()
         .map(|a| {

@@ -56,6 +56,20 @@ impl Db {
         Ok(sqlx::query("SELECT state FROM masked_emails WHERE alias_id = $1").bind(alias_id).fetch_optional(&self.pool).await?.map(|r| r.get(0)))
     }
 
+    /// Whether an address is a masked one, or a +tag of one: only its owner
+    /// is told whose it is.
+    pub async fn is_masked(&self, address: &str) -> Result<bool> {
+        let address = address.to_ascii_lowercase();
+        let base = crate::submit::untagged(&address).unwrap_or_else(|| address.clone());
+        let r = sqlx::query("SELECT 1 FROM masked_emails m JOIN aliases a ON a.id = m.alias_id WHERE a.source IN ($1, $2) LIMIT 1").bind(address).bind(base).fetch_optional(&self.pool).await?;
+        Ok(r.is_some())
+    }
+
+    /// The aliases that are masked addresses, by id.
+    pub async fn masked_aliases(&self) -> Result<std::collections::HashSet<i64>> {
+        Ok(sqlx::query("SELECT alias_id FROM masked_emails").fetch_all(&self.pool).await?.iter().map(|r| r.get(0)).collect())
+    }
+
     /// A message came to a masked address: it's in use now.
     pub async fn masked_used(&self, alias_id: i64) -> Result<()> {
         let _g = self.wl().await;

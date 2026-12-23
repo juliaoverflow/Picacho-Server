@@ -1975,7 +1975,9 @@ async fn principal_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodErr
             continue;
         }
         if let Some(e) = f.get("email").and_then(|v| v.as_str()) {
-            let owns = a.email.eq_ignore_ascii_case(e) || crate::submit::owns_address(&ctx.state, &a, &e.to_ascii_lowercase()).await;
+            let e = e.to_ascii_lowercase();
+            let hidden = a.id != ctx.account.id && ctx.state.db.is_masked(&e).await?;
+            let owns = a.email.eq_ignore_ascii_case(&e) || (!hidden && crate::submit::owns_address(&ctx.state, &a, &e).await);
             if !owns {
                 continue;
             }

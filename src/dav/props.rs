@@ -584,12 +584,22 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             Res::Principal(p) => {
                 w.open(ns, name);
                 // RFC 6638 2.4.1: the preferred one first. All of them are for
-                // the person and those they share with; others see the main one.
+                // the person; those they share with don't see masked ones, and
+                // others see only the main one.
                 let known = p.id == ctx.me().id || share::shares_with(st, ctx.me(), p).await;
-                let emails = match known {
+                let mut emails = match known {
                     true => itip::own_addresses(st, p).await.unwrap_or_default(),
                     false => vec![],
                 };
+                if p.id != ctx.me().id {
+                    let mut shown = vec![];
+                    for e in emails {
+                        if matches!(st.db.is_masked(&e).await, Ok(false)) {
+                            shown.push(e);
+                        }
+                    }
+                    emails = shown;
+                }
                 let emails = if emails.is_empty() { vec![if p.email.is_empty() { p.username.clone() } else { p.email.clone() }] } else { emails };
                 for email in &emails {
                     if ns == CS {

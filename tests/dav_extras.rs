@@ -80,7 +80,7 @@ impl Srv {
     async fn jmap(&self, user: &str, method: &str, args: Value) -> Value {
         let mut args = args;
         args["accountId"] = json!(format!("a{}", self.id(user).await));
-        let using: Vec<String> = ["core", "calendars", "principals"].iter().map(|c| format!("urn:ietf:params:jmap:{c}")).collect();
+        let using: Vec<String> = ["core", "calendars", "principals"].iter().map(|c| format!("urn:ietf:params:jmap:{c}")).chain(["https://www.fastmail.com/dev/maskedemail".into()]).collect();
         let r = self.http.post(format!("http://{}/jmap/api", self.web)).basic_auth(user, Some(PW)).json(&json!({"using": using, "methodCalls": [[method, args, "0"]]})).send().await.unwrap();
         assert_eq!(r.status(), 200);
         r.json::<Value>().await.unwrap()["methodResponses"][0][1].take()
@@ -318,6 +318,48 @@ async fn calendar_addresses_list_aliases_preferred_first() {
     let ask = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:f\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261228T000000Z\r\nDTEND:20261229T000000Z\r\nORGANIZER:mailto:amy.w@example.test\r\nATTENDEE:mailto:boss@example.test\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
     let r = s.req(AMY, "POST", &cal(AMY, "outbox"), &[("content-type", "text/calendar; charset=utf-8")], ask).await;
     assert!(r.status == 200 && r.body.contains("20261228T090000Z/20261228T100000Z"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn masked_addresses_are_their_owners_alone() {
+    let s = with_aliases().await;
+    let r = s.jmap(BOB, "MaskedEmail/set", json!({"create": {"m": {"state": "enabled", "forDomain": "https://shop.test", "emailPrefix": "shop"}}})).await;
+    let masked = r["created"]["m"]["email"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let tagged = masked.replace('@', "+x@");
+    let r = s.jmap(BOB, "ParticipantIdentity/set", json!({"create": {"t": {"calendarAddress": format!("mailto:{tagged}")}}, "onSuccessSetIsDefault": "#t"})).await;
+    assert!(r["created"]["t"].is_object(), "{r}");
+    // Amy shares with Bob and the other way round.
+    for (owner, other) in [(BOB, AMY), (AMY, BOB)] {
+        let acl = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:acl xmlns:d=\"DAV:\"><d:ace><d:principal><d:href>/dav/principals/{other}/</d:href></d:principal><d:grant><d:privilege><d:read/></d:privilege></d:grant></d:ace></d:acl>");
+        assert_eq!(s.propfind(other, "/dav/", "0", "<d:current-user-principal/>").await.status, 207);
+        let a = s.req(owner, "ACL", &cal(owner, "default"), &[("content-type", "application/xml")], &acl).await;
+        assert_eq!(a.status, 200, "{}", a.body);
+    }
+    let me = format!("/dav/principals/{BOB}/");
+    let props = "<c:calendar-user-address-set/><cs:email-address-set/>";
+    let own = s.propfind(BOB, &me, "0", props).await.body;
+    assert!(own.contains(&masked) && own.contains(&tagged), "{own}");
+    let seen = s.propfind(AMY, &me, "0", props).await.body;
+    assert!(seen.contains("boss@example.test"), "still the other aliases: {seen}");
+    assert!(!seen.contains(&masked) && !seen.contains(&tagged), "{seen}");
+
+    // Nor can whose it is be asked: it answers like an address nobody has.
+    let ask = |from: &str, of: &str| format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nMETHOD:REQUEST\r\nBEGIN:VFREEBUSY\r\nUID:f\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261228T000000Z\r\nDTEND:20261229T000000Z\r\nORGANIZER:mailto:{from}\r\nATTENDEE:mailto:{of}\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n");
+    let mut said = vec![];
+    for (who, of) in [(BOB, masked.as_str()), (AMY, "boss@example.test"), (AMY, masked.as_str()), (AMY, "nobody@example.test")] {
+        let r = s.req(who, "POST", &cal(who, "outbox"), &[("content-type", "text/calendar; charset=utf-8")], &ask(who, of)).await;
+        said.push(texts(&r.body, "request-status"));
+    }
+    assert_eq!(said[..2], [["2.0;Success"], ["2.0;Success"]]);
+    assert_eq!(said[2], said[3]);
+    for (who, of, n) in [(AMY, "boss@example.test", 1), (AMY, masked.as_str(), 0), (AMY, tagged.as_str(), 0), (BOB, masked.as_str(), 1)] {
+        let r = s.jmap(who, "Principal/query", json!({"filter": {"email": of}})).await;
+        assert_eq!(r["ids"].as_array().unwrap().len(), n, "{who} {of}: {r}");
+    }
+    let bob = s.id(BOB).await;
+    let entries = picacho_server::directory::load_entries(&s.state).await.unwrap();
+    let listed = &entries.iter().find(|e| e.id == bob).unwrap().aliases;
+    assert!(listed.contains(&"b.jones@example.test".to_string()) && !listed.contains(&masked), "{listed:?}");
 }
 
 const CS: &str = "xmlns:cs=\"http://calendarserver.org/ns/\"";
