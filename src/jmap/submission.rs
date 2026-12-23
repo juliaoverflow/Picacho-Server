@@ -422,10 +422,10 @@ fn envelope(ctx: &Ctx, env: &Value, default_from: &str) -> Result<Envelope, Valu
                     "ENVID" => e.dsn.envid = val.chars().take(100).collect(),
                     "REQUIRETLS" => e.requiretls = true,
                     "BY" => {
-                        let (n, mode) = val.split_once(';').unwrap_or((val, "R"));
-                        let secs: i64 = n.parse().map_err(|_| set_error("invalidProperties", "BY needs <seconds>;R|N"))?;
-                        e.dsn.by = Some(crate::util::now() + secs);
-                        e.dsn.by_mode = if mode.to_ascii_uppercase().starts_with('N') { "N".into() } else { "R".into() };
+                        let by = if val.contains(';') { val.to_string() } else { format!("{val};R") };
+                        if !e.dsn.set_by(&by) {
+                            return Err(set_error("invalidProperties", "BY needs <seconds>;R|N"));
+                        }
                     }
                     "MT-PRIORITY" => {
                         let p: i8 = val.parse().ok().filter(|p: &i8| (-9..=9).contains(p)).ok_or_else(|| set_error("invalidProperties", "MT-PRIORITY must be -9 to 9"))?;

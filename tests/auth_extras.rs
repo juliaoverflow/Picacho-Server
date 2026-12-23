@@ -1,14 +1,15 @@
-//! Sign-in features the Picacho app uses: SCRAM bound to the
+//! Sign-in and delivery features the Picacho app uses: SCRAM bound to the
 //! TLS connection by `tls-exporter` (RFC 9266) and `tls-server-end-point`,
-//! passwords prepared as RFC 8265 and RFC 4013 say, and POP3 `UTF8 USER`
-//! (RFC 6856).
+//! passwords prepared as RFC 8265 and RFC 4013 say, POP3 `UTF8 USER`
+//! (RFC 6856) and DELIVERBY's notify mode and trace (RFC 2852).
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use picacho_server::config::Config;
 use picacho_server::scram::{self, Hash};
 use picacho_server::server::{spawn_listener, Proto};
+use picacho_server::settings::{Route, TlsMode, Transport, TransportKind};
 use picacho_server::state::{AppState, State};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -437,4 +438,207 @@ async fn an_old_passwords_keys_arent_kept() {
     let addr = s.listen(Proto::Imap).await;
     assert!(imap(addr).await.scram(BOB, PW, "n", b"").await.is_err());
     imap(addr).await.scram(BOB, "Another-Horse-9", "n", b"").await.unwrap();
+}
+
+// ------------------------------------------------------------ DELIVERBY
+
+/// A relay that answers RCPT with `rcpt`; every line it was sent.
+async fn relay(rcpt: &'static str) -> (SocketAddr, Arc<parking_lot::Mutex<Vec<String>>>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let seen = Arc::new(parking_lot::Mutex::new(vec![]));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((c, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = c.into_split();
+                let mut r = BufReader::new(r);
+                w.write_all(b"220 relay.test ESMTP\r\n").await.unwrap();
+                let (mut l, mut data) = (String::new(), false);
+                while r.read_line(&mut l).await.unwrap_or(0) > 0 {
+                    let line = std::mem::take(&mut l);
+                    log.lock().push(line.trim_end().to_string());
+                    let answer = match line.split([' ', '\r']).next().unwrap() {
+                        "." if data => {
+                            data = false;
+                            "250 OK"
+                        }
+                        _ if data => continue,
+                        "RCPT" => rcpt,
+                        "DATA" => {
+                            data = true;
+                            "354 go"
+                        }
+                        _ => "250 OK",
+                    };
+                    if w.write_all(format!("{answer}\r\n").as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
+async fn deliver_through(s: &Srv, relay: SocketAddr) {
+    let mut set = (*s.state.settings()).clone();
+    set.delivery.transports = vec![Transport {
+        id: "r".into(),
+        name: "Relay".into(),
+        kind: TransportKind::Smtp,
+        host: relay.ip().to_string(),
+        port: relay.port(),
+        tls: TlsMode::None,
+        ..Default::default()
+    }];
+    set.delivery.routes = vec![Route { pattern: "*".into(), transport: "r".into() }];
+    s.state.save_settings(set).await.unwrap();
+    picacho_server::queue::spawn_worker(s.state.clone());
+}
+
+/// Submits a message to `to` with the MAIL and RCPT parameters given.
+async fn submit(addr: SocketAddr, mail: &str, rcpt: &str) {
+    let mut c = Client::ready(Proto::Submission, TcpStream::connect(addr).await.unwrap()).await;
+    assert!(c.plain(BOB, PW).await);
+    let r = c.cmd(&format!("MAIL FROM:<{BOB}> {mail}")).await;
+    assert!(r.starts_with("250"), "{mail}: {r}");
+    let r = c.cmd(&format!("RCPT TO:<ana@far.test> {rcpt}")).await;
+    assert!(r.starts_with("250"), "{r}");
+    assert!(c.cmd("DATA").await.starts_with("354"));
+    let r = c.cmd(&format!("From: {BOB}\r\nTo: ana@far.test\r\nSubject: hurry\r\n\r\nHello\r\n.")).await;
+    assert!(r.starts_with("250"), "{r}");
+}
+
+/// The reports in Bob's inbox.
+async fn reports(s: &Srv) -> Vec<String> {
+    let mb = s.state.db.mailbox(s.bob, "INBOX").await.unwrap().unwrap();
+    let mut out = vec![];
+    for m in s.state.db.messages_by_uids(mb.id, 1, i64::MAX).await.unwrap() {
+        out.push(String::from_utf8(s.state.blobs.get(&m.blob).await.unwrap().to_vec()).unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn late_mail_in_notify_mode_is_reported_once_and_kept() {
+    let s = server().await;
+    let (far, _) = relay("451 4.3.0 Try later").await;
+    deliver_through(&s, far).await;
+    let addr = s.listen(Proto::Submission).await;
+    submit(addr, "BY=2;N RET=HDRS ENVID=q1", "NOTIFY=FAILURE,DELAY").await;
+    until(&s, "the first attempt", || async { s.state.db.list_queue().await.unwrap()[0].attempts == 1 }).await;
+    assert!(reports(&s).await.is_empty(), "there was time left");
+    until(&s, "the report", || async { !reports(&s).await.is_empty() }).await;
+    let r = reports(&s).await.remove(0);
+    for part in ["Action: delayed\r\n", "Status: 4.4.7\r\n", "Final-Recipient: rfc822; ana@far.test\r\n", "Original-Envelope-Id: q1\r\n", "Arrival-Date: ", "Deliver-By-Date: "] {
+        assert!(r.contains(part), "{part}: {r}");
+    }
+    // Still tried, on the usual schedule, and not reported again.
+    let q = s.state.db.list_queue().await.unwrap().remove(0);
+    assert_eq!((q.status.as_str(), q.recipients.len()), ("deferred", 1));
+    assert!(q.next_attempt > picacho_server::util::now() + 30);
+    s.state.db.queue_run_for("far.test", false).await.unwrap();
+    until(&s, "another attempt", || async { s.state.db.list_queue().await.unwrap()[0].attempts > q.attempts }).await;
+    assert_eq!(reports(&s).await.len(), 1);
+}
+
+#[tokio::test]
+async fn late_mail_is_reported_only_where_wanted() {
+    let s = server().await;
+    let (far, _) = relay("451 4.3.0 Try later").await;
+    deliver_through(&s, far).await;
+    let addr = s.listen(Proto::Submission).await;
+    // Zero and past times are allowed with N (RFC 2852 4).
+    submit(addr, "BY=-5;N", "NOTIFY=NEVER").await;
+    submit(addr, "BY=0;N", "NOTIFY=FAILURE").await;
+    submit(addr, "BY=-5;N", "").await;
+    until(&s, "the report", || async { !reports(&s).await.is_empty() }).await;
+    until(&s, "every attempt", || async { s.state.db.list_queue().await.unwrap().iter().all(|q| q.attempts > 0) }).await;
+    assert_eq!(reports(&s).await.len(), 1);
+    // R is returned, as before.
+    submit(addr, "BY=1;R", "").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    s.state.db.queue_run_for("far.test", false).await.unwrap();
+    until(&s, "the return", || async { reports(&s).await.iter().any(|r| r.contains("Status: 5.4.7")) }).await;
+}
+
+#[tokio::test]
+async fn traced_mail_is_reported_when_relayed() {
+    let s = server().await;
+    let (far, seen) = relay("250 OK").await;
+    deliver_through(&s, far).await;
+    let addr = s.listen(Proto::Submission).await;
+    for (mail, rcpt, reported) in [
+        ("BY=7200;RT", "", true),
+        ("BY=7200;RT", "NOTIFY=FAILURE", true),
+        ("BY=7200;NT", "NOTIFY=NEVER", false),
+        // Without a trace: only where N's limit is lost on the next server.
+        ("BY=7200;N", "", true),
+        ("BY=-5;N", "", false),
+        ("BY=7200;R", "", false),
+        ("", "", false),
+    ] {
+        let (before, sent) = (reports(&s).await.len(), seen.lock().iter().filter(|l| *l == "DATA").count());
+        submit(addr, mail, rcpt).await;
+        until(&s, "delivery", || async { seen.lock().iter().filter(|l| *l == "DATA").count() > sent && s.state.db.list_queue().await.unwrap().is_empty() }).await;
+        let r = reports(&s).await;
+        assert_eq!(r.len() - before, reported as usize, "{mail} {rcpt}");
+        if reported {
+            assert!(r.last().unwrap().contains("Action: relayed\r\n") && r.last().unwrap().contains("Status: 2."), "{:?}", r.last());
+        }
+    }
+}
+
+#[tokio::test]
+async fn by_values_are_checked() {
+    let s = server().await;
+    let addr = s.listen(Proto::Submission).await;
+    let mut c = Client::ready(Proto::Submission, TcpStream::connect(addr).await.unwrap()).await;
+    assert!(c.plain(BOB, PW).await);
+    for bad in ["", "60", "60;", "60;T", "60;NTT", "60;X", ";N", "0;R", "-1;R", "1234567890;N", "9223372036854775807;N", "+-1;N", "é;N"] {
+        assert!(c.cmd(&format!("MAIL FROM:<{BOB}> BY={bad}")).await.starts_with("501"), "{bad}");
+    }
+    for good in ["60;R", "60;rt", "+60;N", "-999999999;NT", "0;N"] {
+        assert!(c.cmd(&format!("MAIL FROM:<{BOB}> BY={good}")).await.starts_with("250"), "{good}");
+        assert!(c.cmd("RSET").await.starts_with("250"));
+    }
+}
+
+/// The app sends the same limit as a JMAP envelope parameter.
+#[tokio::test]
+async fn jmap_submissions_keep_notify_mode_and_trace() {
+    let s = server().await;
+    let web = picacho_server::web::serve(s.state.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let c = reqwest::Client::new();
+    let session: Value = c.get(format!("http://{web}/.well-known/jmap")).basic_auth(BOB, Some(PW)).send().await.unwrap().json().await.unwrap();
+    let acc = session["primaryAccounts"]["urn:ietf:params:jmap:mail"].as_str().unwrap().to_string();
+    let call = |calls: Value| {
+        let body = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"], "methodCalls": calls});
+        let r = c.post(format!("http://{web}/jmap/api")).basic_auth(BOB, Some(PW)).json(&body);
+        async move { r.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let r = call(json!([["Mailbox/query", {"accountId": acc, "filter": {"role": "drafts"}}, "q"], ["Identity/get", {"accountId": acc}, "i"]])).await;
+    let drafts = r["methodResponses"][0][1]["ids"][0].as_str().unwrap().to_string();
+    let identity = r["methodResponses"][1][1]["list"][0]["id"].as_str().unwrap().to_string();
+    let submit = |by: &str| {
+        call(json!([
+            ["Email/set", {"accountId": acc, "create": {"d": {
+                "mailboxIds": {drafts.clone(): true}, "from": [{"email": BOB}], "to": [{"email": "ana@far.test"}], "subject": "hurry",
+                "textBody": [{"partId": "t", "type": "text/plain"}], "bodyValues": {"t": {"value": "Hello"}}
+            }}}, "c"],
+            ["EmailSubmission/set", {"accountId": acc, "create": {"s": {"identityId": identity, "emailId": "#d", "envelope": {
+                "mailFrom": {"email": BOB, "parameters": {"BY": by}}, "rcptTo": [{"email": "ana@far.test"}]
+            }}}}, "s"]
+        ]))
+    };
+    let r = submit("7200;NT").await;
+    assert!(r["methodResponses"][1][1]["created"]["s"].is_object(), "{r}");
+    let dsn: Value = serde_json::from_str(&s.state.db.list_queue().await.unwrap()[0].dsn).unwrap();
+    assert_eq!((&dsn["by_mode"], &dsn["by_trace"]), (&json!("N"), &json!(true)), "{dsn}");
+    for bad in ["9223372036854775807;N", "0;R"] {
+        let r = submit(bad).await;
+        assert_eq!(r["methodResponses"][1][1]["notCreated"]["s"]["type"], "invalidProperties", "{r}");
+    }
 }

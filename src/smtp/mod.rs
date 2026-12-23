@@ -652,24 +652,10 @@ impl Session {
         let max = self.state.settings().limits.max_message_bytes;
         for (k, v) in &params {
             match k.as_str() {
-                // RFC 2852: BY=<seconds>;<R|N>[T]
                 "BY" => {
-                    let (n, mode) = v.split_once(';').unwrap_or((v.as_str(), ""));
-                    let mode = mode.to_ascii_uppercase();
-                    let secs: Option<i64> = n.parse().ok();
-                    match (secs, mode.trim_end_matches('T')) {
-                        (Some(s), "R") if s > 0 => {
-                            self.dsn.by = Some(crate::util::now() + s);
-                            self.dsn.by_mode = "R".into();
-                        }
-                        (Some(s), "N") => {
-                            self.dsn.by = Some(crate::util::now() + s);
-                            self.dsn.by_mode = "N".into();
-                        }
-                        _ => {
-                            self.reply(501, "5.5.4 BY needs <seconds>;R or <seconds>;N (R needs a positive time)");
-                            return;
-                        }
+                    if !self.dsn.set_by(v) {
+                        self.reply(501, "5.5.4 BY needs <seconds>;R or <seconds>;N (R needs a positive time)");
+                        return;
                     }
                 }
                 "MT-PRIORITY" => match v.parse::<i8>() {

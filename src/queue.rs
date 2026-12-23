@@ -71,6 +71,12 @@ impl crate::db::Db {
         }
         Ok(ids.len())
     }
+
+    async fn set_queue_dsn(&self, id: i64, dsn: &Dsn) -> anyhow::Result<()> {
+        let _g = self.wl().await;
+        sqlx::query("UPDATE queue SET dsn = $1 WHERE id = $2").bind(dsn.to_json()).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
 }
 
 pub fn spawn_worker(state: State) {
@@ -149,7 +155,7 @@ fn route_for(state: &State, item_route: &str, domain: &str) -> Option<Transport>
 async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
     let raw = state.blobs.get(&item.blob).await?;
     let settings = state.settings();
-    let dsn = Dsn::from_json(&item.dsn);
+    let mut dsn = Dsn::from_json(&item.dsn);
     // Group recipients by (transport id or domain).
     let mut groups: BTreeMap<String, (Option<Transport>, Vec<String>)> = BTreeMap::new();
     for r in &item.recipients {
@@ -166,7 +172,8 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
     }
     let mut remaining = vec![];
     let mut failed: Vec<(String, String)> = vec![];
-    let mut delivered: Vec<(String, bool)> = vec![];
+    // (recipient, what a report calls it, whether DELIVERBY has it reported)
+    let mut delivered: Vec<(String, &'static str, bool)> = vec![];
     let mut last_error = String::new();
     for (key, (transport, rcpts)) in groups {
         let results: Vec<(String, RcptOutcome)> = match &transport {
@@ -192,11 +199,12 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
         for (r, o) in results {
             crate::mtrk::update(state, &dsn, &r, &o).await;
             match o {
-                RcptOutcome::Sent { relayed, .. } => {
+                RcptOutcome::Sent { relayed, by, .. } => {
                     crate::metrics::DELIVERED.inc();
                     state.event("info", "delivery", &format!("queue {}: delivered to {r}", item.id));
                     crate::submit::queue_outcome(state, item.submission_id, &r, true, if relayed { "250 2.0.0 Relayed" } else { "" }).await;
-                    delivered.push((r, relayed));
+                    let report = dsn.reports_relay(&r, by);
+                    delivered.push((r, if relayed || report { "relayed" } else { "delivered" }, report));
                 }
                 RcptOutcome::Temporary(e) => {
                     last_error = e.clone();
@@ -241,12 +249,18 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
                 }
             }
         }
-        for (r, relayed) in &delivered {
-            if dsn.rcpt(r).notify.split(',').any(|n| n.trim().eq_ignore_ascii_case("SUCCESS")) {
-                notes.push(Notice { rcpt: r.clone(), action: if *relayed { "relayed" } else { "delivered" }, status: "2.0.0".into(), diag: String::new() });
+        for (r, action, report) in &delivered {
+            if *report || dsn.rcpt(r).notify.split(',').any(|n| n.trim().eq_ignore_ascii_case("SUCCESS")) {
+                notes.push(Notice { rcpt: r.clone(), action, status: "2.0.0".into(), diag: String::new() });
             }
         }
-        if !remaining.is_empty() && !item.delay_notified && age_hours >= 4 && settings.delivery.send_bounces {
+        // DELIVERBY with N: late mail is reported once and still tried (RFC
+        // 2852 4.1.3), which makes the usual notice of a delay needless.
+        let late = !remaining.is_empty() && dsn.late() && !dsn.by_notified && settings.delivery.send_bounces;
+        if late {
+            let diag = format!("4.4.7 Delivery time expired (DELIVERBY): {last_error}");
+            notes.extend(remaining.iter().filter(|r| dsn.rcpt(r).wants("DELAY")).map(|r| Notice { rcpt: r.clone(), action: "delayed", status: "4.4.7".into(), diag: diag.clone() }));
+        } else if !remaining.is_empty() && !item.delay_notified && age_hours >= 4 && settings.delivery.send_bounces {
             let delayed: Vec<Notice> = remaining
                 .iter()
                 .filter(|r| dsn.rcpt(r).wants("DELAY"))
@@ -257,10 +271,17 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
                 let _ = state.db.set_delay_notified(item.id).await;
             }
         }
+        let mut told = true;
         if !notes.is_empty() {
             if let Err(e) = notify(state, &item, &raw, &dsn, &notes).await {
                 tracing::warn!("delivery notification failed: {e:#}");
+                told = false;
             }
+        }
+        if late && told {
+            dsn.by_notified = true;
+            state.db.set_queue_dsn(item.id, &dsn).await?;
+            state.db.set_delay_notified(item.id).await?;
         }
     }
     if remaining.is_empty() {
@@ -275,9 +296,14 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
     } else {
         let sched = &settings.delivery.retry_minutes;
         let mins = sched.get(item.attempts as usize).or(sched.last()).copied().unwrap_or(30);
+        let mut next = now() + mins as i64 * 60;
+        // In time to report late mail (DELIVERBY with N).
+        if let Some(by) = dsn.by.filter(|by| dsn.by_mode == "N" && *by > now()) {
+            next = next.min(by);
+        }
         state
             .db
-            .update_queue(item.id, &remaining, item.attempts + 1, now() + mins as i64 * 60, &last_error, "deferred")
+            .update_queue(item.id, &remaining, item.attempts + 1, next, &last_error, "deferred")
             .await?;
     }
     Ok(())
@@ -290,7 +316,7 @@ fn each(rcpts: &[String], o: RcptOutcome) -> Vec<(String, RcptOutcome)> {
 impl Outcome {
     fn into_rcpt(self) -> RcptOutcome {
         match self {
-            Outcome::Sent => RcptOutcome::Sent { relayed: true, tracked: None },
+            Outcome::Sent => RcptOutcome::Sent { relayed: true, tracked: None, by: false },
             Outcome::Temporary(e) => RcptOutcome::Temporary(e),
             Outcome::Permanent(e) => RcptOutcome::Permanent(e),
         }
@@ -493,11 +519,16 @@ pub struct Notice {
 
 /// Build and send a delivery status notification (RFC 3464) to the sender.
 pub async fn notify(state: &State, item: &QueueItem, raw: &[u8], dsn: &Dsn, notes: &[Notice]) -> anyhow::Result<()> {
-    let bytes = build_dsn(state, &item.sender, raw, dsn, notes);
+    let bytes = build_dsn_for(state, &item.sender, raw, dsn, notes, item.created_at);
     send_report(state, &item.sender, &bytes).await
 }
 
 pub fn build_dsn(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice]) -> Vec<u8> {
+    build_dsn_for(state, to, raw, dsn, notes, now())
+}
+
+/// `build_dsn` for a message that arrived earlier.
+fn build_dsn_for(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice], arrived: i64) -> Vec<u8> {
     let host = state.hostname();
     let boundary = format!("dsn-{}", uuid::Uuid::new_v4().simple());
     let headers_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 2).unwrap_or(raw.len().min(64 * 1024));
@@ -515,6 +546,8 @@ pub fn build_dsn(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice
         text.push_str("Your message could not be delivered to one or more recipients.\r\n\r\n");
     } else if delayed {
         text.push_str("Your message has not been delivered yet. The mail system will keep trying; no action is needed.\r\n\r\n");
+    } else if notes.iter().all(|n| n.action == "relayed") {
+        text.push_str("Your message was passed on to the next mail server.\r\n\r\n");
     } else {
         text.push_str("Your message was successfully delivered to the destination(s) listed below.\r\n\r\n");
     }
@@ -522,7 +555,13 @@ pub fn build_dsn(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice
     if !dsn.envid.is_empty() {
         status.push_str(&format!("Original-Envelope-Id: {}\r\n", crate::outbound::xtext(&dsn.envid)));
     }
-    status.push_str(&format!("Arrival-Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
+    // chrono panics on years RFC 5322 can't write, which a relay peer could name.
+    let date = |t: i64| chrono::DateTime::from_timestamp(t.clamp(0, 253_402_300_799), 0).unwrap_or_default().to_rfc2822();
+    status.push_str(&format!("Arrival-Date: {}\r\n", date(arrived)));
+    // RFC 2852 5.
+    if let Some(by) = dsn.by {
+        status.push_str(&format!("Deliver-By-Date: {}\r\n", date(by)));
+    }
     for n in notes {
         let d: String = n.diag.chars().filter(|c| !c.is_control()).take(500).collect();
         text.push_str(&format!("<{}>: {}\r\n", n.rcpt, if d.is_empty() { n.action.to_string() } else { d.clone() }));

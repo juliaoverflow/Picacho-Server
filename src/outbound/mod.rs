@@ -67,6 +67,12 @@ pub struct Dsn {
     /// ...or return it ("R") / just report it late ("N").
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub by_mode: String,
+    /// Its trace ("T"): each relay on the way is reported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_trace: bool,
+    /// The sender was told that the time passed ("N").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_notified: bool,
     /// MT-PRIORITY (RFC 6710), -9 to 9.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i8>,
@@ -98,6 +104,38 @@ impl Dsn {
             && !self.conperm
             && self.mtrk.is_empty()
     }
+    /// Takes a BY= value (RFC 2852 4): `<seconds>;<N|R>[T]`, up to nine
+    /// digits, and above zero with R. False where it isn't one.
+    pub fn set_by(&mut self, value: &str) -> bool {
+        let Some((time, mode)) = value.split_once(';') else { return false };
+        let digits = time.strip_prefix(['+', '-']).unwrap_or(time);
+        let Ok(secs) = time.parse::<i64>() else { return false };
+        let (mode, trace) = match mode.to_ascii_uppercase().as_str() {
+            "N" => ("N", false),
+            "NT" => ("N", true),
+            "R" => ("R", false),
+            "RT" => ("R", true),
+            _ => return false,
+        };
+        if digits.len() > BY_DIGITS || (mode == "R" && secs <= 0) {
+            return false;
+        }
+        self.by = Some(crate::util::now() + secs);
+        self.by_mode = mode.into();
+        self.by_trace = trace;
+        true
+    }
+    /// DELIVERBY's time passed for a message to report late (N mode).
+    pub fn late(&self) -> bool {
+        self.by_mode == "N" && self.by.is_some_and(|by| crate::util::now() >= by)
+    }
+    /// Whether relaying the message to `rcpt` is reported (RFC 2852 4.1.4):
+    /// with a trace, and in N mode where the time left is lost on a next
+    /// server that didn't take it (`passed_on`).
+    pub fn reports_relay(&self, rcpt: &str, passed_on: bool) -> bool {
+        let lost = self.by.is_some() && self.by_mode == "N" && !passed_on && !self.late();
+        (self.by_trace || lost) && !self.rcpt(rcpt).notify.eq_ignore_ascii_case("NEVER")
+    }
     pub fn to_json(&self) -> String {
         if self.is_empty() {
             String::new()
@@ -114,13 +152,16 @@ impl Dsn {
     }
 }
 
+/// The most digits of a BY= time (RFC 2852 4).
+const BY_DIGITS: usize = 9;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RcptOutcome {
     /// Accepted. `relayed`: the next hop doesn't do DSN, so a SUCCESS
     /// notification must say "relayed" instead of "delivered". `tracked`:
     /// the next hop took the message's MTRK, so tracking follows it there
-    /// (its host name).
-    Sent { relayed: bool, tracked: Option<String> },
+    /// (its host name). `by`: the next hop took the DELIVERBY time.
+    Sent { relayed: bool, tracked: Option<String>, by: bool },
     Temporary(String),
     Permanent(String),
 }
@@ -416,10 +457,14 @@ impl Client {
         if m.requiretls {
             mail.push_str(" REQUIRETLS");
         }
-        // DELIVERBY: the time left, where the next server takes it.
-        if let (Some(by), true) = (m.dsn.by, self.has("DELIVERBY")) {
-            let left = (by - crate::util::now()).max(1);
-            mail.push_str(&format!(" BY={left};{}", if m.dsn.by_mode.is_empty() { "R" } else { &m.dsn.by_mode }));
+        // DELIVERBY: the time left, where the next server takes it; below
+        // zero once it passed, in N mode (RFC 2852 4.1.4).
+        let by_ok = self.has("DELIVERBY");
+        if let (Some(by), true) = (m.dsn.by, by_ok) {
+            let most = 10i64.pow(BY_DIGITS as u32) - 1;
+            let (mode, least) = if m.dsn.by_mode == "N" { ("N", -most) } else { ("R", 1) };
+            let left = by.saturating_sub(crate::util::now()).clamp(least, most);
+            mail.push_str(&format!(" BY={left};{mode}{}", if m.dsn.by_trace { "T" } else { "" }));
         }
         if let (Some(p), true) = (m.dsn.priority, self.has("MT-PRIORITY")) {
             mail.push_str(&format!(" MT-PRIORITY={p}"));
@@ -478,7 +523,16 @@ impl Client {
                     l.push_str(&format!(" RRVS={rv}"));
                 }
                 if dsn_ok {
-                    let d = m.dsn.rcpt(r);
+                    let mut d = m.dsn.rcpt(r);
+                    // RFC 2852 4.1.4.2: a server that doesn't take N's time
+                    // is asked to report its own delays.
+                    if m.dsn.by.is_some() && m.dsn.by_mode == "N" && !by_ok && !m.dsn.late() {
+                        if d.notify.is_empty() {
+                            d.notify = "FAILURE,DELAY".into();
+                        } else if !d.wants("DELAY") && !d.wants("NEVER") {
+                            d.notify.push_str(",DELAY");
+                        }
+                    }
                     if !d.notify.is_empty() {
                         l.push_str(&format!(" NOTIFY={}", d.notify));
                     }
@@ -554,7 +608,7 @@ impl Client {
             tokio::time::timeout(Duration::from_secs(600), self.read_reply()).await.map_err(to_io)??
         };
         let o = if final_reply.ok() {
-            RcptOutcome::Sent { relayed: !dsn_ok, tracked: tracking.then(|| self.host.clone()) }
+            RcptOutcome::Sent { relayed: !dsn_ok, tracked: tracking.then(|| self.host.clone()), by: by_ok }
         } else if final_reply.permanent() {
             RcptOutcome::Permanent(final_reply.describe())
         } else {
@@ -803,6 +857,10 @@ async fn plaintext_retry(host: &str, hello: &str, m: &Message<'_>) -> Attempt {
         Err(e) => Attempt::Failed { msg: format!("{e}") },
     }
 }
+
+#[cfg(test)]
+#[path = "deliverby_tests.rs"]
+mod deliverby_tests;
 
 #[cfg(test)]
 mod tests {

@@ -386,7 +386,7 @@ pub async fn push(state: &State, t: &Transport, item: &QueueItem, rcpts: &[Strin
     };
     let r = client(insecure, Duration::from_secs(120)).post(format!("{url}/api/relay/v1/send")).bearer_auth(&token).json(&body).send().await;
     match r {
-        Ok(r) if r.status().is_success() => all(RcptOutcome::Sent { relayed: true, tracked: None }),
+        Ok(r) if r.status().is_success() => all(RcptOutcome::Sent { relayed: true, tracked: None, by: true }),
         Ok(r) => {
             let s = r.status();
             let msg: String = r.text().await.unwrap_or_default().chars().take(300).collect();
