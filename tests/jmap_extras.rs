@@ -622,3 +622,84 @@ async fn reports_in_encrypted_junk_and_zero_access_mail() {
     let refs: i64 = sqlx::query("SELECT COUNT(*) FROM submission_refs").fetch_one(&s.state.db.pool).await.unwrap().get(0);
     assert_eq!((refs, kept(&s).await), (0, 0));
 }
+
+/// The header fields the app's listings ask for.
+const LISTED: &[&str] = &[
+    "header:List-Unsubscribe:asURLs",
+    "header:List-Unsubscribe-Post:asText",
+    "header:Disposition-Notification-To:asText",
+    "header:Auto-Submitted:asText",
+    "header:X-Priority:asText",
+    "header:Importance:asText",
+    "header:Priority:asText",
+    "header:X-MSMail-Priority:asText",
+    "header:MT-Priority:asText",
+    "header:Delivered-To:asText",
+    "header:X-Spam-Status:asText:all",
+    "header:X-Spam-Flag:asText:all",
+    "header:X-Spam-Score:asText:all",
+    "header:X-Spamd-Result:asText:all",
+    "header:X-Rspamd-Score:asText:all",
+    "header:X-Spam:asText:all",
+    "header:Authentication-Results:asText:all",
+    "header:Expires:asDate",
+    "header:List-Id:asRaw",
+    "header:Author:asRaw:all",
+    "header:SIO-Label:asRaw:all",
+    "header:Message-Context:asRaw:all",
+];
+
+#[tokio::test]
+async fn a_listings_header_fields_are_the_same_without_the_body() {
+    for mode in ["local", "encrypted", "database"] {
+        let s = server_with(|c| {
+            c.storage.encrypt = mode == "encrypted";
+            if mode == "database" {
+                c.storage.messages.kind = picacho_server::config::BlobKind::Database;
+            }
+            c.storage.attachments = Some(toml::from_str("kind = \"local\"\nthreshold_bytes = 4096").unwrap());
+        })
+        .await;
+        let bob = s.acc(BOB).await;
+        let inbox = s.mailbox(BOB, "INBOX", &[(ALICE, "lr")]).await;
+        let head = "From: a@b.test\r\nTo: bob@example.test\r\nSubject: =?utf-8?Q?Gr=C3=BC=C3=9Fe?=\r\nList-Unsubscribe: <mailto:u@b.test>,\r\n <https://b.test/u>\r\nX-Spam-Status: No\r\nX-Spam-Status: Yes\r\nExpires: Wed, 03 Dec 2025 17:22:57 +0000\r\nList-Id: Users\r\n <users.b.test>\r\n";
+        let pdf = format!("{}\r\n", "QUJD".repeat(19)).repeat(500);
+        let mut ids = vec![];
+        for raw in [
+            format!("{head}\r\nX-Spam-Status: body\r\n"),
+            format!("{head}{}Importance: high\r\n\r\nbody\r\n", format!("X-Pad: {}\r\n", "p".repeat(80)).repeat(1000)),
+            format!("{head}MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nX-Priority: 1\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\nContent-Transfer-Encoding: base64\r\n\r\n{pdf}\r\n--b--\r\n"),
+            head.to_string(),
+            "\r\nX-Priority: 1\r\n".to_string(),
+        ] {
+            ids.push(s.put(BOB, &inbox, &raw).await);
+        }
+        s.state.db.set_encryption_key(s.id(BOB).await, Some((&public_key(), "fp"))).await.unwrap();
+        s.arrives("a@b.test", BOB, &format!("{head}\r\nsecret")).await;
+        let newest = s.state.db.view(inbox[1..].parse().unwrap()).await.unwrap().last().unwrap().uid;
+        ids.push(format!("e{}", s.state.db.messages_by_uids(inbox[1..].parse().unwrap(), newest, newest).await.unwrap()[0].id));
+        let mut props: Vec<&str> = LISTED.to_vec();
+        props.extend(["id", "subject", "headers"]);
+        for user in [BOB, ALICE] {
+            // Read for the header alone first, before the whole is in memory.
+            s.state.blobs.forget_prefix("");
+            let alone = s.one(user, "Email/get", json!({"accountId": bob, "ids": ids, "properties": props})).await["list"].take();
+            let mut with_body = props.clone();
+            with_body.push("textBody");
+            let mut whole = s.one(user, "Email/get", json!({"accountId": bob, "ids": ids, "properties": with_body})).await["list"].take();
+            for e in whole.as_array_mut().unwrap() {
+                e.as_object_mut().unwrap().remove("textBody");
+            }
+            assert_eq!(alone, whole, "{mode}: {user}");
+            assert_eq!(alone.as_array().unwrap().len(), 6);
+            for i in [0, 1, 2, 3, 5] {
+                let e = &alone[i];
+                assert_eq!(e["header:List-Unsubscribe:asURLs"], json!(["mailto:u@b.test", "https://b.test/u"]), "{e}");
+                // The last one came through this server's own filter.
+                assert_eq!(e["header:X-Spam-Status:asText:all"].as_array().unwrap().len(), if i == 5 { 3 } else { 2 }, "{e}");
+                assert_eq!(e["header:Expires:asDate"], "2025-12-03T17:22:57Z", "{e}");
+            }
+            assert_eq!((&alone[1]["header:Importance:asText"], &alone[2]["header:X-Priority:asText"]), (&json!("high"), &Value::Null));
+        }
+    }
+}

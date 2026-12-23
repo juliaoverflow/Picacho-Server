@@ -265,22 +265,27 @@ pub fn authors(message: &[u8]) -> Authors {
 /// Where a message's header ends: after its first empty line (CRLF or bare
 /// LF), or the whole message when there is none.
 pub(crate) fn header_end(m: &[u8]) -> usize {
+    empty_line_end(m).unwrap_or(m.len())
+}
+
+/// Where the first empty line of `m` ends (0: `m` starts with one).
+pub(crate) fn empty_line_end(m: &[u8]) -> Option<usize> {
     if m.starts_with(b"\r\n") || m.starts_with(b"\n") {
-        return 0;
+        return Some(0);
     }
     let mut i = 0;
     while let Some(p) = m[i..].iter().position(|&c| c == b'\n') {
         let next = i + p + 1;
         let rest = &m[next..];
         if rest.starts_with(b"\n") {
-            return next + 1;
+            return Some(next + 1);
         }
         if rest.starts_with(b"\r\n") {
-            return next + 2;
+            return Some(next + 2);
         }
         i = next;
     }
-    m.len()
+    None
 }
 
 /// Whether an account may send a message naming these authors: every From

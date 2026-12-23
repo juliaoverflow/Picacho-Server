@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 const MANIFEST_MAGIC: &[u8] = b"\0PMSEG1\n";
 const ENC_MAGIC: &[u8] = b"PME1";
+/// Read of a stored message for its header alone, at first.
+const HEADER_READ: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub enum Backend {
@@ -206,6 +208,24 @@ impl Backend {
                 Ok(store.get(&Self::obj_path(prefix, key)).await?.bytes().await?.to_vec())
             }
             Backend::Database(db) => db.blob_get(key).await?.ok_or_else(|| anyhow!("blob {key} missing")),
+        }
+    }
+
+    /// The first `n` stored bytes (fewer: that's all there is).
+    async fn get_start(&self, key: &str, n: usize) -> Result<Vec<u8>> {
+        match self {
+            Backend::Local(dir) => {
+                let p = Self::local_path(dir, key);
+                tokio::task::spawn_blocking(move || {
+                    use std::io::Read;
+                    let mut out = Vec::new();
+                    std::fs::File::open(&p)?.take(n as u64).read_to_end(&mut out)?;
+                    Ok(out)
+                })
+                .await?
+            }
+            Backend::Object { store, prefix, .. } => Ok(store.get_range(&Self::obj_path(prefix, key), 0..n as u64).await?.to_vec()),
+            Backend::Database(db) => db.blob_get_start(key, n as i64).await?.ok_or_else(|| anyhow!("blob {key} missing")),
         }
     }
 
@@ -531,6 +551,46 @@ impl BlobStore {
         Ok(v)
     }
 
+    /// A message's header, with the empty line that ends it, reading no
+    /// more of the message than it takes: only its start where it's stored
+    /// in the clear, and without its attachments where those are apart.
+    /// Encrypted ones are read whole, since only then does their tag prove
+    /// them untouched.
+    pub async fn header(&self, key: &str) -> Result<Vec<u8>> {
+        let cached = self.cache.lock().get(key);
+        if let Some(v) = cached {
+            return Ok(header_of(&v));
+        }
+        if self.cipher.is_none() && !key.starts_with(crate::za::BLOB_PREFIX) {
+            let mut n = HEADER_READ;
+            // Where the start can't be read, reading it all says why.
+            while let Ok(start) = self.messages.get_start(key, n).await {
+                let text = match start.strip_prefix(MANIFEST_MAGIC) {
+                    Some(segments) => first_inline(segments),
+                    None if start.starts_with(ENC_MAGIC) => break,
+                    None => &start[..],
+                };
+                if let Some(end) = crate::submit::empty_line_end(text) {
+                    return Ok(text[..end].to_vec());
+                }
+                if start.len() < n {
+                    break;
+                }
+                n = n.saturating_mul(4);
+            }
+        } else if !key.starts_with(crate::za::BLOB_PREFIX) && self.attachments.is_some() {
+            let data = self.open(self.messages.get(key).await?)?;
+            let text = match data.strip_prefix(MANIFEST_MAGIC) {
+                Some(segments) => first_inline(segments),
+                None => &data[..],
+            };
+            if let Some(end) = crate::submit::empty_line_end(text) {
+                return Ok(text[..end].to_vec());
+            }
+        }
+        Ok(header_of(&self.get(key).await?))
+    }
+
     async fn assemble(&self, manifest: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for seg in parse_manifest(manifest)? {
@@ -595,6 +655,23 @@ impl BlobStore {
                 tracing::warn!("blob delete {k}: {e}");
             }
         }
+    }
+}
+
+fn header_of(message: &[u8]) -> Vec<u8> {
+    message[..crate::submit::header_end(message)].to_vec()
+}
+
+/// What there is of a manifest's first segment, if that's a stretch of the
+/// message itself. `m`: the start of the manifest, past its magic.
+fn first_inline(m: &[u8]) -> &[u8] {
+    match m {
+        [0, rest @ ..] if rest.len() > 8 => {
+            let (len, text) = rest.split_at(8);
+            let len = u64::from_be_bytes(len.try_into().expect("8 bytes"));
+            &text[..text.len().min(usize::try_from(len).unwrap_or(usize::MAX))]
+        }
+        _ => &[],
     }
 }
 
@@ -702,3 +779,7 @@ pub async fn test_storage(st: &crate::config::Storage) -> Vec<(String, std::resu
     }
     out
 }
+
+#[cfg(test)]
+#[path = "blob_tests.rs"]
+mod blob_tests;

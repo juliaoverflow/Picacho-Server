@@ -834,7 +834,7 @@ const EMAIL_DEFAULT: &[&str] = &[
     "sender", "from", "to", "cc", "bcc", "replyTo", "subject", "sentAt", "hasAttachment", "preview", "bodyValues",
     "textBody", "htmlBody", "attachments",
 ];
-const BODY_PROPS: &[&str] = &["bodyStructure", "bodyValues", "textBody", "htmlBody", "attachments", "headers"];
+const BODY_PROPS: &[&str] = &["bodyStructure", "bodyValues", "textBody", "htmlBody", "attachments"];
 
 fn part_blob_id(email: i64, path: &[usize]) -> String {
     format!("p{email}_{}", path.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("-"))
@@ -1044,7 +1044,8 @@ async fn email_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     };
     let nums: Vec<i64> = ids.iter().filter_map(|s| num_id(s, 'e')).collect();
     let rows: HashMap<i64, MessageRow> = readable_by_ids(ctx, &nums).await?.into_iter().map(|r| (r.id, r)).collect();
-    let needs_body = props.iter().any(|p| BODY_PROPS.contains(&p.as_str()) || p.starts_with("header:"));
+    let needs_body = props.iter().any(|p| BODY_PROPS.contains(&p.as_str()));
+    let needs_header = props.iter().any(|p| p == "headers" || p.starts_with("header:"));
     let snoozed = if props.iter().any(|p| p == "snoozed") { ctx.state.db.snoozes(&nums).await? } else { HashMap::new() };
     let mut list = vec![];
     let mut not_found = vec![];
@@ -1088,6 +1089,9 @@ async fn email_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
             let raw = ctx.state.blobs.get(&row.blob).await?;
             let email = row.id;
             body_into(&mut o, &raw, &props, &opts, &|path: &[usize]| part_blob_id(email, path));
+        } else if needs_header {
+            let header = ctx.state.blobs.header(&row.blob).await?;
+            header_into(&mut o, &header, &mime::parse(&header), &props);
         }
         list.push(pick(o, &props));
     }
@@ -1191,6 +1195,11 @@ pub(super) fn body_into(o: &mut Map<String, Value>, data: &[u8], props: &[String
         values.insert(pid, json!({"value": t, "isEncodingProblem": false, "isTruncated": truncated}));
     }
     o.insert("bodyValues".into(), Value::Object(values));
+    header_into(o, data, &root, props);
+}
+
+/// `headers` and `header:*` of a message (its header is enough).
+fn header_into(o: &mut Map<String, Value>, data: &[u8], root: &Part, props: &[String]) {
     if props.iter().any(|p| p == "headers") {
         let h: Vec<Value> = root
             .fields
@@ -1201,7 +1210,7 @@ pub(super) fn body_into(o: &mut Map<String, Value>, data: &[u8], props: &[String
         o.insert("headers".into(), json!(h));
     }
     for p in props.iter().filter(|p| p.starts_with("header:")) {
-        if let Some(v) = header_value(data, &root, p) {
+        if let Some(v) = header_value(data, root, p) {
             o.insert(p.clone(), v);
         }
     }

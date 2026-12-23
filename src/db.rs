@@ -1933,6 +1933,12 @@ impl Db {
         Ok(r.map(|r| r.get::<Vec<u8>, _>(0)))
     }
 
+    /// The first `n` bytes of a blob.
+    pub async fn blob_get_start(&self, key: &str, n: i64) -> Result<Option<Vec<u8>>> {
+        let r = sqlx::query("SELECT substr(data, 1, CAST($2 AS INTEGER)) FROM blob_data WHERE key = $1").bind(key).bind(n).fetch_optional(&self.pool).await?;
+        Ok(r.map(|r| r.get::<Vec<u8>, _>(0)))
+    }
+
     pub async fn blob_delete(&self, key: &str) -> Result<()> {
         let _g = self.wl().await;
         sqlx::query("DELETE FROM blob_data WHERE key = $1").bind(key).execute(&self.pool).await?;
