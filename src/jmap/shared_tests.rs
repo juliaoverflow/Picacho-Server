@@ -22,23 +22,48 @@ fn rights_decide_what_is_listed_read_and_removed() {
     assert_eq!(v.prefix, "Shared/ann@example.test/");
 }
 
+fn mailbox(id: i64, name: &str, special: &str) -> Mailbox {
+    Mailbox { id, account_id: 4, name: name.into(), uidvalidity: 1, uidnext: 1, modseq: 1, recent_uid: 0, special_use: special.into(), keywords: String::new() }
+}
+
+#[test]
+fn rights_to_change_mailboxes_follow_what_is_inside() {
+    let v = view(&[(1, "lrkx"), (2, "lrx"), (3, "lr"), (4, "lrkx"), (5, "lrkx"), (6, "lrx"), (8, "lrx")]);
+    let boxes = [mailbox(1, "Work", ""), mailbox(2, "Work/A", ""), mailbox(3, "Workshop", ""), mailbox(4, "INBOX", ""), mailbox(5, "Sent", "\\Sent"), mailbox(6, "Old", ""), mailbox(7, "Old/Private", ""), mailbox(8, "Old/B", "")];
+    let listed: Vec<Mailbox> = boxes.iter().filter(|m| v.lists(m.id)).cloned().collect();
+    let on = |i: usize| {
+        let r = v.my_rights(&boxes[i], &listed);
+        assert_eq!(r["mayRename"], r["mayDelete"]);
+        (r["mayCreateChild"] == true, r["mayRename"] == true)
+    };
+    assert_eq!(on(0), (true, true), "a name that only starts the same isn't inside");
+    assert_eq!(on(1), (false, true));
+    assert_eq!(on(2), (false, false));
+    assert_eq!((on(3), on(4)), ((true, false), (true, false)), "Inbox and Sent stay the owner's");
+    // Old has a mailbox inside that isn't shared: refused, and not told.
+    assert!(!v.can_change(&boxes[5], &boxes));
+    assert_eq!(on(5), (false, true));
+    assert!(!view(&[(1, "lrx")]).read_only() && !view(&[(1, "lk")]).read_only());
+}
+
 #[test]
 fn my_rights_say_what_jmap_allows() {
     let v = view(&[(1, "lrswipkxtea"), (2, "l"), (3, "lrs"), (4, "li"), (5, "lsw")]);
-    let r = v.my_rights(1);
+    let rights = |m: i64| v.my_rights(&mailbox(m, "Work", ""), &[mailbox(m, "Work", "")]);
+    let r = rights(1);
     assert_eq!(r["mayReadItems"], true);
     assert_eq!(r["mayRemoveItems"], true);
-    let on = |m: i64| v.my_rights(m).as_object().unwrap().iter().filter(|(_, b)| **b == json!(true)).map(|(k, _)| k.clone()).collect::<std::collections::BTreeSet<_>>();
+    let on = |m: i64| rights(m).as_object().unwrap().iter().filter(|(_, b)| **b == json!(true)).map(|(k, _)| k.clone()).collect::<std::collections::BTreeSet<_>>();
     assert!(["mayAddItems", "maySetSeen", "maySetKeywords"].iter().all(|k| on(1).contains(*k)));
     assert_eq!(on(3).into_iter().collect::<Vec<_>>(), ["mayReadItems", "maySetSeen"]);
     assert_eq!(on(4).into_iter().collect::<Vec<_>>(), ["mayAddItems"]);
     assert!(on(5).is_empty(), "what can't be read can't be marked");
     assert!(!view(&[(1, "lrs")]).read_only() && !view(&[(1, "li")]).read_only() && view(&[(1, "lsw")]).read_only());
-    // The mailboxes themselves aren't changed over JMAP, whatever IMAP allows.
-    for k in ["mayCreateChild", "mayRename", "mayDelete", "maySubmit"] {
-        assert_eq!(r[k], false, "{k}");
+    for k in ["mayCreateChild", "mayRename", "mayDelete"] {
+        assert_eq!(r[k], true, "{k}");
     }
-    assert_eq!(v.my_rights(2)["mayReadItems"], false);
+    assert_eq!((&r["maySubmit"], &r["mayShare"]), (&json!(false), &json!(false)));
+    assert_eq!(rights(2)["mayReadItems"], false);
 }
 
 #[test]

@@ -158,7 +158,7 @@ pub(super) async fn read_call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
 
 /// The account's mailboxes the request may see: all, or in a shared
 /// account those shared with the sign-in.
-async fn listed_mailboxes(ctx: &Ctx) -> Result<Vec<Mailbox>, MethodError> {
+pub(super) async fn listed_mailboxes(ctx: &Ctx) -> Result<Vec<Mailbox>, MethodError> {
     let mut all = ctx.state.db.list_mailboxes(ctx.account.id).await?;
     if let Some(v) = &ctx.view {
         all.retain(|m| v.lists(m.id));
@@ -168,7 +168,7 @@ async fn listed_mailboxes(ctx: &Ctx) -> Result<Vec<Mailbox>, MethodError> {
 
 /// Names of the subscribed mailboxes: the sign-in's own subscriptions, to
 /// `Shared/<owner>/<name>` in a shared account.
-async fn subscribed(ctx: &Ctx) -> Result<HashSet<String>, MethodError> {
+pub(super) async fn subscribed(ctx: &Ctx) -> Result<HashSet<String>, MethodError> {
     Ok(match &ctx.view {
         None => ctx.state.db.subscriptions(ctx.account.id).await?.into_iter().collect(),
         Some(v) => ctx.state.db.subscriptions(v.me).await?.into_iter().filter_map(|s| s.strip_prefix(&v.prefix).map(String::from)).collect(),
@@ -345,7 +345,7 @@ fn name_taken(all: &[Mailbox], full: &str) -> bool {
     all.iter().any(|m| m.name.eq_ignore_ascii_case(full) || shown(&m.name).eq_ignore_ascii_case(&shown(full)))
 }
 
-async fn mailbox_json(ctx: &Ctx, m: &Mailbox, all: &[Mailbox], subs: &HashSet<String>) -> Result<Map<String, Value>, MethodError> {
+pub(super) async fn mailbox_json(ctx: &Ctx, m: &Mailbox, all: &[Mailbox], subs: &HashSet<String>) -> Result<Map<String, Value>, MethodError> {
     // Listed but not readable in a shared account: nothing to count.
     let (total, unread, threads, unread_threads) = if ctx.view.as_ref().is_some_and(|v| !v.can_read(m.id)) {
         (0, 0, 0, 0)
@@ -369,7 +369,7 @@ async fn mailbox_json(ctx: &Ctx, m: &Mailbox, all: &[Mailbox], subs: &HashSet<St
     o.insert("totalThreads".into(), json!(threads));
     o.insert("unreadThreads".into(), json!(unread_threads));
     let rights = match &ctx.view {
-        Some(v) => v.my_rights(m.id),
+        Some(v) => v.my_rights(m, all),
         None => json!({"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "maySetSeen": true,
                "maySetKeywords": true, "mayCreateChild": true, "mayRename": !inbox, "mayDelete": !inbox, "maySubmit": true, "mayShare": true}),
     };
@@ -589,10 +589,21 @@ pub(super) fn set_error(kind: &str, desc: impl Into<String>) -> Value {
 
 const MAILBOX_SETTABLE: [&str; 6] = ["name", "parentId", "role", "sortOrder", "isSubscribed", "shareWith"];
 
-fn unsettable(property: &str) -> Value {
+pub(super) fn unsettable(property: &str) -> Value {
     let mut e = set_error("invalidProperties", format!("{property} can't be set"));
     e["properties"] = json!([property]);
     e
+}
+
+/// Delete a mailbox of `ctx.account` and the mail in it.
+pub(super) async fn remove_mailbox(ctx: &Ctx, m: &Mailbox) -> anyhow::Result<()> {
+    let db = &ctx.state.db;
+    let (blobs, freed) = db.delete_mailbox(m.id).await?;
+    db.add_usage(ctx.account.id, -freed).await?;
+    db.unsubscribe(ctx.account.id, &m.name).await?;
+    ctx.state.hub.notify(m.id);
+    ctx.state.blobs.delete_all(&blobs).await;
+    Ok(())
 }
 
 async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
@@ -784,11 +795,7 @@ async fn mailbox_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
                 not_destroyed.insert(id.to_string(), set_error("mailboxHasEmail", "Mailbox is not empty"));
                 continue;
             }
-            let (blobs, freed) = db.delete_mailbox(m.id).await?;
-            db.add_usage(acc, -freed).await?;
-            db.unsubscribe(acc, &m.name).await?;
-            ctx.state.hub.notify(m.id);
-            ctx.state.blobs.delete_all(&blobs).await;
+            remove_mailbox(ctx, &m).await?;
             destroyed.push(id.to_string());
         }
     }

@@ -17,12 +17,14 @@
 //!   count against the owner's quota;
 //! - `t` and `e`: its emails can be destroyed (Email/set `destroy`, and
 //!   Email/copy's `onSuccessDestroyOriginal`, which makes a copy a move),
-//!   or moved to another mailbox of the account that grants `i`.
+//!   or moved to another mailbox of the account that grants `i`;
+//! - `k` and `x`: mailboxes can be made in it, and it can be renamed, moved
+//!   to one that grants `k`, or destroyed (Mailbox/set, `shared_mailbox.rs`).
 //!
-//! The mailboxes themselves aren't changed here over JMAP, and other
-//! methods are `accountNotSupportedByMethod`. Files uploaded for a shared
+//! Other methods are `accountNotSupportedByMethod`. Files uploaded for a shared
 //! account are the sign-in's own: nobody else reads them by their id. An
-//! account granting none of `s`, `w`, `i` or `t` and `e` is `isReadOnly`.
+//! account granting none of `s`, `w`, `i`, `k`, `x` or `t` and `e` is
+//! `isReadOnly`.
 //! Zero-access accounts are never listed: their
 //! mail is sealed to their owner's keys.
 //!
@@ -58,7 +60,7 @@
 //! sign-in's own (`push_states`).
 use super::mail::num_id;
 use super::{account_id, Ctx, MethodError, MAX_OBJECTS};
-use crate::db::Account;
+use crate::db::{Account, Mailbox};
 use crate::state::State;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -140,17 +142,45 @@ impl SharedView {
         v
     }
 
-    /// No mailbox, calendar or address book lets anything be changed (`isReadOnly`).
-    pub fn read_only(&self) -> bool {
-        !self.rights.keys().any(|m| self.can_remove(*m) || self.has(*m, 'i') || self.can_read(*m) && (self.has(*m, 's') || self.has(*m, 'w'))) && !self.dav.values().any(|a| *a == crate::dav::share::Access::ReadWrite)
+    /// Some mailbox lets mailboxes be made in it, or itself be renamed,
+    /// moved or destroyed.
+    pub fn changes_mailboxes(&self) -> bool {
+        self.rights.values().any(|r| r.contains(['k', 'x']))
     }
 
-    /// RFC 8621 `myRights`: what JMAP lets the sign-in do here.
-    pub fn my_rights(&self, mailbox: i64) -> Value {
-        let read = self.can_read(mailbox);
-        json!({"mayReadItems": read, "mayAddItems": self.has(mailbox, 'i'), "mayRemoveItems": self.can_remove(mailbox), "maySetSeen": read && self.has(mailbox, 's'),
-            "maySetKeywords": read && self.has(mailbox, 'w'), "mayCreateChild": false, "mayRename": false, "mayDelete": false, "maySubmit": false, "mayShare": false})
+    /// `m` can be renamed, moved or destroyed: it and everything inside it
+    /// (its path changes too) grant `x`, and none is one the owner's mail
+    /// depends on (Inbox, Sent, ...). With `all` the account's mailboxes
+    /// this is the rule; with only the listed ones, what can be told.
+    pub fn can_change(&self, m: &Mailbox, all: &[Mailbox]) -> bool {
+        all.iter().filter(|x| x.id == m.id || is_inside(x, m)).all(|x| self.has(x.id, 'x') && x.name != "INBOX" && x.special_use.is_empty())
     }
+
+    /// A mailbox made in this request, with its rights.
+    pub(super) fn add(&mut self, mailbox: i64, rights: String) {
+        self.rights.insert(mailbox, rights);
+    }
+
+    /// No mailbox, calendar or address book lets anything be changed (`isReadOnly`).
+    pub fn read_only(&self) -> bool {
+        !self.changes_mailboxes() && !self.rights.keys().any(|m| self.can_remove(*m) || self.has(*m, 'i') || self.can_read(*m) && (self.has(*m, 's') || self.has(*m, 'w'))) && !self.dav.values().any(|a| *a == crate::dav::share::Access::ReadWrite)
+    }
+
+    /// RFC 8621 `myRights`: what JMAP lets the sign-in do here. `listed`:
+    /// the mailboxes it sees. One it doesn't see inside `m` still stops
+    /// changes to `m`, and that isn't told here.
+    pub fn my_rights(&self, m: &Mailbox, listed: &[Mailbox]) -> Value {
+        let mailbox = m.id;
+        let read = self.can_read(mailbox);
+        let change = self.can_change(m, listed);
+        json!({"mayReadItems": read, "mayAddItems": self.has(mailbox, 'i'), "mayRemoveItems": self.can_remove(mailbox), "maySetSeen": read && self.has(mailbox, 's'),
+            "maySetKeywords": read && self.has(mailbox, 'w'), "mayCreateChild": self.has(mailbox, 'k'), "mayRename": change, "mayDelete": change, "maySubmit": false, "mayShare": false})
+    }
+}
+
+/// `x` is somewhere below `m`.
+pub(super) fn is_inside(x: &Mailbox, m: &Mailbox) -> bool {
+    x.name.strip_prefix(m.name.as_str()).is_some_and(|r| r.starts_with('/'))
 }
 
 /// Accounts that share mailboxes, calendars or address books with `me`,
@@ -419,6 +449,7 @@ async fn call_in(sub: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String,
         // Following a query needs the log of what left the shared mailboxes,
         // which isn't kept: the client runs the query again.
         "Mailbox/queryChanges" | "Email/queryChanges" => Err(MethodError("cannotCalculateChanges", "Run the query again in a shared account.".into())),
+        "Mailbox/set" if sub.view.as_ref().is_some_and(|v| v.changes_mailboxes()) => Ok(vec![(name.to_string(), super::shared_mailbox::mailbox_set(sub, args).await?)]),
         "Email/set" => {
             if args.get("destroy").and_then(|d| d.as_array()).is_some_and(|d| d.len() > MAX_OBJECTS) {
                 return Err(MethodError("requestTooLarge", "Too many ids.".into()));
