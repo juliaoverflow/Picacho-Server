@@ -1,6 +1,8 @@
-//! JMAP files as the Picacho app uses them: attachments kept on the server
-//! and attached from it (FileNode, src/sync/jmap/filenode.rs in the app),
-//! over the same files WebDAV serves.
+//! JMAP files and contacts as the Picacho app uses them: attachments kept
+//! on the server and attached from it (FileNode, src/sync/jmap/filenode.rs
+//! in the app), over the same files WebDAV serves; and contacts whose
+//! further fields (src/sync/jscal/card_fields.rs there) survive edits over
+//! JMAP and CardDAV.
 use picacho_server::config::Config;
 use picacho_server::state::{AppState, State};
 use serde_json::{json, Value};
@@ -575,4 +577,78 @@ async fn long_paths_are_stored_or_refused() {
     let v = bob.call("FileNode/set", json!({"create": {"fits": {"@type": "Directory", "name": &name()[..14], "parentId": last}, "not": {"@type": "Directory", "name": name(), "parentId": last}}})).await;
     assert!(v["created"]["fits"]["id"].is_string(), "{v}");
     assert_eq!(v["notCreated"]["not"]["type"], "invalidProperties", "{v}");
+}
+
+/// A CardDAV request on Bob's contacts; the status and body.
+async fn carddav(c: &Client<'_>, method: &str, path: &str, body: &str) -> (u16, String) {
+    let r = c.http.request(method.parse().unwrap(), c.url(&format!("/dav/addressbooks/{}/contacts/{path}", c.user))).basic_auth(c.user, Some(PW)).header("content-type", "text/vcard").body(body.to_string()).send().await.unwrap();
+    (r.status().as_u16(), r.text().await.unwrap().replace("\r\n ", ""))
+}
+
+/// The only contact there is.
+async fn contact(c: &Client<'_>) -> Value {
+    let v = c.call("ContactCard/get", json!({"ids": null})).await;
+    // The directory lists people here as well.
+    v["list"].as_array().unwrap().iter().find(|x| x["addressBookIds"].get("bdir").is_none()).unwrap_or_else(|| panic!("{v}")).clone()
+}
+
+/// Keys, personal information and the rest, as the app writes them.
+#[tokio::test]
+async fn contact_fields_survive_both_ways() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let photo = bob.upload(b"photo").await;
+    let v = bob.call("ContactCard/set", json!({"create": {"c": {
+        "@type": "Card", "version": "2.0", "uid": "11111111-2222-3333-4444-555555555555",
+        "name": {"@type": "Name", "full": "Ana Ek", "components": [{"kind": "given", "value": "Ana"}, {"kind": "surname", "value": "Ek"}]},
+        "emails": {"emails1": {"@type": "EmailAddress", "address": "ana@x.test", "contexts": {"work": true}}},
+        "cryptoKeys": {"k1": {"@type": "CryptoKey", "uri": "data:application/pgp-keys;base64,AAAA", "mediaType": "application/pgp-keys"}},
+        "personalInfo": {"i1": {"@type": "PersonalInfo", "kind": "expertise", "value": "chemistry", "level": "high"}},
+        "keywords": {"friends": true},
+        "media": {"p": {"@type": "Media", "kind": "photo", "blobId": photo, "mediaType": "image/png"}},
+        "vCardProps": [["gender", {}, "text", ["F", "woman"]]],
+        "example.com:foo": {"bar": 1},
+    }}})).await;
+    let id = v["created"]["c"]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    let c = contact(&bob).await;
+    assert_eq!((&c["cryptoKeys"]["k1"]["uri"], &c["personalInfo"]["e1"]["level"]), (&json!("data:application/pgp-keys;base64,AAAA"), &json!("high")));
+    assert_eq!((&c["keywords"]["friends"], &c["example.com:foo"]["bar"]), (&json!(true), &json!(1)));
+    assert_eq!(c["vCardProps"], json!([["gender", {}, "text", ["F", "woman"]]]));
+    assert_eq!(c["media"]["p"]["uri"], "data:image/png;base64,cGhvdG8=");
+
+    // The same card over CardDAV, where another app adds what it knows.
+    let name = "11111111-2222-3333-4444-555555555555.vcf";
+    let (status, text) = carddav(&bob, "GET", name, "").await;
+    assert_eq!(status, 200);
+    for want in ["KEY;ENCODING=b;TYPE=PGP:AAAA\r\n", "EXPERTISE;LEVEL=expert:chemistry\r\n", "CATEGORIES:friends\r\n", "GENDER:F;woman\r\n", "JSPROP;JSPTR=\"example.com:foo\":"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let edited = text.replace("END:VCARD", "X-OTHER-APP;X-P=1:kept\r\nHOBBY;LEVEL=low;INDEX=2:sailing\r\nEND:VCARD");
+    assert_eq!(carddav(&bob, "PUT", name, &edited).await.0, 204);
+    let c = contact(&bob).await;
+    assert_eq!((&c["personalInfo"]["h1"]["listAs"], &c["example.com:foo"]["bar"]), (&json!(2), &json!(1)));
+
+    // Edits here leave all of it, by property and by path.
+    let v = bob.call("ContactCard/set", json!({"update": {&id: {"nicknames": {"n1": {"@type": "Nickname", "name": "Annie"}}, "personalInfo/e1/level": "low", "example.com:foo/bar": 2}}})).await;
+    assert!(v["notUpdated"].as_object().unwrap().is_empty(), "{v}");
+    let (_, text) = carddav(&bob, "GET", name, "").await;
+    for want in ["X-OTHER-APP;X-P=1:kept\r\n", "HOBBY;LEVEL=low;INDEX=2:sailing\r\n", "EXPERTISE;LEVEL=beginner:chemistry\r\n", "KEY;ENCODING=b;TYPE=PGP:AAAA\r\n", "NICKNAME:Annie\r\n", "GENDER:F;woman\r\n"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    assert_eq!(contact(&bob).await["example.com:foo"]["bar"], 2);
+
+    // Null takes a property off, as the app sends it.
+    let v = bob.call("ContactCard/set", json!({"update": {&id: {"cryptoKeys": null, "emails": null, "keywords": null, "example.com:foo": null}}})).await;
+    assert!(v["notUpdated"].as_object().unwrap().is_empty(), "{v}");
+    let c = contact(&bob).await;
+    assert!(["cryptoKeys", "emails", "keywords", "example.com:foo"].iter().all(|k| c.get(*k).is_none()), "{c}");
+    assert_eq!((&c["personalInfo"]["h1"]["value"], &c["media"]["p"]["kind"]), (&json!("sailing"), &json!("photo")));
+
+    // A sound uploaded as a photo is, and one that isn't there.
+    let sound = bob.upload(b"sound").await;
+    let v = bob.call("ContactCard/set", json!({"update": {&id: {"media/s": {"@type": "Media", "kind": "sound", "blobId": sound, "mediaType": "audio/ogg"}}}})).await;
+    assert!(v["notUpdated"].as_object().unwrap().is_empty(), "{v}");
+    assert_eq!(contact(&bob).await["media"]["sound"]["uri"], "data:audio/ogg;base64,c291bmQ=");
+    let v = bob.call("ContactCard/set", json!({"update": {&id: {"media/s": {"@type": "Media", "kind": "sound", "blobId": "u999999"}}}})).await;
+    assert_eq!(v["notUpdated"][&id]["type"], "invalidProperties");
 }

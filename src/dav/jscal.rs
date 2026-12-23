@@ -45,6 +45,9 @@ use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Utc};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
+mod card_fields;
+use card_fields::{entry_ids, Places, Unsaid, Was};
+
 fn p(name: &str, value: impl Into<String>) -> Prop {
     Prop { name: name.into(), params: vec![], value: value.into() }
 }
@@ -2091,6 +2094,10 @@ struct Labeller<'a> {
     used: std::cell::RefCell<Vec<String>>,
 }
 impl Labeller<'_> {
+    /// `line` stays as it was, in its group.
+    fn keep(&self, line: &Prop) {
+        self.used.borrow_mut().extend(line.group().map(String::from));
+    }
     fn label(&self, line: Prop, x: &Value) -> Vec<Prop> {
         let Some(label) = x["label"].as_str().and_then(clean) else { return vec![line] };
         let base = line.base_name().to_string();
@@ -2135,8 +2142,10 @@ fn name_components(value: &str, phon: Option<&str>) -> Vec<Value> {
     let parts = values(value);
     let phon = phon.map(values).unwrap_or_default();
     let mut out = vec![];
-    for (i, kind) in [(3, "title"), (1, "given"), (2, "given2"), (0, "surname"), (4, "credential")] {
-        for (j, v) in parts.get(i).into_iter().flatten().enumerate().filter(|(_, v)| !v.is_empty()) {
+    // RFC 9554 2.1's last two fields are also in the fields older apps read.
+    let again = |i: usize, v: &String| parts.get(match i { 0 => 5, 4 => 6, _ => return false }).is_some_and(|f| f.contains(v));
+    for (i, kind) in [(3, "title"), (1, "given"), (2, "given2"), (0, "surname"), (5, "surname2"), (6, "generation"), (4, "credential")] {
+        for (j, v) in parts.get(i).into_iter().flatten().enumerate().filter(|(_, v)| !v.is_empty() && !again(i, v)) {
             let mut x = json!({"kind": kind, "value": v});
             if let Some(ph) = phon.get(i).and_then(|f| f.get(j)).filter(|p| !p.is_empty()) {
                 x["phonetic"] = json!(ph);
@@ -2155,7 +2164,7 @@ fn kind_in<'a>(comps: &'a [Value], k: &'a str) -> impl Iterator<Item = &'a Value
 fn n_value_of(comps: &[Value]) -> (String, String) {
     let field = |k: &'static str| kind_in(comps, k).filter_map(|x| x["value"].as_str()).map(|v| escape(v.trim())).collect::<Vec<_>>().join(",");
     let part = |k: &'static str| kind_in(comps, k).filter_map(|x| x["value"].as_str()).collect::<Vec<_>>().join(" ");
-    let full = [part("given"), part("given2"), part("surname")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let full = [part("given"), part("given2"), part("surname"), part("surname2"), part("generation")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     (format!("{};{};{};{};{}", field("surname"), field("given"), field("given2"), field("title"), field("credential")), full)
 }
 /// The vendor prefix of what JSContact has no property for (RFC 9553
@@ -2201,6 +2210,7 @@ fn needs_vcard4(o: &Map<String, Value>) -> bool {
     let name = o.get("name").unwrap_or(&Value::Null);
     let comps = name["components"].as_array().map(Vec::as_slice).unwrap_or_default();
     let phonetic = comps.iter().any(|c| phonetic_text(c).is_some());
+    let more_names = comps.iter().any(|c| matches!(c["kind"].as_str(), Some("surname2" | "generation")));
     // Apple's X-PHONETIC-* lines, which other apps read, keep only given,
     // middle and family names.
     let name_v4 = phonetic
@@ -2216,23 +2226,43 @@ fn needs_vcard4(o: &Map<String, Value>) -> bool {
     // vCard 3.0 has one each.
     let localized = o.get("localizations").and_then(Value::as_object).is_some_and(|m| m.values().any(|p| p.as_object().is_some_and(|p| p.keys().any(|k| k == "name" || k.starts_with("name/")))));
     let org_v4 = entries("organizations").any(|x| x.get(format!("{VENDOR}phonetic")).is_some_and(Value::is_string) || x["units"].as_array().into_iter().flatten().any(|u| u.get(format!("{VENDOR}phonetic")).is_some_and(Value::is_string)));
-    name_v4 || addr_v4 || derived || localized || org_v4
+    name_v4 || more_names || addr_v4 || derived || localized || org_v4
 }
 /// Apple's phonetic name lines (vCard 3.0), and the name kinds they give.
 const APPLE_PHONETIC: [(&str, &str); 3] = [("X-PHONETIC-FIRST-NAME", "given"), ("X-PHONETIC-MIDDLE-NAME", "given2"), ("X-PHONETIC-LAST-NAME", "surname")];
 
-/// A JSContact PartialDate or Timestamp for a vCard date (BDAY, DEATHDATE).
+/// The anniversaries vCard has lines for.
+struct Anniversary {
+    kind: &'static str,
+    id: &'static str,
+    date: &'static str,
+    place: &'static str,
+}
+const ANNIVERSARIES: [Anniversary; 3] = [
+    Anniversary { kind: "birth", id: "b", date: "BDAY", place: "BIRTHPLACE" },
+    Anniversary { kind: "death", id: "d", date: "DEATHDATE", place: "DEATHPLACE" },
+    // vCard has no property for where it was.
+    Anniversary { kind: "wedding", id: "w", date: "ANNIVERSARY", place: "" },
+];
+
+/// A JSContact PartialDate for a vCard date (BDAY, DEATHDATE), with what of
+/// it is known (RFC 6350 4.3.1: `1990`, `1990-04`, `--0405`, `--04`, `---05`).
 fn partial_date(v: &str) -> Value {
-    match v.strip_prefix("--") {
-        Some(md) => {
-            let md = md.replace('-', "");
-            json!({"@type": "PartialDate", "month": md.get(0..2).and_then(|m| m.parse::<u64>().ok()), "day": md.get(2..4).and_then(|d| d.parse::<u64>().ok())})
-        }
+    let v = v.split('T').next().unwrap_or(v);
+    let (year, rest) = match v.strip_prefix("--") {
+        Some(md) => (None, md.strip_prefix('-').map_or_else(|| md.replace('-', ""), |d| format!("  {d}"))),
         None => {
-            let v = v.split('T').next().unwrap_or(v).replace('-', "");
-            json!({"@type": "PartialDate", "year": v.get(0..4).and_then(|y| y.parse::<u64>().ok()), "month": v.get(4..6).and_then(|m| m.parse::<u64>().ok()), "day": v.get(6..8).and_then(|d| d.parse::<u64>().ok())})
+            let v = v.replace('-', "");
+            (v.get(..4).map(String::from), v.get(4..).unwrap_or("").to_string())
+        }
+    };
+    let mut x = json!({"@type": "PartialDate"});
+    for (k, n) in [("year", year.as_deref()), ("month", rest.get(..2)), ("day", rest.get(2..4))] {
+        if let Some(n) = n.and_then(|n| n.parse::<u64>().ok()) {
+            x[k] = json!(n);
         }
     }
+    x
 }
 fn vcard_date(d: &Value) -> Option<String> {
     if let Some(s) = d.as_str() {
@@ -2241,10 +2271,15 @@ fn vcard_date(d: &Value) -> Option<String> {
     if let Some(t) = d["utc"].as_str() {
         return Some(t.split('T').next().unwrap_or(t).replace('-', ""));
     }
-    let (m, day) = (d["month"].as_u64()?, d["day"].as_u64()?);
-    Some(match d["year"].as_u64() {
-        Some(y) => format!("{y:04}{m:02}{day:02}"),
-        None => format!("--{m:02}{day:02}"),
+    let part = |k: &str, most: u64| d[k].as_u64().filter(|n| (1..=most).contains(n));
+    Some(match (part("year", 9999), part("month", 12), part("day", 31)) {
+        (Some(y), Some(m), Some(day)) => format!("{y:04}{m:02}{day:02}"),
+        (Some(y), Some(m), None) => format!("{y:04}-{m:02}"),
+        (Some(y), None, _) => format!("{y:04}"),
+        (None, Some(m), Some(day)) => format!("--{m:02}{day:02}"),
+        (None, Some(m), None) => format!("--{m:02}"),
+        (None, None, Some(day)) => format!("---{day:02}"),
+        (None, None, None) => return None,
     })
 }
 /// A BIRTHPLACE/DEATHPLACE (text, or a geo: URI) as a JSContact Address.
@@ -2309,7 +2344,8 @@ fn value_params(name: &str, x: &Value, old: Option<&Prop>) -> Vec<(String, Strin
 }
 
 /// A vCard as a JSContact Card, with other languages' versions of its
-/// lines as `localizations` (RFC 9553 2.7.1).
+/// lines as `localizations` (RFC 9553 2.7.1), and what only one of the two
+/// has (src/dav/jscal/card_fields.rs).
 pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
     let base = without_variants(c);
     let mut o = card_json(&base);
@@ -2328,11 +2364,17 @@ pub fn to_jscontact(c: &Comp) -> Map<String, Value> {
     if !local.is_empty() {
         o.insert("localizations".into(), Value::Object(local));
     }
+    card_fields::read_rest(c, &mut o);
     o
 }
 
 /// A vCard without other languages' versions of its lines as JSContact.
 fn card_json(c: &Comp) -> Map<String, Value> {
+    card_json_at(c, &mut Places::default())
+}
+
+/// `card_json`, noting which lines each entry is.
+fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
     let mut o = Map::new();
     o.insert("@type".into(), json!("Card"));
     o.insert("version".into(), json!("1.0"));
@@ -2392,10 +2434,13 @@ fn card_json(c: &Comp) -> Map<String, Value> {
     }
     o.insert("name".into(), name);
     for (name, key, ty, field, prefix) in [("EMAIL", "emails", "EmailAddress", "address", "e"), ("TEL", "phones", "Phone", "number", "t")] {
-        let m: Map<String, Value> = vcard_values(c, name)
+        let lines = vcard_values(c, name);
+        let ids = entry_ids(&lines.iter().map(|l| l.1).collect::<Vec<_>>(), |i| format!("{prefix}{}", i + 1));
+        let m: Map<String, Value> = lines
             .into_iter()
-            .enumerate()
-            .map(|(i, (v, line))| {
+            .zip(ids)
+            .map(|((v, line), id)| {
+                places.note(c, key, &id, line);
                 let mut e = json!({"@type": ty, field: v});
                 let types = types_of(line);
                 if let Some(ctx) = contexts_of(line) {
@@ -2414,7 +2459,7 @@ fn card_json(c: &Comp) -> Map<String, Value> {
                 if let Some(l) = label_of(c, line) {
                     e["label"] = json!(l);
                 }
-                (format!("{prefix}{}", i + 1), e)
+                (id, e)
             })
             .collect();
         if !m.is_empty() {
@@ -2423,10 +2468,11 @@ fn card_json(c: &Comp) -> Map<String, Value> {
     }
     // Addresses, each with its pronunciation (RFC 9554 4.6) if it has one.
     let main_adrs: Vec<&Prop> = c.props_named("ADR").filter(|a| !is_phonetic(a)).collect();
-    let adrs: Map<String, Value> = main_adrs
+    let adr_ids = entry_ids(&main_adrs, |i| format!("a{}", i + 1));
+    let mut adrs: Map<String, Value> = main_adrs
         .iter()
-        .enumerate()
-        .filter_map(|(i, &a)| {
+        .zip(adr_ids)
+        .filter_map(|(&a, id)| {
             let fields = value_fields(&a.value);
             let get = |n: usize| fields.get(n).map(String::as_str).unwrap_or("");
             let phon_line = phonetic_for(c, "ADR", a, main_adrs.len() == 1);
@@ -2473,18 +2519,33 @@ fn card_json(c: &Comp) -> Map<String, Value> {
                 phonetic_of(pl, &mut x, "");
             }
             mark_derived(a, &mut x);
-            Some((format!("a{}", i + 1), x))
+            places.note(c, "addresses", &id, a);
+            if let Some(pl) = phon_line {
+                places.note(c, "addresses", &id, pl);
+            }
+            Some((id, x))
         })
         .collect();
+    // Positions and time zones without an address (RFC 9555 2.8).
+    let positions = card_fields::positions(c);
+    let ids = entry_ids(&positions.iter().filter_map(|(_, l)| l.first().copied()).collect::<Vec<_>>(), |i| format!("g{}", i + 1));
+    for ((x, lines), id) in positions.into_iter().zip(ids) {
+        if !adrs.contains_key(&id) {
+            lines.iter().for_each(|l| places.note(c, "addresses", &id, l));
+            adrs.insert(id, x);
+        }
+    }
     if !adrs.is_empty() {
         o.insert("addresses".into(), Value::Object(adrs));
     }
-    if let Some(org) = c.props_named("ORG").find(|x| !is_phonetic(x)) {
+    let main_orgs: Vec<&Prop> = c.props_named("ORG").filter(|x| !is_phonetic(x)).collect();
+    let org_ids = entry_ids(&main_orgs, |i| format!("o{}", i + 1));
+    let mut orgs = Map::new();
+    for (org, id) in main_orgs.iter().copied().zip(&org_ids) {
         let parts: Vec<String> = split_escaped(&org.value, ';').into_iter().map(unescape).collect();
         // How it's said (an ORG;PHONETIC line, or Apple's X-PHONETIC-ORG),
         // which JSContact has no property for: vendor properties.
-        let only = c.props_named("ORG").filter(|x| !is_phonetic(x)).count() == 1;
-        let phon_line = phonetic_for(c, "ORG", org, only);
+        let phon_line = phonetic_for(c, "ORG", org, main_orgs.len() == 1);
         let phon: Vec<String> = phon_line.map(|x| value_fields(&x.value)).unwrap_or_default();
         let ph = |i: usize| phon.get(i).filter(|p| !p.is_empty());
         let mut x = json!({"@type": "Organization", "name": parts.first().cloned().unwrap_or_default()});
@@ -2510,27 +2571,37 @@ fn card_json(c: &Comp) -> Map<String, Value> {
         if let Some(pl) = phon_line.filter(|_| phon.iter().any(|p| !p.is_empty())) {
             phonetic_of(pl, &mut x, VENDOR);
         }
+        if let Some(ctx) = contexts_of(org) {
+            x["contexts"] = ctx;
+        }
         mark_derived(org, &mut x);
-        o.insert("organizations".into(), json!({"o1": x}));
+        places.note(c, "organizations", id, org);
+        orgs.insert(id.clone(), x);
+    }
+    if !orgs.is_empty() {
+        o.insert("organizations".into(), Value::Object(orgs));
     }
     // TITLE and ROLE (RFC 6350 6.6.1, 6.6.2), one in the organization's
     // group belonging to it (RFC 9555 2.2.6 `organizationId`).
-    let org_group = c.props_named("ORG").find(|x| !is_phonetic(x)).and_then(Prop::group);
-    let titles: Map<String, Value> = c
-        .props
-        .iter()
-        .filter(|x| (x.is("TITLE") || x.is("ROLE")) && !is_phonetic(x) && !x.value.trim().is_empty())
-        .enumerate()
-        .map(|(i, x)| {
+    let mut org_groups: std::collections::HashMap<String, usize> = Default::default();
+    for (i, g) in main_orgs.iter().enumerate().filter_map(|(i, o)| Some((i, o.group()?))) {
+        org_groups.entry(g.to_ascii_lowercase()).or_insert(i);
+    }
+    let title_lines: Vec<&Prop> = c.props.iter().filter(|x| (x.is("TITLE") || x.is("ROLE")) && !is_phonetic(x) && !x.value.trim().is_empty()).collect();
+    let title_ids = entry_ids(&title_lines, |i| format!("t{}", i + 1));
+    let titles: Map<String, Value> = title_lines
+        .into_iter()
+        .zip(title_ids)
+        .map(|(x, id)| {
             let mut t = json!({"@type": "Title", "name": unescape(&x.value)});
             if x.is("ROLE") {
                 t["kind"] = json!("role");
             }
-            if x.group().is_some_and(|g| org_group.is_some_and(|o| o.eq_ignore_ascii_case(g))) {
-                t["organizationId"] = json!("o1");
+            if let Some(org) = x.group().and_then(|g| org_groups.get(&g.to_ascii_lowercase())) {
+                t["organizationId"] = json!(org_ids[*org]);
             }
             mark_derived(x, &mut t);
-            (format!("t{}", i + 1), t)
+            (id, t)
         })
         .collect();
     if !titles.is_empty() {
@@ -2539,7 +2610,9 @@ fn card_json(c: &Comp) -> Map<String, Value> {
     // NICKNAME (RFC 6350 6.2.3): each of a line's values a Nickname, the
     // first `n<line>` and the rest `n<line>-<j>`.
     let mut nicks = Map::new();
-    for (i, x) in c.props_named("NICKNAME").filter(|x| !is_phonetic(x)).enumerate() {
+    let nick_lines: Vec<&Prop> = c.props_named("NICKNAME").filter(|x| !is_phonetic(x)).collect();
+    let nick_ids = entry_ids(&nick_lines, |i| format!("n{}", i + 1));
+    for (x, id) in nick_lines.into_iter().zip(nick_ids) {
         for (j, v) in split_escaped(&x.value, ',').into_iter().map(|v| unescape(v).trim().to_string()).filter(|v| !v.is_empty()).enumerate() {
             let mut n = json!({"@type": "Nickname", "name": v});
             if let Some(ctx) = contexts_of(x) {
@@ -2549,32 +2622,42 @@ fn card_json(c: &Comp) -> Map<String, Value> {
                 n["pref"] = json!(pr);
             }
             mark_derived(x, &mut n);
-            nicks.insert(if j == 0 { format!("n{}", i + 1) } else { format!("n{}-{}", i + 1, j + 1) }, n);
+            nicks.insert(if j == 0 { id.clone() } else { format!("{id}-{}", j + 1) }, n);
         }
     }
     if !nicks.is_empty() {
         o.insert("nicknames".into(), Value::Object(nicks));
     }
-    if let Some(n) = c.prop("NOTE") {
-        let mut x = json!({"@type": "Note", "note": unescape(&n.value)});
-        mark_derived(n, &mut x);
-        o.insert("notes".into(), json!({"n1": x}));
+    let note_lines: Vec<&Prop> = c.props_named("NOTE").collect();
+    let note_ids = entry_ids(&note_lines, |i| format!("n{}", i + 1));
+    let notes: Map<String, Value> = note_lines
+        .into_iter()
+        .zip(note_ids)
+        .map(|(n, id)| {
+            let mut x = json!({"@type": "Note", "note": unescape(&n.value)});
+            mark_derived(n, &mut x);
+            places.note(c, "notes", &id, n);
+            (id, x)
+        })
+        .collect();
+    if !notes.is_empty() {
+        o.insert("notes".into(), Value::Object(notes));
     }
+    // RFC 6474's places are their anniversaries', with a date or not.
     let mut ann = Map::new();
-    if let Some(b) = c.prop("BDAY") {
-        let mut x = json!({"@type": "Anniversary", "kind": "birth", "date": partial_date(&b.value)});
-        if let Some(pl) = c.prop("BIRTHPLACE") {
-            x["place"] = place_of(pl);
+    let dates: Vec<_> = ANNIVERSARIES.iter().map(|a| (a, c.prop(a.date), Some(a.place).filter(|p| !p.is_empty()).and_then(|p| c.prop(p)))).filter(|(_, d, pl)| d.is_some() || pl.is_some()).collect();
+    let ids = entry_ids(&dates.iter().filter_map(|(_, d, pl)| d.or(*pl)).collect::<Vec<_>>(), |i| dates[i].0.id.into());
+    for ((a, date, place), id) in dates.iter().zip(ids) {
+        let mut x = json!({"@type": "Anniversary", "kind": a.kind});
+        if let Some(d) = date {
+            x["date"] = partial_date(&d.value);
+            places.note(c, "anniversaries", &id, d);
         }
-        ann.insert("b".into(), x);
-    }
-    // RFC 6474 DEATHDATE and DEATHPLACE.
-    if let Some(d) = c.prop("DEATHDATE") {
-        let mut x = json!({"@type": "Anniversary", "kind": "death", "date": partial_date(&d.value)});
-        if let Some(pl) = c.prop("DEATHPLACE") {
+        if let Some(pl) = place {
             x["place"] = place_of(pl);
+            places.note(c, "anniversaries", &id, pl);
         }
-        ann.insert("d".into(), x);
+        ann.insert(id, x);
     }
     if !ann.is_empty() {
         o.insert("anniversaries".into(), Value::Object(ann));
@@ -2584,10 +2667,12 @@ fn card_json(c: &Comp) -> Map<String, Value> {
     if let Some(g) = c.prop("GRAMGENDER") {
         speak.insert("grammaticalGender".into(), json!(g.value.trim().to_ascii_lowercase()));
     }
-    let pronouns: Map<String, Value> = c
-        .props_named("PRONOUNS")
-        .enumerate()
-        .map(|(i, pr)| {
+    let pronoun_lines: Vec<&Prop> = c.props_named("PRONOUNS").collect();
+    let pronoun_ids = entry_ids(&pronoun_lines, |i| format!("k{}", i + 1));
+    let pronouns: Map<String, Value> = pronoun_lines
+        .into_iter()
+        .zip(pronoun_ids)
+        .map(|(pr, id)| {
             let mut x = json!({"@type": "Pronouns", "pronouns": unescape(&pr.value)});
             if let Some(n) = pr.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
                 x["pref"] = json!(n);
@@ -2596,7 +2681,7 @@ fn card_json(c: &Comp) -> Map<String, Value> {
                 x["contexts"] = ctx;
             }
             mark_derived(pr, &mut x);
-            (format!("k{}", i + 1), x)
+            (id, x)
         })
         .collect();
     if !pronouns.is_empty() {
@@ -2608,7 +2693,9 @@ fn card_json(c: &Comp) -> Map<String, Value> {
     }
     // RFC 9554 SOCIALPROFILE and IMPP as online services.
     let mut online = Map::new();
-    for (i, pr) in c.props_named("SOCIALPROFILE").chain(c.props_named("IMPP")).enumerate() {
+    let online_lines: Vec<&Prop> = c.props_named("SOCIALPROFILE").chain(c.props_named("IMPP")).collect();
+    let online_ids = entry_ids(&online_lines, |i| format!("s{}", i + 1));
+    for (pr, id) in online_lines.into_iter().zip(online_ids) {
         let impp = pr.is("IMPP");
         let v = unescape(&pr.value).trim().to_string();
         if v.is_empty() {
@@ -2639,16 +2726,18 @@ fn card_json(c: &Comp) -> Map<String, Value> {
         if let Some(l) = label_of(c, pr) {
             x["label"] = json!(l);
         }
-        online.insert(format!("s{}", i + 1), x);
+        places.note(c, "onlineServices", &id, pr);
+        online.insert(id, x);
     }
     if !online.is_empty() {
         o.insert("onlineServices".into(), Value::Object(online));
     }
-    let langs: Map<String, Value> = c
-        .props_named("LANG")
-        .filter(|l| !l.value.trim().is_empty())
-        .enumerate()
-        .map(|(i, l)| {
+    let lang_lines: Vec<&Prop> = c.props_named("LANG").filter(|l| !l.value.trim().is_empty()).collect();
+    let lang_ids = entry_ids(&lang_lines, |i| format!("l{}", i + 1));
+    let langs: Map<String, Value> = lang_lines
+        .into_iter()
+        .zip(lang_ids)
+        .map(|(l, id)| {
             let mut x = json!({"@type": "LanguagePref", "language": l.value.trim()});
             if let Some(n) = l.param("PREF").and_then(|p| p.parse::<u64>().ok()) {
                 x["pref"] = json!(n);
@@ -2657,7 +2746,8 @@ fn card_json(c: &Comp) -> Map<String, Value> {
                 x["contexts"] = ctx;
             }
             mark_derived(l, &mut x);
-            (format!("l{}", i + 1), x)
+            places.note(c, "preferredLanguages", &id, l);
+            (id, x)
         })
         .collect();
     if !langs.is_empty() {
@@ -2665,7 +2755,9 @@ fn card_json(c: &Comp) -> Map<String, Value> {
     }
     // URL and RFC 8605 CONTACT-URI as links.
     let mut links = Map::new();
-    for (i, pr) in c.props_named("URL").chain(c.props_named("CONTACT-URI")).enumerate() {
+    let link_lines: Vec<&Prop> = c.props_named("URL").chain(c.props_named("CONTACT-URI")).collect();
+    let link_ids = entry_ids(&link_lines, |i| format!("k{}", i + 1));
+    for (pr, id) in link_lines.into_iter().zip(link_ids) {
         let Some(uri) = clean(&unescape(&pr.value)) else { continue };
         let mut x = json!({"@type": "Link", "uri": uri});
         if pr.is("CONTACT-URI") {
@@ -2681,7 +2773,8 @@ fn card_json(c: &Comp) -> Map<String, Value> {
         if let Some(l) = label_of(c, pr) {
             x["label"] = json!(l);
         }
-        links.insert(format!("k{}", i + 1), x);
+        places.note(c, "links", &id, pr);
+        links.insert(id, x);
     }
     if !links.is_empty() {
         o.insert("links".into(), Value::Object(links));
@@ -2689,15 +2782,7 @@ fn card_json(c: &Comp) -> Map<String, Value> {
     if let Some(t) = c.prop("CREATED").and_then(|r| ical::parse_utc(&r.value.replace(['-', ':'], ""))) {
         o.insert("created".into(), json!(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()));
     }
-    if let Some(ph) = c.prop("PHOTO") {
-        let uri = if ph.value.starts_with("data:") || ph.value.contains("://") {
-            ph.value.clone()
-        } else {
-            let ty = ph.param("TYPE").unwrap_or("jpeg").to_ascii_lowercase();
-            format!("data:image/{ty};base64,{}", ph.value)
-        };
-        o.insert("media".into(), json!({"p": {"@type": "Media", "kind": "photo", "uri": uri}}));
-    }
+    card_fields::read(c, &mut o, places);
     let members: Map<String, Value> = c.props_named("MEMBER").chain(c.props_named("X-ADDRESSBOOKSERVER-MEMBER")).map(|m| (m.value.trim().to_string(), json!(true))).collect();
     if !members.is_empty() {
         o.insert("members".into(), Value::Object(members));
@@ -2711,6 +2796,18 @@ fn card_json(c: &Comp) -> Map<String, Value> {
 /// Write JSContact properties onto a vCard (or a new one), keeping the
 /// lines JSContact doesn't describe.
 pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Comp, String> {
+    write_card(card, o, None)
+}
+
+/// Make a card what `o`, its whole JSContact with a change merged in, says.
+/// Lines whose part of it is as it was stay as they are, with whatever
+/// JSContact can't say of them.
+pub fn update_jscontact(card: &Comp, o: &Map<String, Value>) -> Result<Comp, String> {
+    let was = Was::new(card);
+    write_card(Some(card), &was.changed(o), Some(&was))
+}
+
+fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) -> Result<Comp, String> {
     let version = if needs_vcard4(o) { "4.0" } else { "3.0" };
     let mut c = card.cloned().unwrap_or_else(|| Comp { name: "VCARD".into(), props: vec![p("VERSION", version)], comps: vec![] });
     // RFC 9554's parameters (DERIVED, PHONETIC, SCRIPT, LABEL) and ALTID
@@ -2727,6 +2824,9 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
     // Labels go in groups of their own (`itemN.X-ABLabel`).
     let labels = Labeller { next: std::cell::Cell::new(next_item(&c)), old: card, used: Default::default() };
     let next_group = &labels.next;
+    let mut unsaid = Unsaid::default();
+    // An entry's lines, where it's still what they said.
+    let kept = |key: &str, id: &str, x: &Value| was.and_then(|w| w.kept(key, id, x));
     // Apple's X-PHONETIC-* lines are written on vCard 3.0 cards, and on
     // 4.0 ones that had them, for the apps that read only those.
     let had_apple = |names: &[&str]| card.is_some_and(|c| c.props.iter().any(|x| names.iter().any(|n| x.is(n))));
@@ -2735,21 +2835,26 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
         let of_kind = |k: &'static str| kind_in(&comps, k);
         // N's fields: the values of a kind comma-separated, and the
         // pronunciations at the same places (RFC 9555 2.3.3).
-        let field = |k: &'static str| of_kind(k).filter_map(|x| x["value"].as_str()).map(|v| escape(v.trim())).collect::<Vec<_>>().join(",");
-        let phon_field = |k: &'static str| {
-            let v: Vec<String> = of_kind(k).map(|x| phonetic_text(x).map(escape).unwrap_or_default()).collect();
+        let field = |ks: &[&'static str]| ks.iter().flat_map(|k| of_kind(k)).filter_map(|x| x["value"].as_str()).map(|v| escape(v.trim())).collect::<Vec<_>>().join(",");
+        let phon_field = |ks: &[&'static str]| {
+            let v: Vec<String> = ks.iter().flat_map(|k| of_kind(k)).map(|x| phonetic_text(x).map(escape).unwrap_or_default()).collect();
             if v.iter().all(String::is_empty) { String::new() } else { v.join(",") }
         };
+        // RFC 9554 2.1: the second surname and the generation have fields of
+        // their own in 4.0, and are in those older apps read as well.
+        let fields: [&[&'static str]; 7] = [&["surname", "surname2"], &["given"], &["given2"], &["title"], &["generation", "credential"], &["surname2"], &["generation"]];
+        let fields = if v4 && fields[5..].iter().any(|f| !field(f).is_empty()) { &fields[..] } else { &fields[..5] };
+        unsaid.fields(&["name"], n, &["full", "components", "phoneticSystem", "phoneticScript", "isOrdered", "defaultSeparator"]);
         let given_full = n["full"].as_str().filter(|f| !f.is_empty());
         let full = given_full.map(String::from).unwrap_or_else(|| n_value_of(&comps).1);
-        let (mut given, mut surname) = (field("given"), field("surname"));
-        if given.is_empty() && surname.is_empty() {
+        let mut values: Vec<String> = fields.iter().map(|f| field(f)).collect();
+        if values[0].is_empty() && values[1].is_empty() {
             match full.trim().rsplit_once(' ') {
-                Some((g, s)) => (given, surname) = (escape(g), escape(s)),
-                None => given = escape(full.trim()),
+                Some((g, s)) => (values[1], values[0]) = (escape(g), escape(s)),
+                None => values[1] = escape(full.trim()),
             }
         }
-        let n_value = format!("{surname};{given};{};{};{}", field("given2"), field("title"), field("credential"));
+        let n_value = values.join(";");
         let old_fn_main = card.and_then(|c| c.props_named("FN").find(|f| !is_phonetic(f)));
         let old_fn = old_fn_main.filter(|f| is_derived(f));
         let old_n = card.and_then(|c| c.props_named("N").find(|f| !is_phonetic(f)));
@@ -2784,7 +2889,7 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
         let fn_variants = variants("FN", old_fn_main);
         let fn_line = if fn_variants.is_empty() { fn_line } else { with_param(&fn_line, "ALTID", Some(&altid_of(old_fn_main))) };
         set_all(&mut c, "FN", std::iter::once(fn_line).chain(fn_variants).collect());
-        let phon_value = format!("{};{};{};{};{}", phon_field("surname"), phon_field("given"), phon_field("given2"), phon_field("title"), phon_field("credential"));
+        let phon_value = fields.iter().map(|f| phon_field(f)).collect::<Vec<_>>().join(";");
         let phon = phon_value.chars().any(|ch| ch != ';');
         let n_variants = variants("N", old_n);
         let mut main = p("N", n_value);
@@ -2818,33 +2923,50 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
         let lines = card.map(|c| vcard_values(c, name)).unwrap_or_default();
         // The line an entry was: the one with its value, else its id's.
         let line_of = |id: &str, value: &str| {
-            let by_id = || id.strip_prefix(prefix)?.parse::<usize>().ok()?.checked_sub(1).and_then(|i| lines.get(i));
-            lines.iter().find(|(v, _)| v == value).or_else(by_id).map(|(_, p)| *p)
+            let by_id = || match was {
+                Some(w) => w.line(key, id),
+                None => id.strip_prefix(prefix)?.parse::<usize>().ok()?.checked_sub(1).and_then(|i| lines.get(i)).map(|(_, p)| *p),
+            };
+            lines.iter().find(|(v, _)| v == value).map(|(_, p)| *p).or_else(by_id)
         };
-        let mut v: Vec<(i64, String, Option<&Prop>, &Value)> = m
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(id, e)| {
-                let value = e[field].as_str()?.to_string();
-                Some((e["pref"].as_i64().unwrap_or(100), value.clone(), line_of(id, &value), e))
-            })
-            .collect();
+        let known = [field, "contexts", "features", "pref", "label"];
+        let known = if name == "TEL" { &known[..] } else { &[field, "contexts", "pref", "label"][..] };
+        let mut v: Vec<(i64, &String, &str, &Value)> = vec![];
+        for (id, e) in m.as_object().into_iter().flatten() {
+            match e[field].as_str() {
+                Some(value) => v.push((e["pref"].as_i64().unwrap_or(100), id, value, e)),
+                None if e.is_null() => {}
+                None => unsaid.entry(key, id, e),
+            }
+        }
         v.sort_by_key(|x| x.0);
-        let props = v
-            .into_iter()
-            .flat_map(|(_, val, old, e)| {
-                let value = escape(&val);
-                let mut params = value_params(name, e, old);
-                params.extend(derived_param(card, v4, name, &value, e));
-                labels.label(Prop { name: name.into(), params, value }, e)
-            })
-            .collect();
+        let mut props = vec![];
+        for (_, id, val, e) in v {
+            if let Some(line) = kept(key, id, e).and_then(|l| l.into_iter().next()) {
+                labels.keep(&line);
+                props.push(unsaid.tagged(line, key, id, e, known));
+                continue;
+            }
+            let value = escape(val);
+            let mut params = value_params(name, e, line_of(id, val));
+            params.extend(derived_param(card, v4, name, &value, e));
+            props.extend(labels.label(unsaid.tagged(Prop { name: name.into(), params, value }, key, id, e, known), e));
+        }
         set_all(&mut c, name, props);
     }
     if let Some(a) = o.get("addresses") {
         let mut props = vec![];
-        for (index, (_, x)) in a.as_object().into_iter().flatten().enumerate() {
+        let known = ["full", "components", "countryCode", "coordinates", "timeZone", "contexts", "pref", "phoneticSystem", "phoneticScript", "isOrdered", "defaultSeparator"];
+        // Lines that stay keep their pairing.
+        let taken: Vec<&str> = card.filter(|_| was.is_some()).into_iter().flat_map(|c| c.props_named("ADR")).filter_map(|l| l.param("ALTID").or(l.param("X-ALTID"))).collect();
+        for (index, (id, x)) in a.as_object().into_iter().flatten().enumerate() {
+            if let Some(mut lines) = kept("addresses", id, x).filter(|l| !l.is_empty()) {
+                let main = lines.remove(0);
+                labels.keep(&main);
+                props.push(unsaid.tagged(main, "addresses", id, x, &known));
+                props.extend(lines);
+                continue;
+            }
             let mut fields: Vec<String> = vec![String::new(); 18];
             // Each field's pronunciation (RFC 9555 2.3.2).
             let mut phon: Vec<String> = vec![String::new(); 18];
@@ -2888,7 +3010,19 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             let full = x["full"].as_str().map(str::trim).filter(|f| !f.is_empty()).map(String::from);
             let has_parts = fields.iter().any(|f| !f.is_empty());
             if !has_parts {
-                let Some(f) = &full else { continue };
+                let Some(f) = &full else {
+                    let mut lines = card_fields::position_lines(x, v4);
+                    if lines.is_empty() {
+                        if !x.is_null() {
+                            unsaid.entry("addresses", id, x);
+                        }
+                        continue;
+                    }
+                    let main = lines.remove(0);
+                    props.push(unsaid.tagged(main, "addresses", id, x, &known));
+                    props.extend(lines);
+                    continue;
+                };
                 fields[2] = f.clone();
             } else {
                 // The street, for apps that read only the first seven.
@@ -2907,7 +3041,7 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             // The pronunciation, paired by ALTID (RFC 9554 4.6); in vCard
             // 3.0, an X-PHONETIC-ADR paired by X-ALTID.
             let phonetic = (has_parts && phon.iter().any(|f| !f.is_empty())).then(|| {
-                let altid = (index + 1).to_string();
+                let altid = (index + 1..).map(|n| n.to_string()).find(|n| !taken.contains(&n.as_str())).unwrap_or_default();
                 let mut params = vec![(altid_name(v4).to_string(), altid)];
                 params.extend(phonetic_params(x, "", v4));
                 let name = if v4 { "ADR" } else { "X-PHONETIC-ADR" };
@@ -2929,35 +3063,56 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
                 params.push(("TZ".into(), param_text(&tz)));
             }
             params.extend(derived_param(card, v4, "ADR", &value, x));
-            props.push(Prop { name: "ADR".into(), params, value });
+            props.push(unsaid.tagged(Prop { name: "ADR".into(), params, value }, "addresses", id, x, &known));
             props.extend(phonetic);
         }
+        // Positions and zones read as addresses are in `props` again.
+        c.props.retain(|x| !card_fields::is_position(x));
         let (x_adr, props): (Vec<Prop>, Vec<Prop>) = props.into_iter().partition(|x| x.is("X-PHONETIC-ADR"));
         set_all(&mut c, "ADR", props);
         set_all(&mut c, "X-PHONETIC-ADR", x_adr);
     }
     if let Some(org) = o.get("organizations") {
         let ph_key = format!("{VENDOR}phonetic");
-        let old_org = card.and_then(|c| c.props_named("ORG").find(|x| !is_phonetic(x)));
+        let ph_keys = [ph_key.clone(), format!("{VENDOR}phoneticSystem"), format!("{VENDOR}phoneticScript")];
+        let known: Vec<&str> = ["name", "units", "contexts"].into_iter().chain(ph_keys.iter().map(String::as_str)).collect();
+        let old_orgs: Vec<&Prop> = card.map(|c| c.props_named("ORG").filter(|x| !is_phonetic(x)).collect()).unwrap_or_default();
+        let taken: Vec<&str> = old_orgs.iter().filter_map(|x| x.param("ALTID").or(x.param("X-ALTID"))).collect();
+        let entries: Vec<(&String, &Value)> = org.as_object().into_iter().flatten().filter(|(_, x)| !x.is_null()).collect();
+        // Apple's line has no pairing: it's about the only organization.
+        let only = entries.len() == 1;
         let (mut props, mut x_org) = (vec![], vec![]);
-        if let Some((_, x)) = org.as_object().into_iter().flatten().next() {
+        for (index, (id, x)) in entries.into_iter().enumerate() {
             let units: Vec<&Value> = x["units"].as_array().into_iter().flatten().filter(|u| u["name"].is_string()).collect();
             let mut parts = vec![escape(x["name"].as_str().unwrap_or(""))];
             parts.extend(units.iter().filter_map(|u| u["name"].as_str()).map(escape));
             let value = parts.join(";");
-            let mut main = Prop { name: "ORG".into(), params: derived_param(card, v4, "ORG", &value, x).into_iter().collect(), value };
+            let old_org = match was {
+                Some(w) => w.line("organizations", id),
+                None => old_orgs.get(index).copied(),
+            };
+            let mut params: Vec<(String, String)> = type_param(x).into_iter().collect();
+            params.extend(derived_param(card, v4, "ORG", &value, x));
+            let mut main = Prop { name: "ORG".into(), params, value };
+            // Unchanged, with whatever else the line says.
+            if let Some(line) = kept("organizations", id, x).and_then(|l| l.into_iter().next()) {
+                main = line;
+            }
+            main = unsaid.tagged(main, "organizations", id, x, &known);
             // How it's said, from the vendor properties; an app that doesn't
             // know them leaves them out, so the card's own pronunciation
             // stays while the organization is the same.
-            let mentioned = [ph_key.clone(), format!("{VENDOR}phoneticSystem"), format!("{VENDOR}phoneticScript")].iter().any(|k| x.get(k).is_some()) || units.iter().any(|u| u.get(&ph_key).is_some());
+            let mentioned = ph_keys.iter().any(|k| x.get(k).is_some()) || units.iter().any(|u| u.get(&ph_key).is_some());
+            let said_by = card.zip(old_org).and_then(|(c, old)| phonetic_for(c, "ORG", old, old_orgs.len() == 1));
             match old_org {
-                Some(old) if !mentioned && same_value(&old.value, &main.value) => {
+                Some(old) if same_value(&old.value, &main.value) && (!mentioned || kept("organizations", id, x).is_some()) => {
                     if let Some(a) = old.param("ALTID") {
                         main = with_param(&main, "ALTID", Some(a));
                     }
                     props.push(main);
-                    props.extend(card.into_iter().flat_map(|c| c.props_named("ORG")).filter(|l| is_phonetic(l)).cloned());
-                    x_org.extend(card.into_iter().flat_map(|c| c.props_named("X-PHONETIC-ORG")).cloned());
+                    let (apple, own): (Vec<Prop>, Vec<Prop>) = said_by.cloned().into_iter().partition(|l| l.is("X-PHONETIC-ORG"));
+                    props.extend(own);
+                    x_org.extend(apple);
                 }
                 _ => {
                     let text = |v: &Value| v[&ph_key].as_str().and_then(clean).map(|t| escape(&t)).unwrap_or_default();
@@ -2966,20 +3121,23 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
                         phon.pop();
                     }
                     let said = phon.iter().any(|f| !f.is_empty());
+                    // Paired by ALTID (RFC 9554 4.6), or X-ALTID in 3.0 where
+                    // there's more than one.
+                    let altid = old_org.and_then(|o| o.param(altid_name(v4))).and_then(clean).unwrap_or_else(|| (index + 1..).map(|n| n.to_string()).find(|n| !taken.contains(&n.as_str())).unwrap_or_default());
+                    if said && (v4 || !only) {
+                        main = with_param(&main, altid_name(v4), Some(&altid));
+                    }
+                    props.push(main);
                     if said && v4 {
-                        // Paired by ALTID (RFC 9554 4.6).
-                        let altid = old_org.and_then(|o| o.param("ALTID")).and_then(clean).unwrap_or_else(|| "1".into());
-                        main.params.insert(0, ("ALTID".into(), altid.clone()));
-                        let mut params = vec![("ALTID".into(), altid)];
+                        let mut params = vec![("ALTID".into(), altid.clone())];
                         params.extend(phonetic_params(x, VENDOR, true));
-                        props.push(main);
                         props.push(Prop { name: "ORG".into(), params, value: phon.join(";") });
-                    } else {
-                        props.push(main);
                     }
                     // Apple's line, in vCard 3.0 and where the card had it.
-                    if said && (!v4 || had_apple(&["X-PHONETIC-ORG"])) {
-                        x_org.push(Prop { name: "X-PHONETIC-ORG".into(), params: phonetic_params(x, VENDOR, false), value: phon.join(";") });
+                    if said && (!v4 || (only && had_apple(&["X-PHONETIC-ORG"]))) {
+                        let mut params = if only { vec![] } else { vec![("X-ALTID".to_string(), altid)] };
+                        params.extend(phonetic_params(x, VENDOR, false));
+                        x_org.push(Prop { name: "X-PHONETIC-ORG".into(), params, value: phon.join(";") });
                     }
                 }
             }
@@ -2989,62 +3147,80 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
     }
     if let Some(t) = o.get("titles") {
         // The organization a title belongs to (`organizationId`) shares a
-        // group with it (RFC 9555 2.2.6): the card's one organization.
-        let org_id = match o.get("organizations").and_then(Value::as_object) {
-            Some(m) => m.keys().next().cloned(),
-            None => Some("o1".to_string()),
+        // group with it (RFC 9555 2.2.6).
+        let orgs: Vec<usize> = (0..c.props.len()).filter(|i| c.props[*i].is("ORG") && !is_phonetic(&c.props[*i])).collect();
+        let org_ids: Vec<String> = match o.get("organizations").and_then(Value::as_object) {
+            Some(m) => m.iter().filter(|(_, x)| !x.is_null()).map(|(id, _)| id.clone()).collect(),
+            None => entry_ids(&orgs.iter().map(|i| &c.props[*i]).collect::<Vec<_>>(), |i| format!("o{}", i + 1)),
         };
-        let (mut lines, mut linked) = (vec![], false);
-        for (_, x) in t.as_object().into_iter().flatten() {
-            let Some(name) = x["name"].as_str().and_then(clean) else { continue };
+        let old_orgs: Vec<&Prop> = card.map(|k| k.props_named("ORG").filter(|x| !is_phonetic(x)).collect()).unwrap_or_default();
+        let org_index: std::collections::HashMap<&str, usize> = org_ids.iter().enumerate().take(orgs.len()).map(|(i, id)| (id.as_str(), i)).collect();
+        let mut lines: Vec<(Prop, Option<usize>)> = vec![];
+        for (id, x) in t.as_object().into_iter().flatten() {
+            let Some(name) = x["name"].as_str().and_then(clean) else {
+                if !x.is_null() {
+                    unsaid.entry("titles", id, x);
+                }
+                continue;
+            };
             let prop = if x["kind"].as_str() == Some("role") { "ROLE" } else { "TITLE" };
             let value = escape(&name);
-            let mut line = Prop { name: prop.into(), params: derived_param(card, v4, prop, &value, x).into_iter().collect(), value };
-            if org_id.is_some() && x["organizationId"].as_str() == org_id.as_deref() {
-                line.name = format!("\0.{prop}");
-                linked = true;
-            }
-            lines.push(line);
+            let line = Prop { name: prop.into(), params: derived_param(card, v4, prop, &value, x).into_iter().collect(), value };
+            let org = x["organizationId"].as_str().and_then(|o| org_index.get(o)).copied();
+            let known = ["name", "kind", if org.is_some() { "organizationId" } else { "name" }];
+            lines.push((unsaid.tagged(line, "titles", id, x, &known), org));
         }
-        let (titles, roles): (Vec<Prop>, Vec<Prop>) = lines.into_iter().partition(|x| x.is("TITLE"));
-        set_all(&mut c, "TITLE", titles);
-        set_all(&mut c, "ROLE", roles);
-        // The placeholder group becomes the organization's (or a new one).
-        let org_at = c.props.iter().position(|x| x.is("ORG") && !is_phonetic(x));
-        // The organization's group, else the one it had (where nothing
-        // else took it since), else a new one.
-        let old_group = card.and_then(|k| k.props_named("ORG").find(|x| !is_phonetic(x))).and_then(Prop::group).filter(|g| !c.props.iter().any(|x| x.group().is_some_and(|h| h.eq_ignore_ascii_case(g)) && !x.is("TITLE") && !x.is("ROLE")));
-        let group = match org_at {
-            Some(i) if linked => Some(c.props[i].group().or(old_group).map(String::from).unwrap_or_else(|| {
+        // The organization's group, else the one it had (where nothing else
+        // took it since), else a new one.
+        let mut groups: Vec<Option<String>> = vec![None; orgs.len()];
+        let mut taken: std::collections::HashSet<String> = c.props.iter().filter(|x| !x.is("TITLE") && !x.is("ROLE")).filter_map(|x| x.group()).map(str::to_ascii_lowercase).collect();
+        for org in lines.iter().filter_map(|(_, org)| *org) {
+            if groups[org].is_some() {
+                continue;
+            }
+            let had = match was {
+                Some(w) => w.line("organizations", &org_ids[org]),
+                None => old_orgs.get(org).copied(),
+            };
+            let had = had.and_then(Prop::group).filter(|g| !taken.contains(&g.to_ascii_lowercase()));
+            let g = c.props[orgs[org]].group().or(had).map(String::from).unwrap_or_else(|| {
                 let n = next_group.get();
                 next_group.set(n + 1);
                 format!("item{n}")
-            })),
-            _ => None,
-        };
-        if let (Some(i), Some(g)) = (org_at, &group) {
-            c.props[i].name = format!("{g}.ORG");
+            });
+            c.props[orgs[org]].name = format!("{g}.ORG");
+            taken.insert(g.to_ascii_lowercase());
+            groups[org] = Some(g);
         }
-        for x in c.props.iter_mut().filter(|x| x.group() == Some("\0")) {
-            x.name = match &group {
-                Some(g) => format!("{g}.{}", x.base_name()),
-                None => x.base_name().to_string(),
-            };
-        }
+        let lines = lines.into_iter().map(|(line, org)| match org.and_then(|o| groups[o].as_ref()) {
+            Some(g) => Prop { name: format!("{g}.{}", line.name), ..line },
+            None => line,
+        });
+        let (titles, roles): (Vec<Prop>, Vec<Prop>) = lines.partition(|x| x.is("TITLE"));
+        set_all(&mut c, "TITLE", titles);
+        set_all(&mut c, "ROLE", roles);
     }
     if let Some(n) = o.get("nicknames") {
         // One line for each run of nicknames with the same TYPE and PREF.
         let mut lines: Vec<Prop> = vec![];
-        for (_, x) in n.as_object().into_iter().flatten() {
-            let Some(name) = x["name"].as_str().and_then(clean) else { continue };
+        for (id, x) in n.as_object().into_iter().flatten() {
+            let Some(name) = x["name"].as_str().and_then(clean) else {
+                if !x.is_null() {
+                    unsaid.entry("nicknames", id, x);
+                }
+                continue;
+            };
             let params: Vec<(String, String)> = type_param(x).into_iter().chain(pref_param(x)).collect();
+            // One with more to it has a line of its own.
+            let own = unsaid.tagged(p("NICKNAME", ""), "nicknames", id, x, &["name", "contexts", "pref"]).params;
             match lines.last_mut() {
-                Some(last) if last.params.iter().filter(|(k, _)| k != "DERIVED").eq(params.iter()) => {
+                Some(last) if own.is_empty() && last.params.iter().filter(|(k, _)| k != "DERIVED").eq(params.iter()) => {
                     last.value = format!("{},{}", last.value, escape(&name));
                 }
                 _ => {
                     let value = escape(&name);
                     let mut params = params;
+                    params.extend(own);
                     params.extend(derived_param(card, v4, "NICKNAME", &value, x));
                     lines.push(Prop { name: "NICKNAME".into(), params, value });
                 }
@@ -3053,41 +3229,84 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
         set_all(&mut c, "NICKNAME", lines);
     }
     if let Some(n) = o.get("notes") {
-        let note = n.as_object().and_then(|m| m.values().find_map(|x| Some((x["note"].as_str()?, x))));
-        let props = note
-            .map(|(t, x)| {
-                let value = escape(t);
-                vec![Prop { name: "NOTE".into(), params: derived_param(card, v4, "NOTE", &value, x).into_iter().collect(), value }]
-            })
-            .unwrap_or_default();
+        let mut props = vec![];
+        for (id, x) in n.as_object().into_iter().flatten() {
+            let line = match (kept("notes", id, x).and_then(|l| l.into_iter().next()), x["note"].as_str()) {
+                (Some(line), _) => line,
+                (None, Some(t)) => {
+                    let value = escape(t);
+                    Prop { name: "NOTE".into(), params: derived_param(card, v4, "NOTE", &value, x).into_iter().collect(), value }
+                }
+                (None, None) => {
+                    if !x.is_null() {
+                        unsaid.entry("notes", id, x);
+                    }
+                    continue;
+                }
+            };
+            props.push(unsaid.tagged(line, "notes", id, x, &["note"]));
+        }
         set_all(&mut c, "NOTE", props);
     }
     if let Some(a) = o.get("anniversaries") {
-        let find = |kind: &str| a.as_object().and_then(|m| m.values().find(|x| x["kind"].as_str() == Some(kind))).cloned();
-        for (kind, date, place) in [("birth", "BDAY", "BIRTHPLACE"), ("death", "DEATHDATE", "DEATHPLACE")] {
-            let x = find(kind);
-            set_all(&mut c, date, x.as_ref().and_then(|b| vcard_date(&b["date"])).map(|d| vec![p(date, d)]).unwrap_or_default());
-            set_all(&mut c, place, x.as_ref().and_then(|b| place_prop(place, &b["place"])).map(|pr| vec![pr]).unwrap_or_default());
+        let mut lines: Vec<Prop> = vec![];
+        for (id, x) in a.as_object().into_iter().flatten().filter(|(_, x)| !x.is_null()) {
+            let own = ANNIVERSARIES.iter().find(|k| x["kind"].as_str() == Some(k.kind)).filter(|k| !lines.iter().any(|l| l.is(k.date) || l.is(k.place)));
+            let said = own.map(|k| {
+                kept("anniversaries", id, x).unwrap_or_else(|| {
+                    let place = Some(k.place).filter(|p| !p.is_empty()).and_then(|p| place_prop(p, &x["place"]));
+                    vcard_date(&x["date"]).map(|d| p(k.date, d)).into_iter().chain(place).collect()
+                })
+            });
+            // Another kind, a second birthday, or nothing vCard can say.
+            let Some((k, mut said)) = own.zip(said).filter(|(_, l)| !l.is_empty()) else {
+                unsaid.entry("anniversaries", id, x);
+                continue;
+            };
+            let id = &card_fields::safe_id(id);
+            let mut more = unsaid.fields(&["anniversaries", id, "date"], &x["date"], &["year", "month", "day", "utc"]);
+            more |= unsaid.fields(&["anniversaries", id, "place"], if k.place.is_empty() { &Value::Null } else { &x["place"] }, &["full", "coordinates"]);
+            more |= unsaid.fields(&["anniversaries", id], x, if k.place.is_empty() { &["kind", "date"] } else { &["kind", "date", "place"] });
+            if more {
+                said[0] = with_param(&said[0], "PROP-ID", Some(id));
+            }
+            lines.extend(said);
         }
+        for k in &ANNIVERSARIES {
+            set_all(&mut c, k.date, vec![]);
+            if !k.place.is_empty() {
+                set_all(&mut c, k.place, vec![]);
+            }
+        }
+        c.props.extend(lines);
     }
     if let Some(s) = o.get("speakToAs") {
         let g = s["grammaticalGender"].as_str().filter(|g| matches!(*g, "animate" | "common" | "feminine" | "inanimate" | "masculine" | "neuter"));
+        unsaid.fields(&["speakToAs"], s, &["grammaticalGender", "pronouns"]);
         set_all(&mut c, "GRAMGENDER", g.map(|g| vec![p("GRAMGENDER", g.to_ascii_uppercase())]).unwrap_or_default());
         let props = s["pronouns"]
             .as_object()
             .into_iter()
             .flatten()
-            .filter_map(|(_, x)| {
+            .filter_map(|(id, x)| {
                 let value = escape(x["pronouns"].as_str().filter(|v| !v.trim().is_empty())?);
                 let params = type_param(x).into_iter().chain(pref_param(x)).chain(derived_param(card, v4, "PRONOUNS", &value, x)).collect();
-                Some(Prop { name: "PRONOUNS".into(), params, value })
+                Some(unsaid.tagged(Prop { name: "PRONOUNS".into(), params, value }, "speakToAs/pronouns", id, x, &["pronouns", "contexts", "pref"]))
             })
             .collect();
         set_all(&mut c, "PRONOUNS", props);
     }
     if let Some(v) = o.get("onlineServices") {
         let (mut social, mut impp) = (vec![], vec![]);
-        for (_, x) in v.as_object().into_iter().flatten() {
+        for (id, x) in v.as_object().into_iter().flatten() {
+            let known = ["uri", "service", "contexts", "pref", "label", "vCardName", "user"];
+            let known = if x["vCardName"] == "impp" { &known[..6] } else { &known[..] };
+            if let Some(line) = kept("onlineServices", id, x).and_then(|l| l.into_iter().next()) {
+                labels.keep(&line);
+                let line = unsaid.tagged(line, "onlineServices", id, x, known);
+                if line.is("IMPP") { &mut impp } else { &mut social }.push(line);
+                continue;
+            }
             let mut params: Vec<(String, String)> = vec![];
             params.extend(type_param(x));
             params.extend(pref_param(x));
@@ -3099,7 +3318,7 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             if x["vCardName"].as_str() == Some("impp") {
                 if let Some(u) = uri {
                     params.extend(derived_param(card, v4, "IMPP", &u, x));
-                    impp.extend(labels.label(Prop { name: "IMPP".into(), params, value: u }, x));
+                    impp.extend(labels.label(unsaid.tagged(Prop { name: "IMPP".into(), params, value: u }, "onlineServices", id, x, known), x));
                 }
                 continue;
             }
@@ -3109,15 +3328,16 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
                         params.push(("USERNAME".into(), param_text(&n)));
                     }
                     params.extend(derived_param(card, v4, "SOCIALPROFILE", &u, x));
-                    social.extend(labels.label(Prop { name: "SOCIALPROFILE".into(), params, value: u }, x));
+                    social.extend(labels.label(unsaid.tagged(Prop { name: "SOCIALPROFILE".into(), params, value: u }, "onlineServices", id, x, known), x));
                 }
                 (None, Some(n)) => {
                     params.insert(0, ("VALUE".into(), "text".into()));
                     let value = escape(&n);
                     params.extend(derived_param(card, v4, "SOCIALPROFILE", &value, x));
-                    social.extend(labels.label(Prop { name: "SOCIALPROFILE".into(), params, value }, x));
+                    social.extend(labels.label(unsaid.tagged(Prop { name: "SOCIALPROFILE".into(), params, value }, "onlineServices", id, x, known), x));
                 }
-                _ => {}
+                _ if x.is_null() => {}
+                _ => unsaid.entry("onlineServices", id, x),
             }
         }
         set_all(&mut c, "SOCIALPROFILE", social);
@@ -3128,21 +3348,39 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
             .as_object()
             .into_iter()
             .flatten()
-            .filter_map(|(_, x)| {
+            .filter_map(|(id, x)| {
                 let l = x["language"].as_str().filter(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))?;
-                let params = type_param(x).into_iter().chain(pref_param(x)).chain(derived_param(card, v4, "LANG", l, x)).collect();
-                Some(Prop { name: "LANG".into(), params, value: l.into() })
+                let line = kept("preferredLanguages", id, x).and_then(|l| l.into_iter().next()).unwrap_or_else(|| {
+                    let params = type_param(x).into_iter().chain(pref_param(x)).chain(derived_param(card, v4, "LANG", l, x)).collect();
+                    Prop { name: "LANG".into(), params, value: l.into() }
+                });
+                Some(unsaid.tagged(line, "preferredLanguages", id, x, &["language", "contexts", "pref"]))
             })
             .collect();
         set_all(&mut c, "LANG", props);
     }
     if let Some(v) = o.get("links") {
         let (mut urls, mut contact) = (vec![], vec![]);
-        for (_, x) in v.as_object().into_iter().flatten() {
-            let Some(uri) = x["uri"].as_str().and_then(clean) else { continue };
+        for (id, x) in v.as_object().into_iter().flatten() {
+            let Some(uri) = x["uri"].as_str().and_then(clean) else {
+                if !x.is_null() {
+                    unsaid.entry("links", id, x);
+                }
+                continue;
+            };
             let name = if x["kind"].as_str() == Some("contact") { "CONTACT-URI" } else { "URL" };
-            let params: Vec<(String, String)> = type_param(x).into_iter().chain(pref_param(x)).chain(derived_param(card, v4, name, &uri, x)).collect();
-            let lines = labels.label(Prop { name: name.into(), params, value: uri }, x);
+            let known = ["uri", "contexts", "pref", "label", "kind"];
+            let known = if name == "URL" { &known[..4] } else { &known[..] };
+            let lines = match kept("links", id, x).and_then(|l| l.into_iter().next()) {
+                Some(line) => {
+                    labels.keep(&line);
+                    vec![unsaid.tagged(line, "links", id, x, known)]
+                }
+                None => {
+                    let params: Vec<(String, String)> = type_param(x).into_iter().chain(pref_param(x)).chain(derived_param(card, v4, name, &uri, x)).collect();
+                    labels.label(unsaid.tagged(Prop { name: name.into(), params, value: uri }, "links", id, x, known), x)
+                }
+            };
             if name == "CONTACT-URI" {
                 contact.extend(lines);
             } else {
@@ -3155,40 +3393,49 @@ pub fn apply_jscontact(card: Option<&Comp>, o: &Map<String, Value>) -> Result<Co
     if c.prop("CREATED").is_none() && card.is_none() {
         let when = o.get("created").and_then(|v| v.as_str()).and_then(|v| DateTime::parse_from_rfc3339(v).ok()).map(|d| d.with_timezone(&Utc)).unwrap_or_else(Utc::now);
         c.props.push(p("CREATED", ical::fmt_utc(when)));
+    } else if let Some(when) = o.get("created").filter(|_| was.is_some()).and_then(Value::as_str).and_then(|v| DateTime::parse_from_rfc3339(v).ok()) {
+        set_all(&mut c, "CREATED", vec![p("CREATED", ical::fmt_utc(when.with_timezone(&Utc)))]);
     }
-    if let Some(m) = o.get("media") {
-        let photo = m.as_object().and_then(|m| m.values().find(|x| x["kind"].as_str() == Some("photo")).and_then(|x| x["uri"].as_str().map(String::from)));
-        let props = photo
-            .map(|uri| match uri.strip_prefix("data:").and_then(|r| r.split_once(";base64,")) {
-                // vCard 4.0 keeps a photo as a URI, data: ones too.
-                Some(_) if v4 => vec![p("PHOTO", uri)],
-                Some((mime, data)) => {
-                    let ty = mime.rsplit('/').next().unwrap_or("jpeg").to_ascii_uppercase();
-                    vec![Prop { name: "PHOTO".into(), params: vec![("ENCODING".into(), "b".into()), ("TYPE".into(), ty)], value: data.into() }]
-                }
-                None => vec![Prop { name: "PHOTO".into(), params: vec![("VALUE".into(), "uri".into())], value: uri }],
-            })
-            .unwrap_or_default();
-        set_all(&mut c, "PHOTO", props);
+    let members = o.get("members").filter(|m| !m.is_null());
+    if o.contains_key("kind") || members.is_some() {
+        let kind = match o.get("kind").and_then(Value::as_str).map(str::trim) {
+            _ if members.is_some() => "group",
+            Some(k) if valid_token(k) => k,
+            _ => "",
+        };
+        set_all(&mut c, "KIND", vec![]);
+        set_all(&mut c, "X-ADDRESSBOOKSERVER-KIND", vec![]);
+        // vCard 3.0 has groups only as Apple's address book makes them.
+        let name = if kind == "group" && !v4 { "X-ADDRESSBOOKSERVER-KIND" } else { "KIND" };
+        c.props.extend((!kind.is_empty() && kind != "individual").then(|| p(name, kind)));
     }
-    if o.get("kind").and_then(|k| k.as_str()) == Some("group") || o.contains_key("members") {
-        set_all(&mut c, "X-ADDRESSBOOKSERVER-KIND", vec![p("X-ADDRESSBOOKSERVER-KIND", "group")]);
-        let members = o
-            .get("members")
-            .and_then(|m| m.as_object())
-            .into_iter()
-            .flatten()
-            .filter(|(_, on)| on.as_bool().unwrap_or(false))
-            .map(|(m, _)| p("X-ADDRESSBOOKSERVER-MEMBER", if m.starts_with("urn:uuid:") { m.clone() } else { format!("urn:uuid:{m}") }))
-            .collect();
-        set_all(&mut c, "X-ADDRESSBOOKSERVER-MEMBER", members);
+    if o.contains_key("members") {
+        set_all(&mut c, "MEMBER", vec![]);
+        let name = if v4 { "MEMBER" } else { "X-ADDRESSBOOKSERVER-MEMBER" };
+        // By uid: a bare one is a UUID.
+        let uri = |m: &str| if m.contains(':') { clean(m) } else { clean(m).map(|m| format!("urn:uuid:{m}")) };
+        let lines = members.map(true_keys).unwrap_or_default().iter().filter_map(|m| uri(m)).map(|m| p(name, m)).collect();
+        set_all(&mut c, "X-ADDRESSBOOKSERVER-MEMBER", lines);
     }
     if c.prop("FN").is_none() {
         c.props.push(p("FN", ""));
     }
-    if let Some(loc) = o.get("localizations").filter(|_| v4) {
-        write_localizations(&mut c, card, o, loc)?;
+    if let Some(loc) = o.get("localizations") {
+        if v4 {
+            write_localizations(&mut c, card, o, loc)?;
+        }
+        // vCard 3.0 has no other languages' versions, and 4.0 none of some
+        // properties.
+        for (lang, patch) in loc.as_object().into_iter().flatten() {
+            for (path, v) in patch.as_object().into_iter().flatten() {
+                let key = path.split('/').next().unwrap_or("");
+                if !v4 || !LOCALIZABLE.iter().any(|(k, _)| *k == key) {
+                    unsaid.fields(&["localizations", lang], &json!({ path.as_str(): v }), &[]);
+                }
+            }
+        }
     }
+    card_fields::write(&mut c, was, v4, o, &labels, unsaid)?;
     drop_orphan_labels(&mut c);
     set_all(&mut c, "REV", vec![p("REV", ical::fmt_utc(Utc::now()))]);
     Ok(c)

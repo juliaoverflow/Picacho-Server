@@ -1193,8 +1193,8 @@ fn apply_patch(base: &mut Map<String, Value>, patch: &Map<String, Value>) -> Res
 
 /// RFC 8620 5.3: a property patched to null goes back to its default,
 /// which for JSCalendar means taking it out of the iCalendar (DUE, DTSTART,
-/// RRULE, `pinal.tech:waiting`, ...). The JSCalendar writer keeps what an
-/// object leaves out, so the properties the patch removed are named as
+/// RRULE, `pinal.tech:waiting`, ...), and for JSContact out of the vCard.
+/// Their writers keep what an object leaves out, so the properties the patch removed are named as
 /// null instead.
 fn null_removed(before: &[String], after: &mut Map<String, Value>) {
     for k in before {
@@ -1275,22 +1275,27 @@ async fn place(ctx: &Ctx, p: &Principal, kind: Kind, n: &Node, wanted: &[Node]) 
     Ok(Ok(()))
 }
 
-/// A card's uploaded photo (RFC 9610 §3: `media` with a `blobId`) as the
-/// `data:` URI a vCard keeps it in. One that can't be read is refused: the
-/// card would lose the photo it has.
-async fn embed_photos(ctx: &Ctx, o: &mut Map<String, Value>) -> Result<Result<(), Value>, MethodError> {
+/// A card's uploaded photo, logo or sound (RFC 9610 §3: `media` with a
+/// `blobId`) as the `data:` URI a vCard keeps it in. One that can't be read
+/// is refused: the card would lose the photo it has.
+async fn embed_media(ctx: &Ctx, o: &mut Map<String, Value>) -> Result<Result<(), Value>, MethodError> {
     use base64::Engine;
     let refuse = |why: &str| Ok(Err(invalid_props(vec!["media".into()], vec![why.into()])));
     for m in o.get_mut("media").and_then(Value::as_object_mut).into_iter().flat_map(|m| m.values_mut()) {
-        if m["kind"] != "photo" || m["uri"].is_string() {
+        let (class, default) = match m["kind"].as_str() {
+            Some("photo" | "logo") => ("image/", "image/jpeg"),
+            Some("sound") => ("audio/", "audio/mpeg"),
+            _ => continue,
+        };
+        if m["uri"].is_string() {
             continue;
         }
-        let Some(blob) = m["blobId"].as_str().map(|b| ctx.id(b)) else { return refuse("A photo needs a uri or blobId") };
-        let kind = m["mediaType"].as_str().unwrap_or("image/jpeg").to_ascii_lowercase();
-        if !kind.strip_prefix("image/").is_some_and(|k| !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))) {
-            return refuse("A photo's mediaType is an image's");
+        let Some(blob) = m["blobId"].as_str().map(|b| ctx.id(b)) else { return refuse("Media needs a uri or blobId") };
+        let kind = m["mediaType"].as_str().unwrap_or(default).to_ascii_lowercase();
+        if !kind.strip_prefix(class).is_some_and(|k| !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))) {
+            return refuse("The mediaType is an image's, or a sound's for a sound");
         }
-        let Some(data) = super::mail::readable_blob(ctx, &blob).await? else { return refuse("The photo's blob wasn't found") };
+        let Some(data) = super::mail::readable_blob(ctx, &blob).await? else { return refuse("The media's blob wasn't found") };
         m["uri"] = json!(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)));
     }
     Ok(Ok(()))
@@ -1299,7 +1304,7 @@ async fn embed_photos(ctx: &Ctx, o: &mut Map<String, Value>) -> Result<Result<()
 async fn write_object(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node, existing: Option<&Node>, o: &Map<String, Value>, schedule: bool) -> Result<Result<Node, Value>, MethodError> {
     let mut o = std::borrow::Cow::Borrowed(o);
     if kind == Kind::Card && o.contains_key("media") {
-        if let Err(e) = embed_photos(ctx, o.to_mut()).await? {
+        if let Err(e) = embed_media(ctx, o.to_mut()).await? {
             return Ok(Err(e));
         }
     }
@@ -1311,7 +1316,10 @@ async fn write_object(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node, existin
     let comp = match kind {
         Kind::Event => jscal::apply_jscalendar(current.as_ref(), o),
         Kind::Task => super::tasks::apply_jstask(current.as_ref(), o),
-        _ => jscal::apply_jscontact(current.as_ref(), o),
+        _ => match &current {
+            Some(card) => jscal::update_jscontact(card, o),
+            None => jscal::apply_jscontact(None, o),
+        },
     };
     let mut comp = match comp {
         Ok(c) => c,
@@ -1637,9 +1645,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 not_updated.insert(id, set_error("invalidPatch", e));
                 continue;
             }
-            if matches!(kind, Kind::Event | Kind::Task) {
-                null_removed(&before, &mut current);
-            }
+            null_removed(&before, &mut current);
             let colls = collections(ctx, &p, kind).await?;
             let wanted = match target_collections(kind, &current, &colls, chosen.as_deref(), ctx) {
                 Ok(w) => w,
