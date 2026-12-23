@@ -386,3 +386,23 @@ async fn uidbatches_split_a_large_mailbox() {
     c.cmd("SELECT INBOX").await;
     assert!(c.cmd("UIDBATCHES 500 1:1").await.contains(" 650:151\r\n"));
 }
+
+// ------------------------------------------------------- THREAD=REFS
+
+#[tokio::test(flavor = "multi_thread")]
+async fn threads_by_references_alone() {
+    let s = server().await;
+    let mut c = Imap::login(s.imap).await;
+    c.append("", &mail("a@x.test", "Agenda", "p1", "Date: 1 Jan 2026 10:00:00 +0000\r\n")).await;
+    c.append("", &mail("b@x.test", "Agenda", "q1", "Date: 2 Jan 2026 10:00:00 +0000\r\n")).await;
+    c.append("", &mail("b@x.test", "Moved", "p2", "Date: 4 Jan 2026 10:00:00 +0000\r\nReferences: <p1@example.test>\r\n")).await;
+    c.append("", &mail("c@x.test", "Re: Agenda", "p3", "Date: 3 Jan 2026 10:00:00 +0000\r\nIn-Reply-To: <p1@example.test>\r\n")).await;
+    c.append("", &mail("d@x.test", "Re: Agenda", "p4", "Date: 5 Jan 2026 10:00:00 +0000\r\nReferences: <p1@example.test> <p3@example.test>\r\n")).await;
+    assert!(c.cmd("CAPABILITY").await.contains(" THREAD=REFS"));
+    c.cmd("SELECT INBOX").await;
+    let r = c.cmd("UID THREAD REFS UTF-8 SINCE 1-Jan-2020").await;
+    assert!(r.contains("* THREAD (2)(1 (4 5)(3))\r\n"), "{r}");
+    // By subject too, the two agendas are one.
+    let r = c.cmd("UID THREAD REFERENCES UTF-8 ALL").await;
+    assert!(r.contains("* THREAD ((1 (4 5)(3))(2))\r\n"), "{r}");
+}

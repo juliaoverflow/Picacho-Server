@@ -2,7 +2,7 @@
 //! UIDPLUS, MOVE, UNSELECT, CHILDREN, SPECIAL-USE, CREATE-SPECIAL-USE, ID,
 //! ENABLE, CONDSTORE, QRESYNC, ESEARCH, ESORT, CONTEXT=SEARCH, CONTEXT=SORT,
 //! SORT, SORT=DISPLAY,
-//! THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, BINARY, MULTIAPPEND, CATENATE,
+//! THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, THREAD=REFS, BINARY, MULTIAPPEND, CATENATE,
 //! LIST-EXTENDED, LIST-STATUS, QUOTA, WITHIN, STATUS=SIZE, OBJECTID,
 //! SAVEDATE, PREVIEW, APPENDLIMIT, REPLACE, SEARCHRES, UTF8=ACCEPT, UIDONLY,
 //! UIDBATCHES, PARTIAL, NOTIFY, URLAUTH, and IMAP4rev2 (RFC 9051) once ENABLEd; also
@@ -276,7 +276,7 @@ impl Session {
     fn capabilities(&mut self) -> String {
         let mut c = String::from(
             "IMAP4rev1 IMAP4rev2 SASL-IR LITERAL+ ID ENABLE IDLE NAMESPACE UNSELECT CHILDREN UIDPLUS MOVE SPECIAL-USE CREATE-SPECIAL-USE \
-             CONDSTORE QRESYNC ESEARCH ESORT CONTEXT=SEARCH CONTEXT=SORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES BINARY MULTIAPPEND \
+             CONDSTORE QRESYNC ESEARCH ESORT CONTEXT=SEARCH CONTEXT=SORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES THREAD=REFS BINARY MULTIAPPEND \
              CATENATE LIST-EXTENDED LIST-STATUS QUOTA QUOTA=RES-STORAGE QUOTA=RES-DELETED-STORAGE QUOTA=RES-MESSAGE WITHIN STATUS=SIZE ACL RIGHTS=texk METADATA \
              OBJECTID SAVEDATE PREVIEW REPLACE SEARCHRES UTF8=ACCEPT UIDONLY UIDBATCHES PARTIAL NOTIFY URLAUTH LIST-MYRIGHTS \
              METADATA-SERVER MULTISEARCH SEARCH=FUZZY JMAPACCESS INPROGRESS UNAUTHENTICATE LANGUAGE I18NLEVEL=2 \
@@ -2959,9 +2959,12 @@ impl Session {
 
     async fn thread(&mut self, args: &[Arg], uid: bool) -> anyhow::Result<Resp> {
         let alg = args.first().and_then(|a| a.as_atom()).unwrap_or("").to_ascii_uppercase();
-        if alg != "REFERENCES" && alg != "ORDEREDSUBJECT" {
-            return Ok(Resp::Bad("Unsupported threading algorithm.".into()));
-        }
+        let algorithm = match alg.as_str() {
+            "REFS" => sort::thread_refs,
+            "REFERENCES" => sort::thread_references,
+            "ORDEREDSUBJECT" => sort::thread_orderedsubject,
+            _ => return Ok(Resp::Bad("Unsupported threading algorithm.".into())),
+        };
         let rest = match self.expand_filters(args.get(1..).unwrap_or(&[]), 0).await {
             Ok(a) => a,
             Err(r) => return Ok(r),
@@ -2972,7 +2975,7 @@ impl Session {
         };
         let (hits, rows) = self.matching(&key).await?;
         let items = self.items_for(&hits, &rows, &[]).await?;
-        let t = if alg == "REFERENCES" { sort::thread_references(&items, uid) } else { sort::thread_orderedsubject(&items, uid) };
+        let t = algorithm(&items, uid);
         if t.is_empty() {
             self.conn.push("* THREAD\r\n");
         } else {

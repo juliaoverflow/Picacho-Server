@@ -1,4 +1,5 @@
-//! SORT (RFC 5256, RFC 5957 DISPLAY) and THREAD (ORDEREDSUBJECT, REFERENCES).
+//! SORT (RFC 5256, RFC 5957 DISPLAY) and THREAD (ORDEREDSUBJECT, REFERENCES,
+//! REFS).
 use super::search::Comparator;
 use crate::mime::{EmailAddr, Meta};
 use std::collections::HashMap;
@@ -366,7 +367,9 @@ fn sort_children(tree: &mut Tree, root: usize, key: &dyn Fn(&Tree, usize) -> (i6
     }
 }
 
-pub fn thread_references(items: &[Item], uid: bool) -> String {
+/// RFC 5256 steps (1) to (3): messages linked by References, In-Reply-To
+/// and Message-ID. Returns the tree and its roots.
+fn link_references(items: &[Item]) -> (Tree, Vec<usize>) {
     let mut tree = Tree { nodes: vec![] };
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut order: Vec<usize> = (0..items.len()).collect();
@@ -435,12 +438,42 @@ pub fn thread_references(items: &[Item], uid: bool) -> String {
             pruned.push(x);
         }
     }
-    let mut roots = pruned;
+    (tree, pruned)
+}
 
-    let date_of = |tree: &Tree, n: usize| -> (i64, i64) {
+/// The order of siblings: by sent date, a dummy's being its first child's.
+fn sent_order(items: &[Item]) -> impl Fn(&Tree, usize) -> (i64, i64) + '_ {
+    |tree, n| {
         let m = tree.nodes[n].msg.or_else(|| tree.nodes[n].children.first().and_then(|c| tree.nodes[*c].msg));
         m.map(|m| (items[m].date(), items[m].msn)).unwrap_or((0, 0))
-    };
+    }
+}
+
+fn render_all(tree: &Tree, roots: &[usize], items: &[Item], uid: bool) -> String {
+    let mut out = String::new();
+    for &r in roots {
+        out.push('(');
+        render(tree, r, items, uid, &mut out);
+        out.push(')');
+    }
+    out
+}
+
+/// THREAD=REFS (draft-ietf-morg-inthread 4): as REFERENCES without looking
+/// at subjects, and the thread mail last arrived in goes last.
+pub fn thread_refs(items: &[Item], uid: bool) -> String {
+    let (mut tree, mut roots) = link_references(items);
+    let by_sent = sent_order(items);
+    for &r in &roots {
+        sort_children(&mut tree, r, &by_sent);
+    }
+    roots.sort_by_cached_key(|&r| preorder(&tree, r).into_iter().filter_map(|n| tree.nodes[n].msg).map(|m| (items[m].internal, items[m].msn)).max());
+    render_all(&tree, &roots, items, uid)
+}
+
+pub fn thread_references(items: &[Item], uid: bool) -> String {
+    let (mut tree, mut roots) = link_references(items);
+    let date_of = sent_order(items);
     // (4) Sort the root set (dummies by their first child after sorting).
     for &r in &roots {
         sort_children(&mut tree, r, &date_of);
@@ -514,13 +547,7 @@ pub fn thread_references(items: &[Item], uid: bool) -> String {
     for &r in &result {
         sort_children(&mut tree, r, &date_of);
     }
-    let mut out = String::new();
-    for r in result {
-        out.push('(');
-        render(&tree, r, items, uid, &mut out);
-        out.push(')');
-    }
-    out
+    render_all(&tree, &result, items, uid)
 }
 
 #[cfg(test)]
@@ -558,6 +585,15 @@ mod tests {
         // 1 and 2 answer a message that isn't here; 3 answers 2 through one.
         let items = vec![item(1, "b", &["a"], "p", 1), item(2, "c", &["a"], "q", 2), item(3, "e", &["a", "c", "d"], "r", 3)];
         assert_eq!(thread_references(&items, false), "((1)(2 3))");
+    }
+    #[test]
+    fn refs_ignores_subjects_and_puts_the_latest_arrival_last() {
+        let mut items = vec![item(1, "a", &[], "hello", 1), item(2, "b", &[], "Re: hello", 2), item(3, "c", &[], "other", 3), item(4, "d", &["a"], "new subject", 9), item(5, "e", &["a"], "hello", 8)];
+        assert_eq!(thread_refs(&items, false), "(2)(3)(1 (5)(4))");
+        // Threads go by arrival, messages in one by when they were sent.
+        items[1].internal = 100;
+        assert_eq!(thread_refs(&items, false), "(3)(1 (5)(4))(2)");
+        assert_eq!(thread_refs(&[], false), "");
     }
     #[test]
     fn subject_merge() {
