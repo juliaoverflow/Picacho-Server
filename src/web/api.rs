@@ -389,7 +389,7 @@ async fn perform_setup(state: &State, b: &SetupBody, oidc_key: Option<&str>) -> 
         None => {
             let id = state.db.create_account(&email, domain_id, &hash, b.admin_name.trim(), "admin", quota).await?;
             if let Some(pw) = b.admin_password.as_deref().filter(|p| !p.is_empty()) {
-                crate::scram::remember(state, id, "password", pw).await;
+                crate::scram::remember_password(state, id, pw).await;
             }
             state.db.get_account(id).await?.unwrap()
         }
@@ -678,7 +678,7 @@ async fn change_own_password(AxState(state): AxState<State>, headers: HeaderMap,
     let pw = b.new.clone();
     let hash = tokio::task::spawn_blocking(move || hash_password(&pw)).await.map_err(|e| anyhow::anyhow!(e))??;
     state.db.set_password(a.id, &hash).await?;
-    crate::scram::remember(&state, a.id, "password", &b.new).await;
+    crate::scram::remember_password(&state, a.id, &b.new).await;
     state.event("info", "auth", &format!("{} changed their password", a.email));
     Ok(Json(json!({"ok": true})))
 }
@@ -1168,7 +1168,7 @@ async fn create_account(AxState(state): AxState<State>, headers: HeaderMap, Json
     };
     let id = state.db.create_account(&email, dom.id, &hash, b.display_name.trim(), &role, quota).await?;
     if !b.password.is_empty() {
-        crate::scram::remember(&state, id, "password", &b.password).await;
+        crate::scram::remember_password(&state, id, &b.password).await;
     }
     if let Some(k) = &link {
         state.db.set_oidc_sub(id, k).await?;
@@ -1324,7 +1324,7 @@ async fn set_account_password(AxState(state): AxState<State>, headers: HeaderMap
     let pw = b.password.clone();
     let hash = tokio::task::spawn_blocking(move || hash_password(&pw)).await.map_err(|e| anyhow::anyhow!(e))??;
     state.db.set_password(id, &hash).await?;
-    crate::scram::remember(&state, id, "password", &b.password).await;
+    crate::scram::remember_password(&state, id, &b.password).await;
     state.event("info", "admin", &format!("{} reset the password for {}", who.email, a.email));
     Ok(Json(json!({"ok": true})))
 }

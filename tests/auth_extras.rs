@@ -1,13 +1,16 @@
 //! Sign-in features the Picacho app uses: SCRAM bound to the
-//! TLS connection by `tls-exporter` (RFC 9266) and `tls-server-end-point`.
+//! TLS connection by `tls-exporter` (RFC 9266) and `tls-server-end-point`,
+//! and passwords prepared as RFC 8265 and RFC 4013 say.
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use picacho_server::config::Config;
-use picacho_server::scram;
+use picacho_server::scram::{self, Hash};
 use picacho_server::server::{spawn_listener, Proto};
 use picacho_server::state::{AppState, State};
+use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -16,6 +19,7 @@ const BOB: &str = "bob@example.test";
 
 struct Srv {
     state: State,
+    bob: i64,
     _dir: tempfile::TempDir,
 }
 
@@ -47,13 +51,44 @@ async fn server() -> Srv {
     let hash = picacho_server::auth::hash_password(PW).unwrap();
     let bob = state.db.create_account(BOB, d, &hash, "Bob", "user", 0).await.unwrap();
     scram::remember(&state, bob, "password", PW).await;
-    Srv { state, _dir: dir }
+    Srv { state, bob, _dir: dir }
 }
 
 impl Srv {
     async fn listen(&self, proto: Proto) -> SocketAddr {
         spawn_listener(self.state.clone(), "127.0.0.1:0".parse().unwrap(), proto).await.unwrap()
     }
+    /// Sets a password as the console does, through the API.
+    async fn set_password(&self, email: &str, password: &str) {
+        let (secret, h, p) = picacho_server::auth::generate_token();
+        let d = self.state.db.domain_by_name("example.test").await.unwrap().unwrap().id;
+        let admin = match self.state.db.account_by_email("root@example.test").await.unwrap() {
+            Some(a) => a.id,
+            None => self.state.db.create_account("root@example.test", d, "!", "Root", "admin", 0).await.unwrap(),
+        };
+        self.state.db.create_token(admin, "t", &h, &p, "admin", None).await.unwrap();
+        let web = picacho_server::web::serve(self.state.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let r = reqwest::Client::new()
+            .post(format!("http://{web}/api/v1/accounts/{email}/password"))
+            .bearer_auth(&secret)
+            .json(&json!({"password": password}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    }
+}
+
+/// Waits until `done`, running the queue, for thirty seconds at most.
+async fn until<F: std::future::Future<Output = bool>>(s: &Srv, what: &str, done: impl Fn() -> F) {
+    for _ in 0..300 {
+        if done().await {
+            return;
+        }
+        s.state.queue_wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{what} didn't happen");
 }
 
 // ------------------------------------------------------------ SASL client
@@ -196,6 +231,9 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
         assert_eq!(String::from_utf8(last).unwrap(), format!("v={}", B64.encode(signature)));
         Ok(())
     }
+    async fn plain(&mut self, user: &str, password: &str) -> bool {
+        matches!(self.authenticate("PLAIN", format!("\0{user}\0{password}").as_bytes()).await, Reply::Ok(_))
+    }
 }
 
 fn proof(password: &str, salt: &[u8], iterations: u32, message: &str) -> (Vec<u8>, Vec<u8>) {
@@ -281,4 +319,61 @@ async fn channel_binding_cant_be_stripped() {
     let mut c = Client::ready(Proto::Imap, TcpStream::connect(addr).await.unwrap()).await;
     assert!(c.scram(BOB, PW, "p=tls-exporter", &bound).await.is_err());
     c.scram(BOB, PW, "y", b"").await.unwrap();
+}
+
+// ------------------------------------------------------------ passwords
+
+async fn imap(addr: SocketAddr) -> Client<TcpStream> {
+    Client::ready(Proto::Imap, TcpStream::connect(addr).await.unwrap()).await
+}
+
+/// The app proves OpaqueString's form of a password, then SASLprep's where
+/// they differ, and sends what was typed over PLAIN.
+#[tokio::test]
+async fn passwords_are_prepared_as_the_app_prepares_them() {
+    let s = server().await;
+    let addr = s.listen(Proto::Imap).await;
+    for (set, proven, typed) in [
+        // Set decomposed; typed composed elsewhere, or with a no-break space.
+        ("Cafe\u{301} de la sierra", vec!["Café de la sierra"], vec!["Cafe\u{301} de la sierra", "Café de la sierra", "Café\u{A0}de la sierra"]),
+        ("ﬁn de semana ½", vec!["ﬁn de semana ½", "fin de semana 1\u{2044}2"], vec!["ﬁn de semana ½"]),
+        ("contra\u{AD}seña-larga", vec!["contraseña-larga"], vec!["contra\u{AD}seña-larga", "contraseña-larga"]),
+    ] {
+        s.set_password(BOB, set).await;
+        for p in proven {
+            imap(addr).await.scram(BOB, p, "n", b"").await.unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        }
+        for p in typed {
+            assert!(imap(addr).await.plain(BOB, p).await, "{p:?}");
+        }
+        assert!(!imap(addr).await.plain(BOB, "Cafe de la sierra").await);
+        assert!(imap(addr).await.scram(BOB, "Cafe de la sierra", "n", b"").await.is_err());
+        // The previous password's other forms go with it.
+        s.set_password(BOB, PW).await;
+        assert!(imap(addr).await.scram(BOB, "fin de semana 1\u{2044}2", "n", b"").await.is_err());
+    }
+}
+
+/// A password hash and SCRAM keys made before passwords were prepared.
+#[tokio::test]
+async fn credentials_from_unprepared_passwords_keep_working() {
+    use argon2::password_hash::PasswordHasher;
+    let s = server().await;
+    let addr = s.listen(Proto::Imap).await;
+    for (old, prepared) in [("Cafe\u{301}\u{A0}de la sierra", "Café de la sierra"), ("contra\u{AD}seña-larga", "contraseña-larga"), ("tab\there-9", "")] {
+        let hash = argon2::Argon2::default().hash_password(old.as_bytes()).unwrap().to_string();
+        s.state.db.set_password(s.bob, &hash).await.unwrap();
+        let (salt, it) = s.state.db.scram_salt(s.bob).await.unwrap();
+        let (stored, server) = scram::keys(Hash::Sha256, old, &salt, it);
+        s.state.db.set_scram_credential(s.bob, "password", &stored, &server).await.unwrap();
+        imap(addr).await.scram(BOB, old, "n", b"").await.unwrap();
+        assert!(imap(addr).await.plain(BOB, old).await, "{old:?}");
+        if !prepared.is_empty() {
+            // That sign-in made the prepared form's keys.
+            let made = || async { imap(addr).await.scram(BOB, prepared, "n", b"").await.is_ok() };
+            until(&s, "making the keys", made).await;
+        }
+        imap(addr).await.scram(BOB, old, "n", b"").await.unwrap();
+        assert!(imap(addr).await.plain(BOB, old).await);
+    }
 }

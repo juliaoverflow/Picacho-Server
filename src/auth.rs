@@ -18,21 +18,28 @@ fn argon() -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(19 * 1024, 2, 1, None).unwrap())
 }
 
+/// Hashes a new password, prepared as RFC 8265 has it (src/precis.rs).
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
     argon()
-        .hash_password(password.as_bytes())
+        .hash_password(crate::precis::prepared(password).as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| anyhow::anyhow!("hash: {e}"))
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
-    match PasswordHash::new(hash) {
-        Ok(h) => argon().verify_password(password.as_bytes(), &h).is_ok(),
-        Err(_) => false,
-    }
+    matching_form(password, hash).is_some()
+}
+
+/// The form of a typed password that `hash` was made from: as typed (hashes
+/// from before passwords were prepared), or prepared (src/precis.rs).
+pub fn matching_form(password: &str, hash: &str) -> Option<Zeroizing<String>> {
+    let h = PasswordHash::new(hash).ok()?;
+    crate::precis::forms(password).into_iter().find(|p| argon().verify_password(p.as_bytes(), &h).is_ok())
 }
 
 pub fn check_password_strength(pw: &str, min: usize) -> Result<(), String> {
+    // What is kept counts, without the invisible characters typed.
+    let pw = crate::precis::prepared(pw);
     if pw.chars().count() < min {
         return Err(format!("Password must be at least {min} characters."));
     }
@@ -503,12 +510,13 @@ pub async fn password_login(state: &State, user: &str, password: &str, ip: IpAdd
         Some(a) if state.creds.hit(&email, &password, &a.password_hash, a.id) => true,
         Some(a) => {
             let (h, p) = (a.password_hash.clone(), password.clone());
-            let ok = tokio::task::spawn_blocking(move || verify_password(&p, &h)).await.unwrap_or(false);
-            if ok {
+            let form = tokio::task::spawn_blocking(move || matching_form(&p, &h)).await.unwrap_or(None);
+            let ok = form.is_some();
+            if let Some(form) = form {
                 state.creds.put(&email, &password, &a.password_hash, a.id);
                 // SCRAM keys for accounts from before they were kept (src/scram.rs).
-                let (st, id, pw) = (state.clone(), a.id, password.to_string());
-                tokio::spawn(async move { crate::scram::remember(&st, id, "password", &pw).await });
+                let (st, id, hash) = (state.clone(), a.id, a.password_hash.clone());
+                tokio::spawn(async move { crate::scram::remember_typed(&st, id, &form, &hash).await });
             }
             ok
         }

@@ -3058,6 +3058,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "icu_calendar",
+ "icu_properties",
  "instant-acme",
  "ldap3",
  "lettre",

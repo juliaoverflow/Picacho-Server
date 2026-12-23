@@ -52,6 +52,8 @@ rand = "0.10"
 base64 = "0.23"
 hex = "0.4"
 unicode-normalization = "0.1"
+# Password preparation (src/precis.rs).
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 subtle = "2.6"
 zeroize = "1.8"
 serde = { version = "1", features = ["derive"] }

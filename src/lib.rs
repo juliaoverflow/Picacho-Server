@@ -40,6 +40,7 @@ pub mod oidc;
 pub mod ops;
 pub mod outbound;
 pub mod pop3;
+pub mod precis;
 pub mod queue;
 pub mod relay;
 pub mod reports;

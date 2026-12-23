@@ -16,6 +16,12 @@
 //! credential's name (`password`, `token:<id>`), the others with a suffix
 //! (`password@sha512`, `token:<id>@sha1`).
 //!
+//! Clients prove a prepared password: RFC 8265's OpaqueString, or SASLprep
+//! as RFC 5802 has it (src/precis.rs). The keys under a credential's name
+//! are of the form its argon2 hash was made from; where the prepared forms
+//! differ from that, their keys are kept too (`password@opaque`,
+//! `password@saslprep@sha512`), and any of them signs in.
+//!
 //! Mail apps that see a SCRAM mechanism use it instead of PLAIN, so each
 //! is offered only where it will work (`security.scram`): `auto` (the
 //! default) offers a hash once every account with a password, and every
@@ -101,6 +107,20 @@ impl Hash {
         ring::pbkdf2::derive(alg, std::num::NonZeroU32::new(iterations.max(1)).unwrap(), salt, password, &mut out);
         out
     }
+}
+
+/// The suffixes of a prepared password's credential names, before the hash's.
+const OPAQUE: &str = "@opaque";
+const SASLPREP: &str = "@saslprep";
+
+/// A credential's own name and the hash its keys are of.
+fn parse_cred(name: &str) -> (&str, Hash) {
+    let (name, hash) = match (name.strip_suffix(Hash::Sha1.suffix()), name.strip_suffix(Hash::Sha512.suffix())) {
+        (Some(n), _) => (n, Hash::Sha1),
+        (_, Some(n)) => (n, Hash::Sha512),
+        _ => (name, Hash::Sha256),
+    };
+    (name.strip_suffix(OPAQUE).or_else(|| name.strip_suffix(SASLPREP)).unwrap_or(name), hash)
 }
 
 /// A SCRAM mechanism: its hash, and whether it binds the TLS channel.
@@ -232,9 +252,15 @@ impl Db {
         Ok(())
     }
 
+    async fn delete_scram_key(&self, account_id: i64, name: &str) -> Result<()> {
+        let _g = self.wl().await;
+        sqlx::query("DELETE FROM scram_credentials WHERE account_id = $1 AND cred = $2").bind(account_id).bind(name).execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn delete_scram_credential(&self, account_id: i64, cred: &str) -> Result<()> {
         let _g = self.wl().await;
-        // The credential under every hash.
+        // The credential under every form and hash.
         sqlx::query("DELETE FROM scram_credentials WHERE account_id = $1 AND (cred = $2 OR cred LIKE $3)")
             .bind(account_id)
             .bind(cred)
@@ -287,16 +313,48 @@ impl Db {
     }
 }
 
-/// Derive and keep the keys for a password or app password (`cred`),
-/// for each hash.
+/// Keep the keys for a new password, as `auth::hash_password` keeps it.
+pub async fn remember_password(state: &State, account_id: i64, password: &str) {
+    remember(state, account_id, "password", &crate::precis::prepared(password)).await;
+}
+
+/// Keep the keys for a password that signed in, matching `hash`; not where
+/// it was changed meanwhile, or the old one would still sign in.
+pub async fn remember_typed(state: &State, account_id: i64, password: &str, hash: &str) {
+    keep(state, account_id, "password", password, Some(hash)).await;
+}
+
+/// Derive and keep the keys for a password or app password (`cred`), for
+/// each hash. `secret` is the form its argon2 hash was made from.
 pub async fn remember(state: &State, account_id: i64, cred: &str, secret: &str) {
+    keep(state, account_id, cred, secret, None).await;
+}
+
+async fn keep(state: &State, account_id: i64, cred: &str, secret: &str, hash: Option<&str>) {
     let r: Result<()> = async {
         let (salt, it) = state.db.scram_salt(account_id).await?;
-        let s = secret.to_string();
-        let derived = tokio::task::spawn_blocking(move || Hash::ALL.map(|h| (h, keys(h, &s, &salt, it)))).await?;
+        let mut forms = vec![("", zeroize::Zeroizing::new(secret.to_string()))];
+        for (suffix, form) in [(OPAQUE, crate::precis::opaque_string(secret)), (SASLPREP, crate::precis::saslprep(secret))] {
+            if let Some(form) = form.filter(|f| !forms.iter().any(|(_, known)| known == f)) {
+                forms.push((suffix, form));
+            }
+        }
+        let derive = move || forms.iter().flat_map(|(form, s)| Hash::ALL.map(|h| (format!("{form}{}", h.suffix()), keys(h, s, &salt, it)))).collect::<Vec<_>>();
+        let derived = tokio::task::spawn_blocking(derive).await?;
+        if let Some(hash) = hash {
+            if state.db.get_account(account_id).await?.is_none_or(|a| a.password_hash != hash) {
+                return Ok(());
+            }
+        }
         let known = state.db.scram_credentials(account_id).await?;
-        for (h, (stored, server)) in derived {
-            let name = format!("{cred}{}", h.suffix());
+        // A form this secret doesn't have is another password's.
+        for (name, _, _) in &known {
+            if name.strip_prefix(cred).is_some_and(|n| n.starts_with('@') && !derived.iter().any(|(d, _)| d == n)) {
+                state.db.delete_scram_key(account_id, name).await?;
+            }
+        }
+        for (name, (stored, server)) in derived {
+            let name = format!("{cred}{name}");
             if !known.iter().any(|(c, st, _)| *c == name && *st == stored) {
                 state.db.set_scram_credential(account_id, &name, &stored, &server).await?;
                 invalidate(state);
@@ -443,7 +501,6 @@ impl Exchange {
             Some(a) => {
                 let (salt, it) = state.db.scram_salt(a.id).await.map_err(|_| "temporarily unavailable")?;
                 // This hash's keys, by the credential's own name.
-                let suffix = mech.hash.suffix();
                 let mut creds: Vec<(String, Vec<u8>, Vec<u8>)> = state
                     .db
                     .scram_credentials(a.id)
@@ -451,8 +508,8 @@ impl Exchange {
                     .map_err(|_| "temporarily unavailable")?
                     .into_iter()
                     .filter_map(|(c, st, sv)| {
-                        let base = if suffix.is_empty() { (!c.contains('@')).then_some(c) } else { c.strip_suffix(suffix).map(String::from) }?;
-                        (st.len() == mech.hash.len() && sv.len() == mech.hash.len()).then_some((base, st, sv))
+                        let (base, hash) = parse_cred(&c);
+                        (hash == mech.hash && st.len() == hash.len() && sv.len() == hash.len()).then(|| (base.to_string(), st, sv))
                     })
                     .collect();
                 // App passwords that expired or were deleted, or whose scopes don't
@@ -598,6 +655,19 @@ mod tests {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["x.test".into()]).unwrap().self_signed(&key).unwrap();
         assert_eq!(end_point(cert.der()).len(), 32);
+    }
+
+    #[test]
+    fn credential_names() {
+        for (name, base, hash) in [
+            ("password", "password", Hash::Sha256),
+            ("password@sha1", "password", Hash::Sha1),
+            ("password@opaque", "password", Hash::Sha256),
+            ("password@saslprep@sha512", "password", Hash::Sha512),
+            ("token:12@sha512", "token:12", Hash::Sha512),
+        ] {
+            assert_eq!(parse_cred(name), (base, hash), "{name}");
+        }
     }
 
     #[test]

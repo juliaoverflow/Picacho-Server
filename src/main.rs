@@ -76,7 +76,7 @@ async fn main() -> anyhow::Result<()> {
             picacho_server::auth::check_password_strength(pw, state.settings().security.password_min_length)
                 .map_err(|e| anyhow::anyhow!(e))?;
             state.db.set_password(acc.id, &picacho_server::auth::hash_password(pw)?).await?;
-            picacho_server::scram::remember(&state, acc.id, "password", pw).await;
+            picacho_server::scram::remember_password(&state, acc.id, pw).await;
             eprintln!("Password updated.");
             Ok(())
         }
