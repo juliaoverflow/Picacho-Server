@@ -37,6 +37,7 @@ pub(crate) mod locks;
 mod ocs;
 mod props;
 pub mod push;
+pub(crate) mod recurrence;
 mod report;
 mod schedule;
 pub mod share;

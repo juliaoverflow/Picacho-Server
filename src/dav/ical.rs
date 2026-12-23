@@ -1,5 +1,6 @@
 //! iCalendar (RFC 5545) and vCard (RFC 6350) content: parsing, time ranges
 //! with recurrence expansion, and the CalDAV/CardDAV filter languages.
+use super::recurrence;
 use crate::xml::Element;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
@@ -818,7 +819,7 @@ pub fn span(c: &Comp, start: When) -> (DateTime<Utc>, DateTime<Utc>) {
                 return (s, e.utc());
             }
             if let Some(d) = c.prop("DURATION").and_then(|p| parse_duration(&p.value)) {
-                return (s, s + d);
+                return (s, plus(s, d));
             }
             if start.is_date() {
                 (s, s + Duration::days(1))
@@ -828,7 +829,7 @@ pub fn span(c: &Comp, start: When) -> (DateTime<Utc>, DateTime<Utc>) {
         }
         "VTODO" => {
             if let Some(d) = c.prop("DURATION").and_then(|p| parse_duration(&p.value)) {
-                return (s, s + d);
+                return (s, plus(s, d));
             }
             if let Some(due) = c.prop("DUE").and_then(prop_when) {
                 return (s, due.utc());
@@ -855,196 +856,26 @@ fn overlaps(s: DateTime<Utc>, e: DateTime<Utc>, rs: DateTime<Utc>, re: DateTime<
     }
 }
 
-fn rrule_set(c: &Comp, start: When) -> Option<rrule::RRuleSet> {
-    // RSCALE rules counted in another calendar are expanded apart (rscale.rs).
-    let rrules: Vec<&Prop> = c.props_named("RRULE").filter(|r| !super::rscale::needs_expansion(&r.value)).collect();
-    let rdates: Vec<&Prop> = c.props_named("RDATE").collect();
-    if rrules.is_empty() && rdates.is_empty() {
-        return None;
-    }
-    let dtstart = match start {
-        // The rrule crate wants a DATE-TIME; all-day events recur at midnight UTC.
-        When::Date(d) => format!("DTSTART:{}T000000Z", d.format("%Y%m%d")),
-        When::Utc(t) => format!("DTSTART:{}", fmt_utc(t)),
-        When::Local(n, Some(tz)) => format!("DTSTART;TZID={}:{}", tz.name(), n.format("%Y%m%dT%H%M%S")),
-        When::Local(n, None) => format!("DTSTART:{}Z", n.format("%Y%m%dT%H%M%S")),
-        // Expanded in wall-clock time (as if UTC), then read by the rules.
-        When::Custom(n, _) => format!("DTSTART:{}Z", n.format("%Y%m%dT%H%M%S")),
-    };
-    let mut text = dtstart;
-    for r in &rrules {
-        // UNTIL must agree with DTSTART's form; normalize floating UNTIL to UTC.
-        // A Gregorian RSCALE (or one that doesn't change a daily or weekly
-        // rule) is a plain rule.
-        let mut v = super::rscale::strip(&r.value);
-        if let When::Date(_) = start {
-            // rrule wants a DATE-TIME UNTIL; extend to the end of that day.
-            if let Some(pos) = v.find("UNTIL=") {
-                let rest = &v[pos + 6..];
-                let end = rest.find(';').unwrap_or(rest.len());
-                if end == 8 {
-                    let d = rest[..end].to_string();
-                    v = v.replace(&format!("UNTIL={d}"), &format!("UNTIL={d}T235959Z"));
-                }
-            }
-        }
-        if let When::Custom(_, z) = start {
-            v = wall_until(&v, z);
-        }
-        text.push_str(&format!("\nRRULE:{v}"));
-    }
-    let mut set: rrule::RRuleSet = text.parse().ok()?;
-    let utc = rrule::Tz::Tz(chrono_tz::UTC);
-    let tz = |w: When| -> Option<DateTime<rrule::Tz>> {
-        Some(match start {
-            When::Custom(_, z) => utc.from_utc_datetime(&wall(w, z)),
-            _ => w.utc().with_timezone(&utc),
-        })
-    };
-    for p in rdates {
-        for v in p.value.split(',') {
-            if let Some(w) = parse_when(v, p.param("TZID")) {
-                if let Some(t) = tz(w) {
-                    set = set.rdate(t);
-                }
-            }
-        }
-    }
-    for p in c.props_named("EXDATE") {
-        for v in p.value.split(',') {
-            if let Some(w) = parse_when(v, p.param("TZID")) {
-                if let Some(t) = tz(w) {
-                    set = set.exdate(t);
-                }
-            }
-        }
-    }
-    Some(set)
-}
-
-/// The wall-clock time of `w` in the rules `z` (its own if it's in them).
-fn wall(w: When, z: super::tzrules::ZoneRef) -> NaiveDateTime {
-    match w {
-        When::Custom(n, own) if own == z => n,
-        When::Local(n, None) => n,
-        When::Date(d) => d.and_hms_opt(0, 0, 0).unwrap_or_default(),
-        w => z.local_of(w.utc()),
-    }
-}
-
-/// A rule's UNTIL in the wall-clock frame a [`When::Custom`] start is
-/// expanded in: a UTC one as the local time then, a floating one as it is,
-/// a date as the end of that day.
-fn wall_until(rule: &str, z: super::tzrules::ZoneRef) -> String {
-    rule.split(';')
-        .map(|part| {
-            let Some(v) = part.strip_prefix("UNTIL=") else { return part.to_string() };
-            let v = v.trim();
-            let local = if let Some(u) = v.strip_suffix('Z') {
-                NaiveDateTime::parse_from_str(u, "%Y%m%dT%H%M%S").ok().map(|n| z.local_of(Utc.from_utc_datetime(&n)))
-            } else if v.len() == 8 {
-                NaiveDate::parse_from_str(v, "%Y%m%d").ok().and_then(|d| d.and_hms_opt(23, 59, 59))
-            } else {
-                NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok()
-            };
-            match local {
-                Some(n) => format!("UNTIL={}Z", n.format("%Y%m%dT%H%M%S")),
-                None => part.to_string(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(";")
+/// `t` plus `d`, or the last time there is.
+fn plus(t: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
+    t.checked_add_signed(d).unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// Instance start times of a component that may overlap [rs, re).
 pub fn instances(c: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>, max: u16) -> Vec<When> {
-    let Some(start) = c.prop("DTSTART").and_then(prop_when).or_else(|| {
-        // VTODO without DTSTART: DUE (or nothing).
-        c.prop("DUE").and_then(prop_when)
-    }) else {
-        return vec![];
-    };
-    let rscaled: Vec<&Prop> = c.props_named("RRULE").filter(|r| super::rscale::needs_expansion(&r.value)).collect();
-    if !rscaled.is_empty() {
-        return rscale_instances(c, start, &rscaled, rs, re, max);
-    }
-    // RDATEs alone: the rrule crate wants a rule, so DTSTART and the
-    // RDATEs, less EXDATEs, are listed directly.
-    if c.prop("RRULE").is_none() && c.prop("RDATE").is_some() {
-        return rscale_instances(c, start, &[], rs, re, max);
-    }
-    let Some(set) = rrule_set(c, start) else { return vec![start] };
-    let (s0, e0) = span(c, start);
-    let len = e0 - s0;
-    if let When::Custom(_, z) = start {
-        // Wall-clock instances, a day either side (offsets are under a
-        // day), then each read by the rules and kept if in range.
-        let utc = rrule::Tz::Tz(chrono_tz::UTC);
-        let lo = rs - len - Duration::seconds(1);
-        let after = utc.from_utc_datetime(&(z.local_of(lo) - Duration::days(1)));
-        let before = utc.from_utc_datetime(&(z.local_of(re) + Duration::days(1)));
-        let mut out: Vec<When> = set.after(after).before(before).all(max).dates.into_iter().map(|d| When::Custom(d.naive_utc(), z)).collect();
-        out.retain(|w| w.utc() >= lo && w.utc() <= re);
-        out.truncate(max as usize);
-        return out;
-    }
-    let after = (rs - len - Duration::seconds(1)).with_timezone(&rrule::Tz::Tz(chrono_tz::UTC));
-    let before = re.with_timezone(&rrule::Tz::Tz(chrono_tz::UTC));
-    let r = set.after(after).before(before).all(max);
-    r.dates
-        .into_iter()
-        .map(|d| match start {
-            When::Date(_) => When::Date(d.date_naive()),
-            When::Utc(_) => When::Utc(d.with_timezone(&Utc)),
-            When::Local(_, tz) => match tz {
-                Some(z) => When::Local(d.with_timezone(&z).naive_local(), Some(z)),
-                None => When::Utc(d.with_timezone(&Utc)),
-            },
-            When::Custom(_, z) => When::Custom(d.naive_utc(), z),
-        })
-        .collect()
+    recurrence::occurrences(c, rs, re, max as usize).found.into_iter().map(|o| o.start).collect()
 }
 
-/// Instances of RSCALE rules (RFC 7529), with RDATEs, less EXDATEs.
-fn rscale_instances(c: &Comp, start: When, rules: &[&Prop], rs: DateTime<Utc>, re: DateTime<Utc>, max: u16) -> Vec<When> {
-    let (s0, e0) = span(c, start);
-    let len = e0 - s0;
-    let local = match start {
-        When::Date(d) => d.and_hms_opt(0, 0, 0).unwrap_or_default(),
-        When::Utc(t) => t.naive_utc(),
-        When::Local(n, _) | When::Custom(n, _) => n,
-    };
-    let to_when = |n: NaiveDateTime| -> When {
-        match start {
-            When::Date(_) => When::Date(n.date()),
-            When::Utc(_) => When::Utc(Utc.from_utc_datetime(&n)),
-            When::Local(_, z) => When::Local(n, z),
-            When::Custom(_, z) => When::Custom(n, z),
-        }
-    };
-    let end_local = match start {
-        When::Local(_, Some(z)) => re.with_timezone(&z).naive_local(),
-        When::Custom(_, z) => z.local_of(re),
-        _ => re.naive_utc(),
-    } + Duration::days(1);
-    let mut out: Vec<When> = vec![];
-    for r in rules {
-        if let Ok(list) = super::rscale::expand(&r.value, local, end_local, max as usize * 4) {
-            out.extend(list.into_iter().map(to_when));
-        }
-    }
-    // The first instance is DTSTART itself (RFC 5545 3.8.5.3).
-    out.push(start);
-    for p in c.props_named("RDATE") {
-        out.extend(p.value.split(',').filter_map(|v| parse_when(v, p.param("TZID"))));
-    }
-    let ex: Vec<DateTime<Utc>> = c.props_named("EXDATE").flat_map(|p| p.value.split(',').filter_map(|v| parse_when(v, p.param("TZID"))).map(|w| w.utc()).collect::<Vec<_>>()).collect();
-    out.retain(|w| !ex.contains(&w.utc()));
-    out.sort_by_key(|w| w.utc());
-    out.dedup_by_key(|w| w.utc());
-    out.retain(|w| w.utc() + len >= rs - Duration::seconds(1) && w.utc() < re);
-    out.truncate(max as usize);
-    out
+/// Whether a component whose rules all end gives more than MAX_INSTANCES.
+fn too_many_instances(c: &Comp) -> bool {
+    let bounded = c.props_named("RRULE").all(|r| r.value.to_ascii_uppercase().split(';').any(|kv| kv.starts_with("COUNT=") || kv.starts_with("UNTIL=")));
+    bounded && (c.prop("RRULE").is_some() || c.prop("RDATE").is_some()) && !recurrence::occurrences(c, min_date_time(), max_date_time(), MAX_INSTANCES).complete
+}
+
+/// Whether a component has more RRULEs than are expanded, or one that
+/// can't be.
+fn unusable_rrule(c: &Comp, start: When) -> bool {
+    c.props_named("RRULE").count() > recurrence::MAX_RULES || c.props_named("RRULE").any(|r| !recurrence::usable(&r.value, start))
 }
 
 /// Most VAVAILABILITY components counted in one free/busy answer (RFC
@@ -1093,7 +924,7 @@ pub fn availability_rank(va: &Comp) -> u8 {
 /// DTEND or DTSTART + DURATION; `None` where unbounded.
 pub fn availability_bounds(va: &Comp) -> (Option<Instant>, Option<Instant>) {
     let start = va.prop("DTSTART").and_then(prop_when).map(|w| w.utc());
-    let end = va.prop("DTEND").and_then(prop_when).map(|w| w.utc()).or_else(|| Some(start? + parse_duration(&va.prop("DURATION")?.value)?));
+    let end = va.prop("DTEND").and_then(prop_when).map(|w| w.utc()).or_else(|| start?.checked_add_signed(parse_duration(&va.prop("DURATION")?.value)?));
     (start, end)
 }
 
@@ -1123,15 +954,15 @@ fn available_periods(va: &Comp, vs: Instant, ve: Instant, budget: &mut usize) ->
                     .and_then(|m| m.prop("DTSTART").and_then(prop_when).map(|ms| length(m, ms)))
                     .unwrap_or_else(Duration::zero)
             };
-            out.push((start.utc(), start.utc() + len));
+            out.push((start.utc(), plus(start.utc(), len)));
             *budget -= 1;
             continue;
         }
         let moved: Vec<Instant> = subs.iter().filter(|o| uid(o) == uid(av)).filter_map(|o| o.prop("RECURRENCE-ID").and_then(prop_when)).map(|w| w.utc()).collect();
         let len = length(av, start);
-        let found = instances(av, vs, ve, (*budget).min(u16::MAX as usize) as u16);
+        let found = recurrence::occurrences(av, vs, ve, *budget).found;
         *budget = budget.saturating_sub(found.len());
-        out.extend(found.into_iter().map(|w| w.utc()).filter(|t| !moved.contains(t)).map(|t| (t, t + len)));
+        out.extend(found.into_iter().map(|o| (o.start.utc(), o.length.unwrap_or(len))).filter(|(t, _)| !moved.contains(t)).map(|(t, len)| (t, plus(t, len))));
     }
     out.retain_mut(|(a, b)| {
         *a = (*a).max(vs);
@@ -1363,11 +1194,10 @@ pub fn validate_availability(va: &Comp, tzids: Option<&std::collections::HashSet
         if av.props_named("RRULE").any(|r| !super::rscale::supported(&r.value)) {
             return Err(("supported-rscale", "unsupported RSCALE".into()));
         }
-        if av.props_named("RRULE").any(|r| !super::rscale::needs_expansion(&r.value)) && rrule_set(av, start).is_none() {
+        if unusable_rrule(av, start) {
             return bad("invalid RRULE in AVAILABLE");
         }
-        let bounded = av.props_named("RRULE").all(|r| r.value.to_ascii_uppercase().split(';').any(|kv| kv.starts_with("COUNT=") || kv.starts_with("UNTIL=")));
-        if bounded && (av.prop("RRULE").is_some() || av.prop("RDATE").is_some()) && instances(av, min_date_time(), max_date_time(), (MAX_INSTANCES + 1) as u16).len() > MAX_INSTANCES {
+        if too_many_instances(av) {
             return Err(("max-instances", format!("more than {MAX_INSTANCES} instances")));
         }
         if let Some(rid) = av.prop("RECURRENCE-ID") {
@@ -1432,15 +1262,19 @@ fn in_range_in(cal: &Comp, c: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> bo
         .filter(|o| o.prop("RECURRENCE-ID").is_some() && o.prop("UID").map(|u| &u.value) == c.prop("UID").map(|u| &u.value))
         .filter_map(|o| o.prop("RECURRENCE-ID").and_then(prop_when).map(|w| w.utc()))
         .collect();
-    let starts = if c.prop("RECURRENCE-ID").is_some() { vec![start] } else { instances(c, rs, re, 2000) };
+    let found = if c.prop("RECURRENCE-ID").is_some() { vec![recurrence::Occurrence { start, length: None }] } else { recurrence::occurrences(c, rs, re, 2000).found };
     let (s0, e0) = span(c, start);
     let len = e0 - s0;
-    for st in starts {
+    for recurrence::Occurrence { start: st, length } in found {
         if c.prop("RECURRENCE-ID").is_none() && overridden.contains(&st.utc()) && st.utc() != start.utc() {
             continue;
         }
         let s = st.utc();
-        let e = if c.prop("DTEND").is_some() || c.prop("DURATION").is_some() || st.is_date() { s + len } else { s };
+        let e = match length {
+            Some(l) => plus(s, l),
+            None if c.prop("DTEND").is_some() || c.prop("DURATION").is_some() || st.is_date() => plus(s, len),
+            None => s,
+        };
         if overlaps(s, e, rs, re) {
             return true;
         }
@@ -1462,12 +1296,17 @@ fn bounds_in(cal: &Comp) -> (Option<i64>, Option<i64>) {
             return (None, None);
         };
         let (s, e) = span(c, start);
-        lo = Some(lo.map_or(s.timestamp(), |x| x.min(s.timestamp())));
-        let endless = c.props_named("RRULE").any(|r| !r.value.contains("UNTIL") && !r.value.contains("COUNT"));
+        let recurring = c.prop("RECURRENCE-ID").is_none() && (c.prop("RRULE").is_some() || c.prop("RDATE").is_some());
+        let endless = recurring && c.props_named("RRULE").any(|r| !r.value.contains("UNTIL") && !r.value.contains("COUNT"));
+        // An RDATE may come before DTSTART.
+        let first = recurrence::first_rdate(c).filter(|_| recurring).map_or(s, |t| t.min(s));
+        lo = Some(lo.map_or(first.timestamp(), |x| x.min(first.timestamp())));
         let end = if endless {
             i64::MAX
-        } else if c.prop("RRULE").is_some() || c.prop("RDATE").is_some() {
-            instances(c, s, Utc::now() + Duration::days(366 * 200), 5000).last().map(|w| span(c, *w).1.timestamp()).unwrap_or(e.timestamp())
+        } else if recurring {
+            let all = recurrence::occurrences(c, min_date_time(), max_date_time(), MAX_INSTANCES);
+            // Too many to list: it may go on.
+            if all.complete { all.found.iter().map(|o| plus(o.start.utc(), o.length.unwrap_or(e - s)).timestamp()).max().unwrap_or(e.timestamp()) } else { i64::MAX }
         } else {
             e.timestamp()
         };
@@ -1550,33 +1389,27 @@ fn validate_calendar_in(c: &Comp, allowed: &[String]) -> Result<(String, String)
         if o.props_named("RRULE").any(|r| !super::rscale::supported(&r.value)) {
             return Err(("supported-rscale", "unsupported RSCALE".into()));
         }
-        if o.props_named("RRULE").any(|r| !super::rscale::needs_expansion(&r.value)) {
-            if let Some(start) = o.prop("DTSTART").and_then(prop_when) {
-                if rrule_set(o, start).is_none() {
-                    return Err(("valid-calendar-data", "invalid RRULE".into()));
-                }
-            }
+        if o.prop("DTSTART").and_then(prop_when).is_some_and(|start| unusable_rrule(o, start)) {
+            return Err(("valid-calendar-data", "invalid RRULE".into()));
         }
         // RFC 4791 5.3.2.1 CALDAV:max-instances. Rules without COUNT or
         // UNTIL never end; those are expanded only as far as asked, so only
         // bounded sets are counted.
-        let bounded = o.props_named("RRULE").all(|r| r.value.to_ascii_uppercase().split(';').any(|kv| kv.starts_with("COUNT=") || kv.starts_with("UNTIL=")));
-        if bounded && (o.prop("RRULE").is_some() || o.props_named("RDATE").count() > 0) {
-            let n = instances(o, min_date_time(), max_date_time(), (MAX_INSTANCES + 1) as u16).len();
-            if n > MAX_INSTANCES {
-                return Err(("max-instances", format!("more than {MAX_INSTANCES} instances")));
-            }
+        if too_many_instances(o) {
+            return Err(("max-instances", format!("more than {MAX_INSTANCES} instances")));
         }
     }
     // Overridden instances must be instances of the recurrence set.
-    if let Some(m) = master.filter(|m| m.prop("RRULE").is_some() || m.prop("RDATE").is_some()) {
-        for o in objs.iter().filter(|o| o.prop("RECURRENCE-ID").is_some()) {
-            let Some(rid) = o.prop("RECURRENCE-ID").and_then(prop_when).map(|w| w.utc()) else { continue };
-            let hit = instances(m, rid - Duration::seconds(1), rid + Duration::seconds(1), 10).iter().any(|w| w.utc() == rid);
-            let rdate = m.props_named("RDATE").any(|p| p.value.split(',').filter_map(|v| parse_when(v, p.param("TZID"))).any(|w| w.utc() == rid));
-            if !hit && !rdate {
-                return Err(("valid-calendar-data", "RECURRENCE-ID is not an instance of the event".into()));
-            }
+    if let Some((m, start)) = master.filter(|m| m.prop("RRULE").is_some() || m.prop("RDATE").is_some()).and_then(|m| Some((m, recurrence::start_of(m)?))) {
+        let frame = recurrence::Frame(start);
+        let changed: Vec<DateTime<Utc>> = objs.iter().filter_map(|o| o.prop("RECURRENCE-ID").and_then(prop_when)).map(|w| frame.at(w)).collect();
+        let rdates = recurrence::rdates(m, frame);
+        let excluded = recurrence::exdates(m, frame);
+        let (places, sure) = recurrence::places(m, start, &changed);
+        // One an EXRULE leaves out is changed back in.
+        let known = |t: &DateTime<Utc>| rdates.contains(t) || (!excluded.contains(t) && (!sure || places.get(t) != Some(&recurrence::Place::Outside)));
+        if !changed.iter().all(known) {
+            return Err(("valid-calendar-data", "RECURRENCE-ID is not an instance of the event".into()));
         }
     }
     Ok((uid, kind))
@@ -1867,8 +1700,8 @@ fn expand_in(cal: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> Comp {
         let overrides: Vec<&Comp> = cal.sub(&c.name).filter(|o| o.prop("RECURRENCE-ID").is_some()).collect();
         let (s0, e0) = span(c, start);
         let len = e0 - s0;
-        let starts = if recurring { instances(c, rs, re, 2000) } else { vec![start] };
-        for st in starts {
+        let found = if recurring { recurrence::occurrences(c, rs, re, 2000).found } else { vec![recurrence::Occurrence { start, length: None }] };
+        for recurrence::Occurrence { start: st, length } in found {
             let su = st.utc();
             if let Some(ov) = overrides.iter().find(|o| o.prop("RECURRENCE-ID").and_then(prop_when).map(|w| w.utc()) == Some(su)) {
                 let os = ov.prop("DTSTART").and_then(prop_when).unwrap_or(st);
@@ -1878,11 +1711,18 @@ fn expand_in(cal: &Comp, rs: DateTime<Utc>, re: DateTime<Utc>) -> Comp {
                 }
                 continue;
             }
-            let (a, b) = (su, if len.is_zero() && !st.is_date() { su } else { su + len });
+            let (a, b) = (su, plus(su, length.unwrap_or(len)));
             if !overlaps(a, b, rs, re) {
                 continue;
             }
             let mut inst = to_utc(c, Some(st));
+            if let Some(l) = length.filter(|_| c.name == "VEVENT") {
+                inst.props.retain(|p| !matches!(p.name.as_str(), "DTEND" | "DURATION"));
+                inst.props.push(match st {
+                    When::Date(d) => Prop { name: "DTEND".into(), params: vec![("VALUE".into(), "DATE".into())], value: (d + Duration::days(l.num_days().max(1))).format("%Y%m%d").to_string() },
+                    _ => Prop { name: "DTEND".into(), params: vec![], value: fmt_utc(plus(su, l)) },
+                });
+            }
             inst.props.retain(|p| !matches!(p.name.as_str(), "RRULE" | "RDATE" | "EXDATE" | "EXRULE"));
             if recurring {
                 let rid = if st.is_date() {
@@ -2057,8 +1897,8 @@ fn tag_floating(c: &mut Comp, tz: &str) {
         if matches!(p.name.as_str(), "DTSTART" | "DTEND" | "DUE" | "RECURRENCE-ID" | "EXDATE" | "RDATE")
             && p.param("TZID").is_none()
             && p.value.contains('T')
-            && !p.value.ends_with('Z')
-            && !p.value.contains(['/', 'Z'])
+            && !p.value.contains('Z')
+            && (p.name == "RDATE" || !p.value.contains('/'))
         {
             p.params.push(("TZID".into(), tz.into()));
         }

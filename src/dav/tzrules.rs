@@ -106,7 +106,7 @@ fn observances(vtz: &Comp) -> Vec<Observance> {
         let rdates = o.props_named("RDATE").flat_map(|p| p.value.split(',')).take(MAX_RDATES).filter_map(local_time).collect();
         // Observances recur yearly (RFC 5545 3.6.5); other rules are left
         // out rather than expanded at length.
-        let rrule = o.prop("RRULE").map(|p| p.value.clone()).filter(|r| r.split(';').any(|x| x.trim().eq_ignore_ascii_case("FREQ=YEARLY")));
+        let rrule = o.prop("RRULE").map(|p| p.value.clone()).filter(|r| r.is_ascii() && r.split(';').any(|x| x.trim().eq_ignore_ascii_case("FREQ=YEARLY")));
         out.push(Observance { start, from, to, rrule, rdates });
     }
     out

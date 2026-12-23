@@ -50,7 +50,7 @@ pub async fn default_calendar(state: &State, principal: i64) -> Result<Option<No
 
 pub fn address(v: &str) -> String {
     let v = v.trim();
-    let v = if v.len() >= 7 && v[..7].eq_ignore_ascii_case("mailto:") { &v[7..] } else { v };
+    let v = if v.get(..7).is_some_and(|m| m.eq_ignore_ascii_case("mailto:")) { &v[7..] } else { v };
     v.trim().to_ascii_lowercase()
 }
 
@@ -102,7 +102,7 @@ fn drop_param(prop: &mut Prop, k: &str) {
 
 /// What changed from the organizer's view, for deciding whether to send.
 fn significant(c: &Comp) -> String {
-    let keep = ["DTSTART", "DTEND", "DURATION", "DUE", "RRULE", "RDATE", "EXDATE", "SUMMARY", "LOCATION", "DESCRIPTION", "STATUS", "RECURRENCE-ID", "SEQUENCE", "ORGANIZER"];
+    let keep = ["DTSTART", "DTEND", "DURATION", "DUE", "RRULE", "RDATE", "EXDATE", "EXRULE", "SUMMARY", "LOCATION", "DESCRIPTION", "STATUS", "RECURRENCE-ID", "SEQUENCE", "ORGANIZER"];
     let mut v: Vec<String> = c.props.iter().filter(|x| keep.contains(&x.name.as_str())).map(|x| format!("{}={}", x.name, x.value)).collect();
     v.extend(c.props_named("ATTENDEE").map(|a| format!("A={}", address(&a.value))));
     v.sort();
@@ -536,7 +536,7 @@ async fn as_organizer(state: &State, p: &Principal, me: &str, ch: Change<'_>) ->
                 bump_sequence(c);
                 // A new time asks everyone again (RFC 6638 3.2.8).
                 let before = ch.old.and_then(|o| events(o).find(|x| rid(x) == rid(c)).cloned());
-                let moved = before.is_some_and(|b| ["DTSTART", "DTEND", "DURATION", "DUE", "RRULE", "RDATE", "EXDATE"].iter().any(|k| b.prop(k).map(|x| &x.value) != c.prop(k).map(|x| &x.value)));
+                let moved = before.is_some_and(|b| ["DTSTART", "DTEND", "DURATION", "DUE", "RRULE", "RDATE", "EXDATE", "EXRULE"].iter().any(|k| b.prop(k).map(|x| &x.value) != c.prop(k).map(|x| &x.value)));
                 if moved {
                     for a in c.props.iter_mut().filter(|a| a.name == "ATTENDEE" && address(&a.value) != me && server_agent(a)) {
                         set_param(a, "PARTSTAT", "NEEDS-ACTION");
@@ -641,5 +641,6 @@ mod tests {
         let out = for_attendees(e);
         assert!(out.props_named("ATTENDEE").all(|a| a.param("SCHEDULE-STATUS").is_none()));
         assert_eq!(address("MAILTO:Amy@Example.test"), "amy@example.test");
+        assert_eq!(address("éééé"), "éééé");
     }
 }

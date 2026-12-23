@@ -139,7 +139,7 @@ pub fn expand(rule: &str, start: NaiveDateTime, end: NaiveDateTime, max: usize) 
     let p = parts(rule);
     let get = |k: &str| p.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
     let freq = get("FREQ").unwrap_or_default().to_ascii_uppercase();
-    let interval: i32 = get("INTERVAL").and_then(|v| v.parse().ok()).filter(|n: &i32| *n > 0).unwrap_or(1);
+    let interval: i32 = get("INTERVAL").and_then(|v| v.parse().ok()).filter(|n: &i32| *n > 0).unwrap_or(1).min(10_000);
     let count: Option<usize> = get("COUNT").and_then(|v| v.parse().ok());
     let until: Option<NaiveDateTime> = get("UNTIL").and_then(|u| {
         let u = u.trim_end_matches('Z');

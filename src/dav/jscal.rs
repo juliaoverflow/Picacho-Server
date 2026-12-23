@@ -8,7 +8,9 @@
 //! (CONCEPT), relatedTo, links (ATTACH, IMAGE, LINK, URL), locations
 //! (LOCATION, GEO, VLOCATION), virtualLocations (CONFERENCE), recurrence
 //! rules (with RSCALE/SKIP; a task's also as the singular `recurrenceRule`
-//! of draft-ietf-jmap-tasks), exclusions and changed occurrences (override
+//! of draft-ietf-jmap-tasks), EXRULE as `excludedRecurrenceRules`,
+//! exclusions, added occurrences (an RDATE is an empty override, its PERIOD
+//! the override's `duration`) and changed ones (override
 //! PatchObjects, JSON Pointer keys included, anchored at DTSTART or a
 //! start-less task's DUE), participants and alerts (with RFC 9074
 //! ACKNOWLEDGED as `acknowledged`, keyed by VALARM UID, RFC 9074 4); a
@@ -38,8 +40,10 @@
 //! A JMAP change updates the stored iCalendar/vCard property
 //! by property, so what JSCalendar/JSContact doesn't describe is kept.
 use super::ical::{self, Comp, Prop, When};
+use super::recurrence::{self, Frame, Place};
 use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Utc};
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 
 fn p(name: &str, value: impl Into<String>) -> Prop {
     Prop { name: name.into(), params: vec![], value: value.into() }
@@ -200,6 +204,8 @@ fn rule_of(rrule: &str, zone: Option<&str>) -> Option<Value> {
                 let w = ical::parse_when(v, None)?;
                 let local = match (w, zone.and_then(ical::zone)) {
                     (When::Utc(t), Some(tz)) => t.with_timezone(&tz).format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    // The whole of that day, as it's expanded.
+                    (When::Date(d), _) => format!("{}T23:59:59", d.format("%Y-%m-%d")),
                     _ => local_of(w).0,
                 };
                 r.insert("until".into(), json!(local));
@@ -218,7 +224,7 @@ fn rule_of(rrule: &str, zone: Option<&str>) -> Option<Value> {
                 let days: Vec<Value> = v
                     .split(',')
                     .filter_map(|d| {
-                        let d = d.trim();
+                        let d = Some(d.trim()).filter(|d| d.is_ascii())?;
                         let (n, day) = d.split_at(d.len().checked_sub(2)?);
                         let day = day.to_ascii_lowercase();
                         if !DAYS.contains(&day.as_str()) {
@@ -301,6 +307,48 @@ fn rrule_of(rule: &Value, zone: Option<&str>) -> Option<String> {
         }
     }
     Some(parts.join(";"))
+}
+
+/// The rules to write for `new` (as `rrule_of` makes them): a stored one
+/// that says the same is kept as it's written.
+fn kept_rules(c: &Comp, name: &str, new: Vec<String>, zone: Option<&str>) -> Vec<String> {
+    let mut old: Vec<(String, &str)> = c.props_named(name).filter_map(|r| Some((rrule_of(&rule_of(&r.value, zone)?, zone)?, r.value.as_str()))).collect();
+    new.into_iter()
+        .map(|r| match old.iter().position(|(o, _)| *o == r) {
+            Some(i) => old.swap_remove(i).1.to_string(),
+            None => r,
+        })
+        .collect()
+}
+
+/// The EXRULEs that leave times out: one that can't be used isn't shown.
+fn used_exrules(c: &Comp) -> Vec<&Prop> {
+    let Some(start) = recurrence::start_of(c) else { return vec![] };
+    c.props_named("EXRULE").take(recurrence::MAX_RULES).filter(|r| recurrence::usable(&r.value, start)).collect()
+}
+
+/// `excludedRecurrenceRules` (RFC 8984 4.3.4) onto a component.
+fn apply_excluded_rules(c: &mut Comp, v: &Value) -> Result<(), String> {
+    let zone = recurrence::start_of(c).and_then(|w| local_of(w).1);
+    let new = match v {
+        Value::Null => vec![],
+        Value::Array(a) => a.iter().map(|r| rrule_of(r, zone.as_deref()).ok_or("Invalid excluded recurrence rule")).collect::<Result<Vec<_>, _>>()?,
+        _ => return Err("excludedRecurrenceRules must be a list".into()),
+    };
+    if new.len() > recurrence::MAX_RULES {
+        return Err(format!("At most {} excluded recurrence rules", recurrence::MAX_RULES));
+    }
+    let new = kept_rules(c, "EXRULE", new, zone.as_deref());
+    if let Some(start) = recurrence::start_of(c) {
+        // One stored that never could be used is let be.
+        if new.iter().any(|r| !recurrence::usable(r, start) && !c.props_named("EXRULE").any(|x| x.value == *r)) {
+            return Err("Invalid excluded recurrence rule".into());
+        }
+    }
+    let shown: Vec<Prop> = used_exrules(c).into_iter().cloned().collect();
+    c.props.retain(|x| !shown.contains(x));
+    c.props.extend(new.into_iter().map(|r| p("EXRULE", r)));
+    Ok(())
 }
 
 /// A bare iCalendar token (rule values): letters, digits and '-'.
@@ -779,6 +827,10 @@ fn event_props(c: &Comp) -> Map<String, Value> {
         }
         o.insert("recurrenceRules".into(), Value::Array(rules));
     }
+    let excluded: Vec<Value> = used_exrules(c).into_iter().filter_map(|r| rule_of(&r.value, zone.as_deref())).collect();
+    if !excluded.is_empty() {
+        o.insert("excludedRecurrenceRules".into(), Value::Array(excluded));
+    }
     let mut people = Map::new();
     let org = c.prop("ORGANIZER").map(|x| mailto(&x.value).to_ascii_lowercase());
     if let Some(op) = c.prop("ORGANIZER") {
@@ -849,6 +901,53 @@ const NOT_IN_OVERRIDES: [&str; 21] = [
     "calendarIds", "taskListIds", "created", "updated",
 ];
 
+/// A time of the series as a recurrenceOverrides key.
+fn frame_key(frame: Frame, w: When, zone: Option<&str>) -> String {
+    override_key(frame.when(frame.at(w)), zone)
+}
+
+/// An RDATE value as a recurrence override (RFC 8984 4.3.5: one the rules
+/// don't give is an added occurrence).
+struct Added {
+    key: String,
+    /// Empty, or a PERIOD's length as the event's `duration`.
+    patch: Map<String, Value>,
+    /// False where an EXRULE leaves it out (RFC 2445 4.8.5.2): in
+    /// JSCalendar the override would put it back.
+    shown: bool,
+}
+
+fn added_occurrences(c: &Comp, frame: Frame, zone: Option<&str>) -> Vec<Added> {
+    let found: Vec<(DateTime<Utc>, Option<chrono::Duration>)> = c.props_named("RDATE").flat_map(|r| r.value.split(',').filter_map(|v| recurrence::rdate_value(v, r.param("TZID")))).map(|(w, l)| (frame.at(w), l)).collect();
+    let places = if found.is_empty() || c.prop("EXRULE").is_none() { HashMap::new() } else { recurrence::places(c, frame.0, &found.iter().map(|f| f.0).collect::<Vec<_>>()).0 };
+    let mut out: Vec<Added> = found
+        .into_iter()
+        .map(|(t, length)| Added {
+            key: override_key(frame.when(t), zone),
+            patch: length.filter(|_| c.name == "VEVENT").map(|l| ("duration".to_string(), json!(duration_text(l.num_seconds())))).into_iter().collect(),
+            shown: places.get(&t) != Some(&Place::LeftOut),
+        })
+        .collect();
+    // Given twice, the one with its own length counts.
+    out.sort_by_key(|a| !a.patch.is_empty());
+    out
+}
+
+/// Keep the values of a list property (RDATE, EXDATE) `keep` says to; the
+/// property goes with its last value.
+fn retain_values(c: &mut Comp, name: &str, keep: impl Fn(&str, Option<&str>) -> bool) {
+    c.props.retain_mut(|x| {
+        if !x.name.eq_ignore_ascii_case(name) {
+            return true;
+        }
+        let kept: Vec<&str> = x.value.split(',').filter(|v| keep(v, x.param("TZID"))).collect();
+        let value = kept.join(",");
+        let any = !kept.is_empty();
+        x.value = value;
+        any
+    });
+}
+
 /// A calendar object resource as a JSCalendar object: the master, with its
 /// changed and excluded occurrences as recurrenceOverrides.
 pub fn to_jscalendar(cal: &Comp) -> Option<Map<String, Value>> {
@@ -862,10 +961,13 @@ fn to_jscalendar_in(cal: &Comp) -> Option<Map<String, Value>> {
     let mut o = event_props(master);
     let zone = o.get("timeZone").and_then(|z| z.as_str()).map(String::from);
     let mut overrides = Map::new();
-    for ex in master.props_named("EXDATE") {
-        for v in ex.value.split(',') {
-            if let Some(w) = ical::parse_when(v, ex.param("TZID")) {
-                overrides.insert(override_key(w, zone.as_deref()), json!({"excluded": true}));
+    if let Some(frame) = recurrence::start_of(master).map(Frame) {
+        for a in added_occurrences(master, frame, zone.as_deref()).into_iter().filter(|a| a.shown) {
+            overrides.insert(a.key, Value::Object(a.patch));
+        }
+        for ex in master.props_named("EXDATE") {
+            for w in ex.value.split(',').filter_map(|v| ical::parse_when(v, ex.param("TZID"))) {
+                overrides.insert(frame_key(frame, w, zone.as_deref()), json!({"excluded": true}));
             }
         }
     }
@@ -878,12 +980,15 @@ fn to_jscalendar_in(cal: &Comp) -> Option<Map<String, Value>> {
         for k in o.keys().filter(|k| !occ.contains_key(*k) && !NOT_IN_OVERRIDES.contains(&k.as_str())) {
             patch.insert(k.clone(), Value::Null);
         }
+        let key = override_key(rid, zone.as_deref());
+        // It starts (a task without a start: is due) at its key unless it says.
+        let anchor = if o.contains_key("start") { "start" } else { "due" };
         for (k, v) in occ {
-            if !NOT_IN_OVERRIDES.contains(&k.as_str()) && o.get(&k) != Some(&v) {
+            if !NOT_IN_OVERRIDES.contains(&k.as_str()) && o.get(&k) != Some(&v) && !(k == anchor && v == key.as_str()) {
                 patch.insert(k, v);
             }
         }
-        overrides.insert(override_key(rid, zone.as_deref()), Value::Object(patch));
+        overrides.insert(key, Value::Object(patch));
     }
     if !overrides.is_empty() {
         o.insert("recurrenceOverrides".into(), Value::Object(overrides));
@@ -1098,6 +1203,9 @@ fn apply_props(c: &mut Comp, o: &Map<String, Value>) -> Result<(), String> {
         c.props.retain(|x| !x.name.eq_ignore_ascii_case("RRULE"));
         c.props.extend(rules.into_iter().map(|r| p("RRULE", r)));
     }
+    if let Some(v) = o.get("excludedRecurrenceRules") {
+        apply_excluded_rules(c, v)?;
+    }
     if let Some(people) = o.get("participants") {
         c.props.retain(|x| !x.name.eq_ignore_ascii_case("ORGANIZER") && !x.name.eq_ignore_ascii_case("ATTENDEE"));
         for (_, x) in people.as_object().into_iter().flatten() {
@@ -1188,7 +1296,7 @@ fn recurrence_rules(c: &Comp, o: &Map<String, Value>) -> Result<Option<Vec<Strin
             _ => Err("recurrenceRules must be a list".to_string()),
         })
         .transpose()?;
-    Ok(Some(match (single, list) {
+    let new = match (single, list) {
         (Some(s), Some(l)) => {
             // Stored rules, written the same way, to compare with.
             let first = c.props_named("RRULE").find_map(|r| rule_of(&r.value, zone).and_then(|j| rrule_of(&j, zone)));
@@ -1197,7 +1305,8 @@ fn recurrence_rules(c: &Comp, o: &Map<String, Value>) -> Result<Option<Vec<Strin
         (Some(s), None) => s,
         (None, Some(l)) => l,
         (None, None) => return Ok(None),
-    }))
+    };
+    Ok(Some(kept_rules(c, "RRULE", new, zone)))
 }
 
 /// A VTIMEZONE for an IANA zone: its offsets in `year`, and the dates it
@@ -1350,6 +1459,16 @@ fn override_props(base: &Map<String, Value>, at: &str, anchor: &str, patch: &Map
     Ok(po)
 }
 
+/// An RDATE at a RECURRENCE-ID's time, a PERIOD where it has a length.
+fn rdate(rid: &Prop, length: Option<chrono::Duration>) -> Prop {
+    let mut out = Prop { name: "RDATE".into(), ..rid.clone() };
+    if let Some(l) = length {
+        out.params.insert(0, ("VALUE".into(), "PERIOD".into()));
+        out.value = format!("{}/{}", out.value, duration_text(l.num_seconds()));
+    }
+    out
+}
+
 /// Most levels a patch pointer may have.
 const MAX_POINTER_DEPTH: usize = 16;
 /// Most changed (not excluded) occurrences one object may have.
@@ -1415,6 +1534,7 @@ fn apply_jscalendar_in(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Com
             cal.comps.len() - 1
         }
     };
+    let was = cal.comps[idx].clone();
     apply_props(&mut cal.comps[idx], o)?;
     let stamp = ical::fmt_utc(Utc::now());
     set_prop(&mut cal.comps[idx], "DTSTAMP", Some(p("DTSTAMP", stamp.clone())));
@@ -1437,22 +1557,72 @@ fn apply_jscalendar_in(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Com
         let (stored, kept): (Vec<Comp>, Vec<Comp>) = std::mem::take(&mut cal.comps).into_iter().partition(|c| c.prop("RECURRENCE-ID").is_some());
         cal.comps = kept;
         let idx = find_master(&cal).unwrap_or(0);
-        cal.comps[idx].props.retain(|x| !x.name.eq_ignore_ascii_case("EXDATE"));
-        // Each changed occurrence is a copy of the master: a bound on them
-        // keeps one request from growing into a huge object.
-        let changed = ov.values().filter(|v| !v.get("excluded").and_then(|e| e.as_bool()).unwrap_or(false)).count();
-        if changed > MAX_CHANGED_OCCURRENCES {
-            return Err(format!("At most {MAX_CHANGED_OCCURRENCES} changed occurrences"));
+        let start = recurrence::start_of(&master);
+        let stored: HashMap<DateTime<Utc>, &Comp> = stored.iter().rev().filter_map(|c| Some((ical::prop_when(c.prop("RECURRENCE-ID")?)?.utc(), c))).collect();
+        // The dates as stored stay as they're written while their keys mean
+        // the same times.
+        let clock = |c: &Comp| recurrence::start_of(c).map(local_of).map(|(_, zone, day)| (zone, day));
+        let same_clock = clock(&was).is_some() && clock(&was) == clock(&master);
+        let was_zone = clock(&was).and_then(|c| c.0);
+        let was_frame = recurrence::start_of(&was).map(Frame);
+        let added: Vec<Added> = was_frame.map(|f| added_occurrences(&was, f, was_zone.as_deref())).unwrap_or_default();
+        let hidden: HashSet<&str> = added.iter().filter(|a| !a.shown).map(|a| a.key.as_str()).collect();
+        let added: HashMap<&str, &Added> = added.iter().filter(|_| same_clock).map(|a| (a.key.as_str(), a)).collect();
+        let excluded = |v: &Value| v.get("excluded").and_then(|e| e.as_bool()).unwrap_or(false);
+        struct Override<'a> {
+            at: &'a String,
+            patch: &'a Map<String, Value>,
+            rid: Prop,
+            /// The occurrence in the series' frame.
+            time: Option<DateTime<Utc>>,
         }
+        let mut given: Vec<Override> = Vec::with_capacity(ov.len());
         for (at, patch) in &ov {
             let rid = when_prop("RECURRENCE-ID", &written_local(at, zone.as_deref()), zone.as_deref(), all_day).ok_or("Invalid recurrenceOverrides key")?;
             let patch = patch.as_object().ok_or("A recurrence override must be an object")?;
-            if patch.get("excluded").and_then(|e| e.as_bool()).unwrap_or(false) {
-                cal.comps[idx].props.push(Prop { name: "EXDATE".into(), ..rid });
+            let time = start.and_then(|s| Some(Frame(s).at(ical::prop_when(&rid)?)));
+            given.push(Override { at, patch, rid, time });
+        }
+        let asked: Vec<DateTime<Utc>> = given.iter().filter(|o| !excluded(&ov[o.at])).filter_map(|o| o.time).collect();
+        let places = start.map(|s| recurrence::places(&master, s, &asked).0).unwrap_or_default();
+        let (mut keep, mut dates, mut changed) = (HashSet::<&str>::new(), vec![], 0);
+        for Override { at, patch, rid, time } in given {
+            let as_stored = added.get(at.as_str());
+            if excluded(&ov[at]) {
+                keep.insert(at);
+                dates.push((at, Prop { name: "EXDATE".into(), ..rid }));
                 continue;
             }
-            let at_utc = ical::prop_when(&rid).map(|w| w.utc());
-            let before = stored.iter().find(|c| c.prop("RECURRENCE-ID").and_then(ical::prop_when).map(|w| w.utc()) == at_utc);
+            let before = ical::prop_when(&rid).and_then(|w| stored.get(&w.utc()));
+            let place = time.and_then(|t| places.get(&t)).copied().unwrap_or(Place::Given);
+            if before.is_none() && place != Place::LeftOut {
+                if as_stored.is_some_and(|a| a.patch == *patch) {
+                    keep.insert(at);
+                    continue;
+                }
+                // An added occurrence that's the series' own, or that but
+                // for its length, is an RDATE; one the rules give needs
+                // nothing said.
+                let length = patch.get("duration").filter(|_| patch.len() == 1 && master.name == "VEVENT" && !all_day).and_then(|d| ical::parse_duration(d.as_str()?)).filter(|d| *d > chrono::Duration::zero());
+                if patch.is_empty() && place == Place::Given {
+                    continue;
+                }
+                if patch.is_empty() || (length.is_some() && place == Place::Outside) {
+                    dates.push((at, rdate(&rid, length)));
+                    continue;
+                }
+            }
+            if as_stored.is_some() {
+                keep.insert(at);
+            } else if place == Place::Outside {
+                dates.push((at, rdate(&rid, None)));
+            }
+            // Each changed occurrence is a copy of the master: a bound on
+            // them keeps one request from growing into a huge object.
+            changed += 1;
+            if changed > MAX_CHANGED_OCCURRENCES {
+                return Err(format!("At most {MAX_CHANGED_OCCURRENCES} changed occurrences"));
+            }
             let mut occ = master.clone();
             occ.props.retain(|x| !matches!(x.name.to_ascii_uppercase().as_str(), "RRULE" | "RDATE" | "EXDATE" | "EXRULE"));
             occ.props.push(rid);
@@ -1463,6 +1633,19 @@ fn apply_jscalendar_in(cal: Option<&Comp>, o: &Map<String, Value>) -> Result<Com
             apply_props(&mut occ, &po)?;
             cal.comps.push(occ);
         }
+        let series = &mut cal.comps[idx];
+        let key = |w: Option<When>| was_frame.zip(w).map(|(f, w)| frame_key(f, w, was_zone.as_deref()));
+        retain_values(series, "RDATE", |v, tz| match key(recurrence::rdate_value(v, tz).map(|r| r.0)) {
+            // What JSON didn't show can't have been taken away.
+            Some(k) => keep.contains(k.as_str()) && same_clock || hidden.contains(k.as_str()) && !ov.contains_key(&k),
+            None => true,
+        });
+        let mut written: HashSet<String> = HashSet::new();
+        for ex in series.props_named("EXDATE").filter(|_| same_clock) {
+            written.extend(ex.value.split(',').filter_map(|v| key(ical::parse_when(v, ex.param("TZID")))).filter(|k| ov.get(k).is_some_and(excluded)));
+        }
+        retain_values(series, "EXDATE", |v, tz| key(ical::parse_when(v, tz)).is_none_or(|k| written.contains(&k)));
+        series.props.extend(dates.into_iter().filter(|(at, d)| d.name != "EXDATE" || !written.contains(*at)).map(|(_, d)| d));
     }
     add_timezones(&mut cal);
     Ok(cal)

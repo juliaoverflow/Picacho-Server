@@ -721,3 +721,183 @@ fn email_and_phone_types_survive_an_edit() {
     assert!(line(":ana@home.test").contains("HOME") && line(":ana@home.test").contains("X-SEEN=1"), "{out}");
     assert!(line("+34 600").contains("FAX") && !line("+34 600").contains("CELL") && !line("+34 600").contains("VOICE"), "{out}");
 }
+
+fn event(body: &str) -> Comp {
+    ical::parse(&format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:r1\r\nDTSTAMP:20260101T000000Z\r\n{body}SUMMARY:Shift\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")).unwrap()
+}
+
+/// What a JMAP client that only changes the title leaves behind.
+fn retitled(cal: &Comp) -> Comp {
+    let mut o = to_jscalendar(cal).unwrap();
+    o.insert("title".into(), json!("Renamed"));
+    let out = apply_jscalendar(Some(cal), &o).unwrap();
+    ical::validate_calendar(&with_zone_defs(&out), &[]).unwrap();
+    out
+}
+
+fn with_zone_defs(c: &Comp) -> Comp {
+    let mut c = c.clone();
+    add_timezones(&mut c);
+    c
+}
+
+fn lines(c: &Comp, name: &str) -> Vec<String> {
+    let text = ical::serialize(&Comp { name: "X".into(), props: c.comps.iter().filter(|x| x.name == "VEVENT" || x.name == "VTODO").flat_map(|x| x.props.iter().filter(|p| p.name == name).cloned()).collect(), comps: vec![] });
+    text.replace("\r\n ", "").lines().filter(|l| l.starts_with(name)).map(String::from).collect()
+}
+
+#[test]
+fn rdates_are_added_occurrences() {
+    let cal = event("DTSTART;TZID=Europe/Berlin:20260105T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nRDATE;TZID=Europe/Berlin:20260107T090000,20260701T090000\r\nRDATE:20260109T120000Z\r\nRDATE;VALUE=PERIOD;TZID=Europe/Berlin:20260110T090000/20260110T113000,20260111T090000/PT30M\r\n");
+    let o = to_jscalendar(&cal).unwrap();
+    assert_eq!(
+        o["recurrenceOverrides"],
+        json!({
+            "2026-01-07T09:00:00": {}, "2026-07-01T09:00:00": {}, "2026-01-09T13:00:00": {},
+            "2026-01-10T09:00:00": {"duration": "PT2H30M"}, "2026-01-11T09:00:00": {"duration": "PT30M"},
+        })
+    );
+    let out = retitled(&cal);
+    assert_eq!(lines(&out, "RDATE"), lines(&cal, "RDATE"), "kept as written");
+    assert_eq!(out.sub("VEVENT").count(), 1, "{}", ical::serialize(&out));
+    assert_eq!(to_jscalendar(&out).unwrap()["recurrenceOverrides"], o["recurrenceOverrides"]);
+}
+
+#[test]
+fn rdates_of_all_day_events_are_dates() {
+    let cal = event("DTSTART;VALUE=DATE:20260105\r\nDTEND;VALUE=DATE:20260106\r\nRDATE;VALUE=DATE:20260107,20260109\r\n");
+    let mut o = to_jscalendar(&cal).unwrap();
+    assert_eq!(o["recurrenceOverrides"], json!({"2026-01-07T00:00:00": {}, "2026-01-09T00:00:00": {}}));
+    assert_eq!(lines(&retitled(&cal), "RDATE"), ["RDATE;VALUE=DATE:20260107,20260109"]);
+    o["recurrenceOverrides"].as_object_mut().unwrap().remove("2026-01-07T00:00:00");
+    o["recurrenceOverrides"]["2026-01-11T00:00:00"] = json!({});
+    let out = apply_jscalendar(Some(&cal), &o).unwrap();
+    assert_eq!(lines(&out, "RDATE"), ["RDATE;VALUE=DATE:20260109", "RDATE;VALUE=DATE:20260111"]);
+}
+
+#[test]
+fn exrules_are_excluded_recurrence_rules() {
+    let cal = event("DTSTART;TZID=Europe/Berlin:20260105T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;COUNT=14\r\nEXRULE:FREQ=WEEKLY;BYDAY=SA,SU;UNTIL=20260201T000000Z\r\nEXDATE;TZID=Europe/Berlin:20260107T090000,20260108T090000\r\n");
+    let mut o = to_jscalendar(&cal).unwrap();
+    assert_eq!(
+        o["excludedRecurrenceRules"],
+        json!([{"@type": "RecurrenceRule", "frequency": "weekly", "byDay": [{"@type": "NDay", "day": "sa"}, {"@type": "NDay", "day": "su"}], "until": "2026-02-01T01:00:00"}])
+    );
+    let out = retitled(&cal);
+    for name in ["EXRULE", "EXDATE", "RRULE"] {
+        assert_eq!(lines(&out, name), lines(&cal, name));
+    }
+    // Changed, and taken away.
+    o["excludedRecurrenceRules"][0]["byDay"] = json!([{"@type": "NDay", "day": "fr"}]);
+    let out = apply_jscalendar(Some(&cal), &o).unwrap();
+    assert_eq!(lines(&out, "EXRULE"), ["EXRULE:FREQ=WEEKLY;UNTIL=20260201T000000Z;BYDAY=FR"]);
+    o.insert("excludedRecurrenceRules".into(), Value::Null);
+    assert!(lines(&apply_jscalendar(Some(&cal), &o).unwrap(), "EXRULE").is_empty());
+    o.insert("excludedRecurrenceRules".into(), json!("daily"));
+    assert!(apply_jscalendar(Some(&cal), &o).is_err());
+}
+
+/// Busy times in 2026, as free/busy and CalDAV expansion see them.
+fn busy_starts(c: &Comp) -> Vec<String> {
+    let range = (Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(), Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
+    ical::busy(c, range.0, range.1).iter().map(|(a, b, _)| format!("{}/{}", a.format("%m%dT%H%M"), b.format("%H%M"))).collect()
+}
+
+#[test]
+fn occurrences_added_over_jmap_are_rdates() {
+    let cal = event("DTSTART;TZID=Europe/Berlin:20260105T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\n");
+    let mut o = to_jscalendar(&cal).unwrap();
+    o.insert(
+        "recurrenceOverrides".into(),
+        json!({
+            "2026-01-06T09:00:00": {}, "2026-01-07T09:00:00": {"duration": "PT2H"}, "2026-01-08T09:00:00": {"title": "Extra", "start": "2026-01-08T11:00:00"},
+            // Given by the rule: nothing to say, a longer one, and one left out.
+            "2026-01-05T09:00:00": {}, "2026-01-12T09:00:00": {"duration": "PT3H"}, "2026-03-01T09:00:00": {"excluded": true},
+        }),
+    );
+    let out = apply_jscalendar(Some(&cal), &o).unwrap();
+    ical::validate_calendar(&out, &[]).unwrap();
+    assert_eq!(lines(&out, "RDATE"), ["RDATE;TZID=Europe/Berlin:20260106T090000", "RDATE;VALUE=PERIOD;TZID=Europe/Berlin:20260107T090000/PT2H", "RDATE;TZID=Europe/Berlin:20260108T090000"]);
+    assert_eq!(lines(&out, "RECURRENCE-ID"), ["RECURRENCE-ID;TZID=Europe/Berlin:20260108T090000", "RECURRENCE-ID;TZID=Europe/Berlin:20260112T090000"]);
+    assert_eq!(busy_starts(&out), ["0105T0800/0900", "0106T0800/0900", "0107T0800/1000", "0108T1000/1100", "0112T0800/1100"]);
+    // Read back and written again, nothing moves.
+    let mut want = o["recurrenceOverrides"].clone();
+    want.as_object_mut().unwrap().remove("2026-01-05T09:00:00");
+    let back = to_jscalendar(&out).unwrap();
+    assert_eq!(back["recurrenceOverrides"], want);
+    let again = apply_jscalendar(Some(&out), &back).unwrap();
+    for name in ["RDATE", "EXDATE", "RECURRENCE-ID", "RRULE"] {
+        assert_eq!(lines(&again, name), lines(&out, name));
+    }
+    // An added one left out again keeps its RDATE under an EXDATE, one
+    // changed becomes a changed occurrence, one taken away is gone.
+    let mut o = back;
+    let ov = &mut o["recurrenceOverrides"];
+    ov["2026-01-06T09:00:00"] = json!({"excluded": true});
+    ov["2026-01-07T09:00:00"] = json!({"title": "Long"});
+    ov.as_object_mut().unwrap().remove("2026-01-08T09:00:00");
+    let out = apply_jscalendar(Some(&out), &o).unwrap();
+    ical::validate_calendar(&out, &[]).unwrap();
+    assert_eq!(busy_starts(&out), ["0105T0800/0900", "0107T0800/0900", "0112T0800/1100"]);
+    assert!(!ical::serialize(&out).contains("20260108"));
+}
+
+#[test]
+fn an_event_that_does_not_repeat_takes_added_occurrences() {
+    let o = json!({"@type": "Event", "uid": "a1", "title": "Twice", "start": "2026-01-05T09:00:00", "timeZone": "Etc/UTC", "duration": "PT1H", "recurrenceOverrides": {"2026-02-05T09:00:00": {}}});
+    let out = apply_jscalendar(None, o.as_object().unwrap()).unwrap();
+    assert_eq!(busy_starts(&out), ["0105T0900/1000", "0205T0900/1000"]);
+    let day = json!({"@type": "Event", "uid": "a2", "title": "Days", "start": "2026-01-05T00:00:00", "showWithoutTime": true, "duration": "P1D", "recurrenceOverrides": {"2026-02-05T00:00:00": {"duration": "P2D"}}});
+    let out = apply_jscalendar(None, day.as_object().unwrap()).unwrap();
+    ical::validate_calendar(&out, &[]).unwrap();
+    assert_eq!(lines(&out, "RDATE"), ["RDATE;VALUE=DATE:20260205"]);
+    assert_eq!(to_jscalendar(&out).unwrap()["recurrenceOverrides"], day["recurrenceOverrides"]);
+}
+
+#[test]
+fn an_rdate_an_exrule_leaves_out_is_kept_unseen() {
+    let cal = event("DTSTART:20260105T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nRDATE:20260107T090000Z,20260110T090000Z,bogus\r\nEXRULE:FREQ=WEEKLY;BYDAY=SA\r\nEXRULE:FREQ=SOMETIMES\r\nEXDATE:nonsense,20260112T090000Z\r\n");
+    let o = to_jscalendar(&cal).unwrap();
+    assert_eq!(o["recurrenceOverrides"], json!({"2026-01-07T09:00:00": {}, "2026-01-12T09:00:00": {"excluded": true}}));
+    assert_eq!(o["excludedRecurrenceRules"].as_array().unwrap().len(), 1);
+    let out = retitled(&cal);
+    for name in ["RDATE", "EXDATE"] {
+        assert_eq!(lines(&out, name), lines(&cal, name));
+    }
+    assert_eq!(lines(&out, "EXRULE").len(), 2);
+    // Put back over JMAP, it's a changed occurrence: no RDATE would show.
+    let mut o = o;
+    o["recurrenceOverrides"]["2026-01-17T09:00:00"] = json!({});
+    let out = apply_jscalendar(Some(&cal), &o).unwrap();
+    assert_eq!(busy_starts(&out), ["0105T0900/1000", "0107T0900/1000", "0117T0900/1000"]);
+    assert_eq!(to_jscalendar(&out).unwrap()["recurrenceOverrides"], o["recurrenceOverrides"]);
+}
+
+#[test]
+fn dates_follow_a_new_time_zone() {
+    let cal = event("DTSTART;TZID=Europe/Berlin:20260105T090000\r\nDURATION:PT1H\r\nRDATE;TZID=Europe/Berlin:20260107T090000,20260108T090000\r\nEXDATE;TZID=Europe/Berlin:20260108T090000\r\n");
+    let mut o = to_jscalendar(&cal).unwrap();
+    o.insert("timeZone".into(), json!("America/New_York"));
+    let out = apply_jscalendar(Some(&cal), &o).unwrap();
+    assert_eq!(busy_starts(&out), ["0105T1400/1500", "0107T1400/1500"]);
+    assert_eq!(to_jscalendar(&out).unwrap()["recurrenceOverrides"], o["recurrenceOverrides"]);
+    assert!(!ical::serialize(&out).contains("Berlin"));
+}
+
+#[test]
+fn a_task_keeps_its_added_dates() {
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VTODO\r\nUID:t\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T090000Z\r\nDUE:20260105T170000Z\r\nRRULE:FREQ=WEEKLY\r\nEXRULE:FREQ=MONTHLY;BYDAY=1MO\r\nRDATE:20260107T090000Z\r\nEXDATE:20260112T090000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let cal = ical::parse(text).unwrap();
+    let out = retitled(&cal);
+    for name in ["RDATE", "EXDATE", "EXRULE", "RRULE"] {
+        assert_eq!(lines(&out, name), lines(&cal, name));
+    }
+}
+
+#[test]
+fn rules_in_json_never_panic() {
+    let cal = event("DTSTART:20260105T090000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=a€\r\nEXRULE:FREQ=WEEKLY;BYDAY=€;UNTIL=99999999T999999Z\r\nRDATE:,/,P,20260101T000000Z/,20260107T090000Z/+\r\nEXDATE:€\r\n");
+    let o = to_jscalendar(&cal).unwrap();
+    assert!(o["recurrenceOverrides"].get("2026-01-07T09:00:00").is_some());
+    let _ = apply_jscalendar(Some(&cal), &o);
+}
