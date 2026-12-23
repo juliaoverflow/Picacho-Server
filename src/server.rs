@@ -218,7 +218,7 @@ pub async fn spawn_listener(state: State, addr: SocketAddr, proto: Proto) -> Res
                 let _guard = guard;
                 let stream = if proto.implicit_tls() {
                     match tokio::time::timeout(Duration::from_secs(30), state.tls.mail_acceptor.accept(tcp)).await {
-                        Ok(Ok(s)) => Stream::Tls(Box::new(s)),
+                        Ok(Ok(s)) => Stream::over_tls(s),
                         _ => return,
                     }
                 } else {

@@ -12,7 +12,7 @@ use tokio_rustls::server::TlsStream;
 
 pub enum Stream {
     Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls { stream: Box<TlsStream<TcpStream>>, exporter_used: bool },
     /// In-memory stream for tests.
     Duplex(tokio::io::DuplexStream),
     /// IMAP COMPRESS=DEFLATE (RFC 4978) over another stream.
@@ -22,9 +22,32 @@ pub enum Stream {
 impl Stream {
     pub fn is_tls(&self) -> bool {
         match self {
-            Stream::Tls(_) => true,
+            Stream::Tls { .. } => true,
             Stream::Deflate(d) => d.inner.is_tls(),
             _ => false,
+        }
+    }
+
+    pub fn over_tls(stream: TlsStream<TcpStream>) -> Stream {
+        Stream::Tls { stream: Box::new(stream), exporter_used: false }
+    }
+
+    /// The `tls-exporter` channel binding (RFC 9266 2), for one sign-in per
+    /// connection (4.1) and TLS 1.3 only: rustls doesn't say whether a TLS
+    /// 1.2 connection has the extended master secret the binding needs.
+    pub fn take_tls_exporter(&mut self) -> Option<[u8; 32]> {
+        match self {
+            Stream::Deflate(d) => d.inner.take_tls_exporter(),
+            Stream::Tls { stream, exporter_used: used @ false } => {
+                let c = stream.get_ref().1;
+                if c.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
+                    return None;
+                }
+                let data = c.export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", None).ok()?;
+                *used = true;
+                Some(data)
+            }
+            _ => None,
         }
     }
 
@@ -44,7 +67,7 @@ impl Stream {
     pub async fn upgrade(self, acceptor: &tokio_rustls::TlsAcceptor) -> std::io::Result<Stream> {
         match self {
             Stream::Deflate(_) => Err(std::io::Error::other("STARTTLS after COMPRESS")),
-            Stream::Plain(tcp) => Ok(Stream::Tls(Box::new(acceptor.accept(tcp).await?))),
+            Stream::Plain(tcp) => Ok(Stream::over_tls(acceptor.accept(tcp).await?)),
             other => Ok(other),
         }
     }
@@ -53,7 +76,7 @@ impl Stream {
     pub fn peer_cert(&self) -> Option<Vec<u8>> {
         match self {
             Stream::Deflate(d) => d.inner.peer_cert(),
-            Stream::Tls(t) => t.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec()),
+            Stream::Tls { stream: t, .. } => t.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec()),
             _ => None,
         }
     }
@@ -62,7 +85,7 @@ impl Stream {
         if let Stream::Deflate(d) = self {
             return d.inner.tls_info();
         }
-        if let Stream::Tls(t) = self {
+        if let Stream::Tls { stream: t, .. } = self {
             let (_, c) = t.get_ref();
             let v = c.protocol_version().map(|v| format!("{v:?}")).unwrap_or_default();
             let s = c.negotiated_cipher_suite().map(|s| format!("{:?}", s.suite())).unwrap_or_default();
@@ -76,7 +99,7 @@ impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Stream::Tls { stream: s, .. } => Pin::new(s.as_mut()).poll_read(cx, buf),
             Stream::Duplex(s) => Pin::new(s).poll_read(cx, buf),
             Stream::Deflate(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
@@ -87,7 +110,7 @@ impl AsyncWrite for Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Stream::Tls { stream: s, .. } => Pin::new(s.as_mut()).poll_write(cx, buf),
             Stream::Duplex(s) => Pin::new(s).poll_write(cx, buf),
             Stream::Deflate(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
@@ -95,7 +118,7 @@ impl AsyncWrite for Stream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Plain(s) => Pin::new(s).poll_flush(cx),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Stream::Tls { stream: s, .. } => Pin::new(s.as_mut()).poll_flush(cx),
             Stream::Duplex(s) => Pin::new(s).poll_flush(cx),
             Stream::Deflate(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
@@ -103,7 +126,7 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Stream::Tls { stream: s, .. } => Pin::new(s.as_mut()).poll_shutdown(cx),
             Stream::Duplex(s) => Pin::new(s).poll_shutdown(cx),
             Stream::Deflate(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
@@ -115,7 +138,7 @@ impl AsyncWrite for Stream {
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Stream::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
-            Stream::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Stream::Tls { stream: s, .. } => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
             Stream::Duplex(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Stream::Deflate(s) => {
                 let first = bufs.iter().find(|b| !b.is_empty()).map(|b| &**b).unwrap_or(&[]);
@@ -126,7 +149,7 @@ impl AsyncWrite for Stream {
     fn is_write_vectored(&self) -> bool {
         match self {
             Stream::Plain(s) => s.is_write_vectored(),
-            Stream::Tls(s) => s.is_write_vectored(),
+            Stream::Tls { stream: s, .. } => s.is_write_vectored(),
             Stream::Duplex(s) => s.is_write_vectored(),
             Stream::Deflate(_) => false,
         }

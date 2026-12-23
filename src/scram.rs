@@ -1,9 +1,10 @@
 //! SASL SCRAM (RFC 5802): SCRAM-SHA-256 (RFC 7677), SCRAM-SHA-512
 //! (draft-melnikov-scram-sha-512) and SCRAM-SHA-1, each also as -PLUS with
-//! the TLS `tls-server-end-point` channel binding (RFC 5929), for IMAP, SMTP
-//! submission, POP3 and ManageSieve: the password never crosses the wire,
-//! the server proves it knows it too, and with -PLUS the exchange can't be
-//! relayed onto another TLS connection.
+//! the TLS channel bindings `tls-exporter` (RFC 9266, TLS 1.3) and
+//! `tls-server-end-point` (RFC 5929), for IMAP, SMTP submission, POP3 and
+//! ManageSieve: the password never crosses the wire, the server proves it
+//! knows it too, and with -PLUS the exchange can't be relayed onto another
+//! TLS connection.
 //!
 //! SCRAM needs keys derived from the password itself, which the argon2
 //! hash can't give. They're derived whenever the password is known: when
@@ -388,18 +389,23 @@ impl Exchange {
     /// The client's first message; returns the exchange and the server's
     /// first message. Unknown users get a made-up salt and fail later.
     ///
-    /// `binding` is the connection's `tls-server-end-point` data where it is
-    /// TLS this server terminates (and so -PLUS was offered).
-    pub async fn start(state: &State, mech: Mech, binding: Option<Vec<u8>>, client_first: &[u8], svc: crate::auth::Service, ip: IpAddr) -> Result<(Exchange, String), String> {
+    /// `stream` gives the channel bindings, where it is TLS this server
+    /// terminates (and so -PLUS was offered).
+    pub async fn start(state: &State, mech: Mech, stream: &mut crate::net::Stream, client_first: &[u8], svc: crate::auth::Service, ip: IpAddr) -> Result<(Exchange, String), String> {
         let text = std::str::from_utf8(client_first).map_err(|_| "invalid SCRAM message")?;
-        // gs2-header: "p=tls-server-end-point," (-PLUS), "n," or "y," (RFC
-        // 5802 6), then an optional "a=authzid".
+        // gs2-header: "p=<binding type>," (-PLUS), "n," or "y," (RFC 5802
+        // 6), then an optional "a=authzid".
         let mut parts = text.splitn(3, ',');
         let (cb, authz, bare) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().ok_or("invalid SCRAM message")?);
         let gs2 = format!("{cb},{authz},");
         let mut cbind_input = gs2.clone().into_bytes();
+        let end_point = if stream.is_tls() { channel_binding(state) } else { None };
         match (cb, mech.plus) {
-            ("p=tls-server-end-point", true) => match &binding {
+            ("p=tls-exporter", true) => match stream.take_tls_exporter() {
+                Some(b) => cbind_input.extend_from_slice(&b),
+                None => return Err("tls-exporter needs TLS 1.3 and a connection that hasn't used it".into()),
+            },
+            ("p=tls-server-end-point", true) => match &end_point {
                 Some(b) => cbind_input.extend_from_slice(b),
                 None => return Err("channel binding isn't available on this connection".into()),
             },
@@ -408,7 +414,7 @@ impl Exchange {
             (c, false) if c.starts_with("p=") => return Err("channel binding needs a -PLUS mechanism".into()),
             // "y": the client could bind but thinks the server can't; here it
             // can, so -PLUS was stripped from the list on the way (5802 6).
-            ("y", false) if binding.is_some() => return Err("channel binding downgrade detected".into()),
+            ("y", false) if end_point.is_some() => return Err("channel binding downgrade detected".into()),
             ("n" | "y", false) => {}
             _ => return Err("invalid SCRAM message".into()),
         }

@@ -747,7 +747,6 @@ impl Session {
             m if m.starts_with("SCRAM-") && { let tls = self.tls(); self.scram.mech(&self.state, m, tls).is_some() } => {
                 let tls = self.tls();
                 let mech = self.scram.mech(&self.state, m, tls).expect("checked");
-                let binding = if tls { crate::scram::channel_binding(&self.state) } else { None };
                 let data = match initial {
                     Some(i) if i == "=" => String::new(),
                     Some(i) => i,
@@ -757,7 +756,7 @@ impl Session {
                     },
                 };
                 let Ok(raw) = b64.decode(data.trim()) else { return Ok(Resp::Bad("Invalid base64.".into())) };
-                let (ex, first) = match crate::scram::Exchange::start(&self.state, mech, binding, &raw, crate::auth::Service::Imap, self.peer).await {
+                let (ex, first) = match crate::scram::Exchange::start(&self.state, mech, self.conn.stream(), &raw, crate::auth::Service::Imap, self.peer).await {
                     Ok(x) => x,
                     Err(e) => return Ok(Resp::No(format!("[AUTHENTICATIONFAILED] {e}."))),
                 };

@@ -456,7 +456,6 @@ impl Session {
 
     /// SASL SCRAM (RFC 5802, RFC 7677).
     async fn auth_scram(&mut self, mech: crate::scram::Mech, initial: Option<String>) -> anyhow::Result<()> {
-        let binding = if self.tls() { crate::scram::channel_binding(&self.state) } else { None };
         let b64 = base64::engine::general_purpose::STANDARD;
         let data = match initial {
             Some(d) if d == "=" => String::new(),
@@ -470,7 +469,7 @@ impl Session {
             self.reply(501, "5.5.2 Invalid base64");
             return Ok(());
         };
-        let (ex, first) = match crate::scram::Exchange::start(&self.state, mech, binding, &raw, crate::auth::Service::Smtp, self.peer).await {
+        let (ex, first) = match crate::scram::Exchange::start(&self.state, mech, self.conn.stream(), &raw, crate::auth::Service::Smtp, self.peer).await {
             Ok(x) => x,
             Err(e) => {
                 self.reply(535, &format!("5.7.8 {e}"));
