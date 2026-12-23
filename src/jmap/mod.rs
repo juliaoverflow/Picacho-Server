@@ -21,6 +21,7 @@ mod masked;
 mod search;
 mod shared;
 pub mod notify;
+mod participants;
 pub mod push;
 pub(crate) mod tasks;
 mod za_rest;

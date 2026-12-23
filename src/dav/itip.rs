@@ -54,22 +54,14 @@ pub fn address(v: &str) -> String {
     v.trim().to_ascii_lowercase()
 }
 
-/// The addresses a principal schedules as: its own, and the aliases that
-/// deliver to its account.
+/// The addresses a principal schedules as, the preferred one first: its
+/// own, and the aliases that deliver to its account.
 pub async fn own_addresses(state: &State, p: &Principal) -> Result<Vec<String>> {
-    let mut out = vec![address(if p.email.is_empty() { &p.username } else { &p.email })];
-    if let Some(id) = p.account_id {
-        if let Some(acc) = state.db.get_account(id).await? {
-            out.push(acc.email.to_ascii_lowercase());
-            for a in state.db.list_aliases().await? {
-                if a.active && !a.source.starts_with('@') && a.destination.split([',', ' ']).any(|d| d.trim().eq_ignore_ascii_case(&acc.email)) {
-                    out.push(a.source.to_ascii_lowercase());
-                }
-            }
-        }
+    let mut out: Vec<String> = participant::all(state, p).await?.into_iter().map(|i| i.address).collect();
+    let named = address(if p.email.is_empty() { &p.username } else { &p.email });
+    if !out.contains(&named) {
+        out.push(named);
     }
-    out.sort();
-    out.dedup();
     Ok(out)
 }
 
@@ -204,24 +196,7 @@ async fn send(state: &State, from: &Principal, from_addr: &str, to: &str, msg: &
 
 /// The principal an address delivers to here, if any.
 async fn local_principal(state: &State, addr: &str) -> Result<Option<Principal>> {
-    let db = &state.db;
-    let acc = match db.account_by_email(addr).await? {
-        Some(a) => Some(a),
-        None => match db.alias_by_source(addr).await?.filter(|a| a.active) {
-            Some(alias) => {
-                let mut found = None;
-                for d in alias.destination.split([',', ' ']).map(str::trim).filter(|d| !d.is_empty()) {
-                    if let Some(a) = db.account_by_email(d).await? {
-                        found = Some(a);
-                        break;
-                    }
-                }
-                found
-            }
-            None => None,
-        },
-    };
-    match acc.filter(|a| a.active) {
+    match participant::account_at(state, addr).await? {
         Some(a) => Ok(principal_for_account(state, &a).await?.filter(|p| p.active)),
         None => Ok(None),
     }
@@ -390,7 +365,11 @@ async fn mail(state: &State, from: &Principal, from_addr: &str, to: &str, msg: &
     let method = msg.prop("METHOD").map(|m| m.value.to_ascii_uppercase()).unwrap_or_default();
     let ev = events(msg).next();
     let summary = ev.and_then(|e| e.prop("SUMMARY")).map(|s| s.value.replace("\\,", ",").replace("\\;", ";").replace("\\n", " ")).unwrap_or_else(|| "Event".into());
-    let name = if from.display_name.is_empty() { acc.display_name.clone() } else { from.display_name.clone() };
+    let name = match participant::all(state, from).await?.into_iter().find(|i| i.address == from_addr) {
+        Some(i) => i.name.chars().filter(|c| !c.is_control()).collect(),
+        None if from.display_name.is_empty() => acc.display_name.clone(),
+        None => from.display_name.clone(),
+    };
     let (subject, text) = match method.as_str() {
         "REQUEST" => (format!("Invitation: {summary}"), format!("{} invites you to {summary}.", if name.is_empty() { from_addr } else { &name })),
         "CANCEL" => (format!("Cancelled: {summary}"), format!("{summary} was cancelled.")),
@@ -464,7 +443,9 @@ pub async fn on_change(state: &State, p: &Principal, ch: Change<'_>) -> Result<O
         return as_organizer(state, p, &organizer, ch).await;
     }
     // An attendee here: an answer that changed goes to the organizer.
-    let me = events(any).flat_map(|c| c.props_named("ATTENDEE")).map(|a| address(&a.value)).find(|a| mine.contains(a));
+    // Invited at several addresses, the preferred one answers.
+    let asked: Vec<String> = events(any).flat_map(|c| c.props_named("ATTENDEE")).map(|a| address(&a.value)).collect();
+    let me = mine.into_iter().find(|a| asked.contains(a));
     let Some(me) = me else { return Ok(None) };
     let agent_ok = events(any).flat_map(|c| c.props_named("ATTENDEE")).find(|a| address(&a.value) == me).is_some_and(server_agent);
     // Removing an event its organizer cancelled says nothing more.

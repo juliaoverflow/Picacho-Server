@@ -151,3 +151,146 @@ async fn added_dates_and_excluded_rules_survive_jmap() {
     let r = s.jmap(BOB, "CalendarEvent/query", json!({"filter": {"before": "2026-01-06T00:00:00Z"}})).await;
     assert_eq!(r["ids"].as_array().unwrap().len(), 1, "{r}");
 }
+
+fn defaults(list: &Value) -> Vec<(String, bool)> {
+    list.as_array().unwrap().iter().map(|i| (i["calendarAddress"].as_str().unwrap().trim_start_matches("mailto:").to_string(), i["isDefault"] == true)).collect()
+}
+
+/// Bob with the alias `b.jones`, reached by `boss` too; `amy.w` is Amy's.
+async fn with_aliases() -> Srv {
+    let s = server().await;
+    s.state.db.create_alias("b.jones@example.test", BOB).await.unwrap();
+    s.state.db.create_alias("boss@example.test", "b.jones@example.test").await.unwrap();
+    s.state.db.create_alias("amy.w@example.test", AMY).await.unwrap();
+    s
+}
+
+#[tokio::test]
+async fn participant_identities_are_added_named_removed_and_chosen() {
+    let s = with_aliases().await;
+    let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null})).await;
+    let list = &r["list"];
+    assert_eq!(defaults(list), [(BOB.into(), true), ("b.jones@example.test".into(), false), ("boss@example.test".into(), false)], "{r}");
+    assert_eq!(list[1]["sendTo"]["imip"], "mailto:b.jones@example.test", "the older form too");
+    assert_eq!(list[1]["name"], "Bob");
+    let (main, jones, boss) = (list[0]["id"].as_str().unwrap().to_string(), list[1]["id"].as_str().unwrap().to_string(), list[2]["id"].as_str().unwrap().to_string());
+    let state = r["state"].clone();
+    assert_eq!(s.jmap(BOB, "ParticipantIdentity/changes", json!({"sinceState": state})).await["updated"], json!([]));
+
+    // Added in either form, as the app sends them; never another's address,
+    // even one Bob may send mail as.
+    s.state.db.grant_delegation(s.id(BOB).await, AMY, picacho_server::delegation::Kind::SendAs, None).await.unwrap();
+    let r = s.jmap(BOB, "ParticipantIdentity/set", json!({"create": {"p": {"name": "Bob at work", "calendarAddress": "mailto:bob+work@example.test"}}})).await;
+    let work = r["created"]["p"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    assert_ne!(r["newState"], r["oldState"]);
+    assert_eq!(s.jmap(BOB, "ParticipantIdentity/changes", json!({"sinceState": state})).await["type"], "cannotCalculateChanges");
+    for (address, why) in [(AMY, "forbidden"), ("amy.w@example.test", "forbidden"), ("amy.w+x@example.test", "forbidden"), ("nobody@example.test", "forbidden"), ("bob@elsewhere.test", "forbidden"), (BOB, "alreadyExists"), ("boss@example.test", "alreadyExists")] {
+        for o in [json!({"name": "", "calendarAddress": format!("mailto:{address}")}), json!({"name": "", "sendTo": {"imip": format!("mailto:{address}")}})] {
+            let r = s.jmap(BOB, "ParticipantIdentity/set", json!({"create": {"p": o}})).await;
+            assert_eq!(r["notCreated"]["p"]["type"], why, "{address}: {r}");
+        }
+    }
+
+    // Renamed; the address and isDefault aren't settable.
+    let r = s.jmap(BOB, "ParticipantIdentity/set", json!({"update": {jones.clone(): {"name": "B. Jones"}, main.clone(): {"calendarAddress": format!("mailto:{AMY}")}, boss.clone(): {"isDefault": true}}})).await;
+    assert!(r["updated"].get(&jones).is_some() && r["updated"].as_object().unwrap().len() == 1, "{r}");
+    assert_eq!(r["notUpdated"][&main]["type"], "invalidProperties");
+    assert_eq!(r["notUpdated"][&boss]["type"], "invalidProperties");
+
+    // One default at a time, chosen as the app does it.
+    for id in [&jones, &work, &jones] {
+        s.jmap(BOB, "ParticipantIdentity/set", json!({"onSuccessSetIsDefault": id})).await;
+        let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null, "properties": ["id", "isDefault"]})).await;
+        let marked: Vec<&Value> = r["list"].as_array().unwrap().iter().filter(|i| i["isDefault"] == true).collect();
+        assert_eq!(marked.len(), 1, "{r}");
+        assert_eq!(marked[0]["id"], json!(id));
+        assert!(marked[0].get("name").is_none());
+    }
+    // Not when something failed, nor one that isn't there.
+    s.jmap(BOB, "ParticipantIdentity/set", json!({"destroy": ["pi999"], "onSuccessSetIsDefault": main})).await;
+    s.jmap(BOB, "ParticipantIdentity/set", json!({"onSuccessSetIsDefault": "pi999"})).await;
+    let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": [jones, "pi999"]})).await;
+    assert_eq!((&r["list"][0]["isDefault"], &r["list"][0]["name"], &r["notFound"][0]), (&json!(true), &json!("B. Jones"), &json!("pi999")));
+
+    // Removing the default leaves the account's address the default; that
+    // one stays; a removed alias can be added again.
+    let r = s.jmap(BOB, "ParticipantIdentity/set", json!({"destroy": [jones, work, main]})).await;
+    assert_eq!(r["destroyed"], json!([jones, work]), "{r}");
+    assert_eq!(r["notDestroyed"][&main]["type"], "forbidden");
+    let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null})).await;
+    assert_eq!(defaults(&r["list"]), [(BOB.into(), true), ("boss@example.test".into(), false)]);
+    let r = s.jmap(BOB, "ParticipantIdentity/set", json!({"create": {"p": {"calendarAddress": "mailto:b.jones@example.test"}}, "onSuccessSetIsDefault": "#p"})).await;
+    assert_eq!(r["created"]["p"]["id"], json!(jones), "{r}");
+    let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null})).await;
+    assert_eq!(defaults(&r["list"])[0], ("b.jones@example.test".into(), true));
+
+    // An alias given to someone else is no longer Bob's, default or not.
+    let id = s.state.db.alias_by_source("b.jones@example.test").await.unwrap().unwrap().id;
+    s.state.db.delete_alias(id).await.unwrap();
+    s.state.db.create_alias("b.jones@example.test", AMY).await.unwrap();
+    let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null})).await;
+    assert_eq!(defaults(&r["list"]), [(BOB.into(), true)]);
+    let r = s.jmap(AMY, "ParticipantIdentity/get", json!({"ids": null})).await;
+    assert!(defaults(&r["list"]).contains(&("b.jones@example.test".into(), false)), "{r}");
+}
+
+/// The iTIP messages in someone's scheduling inbox.
+async fn inbox(s: &Srv, user: &str) -> Vec<String> {
+    let list = s.propfind(user, &cal(user, "inbox"), "1", "<d:getetag/>").await.body;
+    let mut out = vec![];
+    for href in texts(&list, "href").iter().filter(|h| h.ends_with(".ics")) {
+        out.push(s.get(user, href).await.body.replace("\r\n ", ""));
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_default_identity_organizes_and_answers() {
+    let s = with_aliases().await;
+    let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null})).await;
+    let boss = r["list"].as_array().unwrap().iter().find(|i| i["calendarAddress"] == "mailto:boss@example.test").unwrap()["id"].clone();
+    s.jmap(BOB, "ParticipantIdentity/set", json!({"update": {boss.as_str().unwrap(): {"name": "The boss"}}, "onSuccessSetIsDefault": boss})).await;
+
+    // A new event with guests only: Bob's default organizes it.
+    let guests = json!({"a": {"@type": "Participant", "sendTo": {"imip": "mailto:amy.w@example.test"}, "roles": {"attendee": true}}});
+    let new = json!({"@type": "Event", "uid": "plan", "title": "Plan", "start": "2026-12-28T09:00:00", "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {}, "participants": guests});
+    let calendar = s.jmap(BOB, "Calendar/get", json!({"ids": null})).await["list"][0]["id"].clone();
+    let mut e = new.clone();
+    e["calendarIds"] = json!({calendar.as_str().unwrap(): true});
+    let r = s.jmap(BOB, "CalendarEvent/set", json!({"create": {"e": e}, "sendSchedulingMessages": true})).await;
+    let made = &r["created"]["e"];
+    let owner = made["participants"].as_object().unwrap_or_else(|| panic!("{r}")).values().find(|p| p["roles"]["owner"] == true).unwrap();
+    assert_eq!((&owner["sendTo"]["imip"], &owner["name"]), (&json!("mailto:boss@example.test"), &json!("The boss")));
+    // It reached Amy at her alias, and is in her calendar.
+    let got = inbox(&s, AMY).await;
+    assert!(got.len() == 1 && got[0].contains("METHOD:REQUEST") && got[0].contains("ORGANIZER;CN=The boss:mailto:boss@example.test"), "{got:?}");
+    let hers = s.jmap(AMY, "CalendarEvent/get", json!({"ids": null})).await["list"][0].clone();
+    assert_eq!(hers["title"], "Plan");
+    // An event with no guests, or one organized by someone named, is as sent.
+    let mut e = new.clone();
+    e["uid"] = json!("alone");
+    e["calendarIds"] = json!({calendar.as_str().unwrap(): true});
+    e.as_object_mut().unwrap().remove("participants");
+    let r = s.jmap(BOB, "CalendarEvent/set", json!({"create": {"e": e}})).await;
+    assert!(r["created"]["e"]["id"].is_string() && r["created"]["e"].get("participants").is_none(), "{r}");
+
+    // Amy accepts at her alias; the answer goes to Bob's.
+    let id = hers["id"].as_str().unwrap();
+    let key = hers["participants"].as_object().unwrap().iter().find(|(_, p)| p["sendTo"]["imip"] == "mailto:amy.w@example.test").unwrap().0.clone();
+    let r = s.jmap(AMY, "CalendarEvent/set", json!({"update": {id: {format!("participants/{key}/participationStatus"): "accepted"}}, "sendSchedulingMessages": true})).await;
+    assert!(r["updated"].get(id).is_some(), "{r}");
+    let got = inbox(&s, BOB).await;
+    assert!(got.len() == 1 && got[0].contains("METHOD:REPLY") && got[0].contains("PARTSTAT=ACCEPTED:mailto:amy.w@example.test"), "{got:?}");
+
+    // Invited at two addresses, Bob answers from the preferred one.
+    let invite = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:two\r\nDTSTAMP:20261201T000000Z\r\nDTSTART:20261229T090000Z\r\nDURATION:PT1H\r\nSUMMARY:Two\r\nORGANIZER:mailto:amy@example.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:boss@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    assert_eq!(s.put(AMY, &format!("{}two.ics", cal(AMY, "default")), invite).await, 201);
+    let path = format!("{}two.ics", cal(BOB, "default"));
+    let mine = s.get(BOB, &path).await;
+    assert_eq!(mine.status, 200, "invited at an alias of an alias");
+    let yes = mine.body.replace("\r\n ", "").replace("PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED");
+    assert_eq!(s.put(BOB, &path, &yes).await, 204);
+    let got = inbox(&s, AMY).await;
+    let reply = got.iter().find(|m| m.contains("METHOD:REPLY")).unwrap_or_else(|| panic!("{got:?}"));
+    assert!(reply.contains("ACCEPTED:mailto:boss@example.test") && !reply.contains("mailto:bob@example.test"), "{reply}");
+}

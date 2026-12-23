@@ -730,16 +730,9 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         "ShareNotification/changes" | "CalendarEventNotification/changes" | "TaskNotification/changes" => one(super::notify::changes(ctx, name, args).await?),
         "ShareNotification/query" | "CalendarEventNotification/query" | "TaskNotification/query" => one(super::notify::query(ctx, name, args).await?),
         "Principal/getAvailability" => one(availability(ctx, args).await?),
-        "ParticipantIdentity/get" => {
-            let st = base_state(ctx).await?;
-            let mut list = vec![json!({"id": "pi1", "name": ctx.account.display_name, "sendTo": {"imip": format!("mailto:{}", ctx.account.email)}})];
-            for a in ctx.state.db.list_aliases().await? {
-                if a.active && !a.source.starts_with('@') && a.destination.split([',', ' ']).any(|d| d.trim().eq_ignore_ascii_case(&ctx.account.email)) {
-                    list.push(json!({"id": format!("pi{}", a.id + 1), "name": ctx.account.display_name, "sendTo": {"imip": format!("mailto:{}", a.source)}}));
-                }
-            }
-            one(json!({"accountId": account_id(&ctx.account), "state": st, "list": list, "notFound": []}))
-        }
+        "ParticipantIdentity/get" => one(super::participants::get(ctx, args).await?),
+        "ParticipantIdentity/changes" => one(super::participants::changes(ctx, args).await?),
+        "ParticipantIdentity/set" => one(super::participants::set(ctx, args).await?),
         "ShareNotification/get" | "CalendarEventNotification/get" | "TaskNotification/get" => one(super::notify::get(ctx, name, args).await?),
         "ShareNotification/set" | "CalendarEventNotification/set" | "TaskNotification/set" => one(super::notify::set(ctx, name, args).await?),
         "CalendarEvent/parse" => one(event_parse(ctx, args).await?),
@@ -1320,10 +1313,17 @@ async fn write_object(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node, existin
         Kind::Task => super::tasks::apply_jstask(current.as_ref(), o),
         _ => jscal::apply_jscontact(current.as_ref(), o),
     };
-    let comp = match comp {
+    let mut comp = match comp {
         Ok(c) => c,
         Err(e) => return Ok(Err(set_error("invalidProperties", e))),
     };
+    // A new event with guests and no organizer is the default identity's;
+    // replyTo names someone else's.
+    if kind == Kind::Event && existing.is_none() && ctx.view.is_none() && o.get("replyTo").is_none_or(Value::is_null) {
+        if let Some(i) = crate::dav::participant::listed(&ctx.state, p).await?.first() {
+            crate::dav::participant::add_organizer(&mut comp, i);
+        }
+    }
     // sendSchedulingMessages: the server tells the participants (RFC 6638).
     let comp = if schedule && kind == Kind::Event && crate::dav::itip::on(&ctx.state) {
         match crate::dav::itip::on_change(&ctx.state, p, crate::dav::itip::Change { old: current.as_ref(), new: Some(&comp), no_reply: false }).await {
@@ -1511,8 +1511,14 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                     let id = format!("{}{}", kind.prefix(), n.resource_id);
                     ctx.created.insert(cid.clone(), id.clone());
                     let ids: Vec<i64> = wanted.iter().map(|w| w.id).collect();
-                    let uid = object_json(ctx, kind, &ids, &n).await.and_then(|j| j.get("uid").cloned()).unwrap_or(Value::Null);
-                    created.insert(cid.clone(), json!({"id": id, "uid": uid, "blobId": format!("D{}", n.id)}));
+                    let stored = object_json(ctx, kind, &ids, &n).await.unwrap_or_default();
+                    let mut made = json!({"id": id, "uid": stored.get("uid"), "blobId": format!("D{}", n.id)});
+                    // The organizer, where the server put one in.
+                    let organizers = |m: Option<&Value>| m.and_then(|v| v.as_object()).map_or(0, |m| m.values().filter(|p| p["roles"]["owner"] == true).count());
+                    if organizers(stored.get("participants")) > organizers(o.get("participants")) {
+                        made["participants"] = stored["participants"].clone();
+                    }
+                    created.insert(cid.clone(), made);
                 }
                 Err(e) => {
                     not_created.insert(cid.clone(), e);

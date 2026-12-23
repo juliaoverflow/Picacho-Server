@@ -35,6 +35,7 @@ mod directory;
 pub mod links;
 pub(crate) mod locks;
 mod ocs;
+pub(crate) mod participant;
 mod props;
 pub mod push;
 pub(crate) mod recurrence;

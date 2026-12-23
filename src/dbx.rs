@@ -199,6 +199,11 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
             address TEXT NOT NULL, kind TEXT NOT NULL, created_at {int} NOT NULL, copy_to_sent {int} NOT NULL DEFAULT 0,
             UNIQUE (account_id, address))"),
         s("CREATE INDEX IF NOT EXISTS send_delegations_address ON send_delegations (address)"),
+        // ---- who a person is in events (src/dav/participant.rs): what they
+        // chose for each of their addresses. No name: the account's.
+        s("CREATE TABLE IF NOT EXISTS participant_identities (id {id}, principal_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
+            address TEXT NOT NULL, name TEXT, removed {int} NOT NULL DEFAULT 0, is_default {int} NOT NULL DEFAULT 0,
+            UNIQUE (principal_id, address))"),
     ]
 }
 
