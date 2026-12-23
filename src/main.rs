@@ -144,6 +144,9 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
     let anchors = picacho_server::smime::load_anchors(&cfg.smime.trust_anchors);
     tracing::debug!("{anchors} S/MIME trust anchors");
     let state = AppState::with_path(cfg, path).await?;
+    if let Err(e) = picacho_server::ops::repair_mailbox_names(&state).await {
+        tracing::error!("mailbox names weren't repaired, trying again at the next start: {e:#}");
+    }
     let mut failures = vec![];
     for addr in state.config.web.listen.clone() {
         if let Err(e) = picacho_server::web::serve(state.clone(), addr).await.map(|_| ()) {

@@ -297,6 +297,49 @@ async fn message_exists(state: &State, mailbox_id: i64, raw: &[u8]) -> bool {
         .is_some()
 }
 
+/// Setting that says [`repair_mailbox_names`] has run.
+const NAMES_REPAIRED: &str = "mailbox_names_repaired";
+
+/// Gives mailboxes that Sieve filters and JMAP once stored under a plain
+/// UTF-8 name (`Entwürfe`, `A & B`) the modified UTF-7 name IMAP opens.
+/// Where one with that name exists too, the messages join it. Runs once,
+/// before anyone can sign in.
+pub async fn repair_mailbox_names(state: &State) -> Result<usize> {
+    use crate::imap::utf7;
+    if state.db.get_setting(NAMES_REPAIRED).await?.is_some() {
+        return Ok(0);
+    }
+    let fixed = |name: &str| name.split('/').map(|l| if utf7::decode(l).is_some() { l.to_string() } else { utf7::encode(l) }).collect::<Vec<_>>().join("/");
+    let mut done = 0;
+    for acc in state.db.list_accounts().await? {
+        let mut bad: Vec<_> = state.db.list_mailboxes(acc.id).await?.into_iter().filter(|m| fixed(&m.name) != m.name).collect();
+        // The deepest first: none has one inside it still to be renamed.
+        bad.sort_by_key(|m| std::cmp::Reverse(m.name.matches('/').count()));
+        for m in bad {
+            let name = fixed(&m.name);
+            match state.db.mailbox(acc.id, &name).await? {
+                None => state.db.rename_mailbox_keep_subscriptions(acc.id, &m.name, &name, '/').await?,
+                Some(into) => {
+                    let uids: Vec<i64> = state.db.view(m.id).await?.iter().map(|e| e.uid).collect();
+                    state.db.move_messages(m.id, &uids, into.id).await?;
+                    if into.special_use.is_empty() && !m.special_use.is_empty() {
+                        state.db.set_special_use(acc.id, into.id, &m.special_use).await?;
+                    }
+                    let (blobs, freed) = state.db.delete_mailbox(m.id).await?;
+                    state.db.add_usage(acc.id, -freed).await?;
+                    state.blobs.delete_all(&blobs).await;
+                    state.db.unsubscribe(acc.id, &m.name).await?;
+                    state.db.subscribe(acc.id, &name).await?;
+                }
+            }
+            state.event("info", "storage", &format!("{}: mailbox {} is now stored as {name}", acc.email, m.name));
+            done += 1;
+        }
+    }
+    state.db.set_setting(NAMES_REPAIRED, "1").await?;
+    Ok(done)
+}
+
 async fn folder(state: &State, account_id: i64, name: &str, special: &str) -> Result<crate::db::Mailbox> {
     if let Some(m) = state.db.mailbox(account_id, name).await? {
         return Ok(m);
