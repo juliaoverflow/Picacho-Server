@@ -950,6 +950,7 @@ pub async fn keeper(state: State) {
 pub async fn migrate(state: &State, account: &crate::db::Account) -> Result<()> {
     use sqlx::Row;
     let Some(key) = stored_key(state, account.id).await? else { return Ok(()) };
+    state.db.forget_submission_reports(account.id).await?;
     let mut done = 0usize;
     // Each mailbox's key, looked up once.
     let mut targets: HashMap<i64, SealKey> = HashMap::new();

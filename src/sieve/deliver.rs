@@ -249,6 +249,10 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
         }
         crate::smtp::store_in(state, account_id, &folder, &stored, &store.flags.join(" ")).await?;
     }
+    // One filed as junk isn't believed.
+    if plan.stores.iter().any(|s| s.folder != default_folder(true)) {
+        crate::submission_reports::received(state, account_id, raw, &stored).await;
+    }
     // RFC 9228: a message that already came through here for this address
     // is in a forwarding loop; it's kept but not sent on again.
     let looping = !plan.rcpt.is_empty() && crate::smtp::delivered_to_count(raw, &plan.rcpt) > 1;

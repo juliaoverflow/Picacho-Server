@@ -2215,15 +2215,21 @@ impl Db {
         Ok(Some(dropped))
     }
 
-    /// Record a recipient's delivery outcome on a submission.
-    pub async fn set_submission_delivery(&self, id: i64, rcpt: &str, delivered: &str, reply: &str) -> Result<()> {
+    /// Record a recipient's delivery outcome on a submission. `known`: the
+    /// server saw it itself, so no report changes it
+    /// (`crate::submission_reports::apply`).
+    pub async fn set_submission_delivery(&self, id: i64, rcpt: &str, delivered: &str, reply: &str, known: bool) -> Result<()> {
         let mut tx = self.begin().await?;
         let Some(r) = sqlx::query("SELECT account_id, delivery FROM submissions WHERE id = $1").bind(id).fetch_optional(&mut *tx.tx).await? else {
             return Ok(());
         };
         let account_id: i64 = r.get(0);
         let mut d: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&r.get::<String, _>(1)).unwrap_or_default();
-        d.insert(rcpt.to_string(), serde_json::json!({"smtpReply": reply, "delivered": delivered, "displayed": "unknown"}));
+        let mut status = serde_json::json!({"smtpReply": reply, "delivered": delivered, "displayed": "unknown"});
+        if known {
+            status["known"] = true.into();
+        }
+        d.insert(rcpt.to_string(), status);
         sqlx::query("UPDATE submissions SET delivery = $1 WHERE id = $2").bind(serde_json::Value::Object(d).to_string()).bind(id).execute(&mut *tx.tx).await?;
         Self::log_change(&mut tx, account_id, "EmailSubmission", id, "u").await?;
         tx.commit().await?;

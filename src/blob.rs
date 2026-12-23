@@ -379,6 +379,11 @@ impl BlobStore {
         }
     }
 
+    /// The key [`BlobStore::put_message`] stores `raw` under.
+    pub fn key_of(&self, raw: &[u8]) -> String {
+        self.name(raw)
+    }
+
     fn seal(&self, data: &[u8]) -> Vec<u8> {
         match &self.cipher {
             Some(c) => {

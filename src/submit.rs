@@ -264,7 +264,7 @@ pub fn authors(message: &[u8]) -> Authors {
 
 /// Where a message's header ends: after its first empty line (CRLF or bare
 /// LF), or the whole message when there is none.
-fn header_end(m: &[u8]) -> usize {
+pub(crate) fn header_end(m: &[u8]) -> usize {
     if m.starts_with(b"\r\n") || m.starts_with(b"\n") {
         return 0;
     }
@@ -473,10 +473,12 @@ pub async fn submit(state: &State, account: &Account, o: Outgoing) -> anyhow::Re
         s.blob = state.blobs.put_message(&o.message).await?;
         s.delivery = initial_delivery(&s.recipients);
         s.id = state.db.create_submission(&s).await?;
+        crate::submission_reports::sent(state, account.id, s.id, &o.message, &o.dsn.envid).await;
         state.event("info", "smtp", &format!("{} holds a message for {} recipient(s) until {}", account.email, s.recipients.len(), s.send_at));
         return Ok(s);
     }
     s.id = state.db.create_submission(&s).await?;
+    crate::submission_reports::sent(state, account.id, s.id, &o.message, &o.dsn.envid).await;
     deliver(state, account, &s, o.message).await;
     Ok(state.db.submission(s.id).await?.unwrap_or(s))
 }
@@ -496,6 +498,8 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
     let signed = crate::smtp::delivery::dkim_sign(state, crate::util::domain_of(&s.sender), message).await;
     let dsn = Dsn::from_json(&s.dsn);
     for r in &s.recipients {
+        // Handed to a relay peer, nothing here follows it further.
+        let mut known = true;
         let (delivered, reply) = match crate::smtp::delivery::resolve(state, r, account.can_send_external).await {
             Err(e) => ("no", format!("550 5.1.1 Not sent: {e:?}")),
             Ok(targets) => {
@@ -519,6 +523,8 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
                         Ok(Some(qid)) => {
                             if qid > 0 {
                                 let _ = state.db.set_queue_submission(qid, s.id).await;
+                            } else {
+                                known = false;
                             }
                             outcome = ("queued", "250 2.0.0 Queued for delivery".into());
                         }
@@ -531,7 +537,7 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
                 outcome
             }
         };
-        let _ = state.db.set_submission_delivery(s.id, r, delivered, &reply).await;
+        let _ = state.db.set_submission_delivery(s.id, r, delivered, &reply, known).await;
     }
     state.event("info", "smtp", &format!("{} sent a message to {} recipient(s)", account.email, s.recipients.len()));
 }
@@ -569,7 +575,7 @@ pub async fn release_due(state: &State) -> anyhow::Result<usize> {
             }
             None => {
                 for r in &s.recipients {
-                    let _ = state.db.set_submission_delivery(s.id, r, "no", "550 5.7.1 The sending account is disabled").await;
+                    let _ = state.db.set_submission_delivery(s.id, r, "no", "550 5.7.1 The sending account is disabled", true).await;
                 }
             }
         }
@@ -593,13 +599,15 @@ pub fn spawn_worker(state: State) {
     });
 }
 
-/// The queue reports a remote recipient's outcome.
+/// The queue reports a remote recipient's outcome. That another server took
+/// the message says nothing of what became of it there: a delivery report
+/// may.
 pub async fn queue_outcome(state: &State, submission_id: i64, rcpt: &str, delivered: bool, reply: &str) {
     if submission_id <= 0 {
         return;
     }
     let reply = if reply.is_empty() { if delivered { "250 2.0.0 Delivered" } else { "550 5.0.0 Failed" } } else { reply };
-    let _ = state.db.set_submission_delivery(submission_id, rcpt, if delivered { "yes" } else { "no" }, reply).await;
+    let _ = state.db.set_submission_delivery(submission_id, rcpt, if delivered { "yes" } else { "no" }, reply, !delivered).await;
 }
 
 #[cfg(test)]

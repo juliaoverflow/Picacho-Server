@@ -3,7 +3,8 @@
 //! Submissions are kept (see `crate::submit`): `pending` while held for
 //! later (HOLDUNTIL/HOLDFOR, or SMTP FUTURERELEASE) and cancelable with
 //! `undoStatus: canceled`; `final` once sent, with each recipient's
-//! `deliveryStatus`. Ids: submissions `s<n>`; identities `i<account>` (the
+//! `deliveryStatus`, which the delivery reports and read receipts that come
+//! back fill in (`crate::submission_reports`). Ids: submissions `s<n>`; identities `i<account>` (the
 //! account's own address), `i<account>x<alias>` (an alias delivering to it),
 //! `i<account>d<grant>` (a mailbox it was granted Send As or Send on Behalf
 //! for, `crate::delegation`) and `j<n>` (created with Identity/set).
@@ -15,7 +16,8 @@
 use super::mail::{email_set, ids_arg, meta_of_row, num_id, pick, props_arg, set_error, state_str, strip_bcc, utc};
 use super::{account_id, Ctx, MethodError};
 use crate::db::{IdentityRow, Submission};
-use crate::delegation::Kind;
+use crate::delegation::Kind as Delegation;
+use crate::submission_reports::{self, Kind, Linked};
 use serde_json::{json, Map, Value};
 
 type R = Result<Vec<(String, Value)>, MethodError>;
@@ -27,7 +29,7 @@ pub struct Identity {
     pub builtin: bool,
     pub row: Option<IdentityRow>,
     /// Granted Send As or Send on Behalf, rather than the account's own.
-    pub delegation: Option<Kind>,
+    pub delegation: Option<Delegation>,
     /// Its name until one is set: the account's, or the delegated mailbox's.
     pub default_name: String,
 }
@@ -239,7 +241,7 @@ pub async fn identity_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodEr
 
 // ------------------------------------------------------------ submissions
 
-fn submission_json(ctx: &Ctx, s: &Submission) -> Map<String, Value> {
+fn submission_json(ctx: &Ctx, s: &Submission, reports: &[Linked]) -> Map<String, Value> {
     let dsn = crate::outbound::Dsn::from_json(&s.dsn);
     let mut from_params = Map::new();
     if !dsn.ret.is_empty() {
@@ -252,7 +254,9 @@ fn submission_json(ctx: &Ctx, s: &Submission) -> Map<String, Value> {
         from_params.insert("REQUIRETLS".into(), Value::Null);
     }
     let rcpt_to: Vec<Value> = s.recipients.iter().map(|r| json!({"email": r, "parameters": Value::Null})).collect();
-    let delivery: Value = serde_json::from_str(&s.delivery).unwrap_or(Value::Null);
+    let mut delivery: Map<String, Value> = serde_json::from_str(&s.delivery).unwrap_or_default();
+    submission_reports::apply(&mut delivery, reports);
+    let blob_ids = |kind| submission_reports::blobs(reports, kind).into_iter().map(|b| format!("b{b}")).collect::<Vec<_>>();
     let mut o = Map::new();
     o.insert("id".into(), json!(format!("s{}", s.id)));
     o.insert("identityId".into(), json!(if s.identity.is_empty() { format!("i{}", ctx.account.id) } else { s.identity.clone() }));
@@ -264,9 +268,9 @@ fn submission_json(ctx: &Ctx, s: &Submission) -> Map<String, Value> {
     );
     o.insert("sendAt".into(), json!(utc(s.send_at)));
     o.insert("undoStatus".into(), json!(s.undo_status));
-    o.insert("deliveryStatus".into(), if delivery.as_object().is_some_and(|d| !d.is_empty()) { delivery } else { Value::Null });
-    o.insert("dsnBlobIds".into(), json!([]));
-    o.insert("mdnBlobIds".into(), json!([]));
+    o.insert("deliveryStatus".into(), if delivery.is_empty() { Value::Null } else { Value::Object(delivery) });
+    o.insert("dsnBlobIds".into(), json!(blob_ids(Kind::Dsn)));
+    o.insert("mdnBlobIds".into(), json!(blob_ids(Kind::Mdn)));
     o
 }
 
@@ -275,15 +279,17 @@ const SUBMISSION_PROPS: [&str; 11] =
 
 pub async fn submission_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let all = ctx.state.db.submissions(ctx.account.id).await?;
+    let reports = ctx.state.db.submission_reports(ctx.account.id).await?;
+    let show = |s: &Submission| submission_json(ctx, s, reports.get(&s.id).map(Vec::as_slice).unwrap_or_default());
     let props = props_arg(args, &SUBMISSION_PROPS[..10]);
     let ids = ids_arg(ctx, args)?;
     let (mut list, mut not_found) = (vec![], vec![]);
     match ids {
-        None => list.extend(all.iter().map(|s| pick(submission_json(ctx, s), &props))),
+        None => list.extend(all.iter().map(|s| pick(show(s), &props))),
         Some(ids) => {
             for id in ids {
                 match num_id(&id, 's').and_then(|n| all.iter().find(|s| s.id == n)) {
-                    Some(s) => list.push(pick(submission_json(ctx, s), &props)),
+                    Some(s) => list.push(pick(show(s), &props)),
                     None => not_found.push(id),
                 }
             }

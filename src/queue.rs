@@ -229,6 +229,7 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
     }
     if !remaining.is_empty() && age_hours >= settings.delivery.max_queue_hours as i64 {
         for r in remaining.drain(..) {
+            crate::submit::queue_outcome(state, item.submission_id, &r, false, &last_error).await;
             failed.push((r, format!("gave up after {age_hours} hours: {last_error}")));
         }
     }
@@ -598,6 +599,7 @@ pub async fn send_report(state: &State, to: &str, bytes: &[u8]) -> anyhow::Resul
                     crate::smtp::delivery::Target::Local(acc) => {
                         // Server-generated mail skips Sieve (no reply loops).
                         crate::smtp::store_in(state, acc, "INBOX", bytes, "").await?;
+                        crate::submission_reports::received(state, acc, bytes, bytes).await;
                     }
                     crate::smtp::delivery::Target::Remote(r) => {
                         enqueue(state, "", &[r], bytes, "").await?;

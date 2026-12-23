@@ -210,6 +210,16 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
             delegate_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, writes {int} NOT NULL,
             PRIMARY KEY (owner_id, delegate_id, writes))"),
         s("CREATE INDEX IF NOT EXISTS dav_proxies_delegate ON dav_proxies (delegate_id)"),
+        // ---- delivery reports and read receipts for sent mail
+        // (src/submission_reports.rs): what names a submission in them, and
+        // what each linked one said of a recipient.
+        s("CREATE TABLE IF NOT EXISTS submission_refs (submission_id {int} PRIMARY KEY REFERENCES submissions(id) ON DELETE CASCADE,
+            account_id {int} NOT NULL, msgid TEXT NOT NULL, envid TEXT NOT NULL)"),
+        s("CREATE INDEX IF NOT EXISTS submission_refs_msgid ON submission_refs (account_id, msgid)"),
+        s("CREATE INDEX IF NOT EXISTS submission_refs_envid ON submission_refs (account_id, envid)"),
+        s("CREATE TABLE IF NOT EXISTS submission_reports (id {id}, submission_id {int} NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL, rcpt TEXT NOT NULL, action TEXT NOT NULL, blob TEXT NOT NULL, created_at {int} NOT NULL,
+            UNIQUE (submission_id, kind, rcpt, blob))"),
     ]
 }
 

@@ -1,10 +1,14 @@
 //! JMAP mail features added for the Picacho app, against a real server:
-//! mailboxes changed in someone else's account.
+//! mailboxes changed in someone else's account, what became of sent mail,
+//! and listings that ask for header fields.
 use picacho_server::config::Config;
 use picacho_server::db::Mailbox;
+use picacho_server::server::{spawn_listener, Proto};
 use picacho_server::state::{AppState, State};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 
 const PASSWORD: &str = "Correct-Horse-9";
 const BOB: &str = "bob@example.test";
@@ -13,12 +17,17 @@ const CAROL: &str = "carol@example.test";
 
 struct Srv {
     state: State,
+    smtp: SocketAddr,
     base: String,
     http: reqwest::Client,
     _dir: tempfile::TempDir,
 }
 
 async fn server() -> Srv {
+    server_with(|_| {}).await
+}
+
+async fn server_with(change: impl FnOnce(&mut Config)) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
@@ -34,6 +43,7 @@ async fn server() -> Srv {
         cfg.storage.database.url = Some(format!("{admin}/{name}"));
         cfg.storage.database.max_connections = 4;
     }
+    change(&mut cfg);
     let state = AppState::new(cfg).await.unwrap();
     let mut s = (*state.settings()).clone();
     s.server.setup_complete = true;
@@ -48,8 +58,9 @@ async fn server() -> Srv {
         state.db.create_account(a, d, &hash, n, "user", 0).await.unwrap();
     }
     let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let smtp = spawn_listener(state.clone(), any, Proto::Smtp).await.unwrap();
     let web = picacho_server::web::serve(state.clone(), any).await.unwrap();
-    Srv { state, base: format!("http://{web}"), http: reqwest::Client::new(), _dir: dir }
+    Srv { state, smtp, base: format!("http://{web}"), http: reqwest::Client::new(), _dir: dir }
 }
 
 impl Srv {
@@ -89,6 +100,29 @@ impl Srv {
         let mb = self.state.db.mailbox_by_id(mailbox[1..].parse().unwrap()).await.unwrap().unwrap();
         let uid = picacho_server::server::store_message(&self.state, self.id(owner).await, &mb, raw.as_bytes(), "", None).await.unwrap_or_else(|_| panic!("not stored"));
         format!("e{}", self.state.db.messages_by_uids(mb.id, uid, uid).await.unwrap()[0].id)
+    }
+    /// Mail from outside, as another server hands it over.
+    async fn arrives(&self, from: &str, to: &str, msg: &str) {
+        let (r, mut w) = TcpStream::connect(self.smtp).await.unwrap().into_split();
+        let mut r = BufReader::new(r);
+        assert!(reply(&mut r).await.starts_with("220"));
+        for l in ["EHLO client.test".to_string(), format!("MAIL FROM:<{from}>"), format!("RCPT TO:<{to}>"), "DATA".into(), format!("{msg}\r\n.")] {
+            w.write_all(format!("{l}\r\n").as_bytes()).await.unwrap();
+            let a = reply(&mut r).await;
+            assert!(a.starts_with('2') || a.starts_with("354"), "{l}: {a}");
+        }
+    }
+}
+
+async fn reply(r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> String {
+    let mut all = String::new();
+    loop {
+        let mut l = String::new();
+        r.read_line(&mut l).await.unwrap();
+        all.push_str(&l);
+        if l.is_empty() || l.as_bytes().get(3) != Some(&b'-') {
+            return all;
+        }
     }
 }
 
@@ -358,4 +392,233 @@ async fn owner_and_sharees_are_pushed_a_shared_folders_changes() {
         let text: String = rest.into_iter().map(|b| String::from_utf8_lossy(&b.unwrap()).into_owned()).collect();
         assert!(text.contains(&format!("\"{bob}\":{{\"Mailbox\"")), "{user}: {text}");
     }
+}
+
+/// Bob sends a message as the app does; its submission id and Message-ID.
+async fn sent(s: &Srv, to: &[&str], extra: &str, params: Value) -> (String, String) {
+    let bob = s.acc(BOB).await;
+    let mid = format!("{}@example.test", uuid::Uuid::new_v4().simple());
+    let raw = format!("From: {BOB}\r\nTo: {}\r\nSubject: Offer\r\nMessage-ID: <{mid}>\r\nDisposition-Notification-To: {BOB}\r\n{extra}\r\nhi\r\n", to.join(", "));
+    let e = s.put(BOB, &s.mailbox(BOB, "Sent", &[]).await, &raw).await;
+    let r = s.one(BOB, "EmailSubmission/set", json!({"accountId": bob, "create": {"s": {"emailId": e, "identityId": format!("i{}", &bob[1..]),
+        "envelope": {"mailFrom": {"email": BOB, "parameters": params}, "rcptTo": to.iter().map(|t| json!({"email": t})).collect::<Vec<_>>()}}}})).await;
+    (r["created"]["s"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string(), mid)
+}
+
+/// As the app follows it, and the blobs of the reports.
+async fn status(s: &Srv, id: &str) -> Value {
+    let args = json!({"accountId": s.acc(BOB).await, "ids": [id], "properties": ["id", "undoStatus", "deliveryStatus", "dsnBlobIds", "mdnBlobIds"]});
+    s.one(BOB, "EmailSubmission/get", args).await["list"][0].take()
+}
+
+async fn submission_changes(s: &Srv, since: &Value) -> Value {
+    s.one(BOB, "EmailSubmission/changes", json!({"accountId": s.acc(BOB).await, "sinceState": since, "maxChanges": 200})).await
+}
+
+fn bounce(action: &str, rcpt: &str, envid: &str, mid: &str) -> String {
+    let envid = if envid.is_empty() { String::new() } else { format!("Original-Envelope-Id: {envid}\r\n") };
+    format!("From: MAILER-DAEMON@elsewhere.test\r\nTo: {BOB}\r\nSubject: Undelivered\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"b\"\r\n\r\n--b\r\n\r\nSorry.\r\n--b\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.elsewhere.test\r\n{envid}\r\nFinal-Recipient: rfc822; {rcpt}\r\nAction: {action}\r\nStatus: 5.1.1\r\n\r\n--b\r\nContent-Type: text/rfc822-headers\r\n\r\nFrom: {BOB}\r\nMessage-ID: <{mid}>\r\n\r\n--b--\r\n")
+}
+
+fn receipt(kind: &str, rcpt: &str, mid: &str) -> String {
+    format!("From: {rcpt}\r\nTo: {BOB}\r\nSubject: Read: Offer\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=disposition-notification; boundary=\"b\"\r\n\r\n--b\r\n\r\nRead.\r\n--b\r\nContent-Type: message/disposition-notification\r\n\r\nReporting-UA: phone\r\nFinal-Recipient: rfc822; {rcpt}\r\nOriginal-Message-ID: <{mid}>\r\nDisposition: manual-action/MDN-sent-manually; {kind}\r\n\r\n--b--\r\n")
+}
+
+/// Another server took it, as the queue records it.
+async fn taken(s: &Srv, id: &str, rcpt: &str) {
+    picacho_server::submit::queue_outcome(&s.state, id[1..].parse().unwrap(), rcpt, true, "250 2.0.0 Relayed").await;
+}
+
+async fn kept(s: &Srv) -> i64 {
+    use sqlx::Row;
+    sqlx::query("SELECT COUNT(*) FROM submission_reports").fetch_one(&s.state.db.pool).await.unwrap().get(0)
+}
+
+const CY: &str = "cy@elsewhere.test";
+const DEE: &str = "dee@elsewhere.test";
+
+#[tokio::test]
+async fn bounces_and_read_receipts_say_what_became_of_sent_mail() {
+    let s = server().await;
+    let bob = s.acc(BOB).await;
+    let (id, mid) = sent(&s, &[CY, DEE], "", json!({"ENVID": "offer+1"})).await;
+    let st = status(&s, &id).await;
+    assert_eq!(st["deliveryStatus"][CY], json!({"smtpReply": "250 2.0.0 Queued for delivery", "delivered": "queued", "displayed": "unknown"}), "{st}");
+    assert_eq!((&st["dsnBlobIds"], &st["mdnBlobIds"]), (&json!([]), &json!([])), "{st}");
+    taken(&s, &id, CY).await;
+    taken(&s, &id, DEE).await;
+    let state = s.one(BOB, "EmailSubmission/get", json!({"accountId": bob, "ids": []})).await["state"].clone();
+
+    // By envelope id (xtext, RFC 3461 §4), without the original's header.
+    s.arrives("", BOB, &bounce("failed", CY, "offer+2B1", "other@x")).await;
+    let st = status(&s, &id).await;
+    assert_eq!((&st["deliveryStatus"][CY]["delivered"], &st["deliveryStatus"][DEE]["delivered"]), (&json!("no"), &json!("yes")), "{st}");
+    assert_eq!(st["deliveryStatus"][CY]["smtpReply"], "250 2.0.0 Relayed", "{st}");
+    let c = submission_changes(&s, &state).await;
+    assert_eq!(c["updated"], json!([id]), "{c}");
+    // By Message-ID.
+    s.arrives(DEE, BOB, &receipt("displayed", "Dee@Elsewhere.test", &mid)).await;
+    let st = status(&s, &id).await;
+    assert_eq!((&st["deliveryStatus"][CY]["displayed"], &st["deliveryStatus"][DEE]["displayed"]), (&json!("unknown"), &json!("yes")), "{st}");
+    let c = submission_changes(&s, &c["newState"]).await;
+    assert_eq!(c["updated"], json!([id]), "{c}");
+
+    // The blobs are the reports as they came, until they're deleted.
+    let (dsn, mdn) = (st["dsnBlobIds"][0].as_str().unwrap().to_string(), st["mdnBlobIds"][0].as_str().unwrap().to_string());
+    for (blob, has) in [(&dsn, "Reporting-MTA: dns; mx.elsewhere.test"), (&mdn, "Reporting-UA: phone")] {
+        let r = s.http.get(format!("{}/jmap/download/{bob}/{blob}/report", s.base)).basic_auth(BOB, Some(PASSWORD)).send().await.unwrap();
+        assert!(r.status().is_success());
+        assert!(r.text().await.unwrap().contains(has));
+    }
+    let inbox = s.named(BOB, "INBOX").await.unwrap().id;
+    let uids: Vec<i64> = s.state.db.view(inbox).await.unwrap().iter().map(|m| m.uid).collect();
+    s.state.db.expunge(inbox, &uids).await.unwrap();
+    let st = status(&s, &id).await;
+    assert_eq!((&st["dsnBlobIds"], &st["mdnBlobIds"]), (&json!([]), &json!([])), "{st}");
+    assert_eq!((&st["deliveryStatus"][CY]["delivered"], &st["deliveryStatus"][DEE]["displayed"]), (&json!("no"), &json!("yes")), "{st}");
+    // Forgotten with the submission.
+    s.one(BOB, "EmailSubmission/set", json!({"accountId": bob, "destroy": [id]})).await;
+    assert_eq!(kept(&s).await, 0);
+}
+
+#[tokio::test]
+async fn a_colleague_reads_it_and_the_sender_hears() {
+    let s = server().await;
+    let (id, _) = sent(&s, &[ALICE], "", Value::Null).await;
+    let alice = s.acc(ALICE).await;
+    let e = s.one(ALICE, "Email/query", json!({"accountId": alice})).await["ids"][0].clone();
+    // As the app sends a receipt.
+    let r = s.one(ALICE, "MDN/send", json!({"accountId": alice, "identityId": format!("i{}", &alice[1..]), "send": {"r": {"forEmailId": e, "subject": "Read: Offer",
+        "textBody": "Read.", "disposition": {"actionMode": "manual-action", "sendingMode": "mdn-sent-manually", "type": "displayed"}}}})).await;
+    assert!(r["sent"]["r"].is_object(), "{r}");
+    let st = status(&s, &id).await;
+    assert_eq!(st["deliveryStatus"][ALICE], json!({"smtpReply": "250 2.0.0 Delivered", "delivered": "yes", "displayed": "yes"}), "{st}");
+    assert_eq!(st["mdnBlobIds"].as_array().unwrap().len(), 1, "{st}");
+}
+
+#[tokio::test]
+async fn forged_reports_change_nothing() {
+    let s = server().await;
+    let (id, mid) = sent(&s, &[CY, ALICE], "", json!({"ENVID": "e1"})).await;
+    let first = status(&s, &id).await;
+    let state = s.one(BOB, "EmailSubmission/get", json!({"accountId": s.acc(BOB).await, "ids": []})).await["state"].clone();
+    // Another message, another recipient, none, or someone else's submission.
+    for msg in [bounce("failed", CY, "", "guess@example.test"), bounce("failed", DEE, "e1", &mid), bounce("failed", "", "e1", &mid), receipt("displayed", DEE, &mid), receipt("displayed", CY, "guess@example.test")] {
+        s.arrives("x@evil.test", BOB, &msg).await;
+    }
+    s.arrives("x@evil.test", CAROL, &bounce("failed", CY, "e1", &mid)).await;
+    assert_eq!(kept(&s).await, 0, "nothing is kept of them");
+    assert_eq!(submission_changes(&s, &state).await["updated"], json!([]));
+    // About it, but the server knows better: it's still in the queue here,
+    // and Alice's copy was delivered here.
+    for msg in [bounce("delivered", CY, "e1", &mid), receipt("displayed", CY, &mid), bounce("failed", ALICE, "e1", &mid)] {
+        s.arrives("x@evil.test", BOB, &msg).await;
+    }
+    assert_eq!(status(&s, &id).await["deliveryStatus"], first["deliveryStatus"]);
+    // Refused by the other server: no one displayed it.
+    picacho_server::submit::queue_outcome(&s.state, id[1..].parse().unwrap(), CY, false, "550 5.1.1 No such user").await;
+    let st = status(&s, &id).await;
+    assert_eq!(st["deliveryStatus"][CY], json!({"smtpReply": "550 5.1.1 No such user", "delivered": "no", "displayed": "unknown"}), "{st}");
+
+    // Held, then canceled: never sent, so nothing can come back about it.
+    let until = picacho_server::util::now() + 3600;
+    let (held, held_mid) = sent(&s, &[CY], "", json!({"HOLDUNTIL": chrono_utc(until)})).await;
+    let before = kept(&s).await;
+    s.arrives(CY, BOB, &receipt("displayed", CY, &held_mid)).await;
+    s.one(BOB, "EmailSubmission/set", json!({"accountId": s.acc(BOB).await, "update": {&held: {"undoStatus": "canceled"}}})).await;
+    s.arrives(CY, BOB, &receipt("displayed", CY, &held_mid)).await;
+    assert_eq!(kept(&s).await, before);
+    assert_eq!(status(&s, &held).await["deliveryStatus"][CY]["displayed"], "unknown");
+
+    // The same report again is one report.
+    let one = bounce("failed", ALICE, "e1", &mid);
+    for _ in 0..3 {
+        picacho_server::smtp::deliver_local_from(&s.state, s.id(BOB).await, "", BOB, one.as_bytes(), false).await.unwrap();
+        assert_eq!(kept(&s).await, before + 1);
+    }
+}
+
+fn chrono_utc(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+#[tokio::test]
+async fn mail_the_queue_gives_up_on_is_told_of() {
+    use picacho_server::settings::{Route, TlsMode, Transport, TransportKind};
+    let s = server().await;
+    // A relay that isn't there.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut set = (*s.state.settings()).clone();
+    set.delivery.transports.push(Transport { id: "gone".into(), kind: TransportKind::Smtp, host: "127.0.0.1".into(), port, tls: TlsMode::None, ..Default::default() });
+    set.delivery.routes.push(Route { pattern: "elsewhere.test".into(), transport: "gone".into() });
+    s.state.save_settings(set).await.unwrap();
+    let (id, _) = sent(&s, &[CY], "", Value::Null).await;
+    sqlx::query("UPDATE queue SET created_at = 0").execute(&s.state.db.pool).await.unwrap();
+    picacho_server::queue::spawn_worker(s.state.clone());
+    let mut st = Value::Null;
+    for _ in 0..100 {
+        st = status(&s, &id).await;
+        if st["dsnBlobIds"] != json!([]) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    s.state.shutdown.cancel();
+    assert_eq!(st["deliveryStatus"][CY]["delivered"], "no", "{st}");
+    assert_eq!(st["dsnBlobIds"].as_array().unwrap().len(), 1, "the server's own bounce: {st}");
+}
+
+fn public_key() -> String {
+    use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SignedPublicKey, SubkeyParamsBuilder};
+    use pgp::crypto::ecc_curve::ECCCurve;
+    let mut encrypt = SubkeyParamsBuilder::default();
+    encrypt.key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy)).can_sign(false).can_encrypt(EncryptionCaps::All);
+    let mut params = SecretKeyParamsBuilder::default();
+    params.key_type(KeyType::Ed25519Legacy).can_certify(true).can_sign(true).can_encrypt(EncryptionCaps::None).primary_user_id(format!("Bob <{BOB}>")).subkeys(vec![encrypt.build().unwrap()]);
+    SignedPublicKey::from(params.build().unwrap().generate(&mut rand::rng()).unwrap()).to_armored_string(Default::default()).unwrap()
+}
+
+#[tokio::test]
+async fn reports_in_encrypted_junk_and_zero_access_mail() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    // Filed as junk: not believed.
+    let (sub, mid) = sent(&s, &[CY], "", Value::Null).await;
+    taken(&s, &sub, CY).await;
+    picacho_server::smtp::deliver_local_from(&s.state, id, CY, BOB, receipt("displayed", CY, &mid).as_bytes(), true).await.unwrap();
+    assert_eq!(kept(&s).await, 0);
+    // Encrypted to its owner's key when stored: read as it arrives, and the
+    // blob is the encrypted report.
+    s.state.db.set_encryption_key(id, Some((&public_key(), "fp"))).await.unwrap();
+    s.arrives(CY, BOB, &receipt("displayed", CY, &mid)).await;
+    let st = status(&s, &sub).await;
+    assert_eq!(st["deliveryStatus"][CY]["displayed"], "yes", "{st}");
+    let r = s.http.get(format!("{}/jmap/download/a{id}/{}/report", s.base, st["mdnBlobIds"][0].as_str().unwrap())).basic_auth(BOB, Some(PASSWORD)).send().await.unwrap();
+    let text = r.text().await.unwrap();
+    assert!(text.contains("multipart/encrypted") && !text.contains("disposition-notification"), "{text}");
+    // Zero-access: nothing to link by, before or after it's turned on.
+    sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, $2, 'private', 0)")
+        .bind(id)
+        .bind(picacho_server::za::b64(&[9u8; 32]))
+        .execute(&s.state.db.pool)
+        .await
+        .unwrap();
+    let account = s.state.db.get_account(id).await.unwrap().unwrap();
+    picacho_server::za::migrate(&s.state, &account).await.unwrap();
+    let o = picacho_server::submit::Outgoing {
+        identity: String::new(),
+        email_id: 0,
+        thread_id: 0,
+        sender: BOB.into(),
+        rcpts: vec![CY.into()],
+        message: b"From: bob@example.test\r\nMessage-ID: <za@example.test>\r\n\r\nhi\r\n".to_vec(),
+        dsn: Default::default(),
+        requiretls: false,
+        hold_until: None,
+    };
+    picacho_server::submit::submit(&s.state, &account, o).await.unwrap();
+    s.arrives(CY, BOB, &receipt("displayed", CY, "za@example.test")).await;
+    use sqlx::Row;
+    let refs: i64 = sqlx::query("SELECT COUNT(*) FROM submission_refs").fetch_one(&s.state.db.pool).await.unwrap().get(0);
+    assert_eq!((refs, kept(&s).await), (0, 0));
 }

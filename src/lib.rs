@@ -52,6 +52,7 @@ pub mod sieve;
 pub mod smime;
 pub mod smtp;
 pub mod snooze;
+pub mod submission_reports;
 pub mod submit;
 pub mod state;
 pub mod tls;
