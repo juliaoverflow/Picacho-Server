@@ -355,3 +355,34 @@ async fn contexts_follow_time_saved_results_and_the_last_message() {
     c.cmd("UNSELECT").await;
     assert!(c.cmd("ESEARCH IN (personal) RETURN (ALL UPDATE) ALL").await.contains(" BAD "));
 }
+
+// --------------------------------------------- UIDBATCHES (RFC 10022)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uidbatches_split_a_large_mailbox() {
+    let s = server().await;
+    let mut c = Imap::login(s.imap).await;
+    assert!(c.cmd("CAPABILITY").await.contains(" UIDBATCHES"));
+    assert!(c.cmd("UIDBATCHES 500").await.contains(" BAD "));
+    c.cmd("ENABLE UIDONLY").await;
+    c.cmd("SELECT INBOX").await;
+    let r = c.cmd("UIDBATCHES 500 1:1").await;
+    assert!(r.starts_with(&format!("* UIDBATCHES (TAG \"{}\")\r\n", c.tag())) && r.contains(" OK "), "{r}");
+    let one = mail("a@x.test", "x", "same", "");
+    let many = format!(" {{{}+}}\r\n{one}", one.len()).repeat(650);
+    assert!(c.cmd(&format!("APPEND INBOX{many}")).await.contains("APPENDUID"));
+    c.cmd("UID STORE 10:19 +FLAGS.SILENT (\\Deleted)").await;
+    c.cmd("UID EXPUNGE 10:19").await;
+    // More than half a batch has come: asking again is fine, once.
+    let r = c.cmd("UIDBATCHES 500 1:1").await;
+    assert!(r.starts_with(&format!("* UIDBATCHES (TAG \"{}\") 650:151\r\n", c.tag())), "{r}");
+    let r = c.cmd("UIDBATCHES 500 1:1").await;
+    assert!(r.contains(" NO [LIMIT] ") && !r.contains("* UIDBATCHES"), "{r}");
+    assert!(c.cmd("UIDBATCHES 500").await.contains(" 650:151,150:1\r\n"));
+    assert!(c.cmd("UIDBATCHES 500 2:3").await.contains(" 150:1\r\n"));
+    assert!(c.cmd("UIDBATCHES 500 3:4").await.contains("\")\r\n"));
+    // What the app does with it: search only that range.
+    assert!(c.cmd("UID SEARCH RETURN (COUNT) UID 151:650 ALL").await.contains(" COUNT 500"));
+    c.cmd("SELECT INBOX").await;
+    assert!(c.cmd("UIDBATCHES 500 1:1").await.contains(" 650:151\r\n"));
+}

@@ -5,12 +5,13 @@
 //! THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, BINARY, MULTIAPPEND, CATENATE,
 //! LIST-EXTENDED, LIST-STATUS, QUOTA, WITHIN, STATUS=SIZE, OBJECTID,
 //! SAVEDATE, PREVIEW, APPENDLIMIT, REPLACE, SEARCHRES, UTF8=ACCEPT, UIDONLY,
-//! PARTIAL, NOTIFY, URLAUTH, and IMAP4rev2 (RFC 9051) once ENABLEd; also
+//! UIDBATCHES, PARTIAL, NOTIFY, URLAUTH, and IMAP4rev2 (RFC 9051) once ENABLEd; also
 //! MESSAGELIMIT/SAVELIMIT, UNAUTHENTICATE, LANGUAGE and I18NLEVEL=2,
 //! LIST-METADATA, FILTERS, ANNOTATE-EXPERIMENT-1, URLAUTH=BINARY,
 //! LOGIN-REFERRALS, MAILBOX-REFERRALS, IMAPSIEVE and SCRAM (SHA-1/256/512, -PLUS).
 pub mod acl;
 pub mod annotate;
+pub mod batches;
 pub mod context;
 pub mod imapsieve;
 pub mod lang;
@@ -154,6 +155,8 @@ struct Selected {
     /// Searches the client asked to be kept current; they end with the
     /// selection (RFC 5267 4.3).
     contexts: Vec<context::Context>,
+    /// UIDBATCHES already answered here.
+    batches: batches::Batches,
 }
 
 enum Resp {
@@ -275,7 +278,7 @@ impl Session {
             "IMAP4rev1 IMAP4rev2 SASL-IR LITERAL+ ID ENABLE IDLE NAMESPACE UNSELECT CHILDREN UIDPLUS MOVE SPECIAL-USE CREATE-SPECIAL-USE \
              CONDSTORE QRESYNC ESEARCH ESORT CONTEXT=SEARCH CONTEXT=SORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES BINARY MULTIAPPEND \
              CATENATE LIST-EXTENDED LIST-STATUS QUOTA QUOTA=RES-STORAGE QUOTA=RES-DELETED-STORAGE QUOTA=RES-MESSAGE WITHIN STATUS=SIZE ACL RIGHTS=texk METADATA \
-             OBJECTID SAVEDATE PREVIEW REPLACE SEARCHRES UTF8=ACCEPT UIDONLY PARTIAL NOTIFY URLAUTH LIST-MYRIGHTS \
+             OBJECTID SAVEDATE PREVIEW REPLACE SEARCHRES UTF8=ACCEPT UIDONLY UIDBATCHES PARTIAL NOTIFY URLAUTH LIST-MYRIGHTS \
              METADATA-SERVER MULTISEARCH SEARCH=FUZZY JMAPACCESS INPROGRESS UNAUTHENTICATE LANGUAGE I18NLEVEL=2 \
              LIST-METADATA FILTERS ANNOTATE-EXPERIMENT-1 URLAUTH=BINARY LOGIN-REFERRALS MAILBOX-REFERRALS",
         );
@@ -559,7 +562,7 @@ impl Session {
             "STATUS" => self.status(&args).await?,
             "APPEND" => self.append(&args).await?,
             "CHECK" | "CLOSE" | "UNSELECT" | "EXPUNGE" | "SEARCH" | "FETCH" | "STORE" | "COPY" | "MOVE" | "UID" | "SORT"
-            | "THREAD" | "REPLACE" | "CANCELUPDATE"
+            | "THREAD" | "REPLACE" | "CANCELUPDATE" | "UIDBATCHES"
                 if !selected =>
             {
                 Resp::Bad("No mailbox selected.".into())
@@ -582,6 +585,7 @@ impl Session {
             }
             "EXPUNGE" => self.expunge(None).await?,
             "CANCELUPDATE" => self.cancel_update(&args),
+            "UIDBATCHES" => self.uid_batches(&args),
             "SEARCH" => self.search(&args, false).await?,
             "SORT" => self.sort(&args, false).await?,
             "THREAD" => self.thread(&args, false).await?,
@@ -1255,7 +1259,7 @@ impl Session {
         self.conn.push(&format!("* OK [MAILBOXID (m{})] Ok\r\n", mb.id));
         let (validity, uidnext) = (mb.uidvalidity, mb.uidnext);
         let mb_id = mb.id;
-        self.sel = Some(Selected { mb, read_only, view, modseq, rx, recent, keywords, rights, contexts: vec![] });
+        self.sel = Some(Selected { mb, read_only, view, modseq, rx, recent, keywords, rights, contexts: vec![], batches: Default::default() });
         if let Some((v, m, known)) = qr {
             if v == validity {
                 let mut vanished = self.state.db.vanished_since(mb_id, m).await?;
