@@ -50,6 +50,7 @@ pub mod settings;
 pub mod sieve;
 pub mod smime;
 pub mod smtp;
+pub mod snooze;
 pub mod submit;
 pub mod state;
 pub mod tls;

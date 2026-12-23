@@ -538,6 +538,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             }
             _ => return false,
         },
+        (push::PUSH, _) => return push::write_prop(st, node, name, w).await,
         (CALDAV, "calendar-home-set") | (CARDDAV, "addressbook-home-set") => match res {
             Res::Principal(p) => {
                 w.open(ns, name);

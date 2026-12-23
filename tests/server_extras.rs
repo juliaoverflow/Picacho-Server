@@ -851,6 +851,150 @@ async fn jmap_push_subscriptions_with_web_push_encryption() {
     assert_eq!(r["destroyed"][0], id);
 }
 
+/// WebDAV Push as the Picacho app uses it (sync/dav/push.rs).
+#[tokio::test]
+async fn calendar_changes_are_pushed_over_webdav() {
+    std::env::set_var("PICACHO_PUSH_ALLOW_PRIVATE", "1");
+    let s = server().await;
+    type Told = std::sync::Arc<parking_lot::Mutex<Vec<(String, Vec<u8>)>>>;
+    let got: Told = Default::default();
+    let g2 = got.clone();
+    let app = axum::Router::new().route(
+        "/{who}",
+        axum::routing::post(move |axum::extract::Path(who): axum::extract::Path<String>, b: axum::body::Bytes| {
+            let g = g2.clone();
+            async move {
+                let gone = who == "gone";
+                g.lock().push((who, b.to_vec()));
+                if gone { axum::http::StatusCode::GONE } else { axum::http::StatusCode::CREATED }
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let web = format!("http://{}", s.web);
+    let dav = |method: &str, user: &str, url: String, headers: &[(&str, &str)], body: String| {
+        let mut r = http.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url).basic_auth(user, Some("Correct-Horse-9")).body(body);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        async move { r.send().await.unwrap() }
+    };
+    let (bob, amy) = ("bob@example.test", "amy@example.test");
+    let cal = format!("{web}/dav/calendars/{bob}/default/");
+    let ns = "https://bitfire.at/webdav-push";
+    let r = dav("PROPFIND", bob, cal.clone(), &[("Depth", "0")], format!("<D:propfind xmlns:D=\"DAV:\" xmlns:P=\"{ns}\"><D:prop><P:transports/><P:topic/><P:supported-triggers/></D:prop></D:propfind>")).await;
+    let props = r.text().await.unwrap();
+    assert!(props.contains("web-push") && props.contains("p256ecdsa") && props.contains("content-update") && !props.contains("404"), "{props}");
+    let topic = props.split("topic>").nth(1).unwrap().split('<').next().unwrap().to_string();
+    let r = dav("OPTIONS", bob, cal.clone(), &[], String::new()).await;
+    assert!(r.headers()["dav"].to_str().unwrap().contains("webdav-push"));
+
+    // Keys decrypt one message each here, so each subscription has its own.
+    let rng = ring::rand::SystemRandom::new();
+    let u = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let key = || {
+        let ua = ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng).unwrap();
+        let public = ua.compute_public_key().unwrap().as_ref().to_vec();
+        (ua, public)
+    };
+    let body = |who: &str, public: &[u8], triggers: &str| {
+        format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><P:push-register xmlns:D=\"DAV:\" xmlns:P=\"{ns}\"><P:subscription><P:web-push-subscription><P:push-resource>http://127.0.0.1:{port}/{who}</P:push-resource><P:content-encoding>aes128gcm</P:content-encoding><P:subscription-public-key type=\"p256dh\">{}</P:subscription-public-key><P:auth-secret>{}</P:auth-secret></P:web-push-subscription></P:subscription><P:trigger>{triggers}</P:trigger><P:expires>Fri, 01 Jan 2100 00:00:00 GMT</P:expires></P:push-register>", u.encode(public), u.encode([9u8; 16]))
+    };
+    const BOTH: &str = "<P:content-update><D:depth>1</D:depth></P:content-update><P:property-update><D:depth>0</D:depth></P:property-update>";
+    let xml = [("Content-Type", "application/xml; charset=utf-8")];
+    let ((k1, p1), (k2, p2), (_k3, p3)) = (key(), key(), key());
+    let r = dav("POST", bob, cal.clone(), &xml, body("one", &p1, BOTH)).await;
+    assert_eq!(r.status().as_u16(), 204);
+    let at = r.headers()["location"].to_str().unwrap().to_string();
+    let until = chrono::DateTime::parse_from_rfc2822(r.headers()["expires"].to_str().unwrap()).unwrap().timestamp() - chrono::Utc::now().timestamp();
+    assert!((29 * 86400..=30 * 86400).contains(&until), "kept to the server's limit: {until}");
+    let r = dav("POST", bob, cal.clone(), &xml, body("one", &p1, BOTH)).await;
+    assert_eq!(r.headers()["location"], at.as_str(), "renewed, not registered twice");
+    for (who, triggers, why) in [("one", "", "no-supported-trigger"), ("ftp", BOTH, "invalid-subscription")] {
+        let b = if who == "ftp" { body(who, &p1, triggers).replace("aes128gcm", "aesgcm") } else { body(who, &p1, triggers) };
+        let r = dav("POST", bob, cal.clone(), &xml, b).await;
+        assert_eq!(r.status().as_u16(), 403);
+        assert!(r.text().await.unwrap().contains(why), "{why}");
+    }
+    // Amy may follow it once it's shared with her to read.
+    let r = dav("POST", amy, cal.clone(), &xml, body("amy", &p2, BOTH)).await;
+    assert_eq!(r.status().as_u16(), 403);
+    dav("PROPFIND", amy, format!("{web}/dav/calendars/{amy}/"), &[("Depth", "0")], String::new()).await;
+    let pid = |e: &'static str| {
+        let db = s.state.db.clone();
+        async move { db.dav_principal(e).await.unwrap().unwrap() }
+    };
+    let node = s.state.db.dav_node(pid(bob).await.id, "calendars/default").await.unwrap().unwrap();
+    s.state.db.dav_set_grant(node.id, pid(amy).await.id, Some(picacho_server::dav::share::Access::Read)).await.unwrap();
+    let r = dav("POST", amy, cal.clone(), &xml, body("amy", &p2, BOTH)).await;
+    assert_eq!(r.status().as_u16(), 204, "{}", r.text().await.unwrap());
+    let r = dav("POST", bob, cal.clone(), &xml, body("gone", &p3, BOTH)).await;
+    assert_eq!(r.status().as_u16(), 204);
+
+    let told = |n: usize| {
+        let (st, got) = (s.state.clone(), got.clone());
+        async move {
+            picacho_server::dav::push::tell(&st).await.unwrap();
+            for _ in 0..30 {
+                if got.lock().len() >= n && n > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if n == 0 && got.lock().is_empty() {
+                    continue;
+                }
+            }
+            let mut l = std::mem::take(&mut *got.lock());
+            l.sort();
+            l
+        }
+    };
+    let ics = |uid: &str| format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270105T100000Z\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+    let put = |uid: &'static str, quiet: Option<String>| {
+        let mut h = vec![("Content-Type", "text/calendar".to_string())];
+        h.extend(quiet.map(|q| ("Push-Dont-Notify", q)));
+        let url = format!("{cal}{uid}.ics");
+        let text = ics(uid);
+        let dav = &dav;
+        async move {
+            let h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            assert_eq!(dav("PUT", "bob@example.test", url, &h, text).await.status().as_u16(), 201);
+        }
+    };
+    put("a", None).await;
+    let l = told(3).await;
+    assert_eq!(l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["amy", "gone", "one"]);
+    let text = String::from_utf8(decrypt_push(k1, &p1, &[9u8; 16], &l[2].1)).unwrap();
+    let token = s.state.db.dav_sync_token(node.id).await.unwrap();
+    assert!(text.contains("push-message") && text.contains(&topic) && text.contains(&format!("{}-{token}<", node.id)) && !text.contains("property-update"), "{text}");
+    // Its own change isn't told to the subscription named; the one that's gone is forgotten.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    put("b", Some(format!("\"{at}\""))).await;
+    let l = told(1).await;
+    assert_eq!(l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["amy"]);
+    // A property, and no longer shared with Amy.
+    s.state.db.dav_set_grant(node.id, pid(amy).await.id, None).await.unwrap();
+    let r = dav("PROPPATCH", bob, cal.clone(), &[], "<D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop><D:displayname>Work</D:displayname></D:prop></D:set></D:propertyupdate>".into()).await;
+    assert_eq!(r.status().as_u16(), 207);
+    let (k4, p4) = key();
+    dav("POST", bob, cal.clone(), &xml, body("one", &p4, BOTH)).await;
+    let l = told(1).await;
+    assert_eq!(l.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["one"]);
+    let text = String::from_utf8(decrypt_push(k4, &p4, &[9u8; 16], &l[0].1)).unwrap();
+    assert!(text.contains("property-update") && !text.contains("content-update"), "{text}");
+    let _ = k2;
+    // Removed by whoever made it, once.
+    let path = at.replace("http://mx.example.test", &web);
+    assert_eq!(dav("DELETE", amy, path.clone(), &[], String::new()).await.status().as_u16(), 404);
+    assert_eq!(dav("DELETE", bob, path.clone(), &[], String::new()).await.status().as_u16(), 204);
+    assert_eq!(dav("DELETE", bob, path, &[], String::new()).await.status().as_u16(), 404);
+    put("c", None).await;
+    assert!(told(0).await.is_empty());
+}
+
 fn decrypt_push(ua: ring::agreement::EphemeralPrivateKey, ua_pub: &[u8], auth: &[u8], msg: &[u8]) -> Vec<u8> {
     use aes_gcm::aead::{Aead, KeyInit};
     use hmac::{Hmac, Mac};

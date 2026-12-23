@@ -117,6 +117,15 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
             device_client_id TEXT NOT NULL, url TEXT NOT NULL, p256dh TEXT NOT NULL DEFAULT '', auth TEXT NOT NULL DEFAULT '',
             expires_at {int} NOT NULL, types TEXT NOT NULL DEFAULT '', verification_code TEXT NOT NULL, verified {int} NOT NULL DEFAULT 0,
             last_state TEXT NOT NULL DEFAULT '', created_at {int} NOT NULL)"),
+        // ---- snoozed mail (src/snooze.rs)
+        s("CREATE TABLE IF NOT EXISTS snoozes (message_id {int} PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, until {int} NOT NULL,
+            move_to {int} NOT NULL DEFAULT 0, keywords TEXT NOT NULL DEFAULT '{}', woken {int} NOT NULL DEFAULT 0)"),
+        s("CREATE INDEX IF NOT EXISTS snoozes_due ON snoozes (woken, until)"),
+        // ---- WebDAV Push (src/dav/push.rs). `node_id` has no foreign key:
+        // a removed collection's subscriptions are told of it first.
+        s("CREATE TABLE IF NOT EXISTS dav_push (id {id}, principal_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
+            node_id {int} NOT NULL, token TEXT NOT NULL UNIQUE, url TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+            content {int} NOT NULL, props {int} NOT NULL, expires_at {int} NOT NULL, told {int} NOT NULL, UNIQUE (node_id, principal_id, url))"),
         // ---- S/MIME status at delivery (src/smime.rs)
         s("CREATE TABLE IF NOT EXISTS smime_status (blob TEXT PRIMARY KEY, status TEXT NOT NULL, errors TEXT NOT NULL DEFAULT '[]',
             checked_at {int} NOT NULL)"),

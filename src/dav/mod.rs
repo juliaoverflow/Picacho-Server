@@ -35,6 +35,7 @@ pub mod links;
 pub(crate) mod locks;
 mod ocs;
 mod props;
+pub mod push;
 mod report;
 mod schedule;
 pub mod share;
@@ -386,6 +387,10 @@ impl crate::db::Db {
     }
     pub async fn dav_node_by_id(&self, principal: i64, id: i64) -> Result<Option<Node>> {
         let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE principal_id = $1 AND id = $2"))).bind(principal).bind(id).fetch_optional(&self.pool).await?;
+        r.as_ref().map(node_from).transpose()
+    }
+    pub async fn dav_node_by_any_id(&self, id: i64) -> Result<Option<Node>> {
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {N_COLS} FROM dav_nodes WHERE id = $1"))).bind(id).fetch_optional(&self.pool).await?;
         r.as_ref().map(node_from).transpose()
     }
     pub async fn dav_children(&self, principal: i64, parent: &str) -> Result<Vec<Node>> {
@@ -998,10 +1003,12 @@ fn options(state: &State) -> Response {
     // calendar-auto-schedule only when the server sends invitations itself:
     // clients then stop emailing them.
     let classes = if itip::on(state) {
-        "1, 2, 3, access-control, calendar-access, calendar-auto-schedule, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone, calendar-availability"
+        "1, 2, 3, access-control, calendar-access, calendar-auto-schedule, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone, calendar-availability, webdav-push"
     } else {
-        "1, 2, 3, access-control, calendar-access, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone, calendar-availability"
+        "1, 2, 3, access-control, calendar-access, addressbook, extended-mkcol, calendar-managed-attachments, bind, calendar-no-timezone, calendar-availability, webdav-push"
     };
+    // Web Push needs algorithms CNSA doesn't allow (`push::off`).
+    let classes = if state.config.crypto.cnsa { classes.trim_end_matches(", webdav-push") } else { classes };
     h.insert("DAV", HeaderValue::from_static(classes));
     h.insert(header::ALLOW, HeaderValue::from_static(ALLOW));
     h.insert("MS-Author-Via", HeaderValue::from_static("DAV"));
@@ -1031,6 +1038,16 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
         Ok(b) => b,
         Err(_) => return empty(StatusCode::PAYLOAD_TOO_LARGE),
     };
+    let failed = |e: anyhow::Error| {
+        tracing::warn!("webdav push: {e:#}");
+        empty(StatusCode::INTERNAL_SERVER_ERROR)
+    };
+    if let Some(token) = push::registration_at(&path) {
+        return match method {
+            Method::DELETE => push::unregister(&state, &principal, token).await.unwrap_or_else(failed),
+            _ => empty(StatusCode::METHOD_NOT_ALLOWED),
+        };
+    }
     let Some(t) = target(&path) else { return empty(StatusCode::NOT_FOUND) };
     // Scoped tokens reach only the sections they were granted (an app with
     // calendar access can't read contacts or files).
@@ -1059,6 +1076,12 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
             return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
         }
         read_only = read_only || lvl == Access::Read;
+    }
+    // Following a collection takes no more than reading it.
+    if let (&Method::POST, Target::Node(u, p)) = (&method, &t) {
+        if let Some(doc) = push::registration(&headers, &body) {
+            return push::register(&state, &principal, &base, u, p, &doc).await.unwrap_or_else(failed);
+        }
     }
     let prefer = prefer_of(&headers);
     let no_tz = header_str(&headers, "caldav-timezones").is_some_and(|v| v.trim().eq_ignore_ascii_case("F"));
@@ -1133,6 +1156,7 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     if writes && directory::touches(&ctx, &t, &headers).await {
         return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
     }
+    let quiet = if writes { push::quiet(&ctx.state, ctx.me(), &headers, &t).await } else { None };
     let r = match method.as_str() {
         "PROPFIND" => props::propfind(&ctx, &t, &headers, &body).await,
         "PROPPATCH" => props::proppatch(&ctx, &t, &headers, &body).await,
@@ -1156,6 +1180,9 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
         "POST" => Ok(empty(StatusCode::METHOD_NOT_ALLOWED)),
         _ => Ok(empty(StatusCode::METHOD_NOT_ALLOWED)),
     };
+    if let Some(q) = quiet {
+        q.done(&ctx.state).await;
+    }
     match r {
         Ok(mut r) => {
             // RFC 7240 3: which preferences were honoured.

@@ -30,6 +30,8 @@ mod submission;
 mod ws;
 mod rest;
 
+pub(crate) use mail::keyword_to_flag;
+
 use crate::db::Account;
 use crate::external::PeerCert;
 use crate::state::State;
@@ -64,8 +66,11 @@ pub const SMIME_VERIFY: &str = "urn:ietf:params:jmap:smimeverify";
 pub const TASKS: &str = "urn:ietf:params:jmap:tasks";
 /// Fastmail's masked email addresses (aliases made on demand).
 pub const MASKED_EMAIL: &str = "https://www.fastmail.com/dev/maskedemail";
+/// Mail the server brings back later (src/snooze.rs).
+pub const SNOOZE: &str = "urn:ietf:params:jmap:mail:snooze";
 /// Capabilities a request may name in `using`.
-const KNOWN: [&str; 17] = [
+const KNOWN: [&str; 18] = [
+    SNOOZE,
     CORE, MAIL, SUBMISSION, QUOTA, VACATION, SIEVE, BLOB, MDN, WEBSOCKET, CALENDARS, CONTACTS, PRINCIPALS, PRINCIPALS_AVAILABILITY, SMIME_VERIFY, TASKS, MASKED_EMAIL,
     push::VAPID_CAP,
 ];
@@ -255,6 +260,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
             SMIME_VERIFY: {},
             TASKS: {},
             MASKED_EMAIL: {},
+            SNOOZE: {},
     });
     if let Some(k) = push::application_server_key(&state).await {
         caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
@@ -299,6 +305,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                     SMIME_VERIFY: {},
                     TASKS: {"minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00", "mayCreateTaskList": true},
                     MASKED_EMAIL: {},
+                    SNOOZE: {},
                     SIEVE: {
                         "maxSizeScriptName": 128,
                         "maxSizeScript": crate::sieve::MAX_SCRIPT_BYTES,
@@ -311,7 +318,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                 },
             },
         },
-        "primaryAccounts": {MAIL: id, SUBMISSION: id, QUOTA: id, CORE: id, VACATION: id, SIEVE: id, BLOB: id, MDN: id, CALENDARS: id, CONTACTS: id, PRINCIPALS: id, PRINCIPALS_AVAILABILITY: id, SMIME_VERIFY: id, TASKS: id, MASKED_EMAIL: id},
+        "primaryAccounts": {MAIL: id, SUBMISSION: id, QUOTA: id, CORE: id, VACATION: id, SIEVE: id, BLOB: id, MDN: id, CALENDARS: id, CONTACTS: id, PRINCIPALS: id, PRINCIPALS_AVAILABILITY: id, SMIME_VERIFY: id, TASKS: id, MASKED_EMAIL: id, SNOOZE: id},
         "username": a.email,
         "apiUrl": format!("{base}/jmap/api"),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),

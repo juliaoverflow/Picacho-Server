@@ -54,7 +54,7 @@ impl Srv {
         self.state.db.account_by_email(email).await.unwrap().unwrap().id
     }
     async fn jmap(&self, user: &str, calls: Value) -> Value {
-        let using: Vec<String> = ["core", "mail", "submission", "contacts", "tasks", "principals"].iter().map(|c| format!("urn:ietf:params:jmap:{c}")).collect();
+        let using: Vec<String> = ["core", "mail", "mail:snooze", "submission", "calendars", "contacts", "tasks", "principals"].iter().map(|c| format!("urn:ietf:params:jmap:{c}")).collect();
         let r = self.http.post(format!("{}/jmap/api", self.base)).basic_auth(user, Some(PASSWORD)).json(&json!({"using": using, "methodCalls": calls})).send().await.unwrap();
         assert_eq!(r.status(), 200);
         r.json::<Value>().await.unwrap()["methodResponses"].take()
@@ -650,4 +650,53 @@ async fn a_shared_mailbox_is_worked_in_as_its_rights_allow() {
     db.set_acl(done, ALICE, "").await.unwrap();
     let r = s.jmap(ALICE, update(json!({"keywords/$seen": null}))).await;
     assert_eq!(r[0][0], "error", "{r}");
+}
+
+#[tokio::test]
+async fn snoozed_mail_comes_back_by_itself() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let bob = format!("a{id}");
+    let session: Value = s.http.get(format!("{}/.well-known/jmap", s.base)).basic_auth(BOB, Some(PASSWORD)).send().await.unwrap().json().await.unwrap();
+    assert!(session["accounts"][&bob]["accountCapabilities"]["urn:ietf:params:jmap:mail:snooze"].is_object(), "{session}");
+    for n in 1..=3 {
+        s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: m{n}\r\n\r\nhi")).await;
+    }
+    let inbox = s.mailbox(BOB, "inbox").await;
+    // sync/jmap.rs `snoozed_mailbox` and `snooze`.
+    let r = s.jmap(BOB, json!([
+        ["Mailbox/set", {"accountId": bob, "create": {"p": {"name": "Picacho"}}}, "p"],
+        ["Mailbox/set", {"accountId": bob, "create": {"z": {"name": "Snoozed", "parentId": "#p", "role": "snoozed"}}}, "z"],
+        ["Mailbox/get", {"accountId": bob, "ids": ["#z"], "properties": ["role"]}, "g"],
+        ["Email/query", {"accountId": bob, "sort": [{"property": "subject"}]}, "q"]])).await;
+    assert_eq!(r[2][1]["list"][0]["role"], "snoozed", "{r}");
+    let z = r[1][1]["created"]["z"]["id"].as_str().unwrap().to_string();
+    let ids: Vec<String> = r[3][1]["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect();
+    let at = |secs: i64| (chrono::Utc::now() + chrono::Duration::seconds(secs)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let snooze = |until: String| json!({"mailboxIds": {z.clone(): true}, "snoozed": {"until": until, "moveToMailboxId": inbox, "setKeywords": {"$seen": false, "$flagged": true}}});
+    let get = json!(["Email/get", {"accountId": bob, "ids": ids, "properties": ["mailboxIds", "keywords", "snoozed"]}, "g"]);
+    let (due, later) = (at(-5), at(3600));
+    let r = s.jmap(BOB, json!([
+        ["Email/set", {"accountId": bob, "update": {ids[0].clone(): {"keywords/$seen": true}, ids[1].clone(): {"snoozed": {"until": later}}, ids[2].clone(): {"mailboxIds": {z.clone(): true}, "snoozed": {"until": "soon"}}}}, "k"],
+        ["Email/set", {"accountId": bob, "update": {ids[0].clone(): snooze(due.clone()), ids[1].clone(): snooze(later.clone()), ids[2].clone(): snooze(due)}}, "s"], get])).await;
+    // Not in the snoozed mailbox, or no time: refused.
+    assert_eq!(r[0][1]["notUpdated"].as_object().unwrap().len(), 2, "{r}");
+    assert_eq!(r[1][1]["updated"].as_object().unwrap().len(), 3, "{r}");
+    assert_eq!(r[2][1]["list"][1]["snoozed"], json!({"until": later, "moveToMailboxId": inbox, "setKeywords": {"$seen": false, "$flagged": true}}), "{r}");
+    assert_eq!(r[2][1]["list"][0]["mailboxIds"], json!({z.clone(): true}));
+    // Taken out by hand over IMAP, the third is awake already.
+    let mut c = Imap::login(&s, BOB).await;
+    c.ok("SELECT Picacho/Snoozed").await;
+    c.ok("MOVE 3 Archive").await;
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 1);
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 0);
+    let r = s.jmap(BOB, json!([get])).await;
+    let l = &r[0][1]["list"];
+    assert_eq!((&l[0]["mailboxIds"], &l[0]["keywords"]), (&json!({inbox.clone(): true}), &json!({"$flagged": true})), "{r}");
+    assert!(l[0]["snoozed"]["until"].is_string(), "a record of it stays: {r}");
+    assert_eq!(l[1]["mailboxIds"], json!({z.clone(): true}), "{r}");
+    assert_eq!((&l[2]["snoozed"], &l[2]["keywords"]), (&Value::Null, &json!({})), "{r}");
+    // Unsnoozed by moving it, as the app does.
+    let r = s.jmap(BOB, json!([["Email/set", {"accountId": bob, "update": {ids[1].clone(): {"mailboxIds": {inbox.clone(): true}}}}, "u"], get])).await;
+    assert_eq!(r[1][1]["list"][1]["snoozed"], Value::Null, "{r}");
 }

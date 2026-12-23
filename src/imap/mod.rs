@@ -1312,7 +1312,7 @@ impl Session {
         if let Some(Arg::List(opts)) = args.get(1) {
             if opts.first().and_then(|a| a.as_atom()).is_some_and(|a| a.eq_ignore_ascii_case("USE")) {
                 if let Some(Arg::List(uses)) = opts.get(1) {
-                    const ALLOWED: [&str; 7] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Sent", "\\Trash"];
+                    const ALLOWED: [&str; 8] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Sent", "\\Snoozed", "\\Trash"];
                     for u in uses {
                         let u = u.as_atom().unwrap_or("");
                         match ALLOWED.iter().find(|a| a.eq_ignore_ascii_case(u)) {

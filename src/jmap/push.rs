@@ -229,7 +229,7 @@ pub fn encrypt_padded(p256dh: &[u8], auth: &[u8], plain: &[u8], pad_to: usize) -
 /// Whether a push URL may be used: https, on public addresses. Returns the
 /// addresses checked, so the request goes to them and not to whatever the
 /// name resolves to next (DNS rebinding); none when private ones are allowed.
-pub(super) async fn check_url(url: &str) -> Result<(url::Url, Vec<std::net::SocketAddr>), &'static str> {
+pub(crate) async fn check_url(url: &str) -> Result<(url::Url, Vec<std::net::SocketAddr>), &'static str> {
     let u = url::Url::parse(url).map_err(|_| "The push URL isn't a URL.")?;
     let insecure_ok = std::env::var("PICACHO_PUSH_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
     if u.scheme() != "https" && !(insecure_ok && u.scheme() == "http") {
@@ -254,7 +254,7 @@ pub(super) async fn check_url(url: &str) -> Result<(url::Url, Vec<std::net::Sock
 
 /// What became of a push message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Delivered {
+pub(crate) enum Delivered {
     /// The push service took it.
     Accepted,
     /// 404/410: the endpoint is gone (RFC 8030 7.3); drop the subscription.
@@ -269,9 +269,13 @@ pub(super) const CNSA_OFF: &str = "Web Push is off on this server: RFC 8291 encr
 /// POST one push message to `url`: encrypted (RFC 8291) when the keys are
 /// given, padded to `pad_to` octets, with VAPID.
 pub(super) async fn post(state: &State, url: &str, p256dh: &str, auth: &str, body: &Value, urgency: &str, pad_to: usize) -> Result<Delivered> {
+    post_bytes(state, url, p256dh, auth, body.to_string().as_bytes(), urgency, pad_to).await
+}
+
+/// `post`, for a message that isn't JSON (WebDAV Push).
+pub(crate) async fn post_bytes(state: &State, url: &str, p256dh: &str, auth: &str, plain: &[u8], urgency: &str, pad_to: usize) -> Result<Delivered> {
     anyhow::ensure!(!state.config.crypto.cnsa, "{CNSA_OFF}");
     let (u, addrs) = check_url(url).await.map_err(|e| anyhow::anyhow!(e))?;
-    let plain = body.to_string();
     let mut client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none());
     if let (Some(host), false) = (u.host_str(), addrs.is_empty()) {
         client = client.resolve_to_addrs(host, &addrs);
@@ -279,10 +283,10 @@ pub(super) async fn post(state: &State, url: &str, p256dh: &str, auth: &str, bod
     let mut req = client.build()?.post(u.clone()).header("TTL", "86400").header("Urgency", urgency);
     if !p256dh.is_empty() && !auth.is_empty() {
         let (Some(k), Some(a)) = (decode_key(p256dh), decode_key(auth)) else { anyhow::bail!("the subscription's keys are invalid") };
-        let ct = encrypt_padded(&k, &a, plain.as_bytes(), pad_to)?;
+        let ct = encrypt_padded(&k, &a, plain, pad_to)?;
         req = req.header("Content-Encoding", "aes128gcm").header("Content-Type", "application/octet-stream").body(ct);
     } else {
-        req = req.header("Content-Type", "application/json; charset=utf-8").body(plain);
+        req = req.header("Content-Type", "application/json; charset=utf-8").body(plain.to_vec());
     }
     if let Ok(v) = vapid_header(state, &u).await {
         req = req.header("Authorization", v);
@@ -296,7 +300,7 @@ pub(super) async fn post(state: &State, url: &str, p256dh: &str, auth: &str, bod
 }
 
 /// The subscription's keys, as `post` takes them: valid ones, or none.
-pub(super) fn valid_keys(p256dh: &str, auth: &str) -> bool {
+pub(crate) fn valid_keys(p256dh: &str, auth: &str) -> bool {
     decode_key(p256dh).is_some_and(|b| b.len() == 65 && b[0] == 4) && decode_key(auth).is_some_and(|b| b.len() == 16)
 }
 

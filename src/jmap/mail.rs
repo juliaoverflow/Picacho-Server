@@ -292,6 +292,7 @@ pub(super) fn role_of(m: &Mailbox) -> Option<&'static str> {
         "\\Archive" => "archive",
         "\\All" => "all",
         "\\Flagged" => "flagged",
+        crate::snooze::ROLE => "snoozed",
         _ => return None,
     })
 }
@@ -305,6 +306,7 @@ fn special_of(role: &str) -> Option<&'static str> {
         "archive" => "\\Archive",
         "all" => "\\All",
         "flagged" => "\\Flagged",
+        "snoozed" => crate::snooze::ROLE,
         _ => return None,
     })
 }
@@ -1036,6 +1038,7 @@ async fn email_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let nums: Vec<i64> = ids.iter().filter_map(|s| num_id(s, 'e')).collect();
     let rows: HashMap<i64, MessageRow> = readable_by_ids(ctx, &nums).await?.into_iter().map(|r| (r.id, r)).collect();
     let needs_body = props.iter().any(|p| BODY_PROPS.contains(&p.as_str()) || p.starts_with("header:"));
+    let snoozed = if props.iter().any(|p| p == "snoozed") { ctx.state.db.snoozes(&nums).await? } else { HashMap::new() };
     let mut list = vec![];
     let mut not_found = vec![];
     for id in ids {
@@ -1065,6 +1068,7 @@ async fn email_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
         o.insert("sentAt".into(), m.sent.map(|t| json!(utc(t))).unwrap_or(Value::Null));
         o.insert("hasAttachment".into(), json!(m.has_attachment));
         o.insert("preview".into(), json!(m.preview));
+        o.insert("snoozed".into(), snoozed.get(&row.id).map(|s| s.json()).unwrap_or(Value::Null));
         // RFC 9219: S/MIME signature status, worked out now and at delivery.
         if props.iter().any(|p| p.starts_with("smime")) {
             let (now, at) = smime_of(ctx, row).await;
@@ -1749,7 +1753,30 @@ pub async fn blob_bytes(state: &State, a: &Account, blob: &str) -> anyhow::Resul
     Ok(None)
 }
 
-/// Apply an Email update (keywords, mailboxIds). Returns an error object on failure.
+/// An Email's `snoozed` as given (draft-ietf-extra-email-snooze §4.2).
+fn snooze_of(ctx: &Ctx, v: &Value) -> Result<Option<crate::snooze::Snooze>, &'static str> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let o = v.as_object().ok_or("snoozed must be an object or null")?;
+    if o.keys().any(|k| !["until", "moveToMailboxId", "setKeywords"].contains(&k.as_str())) {
+        return Err("snoozed has until, moveToMailboxId and setKeywords");
+    }
+    let until = v["until"].as_str().and_then(parse_utc).ok_or("snoozed needs a time in until")?;
+    let move_to = match &v["moveToMailboxId"] {
+        Value::Null => None,
+        Value::String(s) => Some(num_id(&ctx.id(s), 'm').ok_or("moveToMailboxId isn't a mailbox")?),
+        _ => return Err("moveToMailboxId isn't a mailbox"),
+    };
+    let keywords = match &v["setKeywords"] {
+        Value::Null => Map::new(),
+        Value::Object(k) if k.len() <= 100 && k.iter().all(|(k, on)| on.is_boolean() && keyword_to_flag(k).is_some()) => k.clone(),
+        _ => return Err("setKeywords must be keywords set to true or false"),
+    };
+    Ok(Some(crate::snooze::Snooze { until, move_to, keywords }))
+}
+
+/// Apply an Email update (keywords, mailboxIds, snoozed). Returns an error object on failure.
 async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value>) -> Result<Option<Value>, MethodError> {
     let db = ctx.state.db.clone();
     // Keywords: whole replacement or "keywords/x" patches.
@@ -1757,6 +1784,7 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
     let mut kw_changed = false;
     let mut target_mailboxes: Option<HashSet<i64>> = None;
     let mut mb_patches: Vec<(i64, bool)> = vec![];
+    let mut snooze: Option<Option<crate::snooze::Snooze>> = None;
     for (k, v) in patch {
         if k == "keywords" {
             let Some(o) = v.as_object() else { return Ok(Some(set_error("invalidProperties", "keywords must be an object"))) };
@@ -1789,6 +1817,11 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
                 Some(n) => mb_patches.push((n, v.as_bool() == Some(true))),
                 None => return Ok(Some(set_error("invalidProperties", "unknown mailbox"))),
             }
+        } else if k == "snoozed" {
+            match snooze_of(ctx, v) {
+                Ok(s) => snooze = Some(s),
+                Err(e) => return Ok(Some(set_error("invalidProperties", e))),
+            }
         } else {
             return Ok(Some(set_error("invalidProperties", format!("{k} can't be changed"))));
         }
@@ -1812,9 +1845,14 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
         let refused = view.as_ref().is_some_and(|v| changed.iter().any(|f| !v.has(mailbox, crate::imap::acl::flag_right(f))));
         refused.then(|| set_error("forbidden", "You may not change these keywords in this mailbox."))
     };
+    let snoozing = matches!(snooze, Some(Some(_)));
+    let not_there = || set_error("invalidProperties", "Snoozed emails are in the mailbox with the snoozed role");
     if target_mailboxes.is_none() {
         if let Some(e) = no_reflagging(row.mailbox_id) {
             return Ok(Some(e));
+        }
+        if snoozing && !db.mailbox_by_id(row.mailbox_id).await?.is_some_and(|m| m.special_use == crate::snooze::ROLE) {
+            return Ok(Some(not_there()));
         }
     }
     let mut mailbox_id = row.mailbox_id;
@@ -1847,6 +1885,9 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
         }
         if let Some(e) = no_reflagging(mailbox_id) {
             return Ok(Some(e));
+        }
+        if snoozing && !owner.as_ref().is_some_and(|m| m.special_use == crate::snooze::ROLE) {
+            return Ok(Some(not_there()));
         }
         if mailbox_id != row.mailbox_id {
             // Train the spam filter from moves into and out of Junk.
@@ -1898,6 +1939,16 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
                 }
             }
         }
+        ctx.state.hub.notify(mailbox_id);
+    }
+    match snooze {
+        Some(Some(s)) => db.set_snooze(row.id, &s).await?,
+        // Moved without being snoozed again, it's awake.
+        None if mailbox_id == row.mailbox_id => return Ok(None),
+        Some(None) | None => db.clear_snooze(row.id).await?,
+    }
+    if mailbox_id == row.mailbox_id {
+        db.log_jmap_change(ctx.account.id, "Email", row.id, "u").await?;
         ctx.state.hub.notify(mailbox_id);
     }
     Ok(None)

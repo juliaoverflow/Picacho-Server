@@ -189,6 +189,8 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
     picacho_server::queue::spawn_worker(state.clone());
     picacho_server::jmap::push::spawn(state.clone());
     picacho_server::submit::spawn_worker(state.clone());
+    picacho_server::snooze::spawn_worker(state.clone());
+    picacho_server::dav::push::spawn(state.clone());
     picacho_server::relay::spawn_puller(state.clone());
     picacho_server::ops::spawn_maintenance(state.clone());
     picacho_server::acme::spawn(state.clone());
