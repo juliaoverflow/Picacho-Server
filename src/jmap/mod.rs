@@ -34,7 +34,7 @@ mod submission;
 mod ws;
 mod rest;
 
-pub(crate) use mail::keyword_to_flag;
+pub(crate) use mail::{flag_to_keyword, keyword_to_flag};
 
 use crate::db::Account;
 use crate::auth::Reach;

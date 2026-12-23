@@ -714,6 +714,185 @@ async fn snoozed_mail_comes_back_by_itself() {
 }
 
 #[tokio::test]
+async fn moving_snoozed_mail_by_hand_forgets_its_time() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let bob = format!("a{id}");
+    s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: m\r\n\r\nhi")).await;
+    let z = s.state.db.create_mailbox(id, "Snoozed", "\\Snoozed").await.unwrap();
+    let r = s.jmap(BOB, json!([["Email/query", {"accountId": bob}, "q"]])).await;
+    let mail = r[0][1]["ids"][0].as_str().unwrap().to_string();
+    let r = s.jmap(BOB, json!([["Email/set", {"accountId": bob, "update": {mail.clone(): {"mailboxIds": {format!("m{z}"): true}, "snoozed": {"until": "2020-01-01T00:00:00Z"}}}}, "s"]])).await;
+    assert!(r[0][1]["updated"].get(&mail).is_some(), "{r}");
+    let mut c = Imap::login(&s, BOB).await;
+    c.ok("SELECT Snoozed").await;
+    c.ok("MOVE 1 Archive").await;
+    c.ok("SELECT Archive").await;
+    c.ok("MOVE 1 Snoozed").await;
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 0, "its old time came back with it");
+    let r = s.jmap(BOB, json!([["Email/get", {"accountId": bob, "ids": [mail], "properties": ["mailboxIds", "snoozed"]}, "g"]])).await;
+    assert_eq!(r[0][1]["list"][0]["snoozed"], Value::Null, "{r}");
+    assert_eq!(r[0][1]["list"][0]["mailboxIds"], json!({format!("m{z}"): true}), "{r}");
+}
+
+async fn set_imap_snooze(s: &Srv, on: bool) {
+    let mut st = (*s.state.settings()).clone();
+    st.imap.snooze = on;
+    s.state.save_settings(st).await.unwrap();
+}
+
+const PAST: &str = "\"01-Jan-2020 08:00:00 +0100\"";
+const FUTURE: &str = "\"01-Jan-2099 08:00:00 +0100\"";
+
+#[tokio::test]
+async fn imap_snooze_is_off_unless_turned_on() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    s.state.db.create_mailbox(id, "Snoozed", "\\Snoozed").await.unwrap();
+    s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: m\r\n\r\nhi")).await;
+    let mut c = Imap::login(&s, BOB).await;
+    assert!(!c.ok("CAPABILITY").await.contains("SNOOZE"));
+    c.ok("SELECT INBOX").await;
+    for cmd in ["SNOOZE", "UID SNOOZE"] {
+        let r = c.cmd(&format!("{cmd} 1 {FUTURE}")).await;
+        assert!(r.contains("t1 BAD"), "{r}");
+    }
+    c.ok("COPY 1 Snoozed").await;
+    c.ok("MOVE 1 Snoozed").await;
+    let r = c.cmd("APPEND Snoozed {13+}\r\nSubject: x\r\n\r\n").await;
+    assert!(r.contains("t1 OK"), "{r}");
+}
+
+#[tokio::test]
+async fn imap_snooze_brings_mail_back() {
+    let s = server().await;
+    set_imap_snooze(&s, true).await;
+    let id = s.id(BOB).await;
+    let db = &s.state.db;
+    // A folder that only has the name isn't taken over.
+    db.create_mailbox(id, "Snoozed", "").await.unwrap();
+    let work = db.create_mailbox(id, "Work", "").await.unwrap();
+    for n in 1..=3 {
+        s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: m{n}\r\n\r\nhi")).await;
+    }
+    let mut c = Imap::login(&s, BOB).await;
+    assert!(c.ok("CAPABILITY").await.contains(" SNOOZE"));
+    assert!(c.cmd(&format!("SNOOZE 1 {FUTURE}")).await.contains("t1 BAD"), "nothing is selected");
+    c.ok("SELECT INBOX").await;
+    for (bad, want) in [
+        ("SNOOZE 1".to_string(), "BAD"),
+        ("SNOOZE 1 \"tomorrow\"".into(), "BAD"),
+        (format!("SNOOZE 1 {FUTURE} +FLAGS \\Seen"), "BAD"),
+        (format!("SNOOZE 1 {FUTURE} +FLAGS (\\Recent)"), "BAD"),
+        (format!("SNOOZE 1 {FUTURE} Work Archive"), "BAD"),
+        (format!("SNOOZE 1 {FUTURE} Nowhere"), "NO [TRYCREATE]"),
+    ] {
+        let r = c.cmd(&bad).await;
+        assert!(r.contains(&format!("t1 {want}")), "{bad}: {r}");
+    }
+    assert!(db.mailbox_by_special(id, "\\Snoozed").await.unwrap().is_none(), "made only when it's needed");
+
+    let r = c.ok(&format!("SNOOZE 1 {PAST} +FLAGS (\\Flagged $Later) -FLAGS (\\Seen) Work")).await;
+    let z = db.mailbox_by_special(id, "\\Snoozed").await.unwrap().unwrap();
+    assert_eq!(z.name, "Snoozed 2");
+    assert!(r.contains(&format!("* OK [COPYUID {} 1 1]", z.uidvalidity)) && r.contains("* 1 EXPUNGE"), "{r}");
+    c.ok(&format!("UID SNOOZE 2:3 {FUTURE}")).await;
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 1);
+    let back = db.view(work).await.unwrap();
+    assert_eq!(back.len(), 1);
+    assert!(back[0].flags.contains("\\Flagged") && back[0].flags.contains("$later"), "{}", back[0].flags);
+
+    // Snoozed again where it is, to INBOX by default.
+    c.ok("SELECT \"Snoozed 2\"").await;
+    let r = c.ok(&format!("SNOOZE 1 {PAST}")).await;
+    assert!(r.contains(" 2 4] ") && r.contains("* 1 EXPUNGE"), "{r}");
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 1);
+    let inbox = db.mailbox(id, "INBOX").await.unwrap().unwrap();
+    assert_eq!(db.view(inbox.id).await.unwrap().len(), 1);
+
+    // Only SNOOZE puts mail there; taking it out is as ever.
+    c.ok("SELECT INBOX").await;
+    for cmd in ["COPY 1 \"Snoozed 2\"", "MOVE 1 \"Snoozed 2\"", "APPEND \"Snoozed 2\" {13+}\r\nSubject: x\r\n\r\n", "REPLACE 1 \"Snoozed 2\" {13+}\r\nSubject: x\r\n\r\n"] {
+        let r = c.cmd(cmd).await;
+        assert!(r.contains("t1 NO [CANNOT]"), "{cmd}: {r}");
+    }
+    assert_eq!(db.view(inbox.id).await.unwrap().len(), 1, "a refused REPLACE keeps the message");
+    c.ok("SELECT \"Snoozed 2\"").await;
+    c.ok("COPY 1 Archive").await;
+    c.ok("MOVE 1 Archive").await;
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM snoozes WHERE woken = 0").fetch_one(&db.pool).await.unwrap();
+    assert_eq!(left, 0);
+    c.ok("EXAMINE INBOX").await;
+    assert!(c.cmd(&format!("SNOOZE 1 {FUTURE}")).await.contains("t1 NO [READ-ONLY]"));
+}
+
+#[tokio::test]
+async fn imap_snooze_keeps_to_the_rights_on_shared_folders() {
+    let s = server().await;
+    set_imap_snooze(&s, true).await;
+    let db = &s.state.db;
+    let alice = s.id(ALICE).await;
+    s.send(None, "cy@elsewhere.test", ALICE, &format!("From: cy@elsewhere.test\r\nTo: {ALICE}\r\nSubject: m\r\n\r\nhi")).await;
+    let inbox = db.mailbox(alice, "INBOX").await.unwrap().unwrap().id;
+    let archive = db.mailbox(alice, "Archive").await.unwrap().unwrap().id;
+    db.set_acl(inbox, BOB, "lrte").await.unwrap();
+    db.set_acl(archive, BOB, "lri").await.unwrap();
+    let mut c = Imap::login(&s, BOB).await;
+    c.ok(&format!("SELECT Shared/{ALICE}/INBOX")).await;
+    let mut refused = async |cmd: String, want: &str| {
+        let r = c.cmd(&cmd).await;
+        assert!(r.contains(&format!("t1 NO [{want}]")), "{cmd}: {r}");
+    };
+    refused(format!("SNOOZE 1 {PAST}"), "NOPERM").await;
+    refused(format!("SNOOZE 1 {PAST} INBOX"), "CANNOT").await;
+    refused(format!("SNOOZE 1 {PAST} +FLAGS (\\Flagged) Shared/{ALICE}/Archive"), "NOPERM").await;
+    // She has no snoozed mailbox, and one isn't made for her.
+    refused(format!("SNOOZE 1 {PAST} Shared/{ALICE}/Archive"), "NOPERM").await;
+    let z = db.create_mailbox(alice, "Snoozed", "\\Snoozed").await.unwrap();
+    refused(format!("SNOOZE 1 {PAST} Shared/{ALICE}/Archive"), "NOPERM").await;
+    db.set_acl(z, BOB, "lri").await.unwrap();
+    c.ok(&format!("SNOOZE 1 {PAST} Shared/{ALICE}/Archive")).await;
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 1);
+    assert_eq!(db.view(archive).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn filters_snooze_mail() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let db = &s.state.db;
+    let script = "require [\"snooze\", \"imap4flags\", \"mailbox\"];\r\nif header :contains \"subject\" \"work\" {\r\n  setflag \"$Held\";\r\n  snooze :mailbox \"Work\" :create :addflags \"\\\\Flagged\" :removeflags \"$Held\" :weekdays [\"1\", \"2\", \"3\", \"4\", \"5\"] :tzid \"America/New_York\" \"08:00:00\";\r\n} else {\r\n  snooze \"08:00:00\";\r\n}\r\n";
+    db.sieve_put(id, "main", script).await.unwrap();
+    db.sieve_activate(id, Some("main")).await.unwrap();
+    for subject in ["work", "other"] {
+        s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: {subject}\r\n\r\nhi")).await;
+    }
+    // Junk isn't brought to INBOX by a filter that names no folder.
+    picacho_server::smtp::deliver_local(&s.state, id, format!("From: x@spam.test\r\nTo: {BOB}\r\nSubject: pills\r\n\r\nhi\r\n").as_bytes(), true).await.unwrap();
+    let count = async |name: &str| db.view(db.mailbox(id, name).await.unwrap().unwrap().id).await.unwrap();
+    assert_eq!((count("INBOX").await.len(), count("Junk").await.len()), (0, 1));
+    let held = count("Snoozed").await;
+    assert_eq!(held.len(), 2);
+    assert!(held[0].flags.contains("$Held"), "{}", held[0].flags);
+    let bob = format!("a{id}");
+    let z = db.mailbox_by_special(id, "\\Snoozed").await.unwrap().unwrap().id;
+    let r = s.jmap(BOB, json!([["Email/query", {"accountId": bob, "filter": {"inMailbox": format!("m{z}"), "subject": "work"}}, "q"],
+        ["Email/get", {"accountId": bob, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}, "properties": ["snoozed"]}, "g"]])).await;
+    let snoozed = &r[1][1]["list"][0]["snoozed"];
+    let until = picacho_server::time::parse_rfc3339(snoozed["until"].as_str().unwrap()).unwrap();
+    assert!(until > picacho_server::time::Utc::now(), "{r}");
+    assert_eq!(snoozed["setKeywords"], json!({"$flagged": true, "$held": false}), "{r}");
+
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 0);
+    sqlx::query("UPDATE snoozes SET until = 0").execute(&db.pool).await.unwrap();
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 2);
+    assert_eq!((count("INBOX").await.len(), count("Snoozed").await.len()), (1, 0));
+    let work = count("Work").await;
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].flags, "\\Flagged");
+}
+
+#[tokio::test]
 async fn filters_put_verified_invitations_in_the_calendar() {
     let s = server().await;
     let (bob, alice) = (s.id(BOB).await, s.id(ALICE).await);

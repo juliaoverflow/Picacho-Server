@@ -14,6 +14,7 @@ pub struct LiveSettings {
     pub server: ServerSettings,
     pub security: SecuritySettings,
     pub limits: LimitSettings,
+    pub imap: ImapSettings,
     pub delivery: DeliverySettings,
     pub auth: AuthSettings,
     pub branding: Branding,
@@ -23,6 +24,15 @@ pub struct LiveSettings {
     pub relay: RelaySettings,
     pub dav: DavSettings,
     pub directory: DirectorySettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ImapSettings {
+    /// Offer SNOOZE (draft-ietf-extra-email-snooze §3). The snoozed mailbox
+    /// then refuses APPEND, COPY, MOVE and REPLACE, so apps that snooze by
+    /// moving mail there stop working over IMAP.
+    pub snooze: bool,
 }
 
 /// The contact directory: a read-only address book (`addressbooks/<me>/directory/`)

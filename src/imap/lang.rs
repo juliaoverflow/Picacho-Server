@@ -35,6 +35,7 @@ const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("Sort completed.", "Sortierung abgeschlossen.", "Tri terminé.", "Ordenación completada."),
     ("Copy completed.", "Kopieren abgeschlossen.", "Copie terminée.", "Copia completada."),
     ("Move completed.", "Verschieben abgeschlossen.", "Déplacement terminé.", "Movimiento completado."),
+    ("Snooze completed.", "Zurückstellen abgeschlossen.", "Report terminé.", "Posposición completada."),
     ("Append completed.", "Hinzufügen abgeschlossen.", "Ajout terminé.", "Adición completada."),
     ("Expunge completed.", "Löschen abgeschlossen.", "Suppression terminée.", "Eliminación completada."),
     ("Close completed.", "Schließen abgeschlossen.", "Fermeture terminée.", "Cierre completado."),

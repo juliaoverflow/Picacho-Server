@@ -7,9 +7,10 @@
 //! The script sees `environment "location" "MS"`, `"phase" "post"` and
 //! `imap.cause`, `imap.mailbox`, `imap.changedflags`, `imap.user`. Its
 //! imap4flags actions change the message's flags in place; `fileinto`
-//! copies the message, `redirect` sends a copy, and `discard` (or a
-//! `fileinto` without keep) removes it from the mailbox. `reject` and
-//! `vacation` don't apply to messages already stored, and are ignored.
+//! copies the message, `snooze` files it to come back later, `redirect`
+//! sends a copy, and `discard` (or a `fileinto` or `snooze` without keep)
+//! removes it from the mailbox. `reject` and `vacation` don't apply to
+//! messages already stored, and are ignored.
 use crate::db::{Account, FlagUpdate, Mailbox};
 use crate::sieve::interp::{self, Action, Env};
 use crate::state::State;
@@ -156,6 +157,30 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                         let ups: Vec<FlagUpdate> = pairs.iter().map(|p| FlagUpdate { uid: p.1, flags: f.join(" ") }).collect();
                         state.db.set_flags(dst.id, &ups).await?;
                     }
+                    state.hub.notify(dst.id);
+                }
+                Action::Snooze(s) => {
+                    let details = crate::sieve::snooze::details(state, owner, &s).await?;
+                    let dst = state.db.snoozed_mailbox(owner).await?;
+                    if dst.id == mb.id {
+                        state.db.set_snooze(row.id, &details).await?;
+                        keep = true;
+                        continue;
+                    }
+                    if !crate::server::message_room(state, owner, 1).await? {
+                        state.event("warn", "sieve", &format!("imapsieve: account {owner}: snooze: too many messages"));
+                        keep = true;
+                        continue;
+                    }
+                    let (pairs, added) = state.db.copy_messages(mb.id, &[row.uid], dst.id).await?;
+                    state.db.add_usage(owner, added).await?;
+                    for (_, uid) in pairs {
+                        state.db.set_flags(dst.id, &[FlagUpdate { uid, flags: s.flags.join(" ") }]).await?;
+                        for copy in state.db.messages_by_uids(dst.id, uid, uid).await? {
+                            state.db.set_snooze(copy.id, &details).await?;
+                        }
+                    }
+                    crate::za::reseal_soon(state, owner, crate::za::Scope::Mailbox(dst.id));
                     state.hub.notify(dst.id);
                 }
                 Action::Redirect(r) => {

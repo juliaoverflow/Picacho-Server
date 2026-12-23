@@ -1,6 +1,7 @@
 //! Metadata store over SQLite or PostgreSQL (sqlx `Any`). Every query is
 //! written once with `$n` placeholders, which both engines accept.
 use crate::config::{Config, DatabaseKind};
+use crate::snooze::{OnMove, Snooze};
 use crate::util::now;
 use anyhow::{anyhow, Result};
 use serde::Serialize;
@@ -986,7 +987,13 @@ impl Db {
     }
 
     pub async fn create_mailbox(&self, account_id: i64, name: &str, special: &str) -> Result<i64> {
-        let _g = self.wl().await;
+        let mut tx = self.begin().await?;
+        let id = Self::create_mailbox_tx(&mut tx, account_id, name, special).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub(crate) async fn create_mailbox_tx(tx: &mut WriteTx<'_>, account_id: i64, name: &str, special: &str) -> Result<i64> {
         // UIDVALIDITY must never repeat for a name: seconds since 2020 plus a
         // per-process counter keeps it increasing and within 32 bits.
         let validity = crate::util::next_uidvalidity();
@@ -997,10 +1004,10 @@ impl Db {
         .bind(name)
         .bind(validity)
         .bind(special)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx.tx)
         .await?;
         let id = r.get::<i64, _>(0);
-        Self::log_change_pool(&self.pool, account_id, "Mailbox", id, "c").await?;
+        Self::log_change(tx, account_id, "Mailbox", id, "c").await?;
         Ok(id)
     }
 
@@ -1267,9 +1274,16 @@ impl Db {
 
     /// Insert a message, allocating its UID atomically. Returns (uid, modseq, id).
     pub async fn insert_message(&self, mailbox_id: i64, m: &NewMessage<'_>) -> Result<(i64, i64, i64)> {
+        self.insert_message_snoozed(mailbox_id, m, None).await
+    }
+
+    pub async fn insert_message_snoozed(&self, mailbox_id: i64, m: &NewMessage<'_>, snooze: Option<&Snooze>) -> Result<(i64, i64, i64)> {
         let mut tx = self.begin().await?;
         // The blob reference was taken by BlobStore::put_message.
         let r = Self::insert_message_tx(&mut tx, mailbox_id, m).await?;
+        if let Some(s) = snooze {
+            crate::snooze::set_tx(&mut tx, r.2, s).await?;
+        }
         tx.commit().await?;
         Ok(r)
     }
@@ -2029,14 +2043,25 @@ impl Db {
     }
 
     /// Move a message to another mailbox keeping its id (JMAP). Returns the new UID.
+    /// Moved by hand, it isn't snoozed any more.
     pub async fn move_message(&self, id: i64, dst: i64) -> Result<Option<i64>> {
         let mut tx = self.begin().await?;
+        let moved = Self::move_message_tx(&mut tx, id, dst).await?;
+        if moved.is_some_and(|(from, _)| from != dst) {
+            crate::snooze::clear_tx(&mut tx, id).await?;
+        }
+        tx.commit().await?;
+        Ok(moved.map(|(_, uid)| uid))
+    }
+
+    /// The mailbox it was in and its new UID.
+    pub(crate) async fn move_message_tx(tx: &mut WriteTx<'_>, id: i64, dst: i64) -> Result<Option<(i64, i64)>> {
         let r = sqlx::query("SELECT mailbox_id, uid FROM messages WHERE id = $1").bind(id).fetch_optional(&mut *tx.tx).await?;
         let Some(r) = r else { return Ok(None) };
         let src: i64 = r.get(0);
         let old_uid: i64 = r.get(1);
         if src == dst {
-            return Ok(Some(old_uid));
+            return Ok(Some((src, old_uid)));
         }
         let d = sqlx::query(
             "UPDATE mailboxes SET uidnext = uidnext + 1, modseq = modseq + 1 WHERE id = $1 RETURNING uidnext - 1, modseq, account_id",
@@ -2067,17 +2092,22 @@ impl Db {
         .bind(sm)
         .execute(&mut *tx.tx)
         .await?;
-        Self::log_change(&mut tx, acc, "Email", id, "u").await?;
-        Self::log_change(&mut tx, acc, "Mailbox", src, "u").await?;
-        Self::log_change(&mut tx, acc, "Mailbox", dst, "u").await?;
-        tx.commit().await?;
-        Ok(Some(uid))
+        Self::log_change(tx, acc, "Email", id, "u").await?;
+        Self::log_change(tx, acc, "Mailbox", src, "u").await?;
+        Self::log_change(tx, acc, "Mailbox", dst, "u").await?;
+        Ok(Some((src, uid)))
     }
 
     /// Move messages to another mailbox of the same account keeping their
     /// ids (IMAP MOVE; RFC 8474 keeps EMAILID). Returns (old uid, new uid).
+    /// Moved by hand, they aren't snoozed any more.
     pub async fn move_messages(&self, src: i64, uids: &[i64], dst: i64) -> Result<Vec<(i64, i64)>> {
-        if uids.is_empty() || src == dst {
+        self.move_messages_with(src, uids, dst, OnMove::Wake).await
+    }
+
+    /// Snoozing what's in `dst` already gives it a new UID there.
+    pub async fn move_messages_with(&self, src: i64, uids: &[i64], dst: i64, on_move: OnMove<'_>) -> Result<Vec<(i64, i64)>> {
+        if uids.is_empty() || (src == dst && !matches!(on_move, OnMove::Snooze(_))) {
             return Ok(vec![]);
         }
         let mut tx = self.begin().await?;
@@ -2109,6 +2139,11 @@ impl Db {
                 .bind(id)
                 .execute(&mut *tx.tx)
                 .await?;
+            match on_move {
+                OnMove::Wake => crate::snooze::clear_tx(&mut tx, id).await?,
+                OnMove::Snooze(s) => crate::snooze::set_tx(&mut tx, id, s).await?,
+                OnMove::Keep => {}
+            }
             pairs.push((old, uid));
             ids.push(id);
         }

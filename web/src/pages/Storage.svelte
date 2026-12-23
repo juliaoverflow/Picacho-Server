@@ -5,6 +5,7 @@
   import { bytes } from '../lib/format.js';
   import Icon from '../lib/Icon.svelte';
   import SaveBar from '../lib/SaveBar.svelte';
+  import Toggle from '../lib/Toggle.svelte';
   import { link } from '../lib/router.svelte.js';
 
   const s = liveSettings();
@@ -51,6 +52,10 @@
         <label class="field"><span>Messages each user may send per hour</span><input class="input" type="number" min="0" bind:value={lim.send_rate_per_hour} /><span class="hint">0 means unlimited.</span></label>
         <label class="field"><span>IMAP sessions per user</span><input class="input" type="number" min="1" bind:value={lim.max_imap_sessions_per_user} /></label>
       </div>
+    </div>
+    <div class="card">
+      <h3>Snoozing</h3>
+      <Toggle bind:checked={s.data.imap.snooze} label="Offer IMAP SNOOZE" hint="Stops IMAP apps that snooze by moving mail to the snoozed folder, such as Picacho." />
     </div>
     <SaveBar {s} />
   {/if}

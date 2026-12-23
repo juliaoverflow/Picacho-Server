@@ -16,6 +16,7 @@ pub enum Action {
     Discard,
     Vacation(Vacation),
     Notify(Notice),
+    Snooze(super::snooze::Snooze),
 }
 
 /// `redirect`, with what RFC 6009 has it ask of the next server.
@@ -1000,6 +1001,26 @@ impl Run<'_, '_> {
                         self.cancel_keep = true;
                     }
                 }
+                "snooze" => {
+                    if self.actions.iter().any(|a| matches!(a, Action::Reject { .. })) {
+                        return Err("snooze doesn't go with reject".into());
+                    }
+                    let o = opts(&c.args, super::snooze::TAGS_WITH_VALUE);
+                    let list = |k: &str| o.tag_values.get(k).map(|a| self.strs(Some(a)));
+                    let flags = |k: &str| list(k).unwrap_or_default().iter().flat_map(|s| crate::imap::seq::split_flags(s)).collect();
+                    let tzid = o.tag_values.get("tzid").map(|a| self.str1(Some(a)));
+                    let s = super::snooze::Snooze {
+                        until: super::snooze::next(self.env.now.as_second(), tzid.as_deref(), list("weekdays").as_deref(), &self.strs(o.positional.first()))?,
+                        folder: self.by_mailbox_id(&o).or_else(|| o.tag_values.get("mailbox").map(|a| self.str1(Some(a)))),
+                        special_use: self.special_use_arg(&o)?,
+                        create: o.tags.iter().any(|t| t == "create"),
+                        flags: self.flags.iter().cloned().collect(),
+                        add: flags("addflags"),
+                        remove: flags("removeflags"),
+                    };
+                    self.add_action(Action::Snooze(s))?;
+                    self.cancel_keep = true;
+                }
                 "redirect" => {
                     let o = opts(&c.args, &["notify", "ret"]);
                     let sv = |k: &str| o.tag_values.get(k).map(|a| self.str1(Some(a)).to_ascii_uppercase());
@@ -1030,6 +1051,9 @@ impl Run<'_, '_> {
                 "reject" | "ereject" => {
                     if self.calendar_done {
                         return Err(format!("{} doesn't go with processcalendar", c.name));
+                    }
+                    if self.actions.iter().any(|a| matches!(a, Action::Snooze(_))) {
+                        return Err(format!("{} doesn't go with snooze", c.name));
                     }
                     let reason = self.str1(c.args.iter().find(|a| matches!(a, Arg::Str(_) | Arg::List(_))));
                     self.add_action(Action::Reject { reason })?;

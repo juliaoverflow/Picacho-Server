@@ -2,12 +2,14 @@
 //! draft-ietf-extra-email-snooze-00 §4): put in the mailbox with the
 //! `snoozed` role, with the time it comes back, where to, and the keywords
 //! it changes then. The details go with the message while it stays there;
-//! moved out by anyone, it's awake.
+//! moved by anyone, it's awake.
 //!
-//! The IMAP SNOOZE extension isn't offered: it would have to refuse
-//! COPY and MOVE into the snoozed mailbox (§3.1), which is how apps that
-//! snooze by themselves use it.
-use crate::db::Db;
+//! IMAP SNOOZE (§3) is offered with the live setting `imap.snooze`. It's off
+//! by default: it has to refuse APPEND, COPY and MOVE into the snoozed
+//! mailbox (§3.1), which is how apps that snooze by themselves use it.
+//!
+//! Sieve's `snooze` (§5) puts arriving mail there: src/sieve/.
+use crate::db::{Db, Mailbox, WriteTx};
 use crate::state::State;
 use anyhow::Result;
 use serde_json::{json, Map, Value};
@@ -33,11 +35,52 @@ impl Snooze {
         if let Some(m) = self.move_to {
             o["moveToMailboxId"] = json!(format!("m{m}"));
         }
-        if !self.keywords.is_empty() {
-            o["setKeywords"] = json!(self.keywords);
+        // `\Deleted`, which only IMAP and Sieve set, is no JMAP keyword.
+        let keywords: Map<String, Value> = self.keywords.iter().filter(|(k, _)| !k.starts_with('\\')).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if !keywords.is_empty() {
+            o["setKeywords"] = json!(keywords);
         }
         o
     }
+}
+
+/// What becomes of a message's snooze when it moves.
+#[derive(Clone, Copy)]
+pub enum OnMove<'a> {
+    Wake,
+    Snooze(&'a Snooze),
+    Keep,
+}
+
+/// `Snooze::keywords` for flags to add and then remove: one in both lists
+/// ends up removed (§3.4).
+pub fn flag_changes(add: &[String], remove: &[String]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (flags, on) in [(add, true), (remove, false)] {
+        for f in flags.iter().filter_map(|f| crate::imap::seq::canonical_flag(f)) {
+            out.insert(crate::jmap::flag_to_keyword(&f).unwrap_or(f), Value::Bool(on));
+        }
+    }
+    out
+}
+
+pub(crate) async fn set_tx(tx: &mut WriteTx<'_>, message: i64, s: &Snooze) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO snoozes (message_id, until, move_to, keywords, woken) VALUES ($1, $2, $3, $4, 0)
+         ON CONFLICT (message_id) DO UPDATE SET until = excluded.until, move_to = excluded.move_to, keywords = excluded.keywords, woken = 0",
+    )
+    .bind(message)
+    .bind(s.until)
+    .bind(s.move_to.unwrap_or(0))
+    .bind(Value::Object(s.keywords.clone()).to_string())
+    .execute(&mut *tx.tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn clear_tx(tx: &mut WriteTx<'_>, message: i64) -> Result<()> {
+    sqlx::query("DELETE FROM snoozes WHERE message_id = $1").bind(message).execute(&mut *tx.tx).await?;
+    Ok(())
 }
 
 fn snooze_from(r: &sqlx::any::AnyRow) -> Snooze {
@@ -47,24 +90,49 @@ fn snooze_from(r: &sqlx::any::AnyRow) -> Snooze {
 
 impl Db {
     pub async fn set_snooze(&self, message: i64, s: &Snooze) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query(
-            "INSERT INTO snoozes (message_id, until, move_to, keywords, woken) VALUES ($1, $2, $3, $4, 0)
-             ON CONFLICT (message_id) DO UPDATE SET until = excluded.until, move_to = excluded.move_to, keywords = excluded.keywords, woken = 0",
-        )
-        .bind(message)
-        .bind(s.until)
-        .bind(s.move_to.unwrap_or(0))
-        .bind(Value::Object(s.keywords.clone()).to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut tx = self.begin().await?;
+        set_tx(&mut tx, message, s).await?;
+        tx.commit().await
     }
 
     pub async fn clear_snooze(&self, message: i64) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query("DELETE FROM snoozes WHERE message_id = $1").bind(message).execute(&self.pool).await?;
-        Ok(())
+        let mut tx = self.begin().await?;
+        clear_tx(&mut tx, message).await?;
+        tx.commit().await
+    }
+
+    /// The account's snoozed mailbox, made if there's none. A folder that
+    /// only has the name keeps it: the new one is numbered.
+    pub async fn snoozed_mailbox(&self, account: i64) -> Result<Mailbox> {
+        if let Some(m) = self.mailbox_by_special(account, ROLE).await? {
+            return Ok(m);
+        }
+        let mut tx = self.begin().await?;
+        // Holds the account's row, so two at once don't make one each.
+        sqlx::query("UPDATE accounts SET active = active WHERE id = $1").bind(account).execute(&mut *tx.tx).await?;
+        let rows = sqlx::query("SELECT name, special_use FROM mailboxes WHERE account_id = $1").bind(account).fetch_all(&mut *tx.tx).await?;
+        if !rows.iter().any(|r| r.get::<String, _>("special_use") == ROLE) {
+            let taken: Vec<String> = rows.iter().map(|r| r.get("name")).collect();
+            let name = std::iter::once("Snoozed".to_string()).chain((2..).map(|n| format!("Snoozed {n}"))).find(|n| !taken.contains(n)).unwrap_or_default();
+            Self::create_mailbox_tx(&mut tx, account, &name, ROLE).await?;
+        }
+        tx.commit().await?;
+        self.mailbox_by_special(account, ROLE).await?.ok_or_else(|| anyhow::anyhow!("no snoozed mailbox for account {account}"))
+    }
+
+    /// Moves a snoozed message to `dst` and keeps the record of it. False if
+    /// it was moved or snoozed again since `until` was read.
+    async fn wake(&self, message: i64, until: i64, dst: i64) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        if Self::move_message_tx(&mut tx, message, dst).await?.is_none() {
+            return Ok(false);
+        }
+        let r = sqlx::query("UPDATE snoozes SET woken = 1 WHERE message_id = $1 AND woken = 0 AND until = $2").bind(message).bind(until).execute(&mut *tx.tx).await?;
+        if r.rows_affected() == 0 {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// The details of those of `messages` that are snoozed, or were last
@@ -117,15 +185,14 @@ pub async fn wake_due(state: &State) -> Result<usize> {
             },
         };
         for (mode, on) in [('+', true), ('-', false)] {
-            let flags: Vec<String> = s.keywords.iter().filter(|(_, v)| v.as_bool() == Some(on)).filter_map(|(k, _)| crate::jmap::keyword_to_flag(k)).collect();
+            let flag = |k: &String| if k.starts_with('\\') { Some(k.clone()) } else { crate::jmap::keyword_to_flag(k) };
+            let flags: Vec<String> = s.keywords.iter().filter(|(_, v)| v.as_bool() == Some(on)).filter_map(|(k, _)| flag(k)).collect();
             if !flags.is_empty() {
                 state.db.modify_flags(from, &[uid], mode, &flags, None).await?;
             }
         }
-        state.db.move_message(id, target.id).await?;
-        {
-            let _g = state.db.wl().await;
-            sqlx::query("UPDATE snoozes SET woken = 1 WHERE message_id = $1").bind(id).execute(&state.db.pool).await?;
+        if !state.db.wake(id, s.until, target.id).await? {
+            continue;
         }
         crate::za::reseal_soon(state, account, crate::za::Scope::Mailbox(target.id));
         state.hub.notify(from);

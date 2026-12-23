@@ -324,7 +324,7 @@ pub async fn repair_mailbox_names(state: &State) -> Result<usize> {
                 None => state.db.rename_mailbox_keep_subscriptions(acc.id, &m.name, &name, '/').await?,
                 Some(into) => {
                     let uids: Vec<i64> = state.db.view(m.id).await?.iter().map(|e| e.uid).collect();
-                    state.db.move_messages(m.id, &uids, into.id).await?;
+                    state.db.move_messages_with(m.id, &uids, into.id, crate::snooze::OnMove::Keep).await?;
                     if into.special_use.is_empty() && !m.special_use.is_empty() {
                         state.db.set_special_use(acc.id, into.id, &m.special_use).await?;
                     }

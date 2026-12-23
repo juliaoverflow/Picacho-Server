@@ -1,7 +1,7 @@
 //! Sieve mail filtering (RFC 5228) with fileinto, reject, envelope,
 //! imap4flags, body, variables, vacation (+seconds), relational,
 //! subaddress, copy, regex, date, index, mailbox, special-use, fcc,
-//! spamtest/virustest, include and encoded-character. Scripts are managed with ManageSieve
+//! spamtest/virustest, include, encoded-character and snooze. Scripts are managed with ManageSieve
 //! (RFC 5804), JMAP (RFC 9661 SieveScript) or the account API.
 pub mod lists;
 pub mod notify;
@@ -9,6 +9,7 @@ pub mod deliver;
 pub mod interp;
 pub mod managesieve;
 pub mod parse;
+pub mod snooze;
 
 use crate::db::Db;
 use anyhow::Result;

@@ -9,6 +9,7 @@
 //! MESSAGELIMIT/SAVELIMIT, UNAUTHENTICATE, LANGUAGE and I18NLEVEL=2,
 //! LIST-METADATA, FILTERS, ANNOTATE-EXPERIMENT-1, URLAUTH=BINARY,
 //! LOGIN-REFERRALS, MAILBOX-REFERRALS, IMAPSIEVE and SCRAM (SHA-1/256/512, -PLUS).
+//! SNOOZE is offered with the live setting `imap.snooze`.
 pub mod acl;
 pub mod annotate;
 pub mod batches;
@@ -29,6 +30,7 @@ pub mod progress;
 
 use crate::db::{Account, FlagUpdate, Mailbox};
 use crate::net::Stream;
+use crate::snooze::{OnMove, Snooze};
 use crate::state::State;
 use base64::Engine;
 use fetch::Att;
@@ -169,6 +171,13 @@ enum Resp {
     Bad(String),
 }
 
+#[derive(Clone, Copy)]
+enum Filing<'a> {
+    Copy,
+    Move,
+    Snooze(&'a Snooze),
+}
+
 struct Session {
     state: State,
     conn: Conn,
@@ -296,6 +305,9 @@ impl Session {
         }
         if let Some(url) = imapsieve::server_url(&self.state) {
             c.push_str(&format!(" IMAPSIEVE={url}"));
+        }
+        if self.state.settings().imap.snooze {
+            c.push_str(" SNOOZE");
         }
         if !self.compressed {
             c.push_str(" COMPRESS=DEFLATE");
@@ -442,10 +454,13 @@ impl Session {
             Err(e) => return Ok(Resp::Bad(format!("Error in IMAP command {name}: {}", e.0))),
         };
         self.tag = tag.to_string();
+        if name == "SNOOZE" && !self.state.settings().imap.snooze {
+            return Ok(Resp::Bad("Unknown command SNOOZE.".into()));
+        }
         if self.access == crate::auth::Access::Read {
             let sub = args.first().and_then(|a| a.as_atom()).map(|a| a.to_ascii_uppercase()).unwrap_or_default();
-            let writes = matches!(name, "APPEND" | "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE" | "STORE" | "EXPUNGE" | "COPY" | "MOVE" | "REPLACE")
-                || (name == "UID" && matches!(sub.as_str(), "STORE" | "EXPUNGE" | "COPY" | "MOVE" | "REPLACE"));
+            let writes = matches!(name, "APPEND" | "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE" | "STORE" | "EXPUNGE" | "COPY" | "MOVE" | "REPLACE" | "SNOOZE")
+                || (name == "UID" && matches!(sub.as_str(), "STORE" | "EXPUNGE" | "COPY" | "MOVE" | "REPLACE" | "SNOOZE"));
             if writes {
                 return Ok(Resp::No("[NOPERM] This sign-in has read-only access.".into()));
             }
@@ -453,7 +468,7 @@ impl Session {
         let authed = self.account.is_some();
         let selected = self.sel.is_some();
         // RFC 9586 3: with UIDONLY, message sequence numbers are refused.
-        if self.uidonly && selected && matches!(name, "FETCH" | "STORE" | "COPY" | "MOVE" | "SEARCH" | "SORT" | "THREAD" | "CONVERT") {
+        if self.uidonly && selected && matches!(name, "FETCH" | "STORE" | "COPY" | "MOVE" | "SNOOZE" | "SEARCH" | "SORT" | "THREAD" | "CONVERT") {
             return Ok(Resp::Bad("[UIDREQUIRED] Use the UID form of this command.".into()));
         }
         let r = match name {
@@ -567,7 +582,7 @@ impl Session {
             "STATUS" => self.status(&args).await?,
             "APPEND" => self.append(&args).await?,
             "CHECK" | "CLOSE" | "UNSELECT" | "EXPUNGE" | "SEARCH" | "FETCH" | "STORE" | "COPY" | "MOVE" | "UID" | "SORT"
-            | "THREAD" | "REPLACE" | "CANCELUPDATE" | "UIDBATCHES" | "CONVERT"
+            | "THREAD" | "REPLACE" | "SNOOZE" | "CANCELUPDATE" | "UIDBATCHES" | "CONVERT"
                 if !selected =>
             {
                 Resp::Bad("No mailbox selected.".into())
@@ -599,6 +614,7 @@ impl Session {
             "STORE" => self.store(&args, false).await?,
             "COPY" => self.copy(&args, false, false).await?,
             "MOVE" => self.copy(&args, false, true).await?,
+            "SNOOZE" => self.snooze(&args, false).await?,
             "REPLACE" => self.replace(&args, false).await?,
             "UID" => {
                 let sub = args.first().and_then(|a| a.as_atom()).map(|a| a.to_ascii_uppercase()).unwrap_or_default();
@@ -612,6 +628,7 @@ impl Session {
                     "STORE" => self.store(rest, true).await?,
                     "COPY" => self.copy(rest, true, false).await?,
                     "MOVE" => self.copy(rest, true, true).await?,
+                    "SNOOZE" if self.state.settings().imap.snooze => self.snooze(rest, true).await?,
                     "EXPUNGE" if rest.first().and_then(|a| a.as_atom()) == Some("$") => {
                         let mut uids: Vec<i64> = self.saved.iter().copied().collect();
                         uids.sort_unstable();
@@ -1850,6 +1867,9 @@ impl Session {
         };
         if !rights.contains('i') {
             return Ok(Resp::No("[NOPERM] You may not add messages to this mailbox.".into()));
+        }
+        if self.only_snooze(&mb) {
+            return Ok(Resp::No("[CANNOT] Only SNOOZE puts messages there.".into()));
         }
         let acc = mb.account_id;
         let max = self.state.settings().limits.max_message_bytes as usize;
@@ -3473,6 +3493,117 @@ impl Session {
         if !dst_rights.contains('i') {
             return Ok(Resp::No("[NOPERM] You may not add messages to that mailbox.".into()));
         }
+        if self.only_snooze(&dst) {
+            return Ok(Resp::No("[CANNOT] Only SNOOZE puts messages there.".into()));
+        }
+        self.file_into(&idx, &limit_code, dst, if mv { Filing::Move } else { Filing::Copy }).await
+    }
+
+    /// Whether mail gets into this mailbox by SNOOZE alone
+    /// (draft-ietf-extra-email-snooze §3.1).
+    fn only_snooze(&self, mb: &Mailbox) -> bool {
+        mb.special_use == crate::snooze::ROLE && self.state.settings().imap.snooze
+    }
+
+    /// `SNOOZE set date-time [+FLAGS (..)] [-FLAGS (..)] [mailbox]`
+    /// (draft-ietf-extra-email-snooze §3.2).
+    async fn snooze(&mut self, args: &[Arg], uid: bool) -> anyhow::Result<Resp> {
+        if args.len() < 2 {
+            return Ok(Resp::Bad("Expected a message set and a time.".into()));
+        }
+        let mut idx = match self.targets(args.first(), uid) {
+            Ok(v) => v,
+            Err(r) => return Ok(r),
+        };
+        let limit_code = match self.apply_limit(&mut idx, uid, true) {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        let until = match &args[1] {
+            Arg::Str(d) => fetch::parse_internal_date(&String::from_utf8_lossy(d)),
+            _ => None,
+        };
+        let Some(until) = until else {
+            return Ok(Resp::Bad("Invalid date-time.".into()));
+        };
+        let mut rest = &args[2..];
+        let mut changes: [Vec<String>; 2] = Default::default();
+        for (item, flags) in ["+FLAGS", "-FLAGS"].into_iter().zip(&mut changes) {
+            if !rest.first().and_then(|a| a.as_atom()).is_some_and(|a| a.eq_ignore_ascii_case(item)) {
+                continue;
+            }
+            let Some(Arg::List(list)) = rest.get(1) else {
+                return Ok(Resp::Bad(format!("{item} needs a list of flags.")));
+            };
+            for f in list {
+                match f.as_atom().filter(|s| !s.eq_ignore_ascii_case("\\Recent")).and_then(canonical_flag) {
+                    Some(c) => flags.push(c),
+                    None => return Ok(Resp::Bad("Invalid flag.".into())),
+                }
+            }
+            rest = &rest[2..];
+        }
+        let back = match rest {
+            [] => None,
+            [m] => match self.mailbox_arg(Some(m)) {
+                Some(n) => Some(n),
+                None => return Ok(Resp::Bad("Invalid mailbox name.".into())),
+            },
+            _ => return Ok(Resp::Bad("Unexpected SNOOZE argument.".into())),
+        };
+        let me = self.account_id();
+        let sel = self.sel.as_ref().unwrap();
+        let owner = sel.mb.account_id;
+        // Before a snoozed mailbox is made for nothing.
+        if sel.read_only || !sel.rights.contains('t') || !sel.rights.contains('e') {
+            return Ok(Resp::No("[READ-ONLY] Mailbox is read-only.".into()));
+        }
+        if idx.iter().all(|&i| sel.view[i].expunged) {
+            return Ok(Resp::Ok("No messages snoozed.".into()));
+        }
+        let (move_to, back_rights) = match back {
+            Some(name) => {
+                if let Some(url) = self.referral_for(&name).await? {
+                    return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+                }
+                let Some((mb, rights)) = self.resolve_mb(&name).await? else {
+                    return Ok(Resp::No("[TRYCREATE] Mailbox doesn't exist.".into()));
+                };
+                if mb.account_id != owner || mb.special_use == crate::snooze::ROLE {
+                    return Ok(Resp::No("[CANNOT] Messages can't come back to that mailbox.".into()));
+                }
+                (Some(mb.id), rights)
+            }
+            None => match self.state.db.mailbox(owner, "INBOX").await? {
+                Some(mb) => (None, self.rights_on(&mb).await?),
+                None => (None, String::new()),
+            },
+        };
+        // The server moves and flags them later, so the rights are checked now.
+        if !back_rights.contains('i') {
+            return Ok(Resp::No("[NOPERM] You may not add messages to that mailbox.".into()));
+        }
+        if changes.iter().flatten().any(|f| !back_rights.contains(acl::flag_right(f))) {
+            return Ok(Resp::No("[NOPERM] You may not change these flags there.".into()));
+        }
+        let snoozed = self.state.db.mailbox_by_special(owner, crate::snooze::ROLE).await?;
+        let dst = match snoozed {
+            Some(mb) if !self.rights_on(&mb).await?.contains('i') => None,
+            Some(mb) => Some(mb),
+            None if owner != me => None,
+            None => Some(self.state.db.snoozed_mailbox(owner).await?),
+        };
+        let Some(dst) = dst else {
+            return Ok(Resp::No("[NOPERM] You may not snooze messages in that account.".into()));
+        };
+        let [add, remove] = changes;
+        let s = Snooze { until, move_to, keywords: crate::snooze::flag_changes(&add, &remove) };
+        self.file_into(&idx, &limit_code, dst, Filing::Snooze(&s)).await
+    }
+
+    /// COPY, MOVE and SNOOZE once `dst` is known to take the messages.
+    async fn file_into(&mut self, idx: &[usize], limit_code: &str, dst: Mailbox, how: Filing<'_>) -> anyhow::Result<Resp> {
+        let mv = !matches!(how, Filing::Copy);
         let acc = dst.account_id;
         let sel = self.sel.as_ref().unwrap();
         if mv && (sel.read_only || !sel.rights.contains('t') || !sel.rights.contains('e')) {
@@ -3483,7 +3614,12 @@ impl Session {
         let src_id = sel.mb.id;
         let uids: Vec<i64> = idx.iter().filter(|&&i| !sel.view[i].expunged).map(|&i| sel.view[i].uid).collect();
         if uids.is_empty() {
-            return Ok(Resp::Ok(if mv { "No messages moved." } else { "No messages copied." }.into()));
+            let done = match how {
+                Filing::Copy => "copied",
+                Filing::Move => "moved",
+                Filing::Snooze(_) => "snoozed",
+            };
+            return Ok(Resp::Ok(format!("No messages {done}.")));
         }
         // Message limit: copies, and moves into another person's mailbox.
         if (!mv || src_owner != acc) && !crate::server::message_room(&self.state, acc, uids.len() as i64).await? {
@@ -3512,9 +3648,13 @@ impl Session {
         // Within one account a move keeps each message (and its EMAILID, RFC
         // 8474); into another account's shared mailbox it's a copy and expunge.
         let in_place = mv && src_owner == acc;
+        let on_move = match how {
+            Filing::Snooze(s) => OnMove::Snooze(s),
+            _ => OnMove::Wake,
+        };
         let every = self.progress_every();
         let pairs = if in_place {
-            progress::during(&mut self.conn, &self.tag, every, self.state.db.move_messages(src_id, &uids, dst.id)).await?
+            progress::during(&mut self.conn, &self.tag, every, self.state.db.move_messages_with(src_id, &uids, dst.id, on_move)).await?
         } else {
             let (pairs, added) = progress::during(&mut self.conn, &self.tag, every, self.state.db.copy_messages(src_id, &uids, dst.id)).await?;
             self.state.db.add_usage(acc, added).await?;
@@ -3547,7 +3687,8 @@ impl Session {
                 self.state.blobs.delete_all(&blobs).await;
             }
             self.state.hub.notify(src_id);
-            return Ok(Resp::Ok(format!("{limit_code}Move completed.")));
+            let done = if matches!(how, Filing::Snooze(_)) { "Snooze" } else { "Move" };
+            return Ok(Resp::Ok(format!("{limit_code}{done} completed.")));
         }
         if !limit_code.is_empty() {
             self.conn.push(&format!("* OK {code}Copied.\r\n"));
@@ -3577,6 +3718,15 @@ impl Session {
             return Ok(Some((mb, rights)));
         }
         Ok(self.state.db.mailbox(acc, name).await?.map(|m| (m, acl::ALL_RIGHTS.to_string())))
+    }
+
+    /// Our rights on a mailbox of any account.
+    async fn rights_on(&self, mb: &Mailbox) -> anyhow::Result<String> {
+        if mb.account_id == self.account_id() {
+            return Ok(acl::ALL_RIGHTS.to_string());
+        }
+        let me = self.account.as_ref().map(|a| a.email.clone()).unwrap_or_default();
+        self.state.db.rights_for(mb.id, &me).await
     }
 
     /// SETACL, DELETEACL, GETACL, LISTRIGHTS, MYRIGHTS (RFC 4314).

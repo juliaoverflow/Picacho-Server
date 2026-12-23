@@ -325,6 +325,26 @@ async fn imapsieve_runs_the_junk_folders_script() {
 }
 
 #[tokio::test]
+async fn imapsieve_snoozes_what_is_copied_in() {
+    let s = server().await;
+    let db = &s.state.db;
+    let bob = db.account_by_email("bob@example.test").await.unwrap().unwrap();
+    db.sieve_put(bob.id, "later", "require \"snooze\"; snooze \"08:00:00\";").await.unwrap();
+    let mut c = Imap::login(s.imap, "bob@example.test").await;
+    c.cmd("CREATE Later").await;
+    c.append("INBOX", &msg("plan", "x")).await;
+    assert!(tagged_ok(&c.cmd("SETMETADATA Later (/shared/imapsieve/script \"later\")").await));
+    c.cmd("SELECT INBOX").await;
+    assert!(tagged_ok(&c.cmd("UID MOVE 1 Later").await));
+    let r = c.cmd("STATUS Later (MESSAGES)").await;
+    assert!(r.contains("MESSAGES 0"), "{r}");
+    let r = c.cmd("STATUS Snoozed (MESSAGES)").await;
+    assert!(r.contains("MESSAGES 1"), "{r}");
+    sqlx::query("UPDATE snoozes SET until = 0").execute(&db.pool).await.unwrap();
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 1);
+}
+
+#[tokio::test]
 async fn message_limit_is_reported_and_enforced() {
     let s = server().await;
     let bob = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap();

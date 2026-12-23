@@ -51,6 +51,18 @@ pub async fn store_message(
     flags: &str,
     internal_date: Option<i64>,
 ) -> Result<i64, StoreError> {
+    store_message_snoozed(state, account_id, mb, raw, flags, internal_date, None).await
+}
+
+pub async fn store_message_snoozed(
+    state: &State,
+    account_id: i64,
+    mb: &Mailbox,
+    raw: &[u8],
+    flags: &str,
+    internal_date: Option<i64>,
+    snooze: Option<&crate::snooze::Snooze>,
+) -> Result<i64, StoreError> {
     let size = raw.len() as i64;
     let account = state.db.get_account(account_id).await?;
     if let Some(a) = &account {
@@ -127,7 +139,7 @@ pub async fn store_message(
             thread_id: 0,
         },
     };
-    let inserted = state.db.insert_message(mb.id, &message).await;
+    let inserted = state.db.insert_message_snoozed(mb.id, &message, snooze).await;
     let (uid, _, _) = match inserted {
         Ok(v) => v,
         Err(e) => {

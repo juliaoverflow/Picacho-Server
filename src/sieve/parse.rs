@@ -420,6 +420,7 @@ pub const EXTENSIONS: &[&str] = &[
     "extlists",
     "redirect-dsn",
     "processcalendar",
+    "snooze",
 ];
 
 /// The string after tag `tag` among `args`.
@@ -527,6 +528,10 @@ fn validate(s: &Script, cmds: &[Command]) -> Result<(), Error> {
                     need(c, "variables")?;
                 }
             }
+            "snooze" => {
+                need(c, "snooze")?;
+                super::snooze::check(c, |ext| need(c, ext))?;
+            }
             other => return Err(Error { line: c.line, msg: format!("unknown command \"{other}\"") }),
         }
         let has_tag = |t: &str| c.args.iter().any(|a| a == &Arg::Tag(t.into()));
@@ -550,7 +555,7 @@ fn validate(s: &Script, cmds: &[Command]) -> Result<(), Error> {
         }
         // RFC 9042 §4 and §5.
         if has_tag("mailboxid") {
-            if !matches!(c.name.as_str(), "fileinto" | "vacation") {
+            if !matches!(c.name.as_str(), "fileinto" | "vacation" | "snooze") {
                 return Err(Error { line: c.line, msg: format!("{} has no :mailboxid", c.name) });
             }
             need(c, "mailboxid")?;
@@ -576,7 +581,7 @@ fn validate(s: &Script, cmds: &[Command]) -> Result<(), Error> {
         }
         // RFC 8579: `fileinto :specialuse "\\Junk" "Junk"`.
         if has_tag("specialuse") {
-            if !matches!(c.name.as_str(), "fileinto" | "vacation") {
+            if !matches!(c.name.as_str(), "fileinto" | "vacation" | "snooze") {
                 return Err(Error { line: c.line, msg: format!("{} has no :specialuse", c.name) });
             }
             need(c, "special-use")?;

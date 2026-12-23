@@ -1671,7 +1671,12 @@ pub async fn store_in(state: &State, account_id: i64, folder: &str, message: &[u
             }
         },
     };
-    match crate::server::store_message(state, account_id, &mb, message, flags, None).await {
+    store_to(state, account_id, &mb, message, flags, None).await
+}
+
+/// `store_in` for a mailbox already found, snoozed if asked.
+pub async fn store_to(state: &State, account_id: i64, mb: &crate::db::Mailbox, message: &[u8], flags: &str, snooze: Option<&crate::snooze::Snooze>) -> anyhow::Result<()> {
+    match crate::server::store_message_snoozed(state, account_id, mb, message, flags, None, snooze).await {
         Ok(_) => {
             crate::metrics::LOCAL_DELIVERIES.inc();
             Ok(())

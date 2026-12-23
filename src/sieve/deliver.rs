@@ -9,6 +9,7 @@ use std::collections::HashMap;
 pub struct Plan {
     /// Where to store the message.
     pub stores: Vec<Store>,
+    pub snoozes: Vec<super::snooze::Snooze>,
     pub redirects: Vec<Redirect>,
     pub notices: Vec<Notice>,
     pub reject: Option<String>,
@@ -41,7 +42,7 @@ const SPECIAL_USES: [&str; 7] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", 
 /// RFC 8579 §4: the owner's folder with `special_use`, else `folder`, by
 /// its stored name. With `create`, a missing `folder` is made with that
 /// special use.
-async fn special_use_folder(state: &State, account_id: i64, folder: &str, special_use: Option<&str>, create: bool) -> anyhow::Result<String> {
+pub(super) async fn special_use_folder(state: &State, account_id: i64, folder: &str, special_use: Option<&str>, create: bool) -> anyhow::Result<String> {
     let boxes = state.db.list_mailboxes(account_id).await?;
     let stored = stored_name(&boxes, folder);
     let folder = stored.as_str();
@@ -212,6 +213,10 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
             Action::Reject { reason } => plan.reject = Some(reason),
             Action::Discard => {}
             Action::Vacation(v) => plan.vacation = Some(v),
+            // Junk with no folder named stays in Junk: it would come back
+            // to INBOX.
+            Action::Snooze(s) if junk && s.folder.is_none() && s.special_use.is_none() => plan.stores.push(Store::kept(junk, s.flags)),
+            Action::Snooze(s) => plan.snoozes.push(s),
         }
     }
     if outcome.keep {
@@ -241,7 +246,7 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
     let mut seen = std::collections::BTreeSet::new();
     // Filters have seen the message; what's kept is encrypted to the owner's
     // key when they have one (forwards and replies below use the original).
-    let stored = if plan.stores.is_empty() { std::borrow::Cow::Borrowed(raw) } else { crate::encryption::for_storage(state, account_id, raw).await? };
+    let stored = if plan.stores.is_empty() && plan.snoozes.is_empty() { std::borrow::Cow::Borrowed(raw) } else { crate::encryption::for_storage(state, account_id, raw).await? };
     for store in &plan.stores {
         let folder = special_use_folder(state, account_id, &store.folder, store.special_use.as_deref(), store.create).await?;
         if !seen.insert(folder.to_ascii_lowercase()) {
@@ -249,8 +254,13 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
         }
         crate::smtp::store_in(state, account_id, &folder, &stored, &store.flags.join(" ")).await?;
     }
+    for s in &plan.snoozes {
+        let details = super::snooze::details(state, account_id, s).await?;
+        let mb = state.db.snoozed_mailbox(account_id).await?;
+        crate::smtp::store_to(state, account_id, &mb, &stored, &s.flags.join(" "), Some(&details)).await?;
+    }
     // One filed as junk isn't believed.
-    if plan.stores.iter().any(|s| s.folder != default_folder(true)) {
+    if !plan.snoozes.is_empty() || plan.stores.iter().any(|s| s.folder != default_folder(true)) {
         crate::submission_reports::received(state, account_id, raw, &stored).await;
     }
     // RFC 9228: a message that already came through here for this address
