@@ -53,7 +53,9 @@ fn objects_by_their_component() {
     assert!(jmap_kinds(&obj("vjournal")).is_empty());
     assert_eq!(jmap_kinds(&node("addressbooks/b/x.vcf", false, "", "VCARD", None)), ["ContactCard"]);
     assert_eq!(jmap_kinds(&node("addressbooks/b", true, "addressbook", "", None)), ["AddressBook"]);
-    assert!(jmap_kinds(&node("files/x", false, "", "", None)).is_empty());
+    assert_eq!(jmap_kinds(&node("files/x", false, "", "", None)), ["FileNode"]);
+    assert_eq!(jmap_kinds(&node("files/d", true, "", "", None)), ["FileNode"]);
+    assert!(jmap_kinds(&node("files", true, "files-home", "", None)).is_empty(), "the root isn't a node");
 }
 
 #[test]

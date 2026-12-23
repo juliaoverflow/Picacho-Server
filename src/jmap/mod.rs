@@ -14,6 +14,8 @@ mod compose;
 mod copy;
 mod dav;
 mod extra;
+pub(crate) mod filenode;
+mod filenode_plan;
 mod mail;
 mod mail_sharing;
 mod mailbox_query;
@@ -68,11 +70,14 @@ pub const SMIME_VERIFY: &str = "urn:ietf:params:jmap:smimeverify";
 pub const TASKS: &str = "urn:ietf:params:jmap:tasks";
 /// Fastmail's masked email addresses (aliases made on demand).
 pub const MASKED_EMAIL: &str = "https://www.fastmail.com/dev/maskedemail";
+/// Files (draft-ietf-jmap-filenode), the ones WebDAV serves.
+pub const FILENODE: &str = "urn:ietf:params:jmap:filenode";
 /// Mail the server brings back later (src/snooze.rs).
 pub const SNOOZE: &str = "urn:ietf:params:jmap:mail:snooze";
 /// Capabilities a request may name in `using`.
-const KNOWN: [&str; 18] = [
+const KNOWN: [&str; 19] = [
     SNOOZE,
+    FILENODE,
     CORE, MAIL, SUBMISSION, QUOTA, VACATION, SIEVE, BLOB, MDN, WEBSOCKET, CALENDARS, CONTACTS, PRINCIPALS, PRINCIPALS_AVAILABILITY, SMIME_VERIFY, TASKS, MASKED_EMAIL,
     push::VAPID_CAP,
 ];
@@ -267,6 +272,13 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
     if let Some(k) = push::application_server_key(&state).await {
         caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
     }
+    let files = filenode::capability(&state, &a).await.unwrap_or_else(|e| {
+        tracing::warn!("jmap: files of {}: {e:#}", a.id);
+        None
+    });
+    if files.is_some() {
+        caps[FILENODE] = json!({});
+    }
     // Accounts that share mailboxes with this one (shared.rs).
     let shared = shared::shared_accounts(&state, &a).await.unwrap_or_else(|e| {
         tracing::warn!("jmap: shared accounts of {}: {e:#}", a.id);
@@ -328,6 +340,11 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         "eventSourceUrl": format!("{base}/jmap/eventsource?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
         "state": jstate.to_string(),
     });
+    if let Some(f) = files {
+        let own = account_id(&a);
+        session["accounts"][&own]["accountCapabilities"][FILENODE] = f;
+        session["primaryAccounts"][FILENODE] = json!(own);
+    }
     for (owner, view) in &shared {
         let kinds = shared::dav_kinds(&state, owner, view).await.unwrap_or_else(|e| {
             tracing::warn!("jmap: shared collections of {}: {e:#}", owner.id);
@@ -651,6 +668,7 @@ pub(crate) const SHARED_EVERY: u64 = 3;
 const PUSH_TYPES: &[&str] = &[
     "Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission", "Identity", "Calendar", "CalendarEvent", "AddressBook", "ContactCard", "TaskList", "Task",
     "CalendarEventNotification", "TaskNotification", "ShareNotification", "MaskedEmail",
+    "FileNode",
 ];
 
 /// The StateChange `changed` map for one account. Contacts states carry the

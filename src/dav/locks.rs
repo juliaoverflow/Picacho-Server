@@ -29,7 +29,14 @@ fn lock_from(r: &sqlx::any::AnyRow) -> Lock {
     }
 }
 
-async fn all_locks(st: &State, principal: i64) -> Vec<Lock> {
+/// Whether a write to `path` needs lock `l`'s token: the lock is on the
+/// resource itself (or an ancestor with depth infinity), on its parent
+/// collection's membership, or, for subtree writes, on a descendant.
+pub fn blocks(l: &Lock, path: &str, subtree: bool) -> bool {
+    covers(l, path) || l.path == parent_of(path) || (subtree && l.path.starts_with(&format!("{path}/")))
+}
+
+pub async fn all_locks(st: &State, principal: i64) -> Vec<Lock> {
     sqlx::query("SELECT token, path, depth, exclusive, owner, expires_at FROM dav_locks WHERE principal_id = $1 AND expires_at > $2")
         .bind(principal)
         .bind(now())
@@ -231,14 +238,10 @@ pub async fn check_write(ctx: &Ctx, user: &str, path: &str, h: &HeaderMap, subtr
         }
     }
     let tokens = lists.as_ref().map(|l| submitted(l)).unwrap_or_default();
-    let parent = parent_of(path);
     let locks = all_locks(st, ctx.principal.id).await;
     let mut blocking = vec![];
     for l in &locks {
-        // The resource itself (or an ancestor with depth infinity), its parent
-        // collection's membership, or — for subtree writes — locked descendants.
-        let applies = covers(l, path) || l.path == parent || (subtree && l.path.starts_with(&format!("{path}/")));
-        if applies && !tokens.contains(&l.token) {
+        if blocks(l, path, subtree) && !tokens.contains(&l.token) {
             blocking.push(l.clone());
         }
     }

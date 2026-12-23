@@ -1342,6 +1342,29 @@ pub mod store {
         Ok(Ok(state.db.dav_node(p.id, path).await?.ok_or_else(|| anyhow::anyhow!("stored node vanished"))?))
     }
 
+    /// Store (create, or replace the content of) a file under `files/`,
+    /// with exactly `props`. Err(reason) when it's larger than a resource
+    /// may be (`TOO_LARGE`), or doesn't fit the quota.
+    pub async fn put_file(state: &State, p: &Principal, path: &str, ctype: &str, body: &[u8], props: &Map<String, Value>) -> Result<std::result::Result<Node, String>> {
+        if body.len() as u64 > state.settings().dav.max_resource_bytes {
+            return Ok(Err(TOO_LARGE.into()));
+        }
+        let existing = state.db.dav_node(p.id, path).await?;
+        let old_size = existing.as_ref().map(|n| n.size).unwrap_or(0);
+        let used = state.db.dav_principal_by_id(p.id).await?.map(|x| x.used_bytes).unwrap_or(0);
+        if p.quota_bytes > 0 && used - old_size + body.len() as i64 > p.quota_bytes {
+            return Ok(Err("overQuota".into()));
+        }
+        let key = write_blob(state, p.id, "files", path, body).await?;
+        state.db.dav_put(p.id, &NewNode { path, collection: false, kind: "", blob: &key, size: body.len() as i64, etag: &etag_of(body), ctype, props, uid: "", comp: "", dtstart: None, dtend: None }).await?;
+        if let Some(old) = &existing {
+            delete_blob(state, "files", &old.blob).await;
+        }
+        state.db.dav_usage(p.id, body.len() as i64 - old_size).await?;
+        record_change(state, p.id, path, false).await;
+        Ok(Ok(state.db.dav_node(p.id, path).await?.ok_or_else(|| anyhow::anyhow!("stored node vanished"))?))
+    }
+
     /// Remove a resource or a whole collection.
     pub async fn delete(state: &State, p: &Principal, path: &str) -> Result<bool> {
         let Some(n) = state.db.dav_node(p.id, path).await? else { return Ok(false) };
@@ -1631,7 +1654,7 @@ pub fn takes_component(n: &Node, comp: &str) -> bool {
 }
 
 /// The JMAP types a DAV node appears as, judged from the node alone
-/// (JMAP Calendars, Contacts and Tasks). A calendar is a Calendar when it
+/// (JMAP Calendars, Contacts, Tasks and FileNode). A calendar is a Calendar when it
 /// takes VEVENTs and a TaskList when it takes VTODOs, so a VJOURNAL-only
 /// one (notes) is neither; a VTODO is also a Task; VJOURNALs (notes),
 /// VAVAILABILITYs and VFREEBUSYs aren't JMAP objects at all, and neither
@@ -1650,6 +1673,7 @@ pub fn jmap_kinds(n: &Node) -> &'static [&'static str] {
         (false, _, "calendars") if n.comp.eq_ignore_ascii_case("VTODO") => &["CalendarEvent", "Task"],
         (false, _, "calendars") => &["CalendarEvent"],
         (false, _, "addressbooks") => &["ContactCard"],
+        (_, "", "files") => &["FileNode"],
         _ => &[],
     }
 }
@@ -1694,12 +1718,13 @@ async fn log_jmap_kinds(state: &State, principal: i64, id: i64, kinds: &[&str], 
 /// object is a resource, whatever bindings it has (its calendarIds name
 /// their collections), so it's logged under the resource's id: a binding
 /// coming or going while others stay is an update of the resource, for the
-/// JMAP types the others still give it.
+/// JMAP types the others still give it. Files are the exception: a FileNode
+/// has one parent, so each binding of a file is a FileNode of its own.
 pub async fn jmap_change(state: &State, principal: i64, n: &Node, op: &str) {
     state.hub.notify_dav(principal);
     let kinds = jmap_types(state, principal, n).await;
     let op = if op == "u" && n.created_at == n.updated_at { "c" } else { op };
-    if n.collection {
+    if n.collection || n.section() == "files" {
         log_jmap_kinds(state, principal, n.id, kinds, op).await;
         return;
     }
@@ -2504,7 +2529,10 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
             added += n.size;
             write_blob(st, pid, n.section(), &new_path, &data).await?
         };
-        let props = n.props.clone();
+        let mut props = n.props.clone();
+        if !mv {
+            crate::jmap::filenode::drop_role(&mut props);
+        }
         // A move keeps the resource (and so its other bindings' object);
         // a copy is a new one with an object of its own.
         let resource = if mv { Some(n.resource_id) } else { None };
@@ -2517,10 +2545,10 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
         // Remove the source rows without deleting blobs now owned by the destination.
         let gone = st.db.dav_delete(pid, src).await?;
         note_change(st, pid, src, true, false).await;
-        // JMAP: moved collections are new ones (new ids), so the old ones
-        // go; a moved object keeps its resource, and so its id, but may stop
+        // JMAP: moved collections and files are new ones (new ids), so the
+        // old ones go; a moved calendar or contact object keeps its resource, and so its id, but may stop
         // being an event or task where it went.
-        for c in gone.iter().filter(|c| c.collection) {
+        for c in gone.iter().filter(|c| c.collection || c.section() == "files") {
             log_jmap_kinds(st, pid, c.id, jmap_kinds(c), "d").await;
         }
         if !node.collection {
@@ -2570,6 +2598,15 @@ pub async fn export_into<W: std::io::Write + std::io::Seek>(state: &State, accou
     Ok(())
 }
 
+/// A folder an import made under `files/`: a new FileNode to JMAP clients,
+/// which are told of the files in it.
+async fn note_imported_folder(state: &State, principal: i64, path: &str) -> Result<()> {
+    if let Some(n) = state.db.dav_node(principal, path).await?.filter(|n| n.section() == "files") {
+        jmap_change(state, principal, &n, "c").await;
+    }
+    Ok(())
+}
+
 /// Import one `dav/<path>` zip entry for an account's principal.
 pub async fn import_entry(state: &State, account_id: i64, name: &str, data: &[u8]) -> Result<bool> {
     let Some(acc) = state.db.get_account(account_id).await? else { return Ok(false) };
@@ -2587,6 +2624,7 @@ pub async fn import_entry(state: &State, account_id: i64, name: &str, data: &[u8
                 let props = v["props"].as_object().cloned().unwrap_or_default();
                 let kind = v["kind"].as_str().unwrap_or("").to_string();
                 state.db.dav_put(p.id, &NewNode { path: &path, collection: true, kind: &kind, blob: "", size: 0, etag: "", ctype: "", props: &props, uid: "", comp: "", dtstart: None, dtend: None }).await?;
+                note_imported_folder(state, p.id, &path).await?;
             }
         }
         return Ok(false);
@@ -2612,6 +2650,7 @@ pub async fn import_entry(state: &State, account_id: i64, name: &str, data: &[u8
             };
             let e = Map::new();
             state.db.dav_put(p.id, &NewNode { path: &cur, collection: true, kind, blob: "", size: 0, etag: "", ctype: "", props: &e, uid: "", comp: "", dtstart: None, dtend: None }).await?;
+            note_imported_folder(state, p.id, &cur).await?;
         }
     }
     let section = segs[0];

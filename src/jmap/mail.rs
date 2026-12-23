@@ -40,6 +40,14 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         ctx.check_account(args)?;
         return super::masked::call(ctx, name, args).await;
     }
+    if name.starts_with("FileNode/") {
+        need(super::FILENODE)?;
+        ctx.check_account(args)?;
+        if ctx.read_only && matches!(name, "FileNode/set" | "FileNode/copy") {
+            return Err(MethodError("forbidden", "This token has read-only access.".into()));
+        }
+        return super::filenode::call(ctx, name, args).await;
+    }
     // JMAP for Calendars and Contacts, and Principals (RFC 9670).
     let dav_cap = match name.split('/').next().unwrap_or("") {
         "Calendar" | "CalendarEvent" | "ParticipantIdentity" | "CalendarEventNotification" => Some(super::CALENDARS),
@@ -1740,6 +1748,10 @@ pub async fn blob_bytes(state: &State, a: &Account, blob: &str) -> anyhow::Resul
         }
         return Ok(Some(state.blobs.get(&key).await?.to_vec()));
     }
+    // A file's content: F<resource>-<hash>.
+    if blob.starts_with('F') {
+        return super::filenode::blob_bytes(state, a, blob).await;
+    }
     // A calendar or contact resource: D<node>.
     if let Some(id) = num_id(blob, 'D') {
         let Some(p) = crate::dav::store::principal(state, a).await? else { return Ok(None) };
@@ -2189,6 +2201,7 @@ async fn quota_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
         all.push(json!({"id": "q1", "resourceType": "count", "used": count, "hardLimit": limit,
             "scope": "account", "name": "Mail messages", "types": ["Email"], "warnLimit": Value::Null, "softLimit": Value::Null}));
     }
+    all.extend(super::filenode::quota(&ctx.state, &a).await?);
     let ids = ids_arg(ctx, args)?;
     let (list, not_found): (Vec<Value>, Vec<String>) = match ids {
         None => (all, vec![]),

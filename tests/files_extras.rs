@@ -1,0 +1,578 @@
+//! JMAP files as the Picacho app uses them: attachments kept on the server
+//! and attached from it (FileNode, src/sync/jmap/filenode.rs in the app),
+//! over the same files WebDAV serves.
+use picacho_server::config::Config;
+use picacho_server::state::{AppState, State};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+
+const PW: &str = "Correct-Horse-9";
+const BOB: &str = "bob@example.test";
+const AMY: &str = "amy@example.test";
+const FILENODE: &str = "urn:ietf:params:jmap:filenode";
+
+struct Srv {
+    state: State,
+    web: SocketAddr,
+    _dir: tempfile::TempDir,
+}
+
+async fn server() -> Srv {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
+    cfg.storage.data_dir = dir.path().to_path_buf();
+    // `PICACHO_TEST_POSTGRES=postgres://user@host:port` runs these tests on
+    // PostgreSQL instead of SQLite, each in a database of its own.
+    if let Ok(admin) = std::env::var("PICACHO_TEST_POSTGRES") {
+        use sqlx::Connection;
+        let admin = admin.trim_end_matches('/');
+        let name = format!("picacho_test_{}", uuid::Uuid::new_v4().simple());
+        let mut conn = sqlx::PgConnection::connect(&format!("{admin}/postgres")).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut conn).await.unwrap();
+        cfg.storage.database.kind = picacho_server::config::DatabaseKind::Postgres;
+        cfg.storage.database.url = Some(format!("{admin}/{name}"));
+        cfg.storage.database.max_connections = 4;
+    }
+    let state = AppState::new(cfg).await.unwrap();
+    let mut s = (*state.settings()).clone();
+    s.server.setup_complete = true;
+    s.server.primary_domain = Some("example.test".into());
+    s.security.verify_inbound = false;
+    s.security.require_tls_for_auth = false;
+    state.save_settings(s).await.unwrap();
+    let d = state.db.create_domain("example.test", "local", "").await.unwrap();
+    let hash = picacho_server::auth::hash_password(PW).unwrap();
+    state.db.create_account(BOB, d, &hash, "Bob", "user", 0).await.unwrap();
+    state.db.create_account(AMY, d, &hash, "Amy", "user", 0).await.unwrap();
+    let web = picacho_server::web::serve(state.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    Srv { state, web, _dir: dir }
+}
+
+/// Someone signed in over JMAP and WebDAV.
+struct Client<'a> {
+    s: &'a Srv,
+    user: &'a str,
+    account: String,
+    http: reqwest::Client,
+}
+
+impl<'a> Client<'a> {
+    async fn new(s: &'a Srv, user: &'a str) -> Self {
+        let mut c = Client { s, user, account: String::new(), http: reqwest::Client::new() };
+        c.account = c.session().await["primaryAccounts"][FILENODE].as_str().expect("files on").to_string();
+        c
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.s.web)
+    }
+
+    async fn session(&self) -> Value {
+        self.http.get(self.url("/.well-known/jmap")).basic_auth(self.user, Some(PW)).send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn calls(&self, calls: Value) -> Vec<Value> {
+        let using = json!(["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:blob", "urn:ietf:params:jmap:quota", "urn:ietf:params:jmap:contacts", FILENODE]);
+        let r = self.http.post(self.url("/jmap/api")).basic_auth(self.user, Some(PW)).json(&json!({"using": using, "methodCalls": calls})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        v["methodResponses"].as_array().unwrap().clone()
+    }
+
+    /// One call for the account; its answer, or the method error.
+    async fn call(&self, name: &str, mut args: Value) -> Value {
+        args["accountId"] = json!(self.account);
+        let r = self.calls(json!([[name, args, "0"]])).await;
+        r[0][1].clone()
+    }
+
+    async fn upload(&self, data: &[u8]) -> String {
+        let r = self.http.post(self.url(&format!("/jmap/upload/{}/", self.account))).basic_auth(self.user, Some(PW)).header("content-type", "application/pdf").body(data.to_vec()).send().await.unwrap();
+        assert_eq!(r.status(), 201);
+        r.json::<Value>().await.unwrap()["blobId"].as_str().unwrap().to_string()
+    }
+
+    async fn download(&self, blob: &str) -> (u16, Vec<u8>) {
+        let r = self.http.get(self.url(&format!("/jmap/download/{}/{blob}/x?type=application/pdf", self.account))).basic_auth(self.user, Some(PW)).send().await.unwrap();
+        (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+    }
+
+    /// A WebDAV request on one's own files; the status and body.
+    async fn dav(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+        let mut r = self.http.request(method.parse().unwrap(), self.url(&format!("/dav/files/{}/{path}", self.user))).basic_auth(self.user, Some(PW)).body(body.to_string());
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        let r = r.send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    /// The nodes there are, by path.
+    async fn tree(&self) -> std::collections::BTreeMap<String, Value> {
+        let v = self.call("FileNode/get", json!({"ids": null})).await;
+        let list = v["list"].as_array().unwrap_or_else(|| panic!("{v}"));
+        let by_id = |id: &Value| list.iter().find(|n| n["id"] == *id);
+        list.iter()
+            .map(|n| {
+                let mut path = n["name"].as_str().unwrap().to_string();
+                let mut at = &n["parentId"];
+                while let Some(p) = by_id(at) {
+                    path = format!("{}/{path}", p["name"].as_str().unwrap());
+                    at = &p["parentId"];
+                }
+                (path, n.clone())
+            })
+            .collect()
+    }
+
+    async fn state(&self) -> String {
+        self.call("FileNode/get", json!({"ids": []})).await["state"].as_str().unwrap().to_string()
+    }
+
+    /// Make directories and files (`name/` or `name`, one level) at the top.
+    async fn make(&self, names: &[&str]) -> Vec<String> {
+        let blob = self.upload(b"text").await;
+        let mut create = json!({});
+        for (i, n) in names.iter().enumerate() {
+            create[format!("c{i}")] = match n.strip_suffix('/') {
+                Some(d) => json!({"@type": "Directory", "name": d}),
+                None => json!({"@type": "File", "name": n, "blobId": blob, "mediaType": "text/plain"}),
+            };
+        }
+        let v = self.call("FileNode/set", json!({ "create": create })).await;
+        (0..names.len()).map(|i| v["created"][format!("c{i}")]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string()).collect()
+    }
+}
+
+fn list(v: &Value) -> Vec<String> {
+    v.as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|x| x.as_str().unwrap().to_string()).collect()
+}
+
+/// *Keep on Server* and *Attach from Server Files*, call by call.
+#[tokio::test]
+async fn attachments_are_kept_and_attached() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let session = bob.session().await;
+    assert_eq!(session["capabilities"][FILENODE], json!({}));
+    let caps = &session["accounts"][&bob.account]["accountCapabilities"][FILENODE];
+    assert_eq!(caps["mayCreateTopLevelFileNode"], true);
+    assert!(caps["maxSizeFileNodeName"].as_u64().unwrap() >= 100);
+    assert!(caps["supportedNodeTypes"].as_array().unwrap().contains(&json!("File")));
+    assert!(caps["fileNodeQuerySortOptions"].as_array().unwrap().contains(&json!("modified")));
+
+    let blob = bob.upload(b"%PDF-1.7 one").await;
+    let v = bob.call("FileNode/query", json!({"filter": {"role": "documents"}, "limit": 1})).await;
+    assert_eq!(v["ids"], json!([]));
+    let attachments = json!({"create": {"d": {"@type": "Directory", "name": "Mail Attachments", "parentId": null}}});
+    let v = bob.call("FileNode/set", attachments.clone()).await;
+    let dir = v["created"]["d"]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    // The next time it's there, and the app takes its id from the error.
+    let v = bob.call("FileNode/set", attachments).await;
+    assert_eq!((&v["notCreated"]["d"]["type"], &v["notCreated"]["d"]["existingId"]), (&json!("alreadyExists"), &json!(dir)));
+
+    let keep = json!({"onExists": "rename", "create": {"f": {"@type": "File", "name": "Report.pdf", "parentId": dir, "blobId": blob, "mediaType": "application/pdf"}}});
+    let v = bob.call("FileNode/set", keep.clone()).await;
+    let made = &v["created"]["f"];
+    assert!(made["id"].is_string() && made.get("name").is_none(), "{v}");
+    assert_eq!((&made["size"], &made["executable"]), (&json!(12), &json!(false)));
+    let v = bob.call("FileNode/set", keep).await;
+    assert_eq!(v["created"]["f"]["name"], "Report (2).pdf", "{v}");
+
+    // The same files over WebDAV.
+    let (status, body) = bob.dav("GET", "Mail%20Attachments/Report%20(2).pdf", &[], "").await;
+    assert_eq!((status, body.as_str()), (200, "%PDF-1.7 one"));
+    assert_eq!(bob.dav("PUT", "Mail%20Attachments/notes.txt", &[("content-type", "text/plain; charset=utf-8")], "over WebDAV").await.0, 201);
+
+    let v = bob.call("FileNode/query", json!({"filter": {"nodeType": "File"}, "limit": 200, "sort": [{"property": "modified", "isAscending": false}]})).await;
+    assert_eq!(list(&v["ids"]).len(), 3, "{v}");
+    let v = bob.call("FileNode/get", json!({"ids": v["ids"], "properties": ["id", "name", "size", "mediaType", "blobId"]})).await;
+    let notes = v["list"].as_array().unwrap().iter().find(|n| n["name"] == "notes.txt").unwrap();
+    assert_eq!((&notes["size"], &notes["mediaType"], &notes["@type"]), (&json!(11), &json!("text/plain"), &json!("File")));
+    assert!(notes.get("parentId").is_none());
+    assert_eq!(bob.download(notes["blobId"].as_str().unwrap()).await, (200, b"over WebDAV".to_vec()));
+
+    let v = bob.call("Quota/get", json!({"ids": null})).await;
+    let q = v["list"].as_array().unwrap().iter().find(|q| q["types"].as_array().unwrap().contains(&json!("FileNode"))).unwrap();
+    assert_eq!(q["used"], 12 + 12 + 11);
+}
+
+#[tokio::test]
+async fn webdav_changes_are_seen() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let start = bob.state().await;
+    let b = &bob;
+    let since = |st: String| async move { b.call("FileNode/changes", json!({ "sinceState": st })).await };
+    assert_eq!(bob.dav("MKCOL", "d", &[], "").await.0, 201);
+    assert_eq!(bob.dav("PUT", "d/a.txt", &[], "one").await.0, 201);
+    let t = bob.tree().await;
+    let (d, a) = (t["d"]["id"].clone(), t["d/a.txt"].clone());
+    let v = since(start.clone()).await;
+    assert_eq!((&v["created"], &v["updated"], &v["destroyed"]), (&json!([d, a["id"]]), &json!([]), &json!([])));
+
+    // Other content is another blob; the file is the same node. Written in
+    // the second it was made, it's still a change to a client that has it.
+    let state = v["newState"].as_str().unwrap().to_string();
+    assert_eq!(bob.dav("PUT", "d/a.txt", &[], "two").await.0, 204);
+    let v = since(state.clone()).await;
+    assert_eq!((&v["created"], &v["updated"]), (&json!([]), &json!([a["id"]])));
+    let now = bob.tree().await["d/a.txt"].clone();
+    assert_eq!(now["id"], a["id"]);
+    assert_eq!(bob.download(now["blobId"].as_str().unwrap()).await, (200, b"two".to_vec()));
+    assert_eq!(bob.download(a["blobId"].as_str().unwrap()).await.0, 404);
+    assert_eq!(bob.dav("DELETE", "d/a.txt", &[], "").await.0, 204);
+    let v = since(state).await;
+    assert_eq!((&v["created"], &v["updated"], &v["destroyed"]), (&json!([]), &json!([]), &json!([a["id"]])));
+
+    // A WebDAV MOVE makes new nodes; both ends are told.
+    assert_eq!(bob.dav("PUT", "d/b.txt", &[], "b").await.0, 201);
+    let (state, before) = (bob.state().await, bob.tree().await);
+    let to = format!("/dav/files/{BOB}/e");
+    assert_eq!(bob.dav("MOVE", "d", &[("destination", &to)], "").await.0, 201);
+    let (v, after) = (since(state).await, bob.tree().await);
+    assert_eq!(after.keys().collect::<Vec<_>>(), ["e", "e/b.txt"]);
+    let sorted = |v: &Value| {
+        let mut l = list(v);
+        l.sort();
+        l
+    };
+    assert_eq!(sorted(&v["created"]), sorted(&json!([after["e"]["id"], after["e/b.txt"]["id"]])));
+    assert_eq!(sorted(&v["destroyed"]), sorted(&json!([before["d"]["id"], before["d/b.txt"]["id"]])));
+    let v = since(start).await;
+    assert_eq!(sorted(&v["created"]).len(), 2);
+    assert_eq!(v["destroyed"], json!([]));
+    assert_eq!(bob.call("FileNode/changes", json!({"sinceState": "nonsense"})).await["type"], "cannotCalculateChanges");
+}
+
+#[tokio::test]
+async fn nodes_are_renamed_moved_and_removed() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let ids = bob.make(&["one", "two", "d/"]).await;
+    let (one, two, d) = (&ids[0], &ids[1], &ids[2]);
+    let state = bob.state().await;
+    // Swap two names, and move one of the files into a directory made here.
+    let v = bob.call("FileNode/set", json!({
+        "create": {"n": {"@type": "Directory", "name": "new", "parentId": d}},
+        "update": {one: {"name": "two", "parentId": "#n"}, two: {"name": "one"}},
+    })).await;
+    assert_eq!((&v["notCreated"], &v["notUpdated"]), (&Value::Null, &Value::Null), "{v}");
+    let v = bob.call("FileNode/set", json!({"update": {one: {"parentId": null}, two: {"name": "x"}}})).await;
+    assert_eq!(v["notUpdated"], Value::Null, "{v}");
+    let v = bob.call("FileNode/set", json!({"update": {one: {"name": "x"}, two: {"name": "two"}}})).await;
+    assert_eq!(v["notUpdated"], Value::Null, "{v}");
+    let t = bob.tree().await;
+    assert_eq!(t.keys().collect::<Vec<_>>(), ["d", "d/new", "two", "x"]);
+    assert_eq!((&t["x"]["id"], &t["two"]["id"]), (&json!(one), &json!(two)), "nodes keep their ids");
+    assert_eq!(bob.dav("GET", "x", &[], "").await, (200, "text".into()));
+    let v = bob.call("FileNode/changes", json!({ "sinceState": state })).await;
+    assert_eq!((list(&v["created"]).len(), list(&v["updated"]).len(), list(&v["destroyed"]).len()), (1, 2, 0), "{v}");
+
+    // Into itself; not empty; whole; what isn't there.
+    let v = bob.call("FileNode/set", json!({"update": {d: {"parentId": t["d/new"]["id"]}}})).await;
+    assert_eq!(v["notUpdated"][d]["type"], "invalidProperties");
+    let v = bob.call("FileNode/set", json!({"destroy": [d, "f999999", "nonsense"]})).await;
+    assert_eq!(v["notDestroyed"][d]["type"], "nodeHasChildren", "{v}");
+    assert_eq!((&v["notDestroyed"]["f999999"]["type"], &v["notDestroyed"]["nonsense"]["type"]), (&json!("notFound"), &json!("notFound")));
+    let v = bob.call("FileNode/set", json!({"destroy": [d], "onDestroyRemoveChildren": true})).await;
+    assert_eq!(list(&v["destroyed"]), [d.clone(), t["d/new"]["id"].as_str().unwrap().to_string()]);
+    assert_eq!(bob.dav("PROPFIND", "d", &[("depth", "0")], "").await.0, 404);
+
+    // Replaced: the old node is destroyed, the new one has its name.
+    let blob = bob.upload(b"newer").await;
+    let v = bob.call("FileNode/set", json!({"onExists": "replace", "create": {"f": {"@type": "File", "name": "x", "blobId": blob}}})).await;
+    assert_eq!(v["destroyed"], json!([one]), "{v}");
+    assert_eq!(v["created"]["f"]["mediaType"], "application/octet-stream");
+    assert_eq!(bob.dav("GET", "x", &[], "").await.1, "newer");
+    // Used space follows.
+    assert_eq!(s.state.db.dav_principal(BOB).await.unwrap().unwrap().used_bytes, 4 + 5);
+}
+
+#[tokio::test]
+async fn properties_are_kept_and_checked() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let ids = bob.make(&["f.sh", "docs/"]).await;
+    let (f, d) = (&ids[0], &ids[1]);
+    let v = bob.call("FileNode/set", json!({"update": {
+        f: {"modified": "2020-01-02T03:04:05.25Z", "created": "2019-01-01T00:00:00Z", "executable": true, "mediaType": "text/x-sh"},
+        d: {"role": "documents", "isSubscribed": false, "blobId": null},
+    }})).await;
+    assert_eq!(v["notUpdated"], Value::Null, "{v}");
+    // Renaming leaves `modified` as it is (§11.1).
+    bob.call("FileNode/set", json!({"update": {f: {"name": "g.sh"}}})).await;
+    let t = bob.tree().await;
+    let g = &t["g.sh"];
+    assert_eq!((&g["modified"], &g["created"]), (&json!("2020-01-02T03:04:05.25Z"), &json!("2019-01-01T00:00:00Z")));
+    assert_eq!((&g["executable"], &g["mediaType"]), (&json!(true), &json!("text/x-sh")));
+    assert_eq!((&t["docs"]["role"], &t["docs"]["isSubscribed"]), (&json!("documents"), &json!(false)));
+    assert_eq!(bob.call("FileNode/query", json!({"filter": {"role": "documents"}})).await["ids"], json!([d]));
+    // A WebDAV copy of the directory doesn't have its role; a PUT modifies.
+    let to = format!("/dav/files/{BOB}/copy");
+    assert_eq!(bob.dav("COPY", "docs", &[("destination", &to)], "").await.0, 201);
+    assert_eq!(bob.dav("PUT", "g.sh", &[], "changed").await.0, 204);
+    let t = bob.tree().await;
+    assert_eq!(t["copy"]["role"], Value::Null);
+    assert_ne!(t["g.sh"]["modified"], json!("2020-01-02T03:04:05.25Z"));
+    assert_eq!(t["g.sh"]["executable"], true);
+
+    let blob = bob.upload(b"b").await;
+    let file = |more: Value| {
+        let mut o = json!({"@type": "File", "name": "n", "blobId": blob});
+        for (k, v) in more.as_object().unwrap() {
+            o[k] = v.clone();
+        }
+        o
+    };
+    let long = "n".repeat(256);
+    for (bad, kind) in [
+        (json!({"@type": "SymLink", "name": "n", "target": ["x"]}), "invalidProperties"),
+        (json!({"name": "n", "blobId": blob}), "invalidProperties"),
+        (json!({"@type": "Directory", "name": "n", "blobId": blob}), "invalidProperties"),
+        (json!({"@type": "File", "name": "n"}), "invalidProperties"),
+        (file(json!({"name": ".."})), "invalidProperties"),
+        (file(json!({"name": "../../etc/passwd"})), "invalidProperties"),
+        (file(json!({"name": "a/b"})), "invalidProperties"),
+        (file(json!({"name": "a\\b"})), "invalidProperties"),
+        (file(json!({"name": "a\u{0}"})), "invalidProperties"),
+        (file(json!({"name": "e\u{301}"})), "invalidProperties"),
+        (file(json!({ "name": long })), "invalidProperties"),
+        (file(json!({"parentId": f})), "invalidProperties"),
+        (file(json!({"parentId": "f999999"})), "invalidProperties"),
+        (file(json!({"parentId": "#nothing"})), "invalidProperties"),
+        (file(json!({"mediaType": "text/plain; charset=utf-8"})), "invalidProperties"),
+        (file(json!({"modified": "yesterday"})), "invalidProperties"),
+        (file(json!({"size": 99})), "invalidProperties"),
+        (file(json!({"role": "trash"})), "invalidProperties"),
+        (file(json!({"colour": "red"})), "invalidProperties"),
+        (file(json!({"id": "f1"})), "invalidProperties"),
+        (file(json!({"blobId": "u999999"})), "blobNotFound"),
+        (json!({"@type": "Directory", "name": "n", "shareWith": {"P2": {"mayRead": true}}}), "forbidden"),
+        (json!({"@type": "Directory", "name": "n", "role": "documents"}), "alreadyExists"),
+        (json!({"@type": "Directory", "name": "n", "role": "home"}), "forbidden"),
+        (json!("nonsense"), "invalidProperties"),
+    ] {
+        let v = bob.call("FileNode/set", json!({"create": {"c": bad}})).await;
+        assert_eq!(v["notCreated"]["c"]["type"], kind, "{bad}: {v}");
+    }
+    let v = bob.call("FileNode/set", json!({"update": {f: {"@type": "Directory"}, d: {"name": "other"}}})).await;
+    assert_eq!((&v["notUpdated"][f]["type"], &v["notUpdated"][d]["type"]), (&json!("invalidProperties"), &json!("forbidden")), "{v}");
+    let v = bob.call("FileNode/set", json!({"update": {f: {"name": "other"}}, "destroy": [f]})).await;
+    assert_eq!((&v["notUpdated"][f]["type"], &v["destroyed"]), (&json!("willDestroy"), &json!([f])));
+    assert_eq!(bob.call("FileNode/set", json!({"onExists": "newest"})).await["type"], "invalidArguments");
+    assert_eq!(bob.call("FileNode/get", json!({"ids": [], "properties": ["colour"]})).await["type"], "invalidArguments");
+    // Nothing of it was made.
+    assert_eq!(bob.tree().await.keys().collect::<Vec<_>>(), ["copy", "docs"]);
+}
+
+#[tokio::test]
+async fn files_are_their_owners() {
+    let s = server().await;
+    let (bob, amy) = (Client::new(&s, BOB).await, Client::new(&s, AMY).await);
+    let f = bob.make(&["secret.txt"]).await.remove(0);
+    let blob = bob.tree().await["secret.txt"]["blobId"].as_str().unwrap().to_string();
+    let upload = bob.upload(b"mine").await;
+    // Not by node id, nor by either kind of blob id, nor through his account.
+    assert_eq!(amy.call("FileNode/get", json!({"ids": [f]})).await["notFound"], json!([f]));
+    let v = amy.call("FileNode/set", json!({"update": {&f: {"name": "x"}}, "destroy": [f], "create": {
+        "a": {"@type": "File", "name": "a", "blobId": blob}, "b": {"@type": "File", "name": "b", "blobId": upload}, "c": {"@type": "Directory", "name": "c", "parentId": f},
+    }})).await;
+    assert_eq!((&v["created"], &v["updated"], &v["destroyed"]), (&Value::Null, &Value::Null, &Value::Null), "{v}");
+    assert_eq!((&v["notCreated"]["a"]["type"], &v["notCreated"]["a"]["notFound"]), (&json!("blobNotFound"), &json!([blob])));
+    assert_eq!(amy.download(&blob).await.0, 404);
+    let r = amy.calls(json!([
+        ["FileNode/get", {"accountId": bob.account, "ids": null}, "0"],
+        ["FileNode/copy", {"accountId": amy.account, "fromAccountId": bob.account, "create": {"c": {"id": f}}}, "1"],
+    ])).await;
+    assert_eq!((&r[0][1]["type"], &r[1][1]["type"]), (&json!("accountNotFound"), &json!("fromAccountNotFound")));
+    // His own blobs can be named again: the same content, under another node.
+    let v = bob.call("FileNode/set", json!({"create": {"c": {"@type": "File", "name": "again", "blobId": blob}}})).await;
+    assert_eq!(v["created"]["c"]["size"], 4, "{v}");
+
+    // A read-only token reads.
+    let acc = s.state.db.dav_principal(BOB).await.unwrap().unwrap().account_id.unwrap();
+    let (secret, hash, prefix) = picacho_server::auth::generate_token();
+    s.state.db.create_token(acc, "ro", &hash, &prefix, "jmap:read", None).await.unwrap();
+    let body = json!({"using": [FILENODE], "methodCalls": [["FileNode/get", {"accountId": bob.account, "ids": null}, "0"], ["FileNode/set", {"accountId": bob.account, "destroy": [f]}, "1"]]});
+    let v: Value = bob.http.post(bob.url("/jmap/api")).bearer_auth(&secret).json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["methodResponses"][0][1]["list"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v["methodResponses"][1][1]["type"], "forbidden");
+}
+
+#[tokio::test]
+async fn locks_and_quota_hold() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let ids = bob.make(&["held.txt", "d/"]).await;
+    let lock = "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    assert_eq!(bob.dav("LOCK", "held.txt", &[], lock).await.0, 200);
+    let blob = bob.upload(b"new").await;
+    let v = bob.call("FileNode/set", json!({"update": {&ids[0]: {"blobId": blob}}})).await;
+    assert_eq!(v["notUpdated"][&ids[0]]["type"], "forbidden", "{v}");
+    let v = bob.call("FileNode/set", json!({"destroy": [ids[0]]})).await;
+    assert_eq!(v["notDestroyed"][&ids[0]]["type"], "forbidden", "{v}");
+    let v = bob.call("FileNode/set", json!({"onExists": "replace", "create": {"c": {"@type": "File", "name": "held.txt", "blobId": blob}}})).await;
+    assert_eq!(v["notCreated"]["c"]["type"], "forbidden", "{v}");
+    assert_eq!(bob.dav("GET", "held.txt", &[], "").await.1, "text");
+
+    let mut p = s.state.db.dav_principal(BOB).await.unwrap().unwrap();
+    p.quota_bytes = 10;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+    let big = bob.upload(b"1234567").await;
+    let make = json!({"create": {"c": {"@type": "File", "name": "big", "parentId": ids[1], "blobId": big}}});
+    let v = bob.call("FileNode/set", make.clone()).await;
+    assert_eq!(v["notCreated"]["c"]["type"], "overQuota", "{v}");
+    p.quota_bytes = 11;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+    assert!(bob.call("FileNode/set", make).await["created"]["c"]["id"].is_string());
+    assert_eq!(s.state.db.dav_principal(BOB).await.unwrap().unwrap().used_bytes, 11);
+}
+
+#[tokio::test]
+async fn queries_filter_sort_and_follow() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    for (path, body) in [("d/", ""), ("d/e/", ""), ("d/e/deep.TXT", "needle in the hay"), ("d/a.txt", "a"), ("b.pdf", "%PDF needle"), ("C.txt", "ccc")] {
+        let r = match path.strip_suffix('/') {
+            Some(dir) => bob.dav("MKCOL", dir, &[], "").await,
+            None => bob.dav("PUT", path, &[("content-type", if path.ends_with("pdf") { "application/pdf" } else { "text/plain" })], body).await,
+        };
+        assert_eq!(r.0, 201);
+    }
+    let t = bob.tree().await;
+    let id = |p: &str| t[p]["id"].clone();
+    let names = |v: Value| -> Vec<String> { list(&v["ids"]).iter().map(|i| t.iter().find(|(_, n)| n["id"] == json!(i)).unwrap().0.clone()).collect() };
+    let q = |filter: Value, more: Value| {
+        let mut a = json!({"filter": filter, "sort": [{"property": "name"}]});
+        for (k, v) in more.as_object().unwrap() {
+            a[k] = v.clone();
+        }
+        bob.call("FileNode/query", a)
+    };
+    for (filter, want) in [
+        (json!(null), vec!["d/a.txt", "b.pdf", "C.txt", "d", "d/e/deep.TXT", "d/e"]),
+        (json!({"isTopLevel": true}), vec!["b.pdf", "C.txt", "d"]),
+        (json!({"parentId": id("d")}), vec!["d/a.txt", "d/e"]),
+        (json!({"ancestorId": id("d")}), vec!["d/a.txt", "d/e/deep.TXT", "d/e"]),
+        (json!({"descendantId": id("d/e/deep.TXT")}), vec!["d", "d/e"]),
+        (json!({"nodeType": "Directory"}), vec!["d", "d/e"]),
+        (json!({"nameMatch": "*.txt"}), vec!["d/a.txt", "C.txt", "d/e/deep.TXT"]),
+        (json!({"mediaTypeMatch": "application/*"}), vec!["b.pdf"]),
+        (json!({"name": "C.txt"}), vec!["C.txt"]),
+        (json!({"minSize": 3, "maxSize": 11}), vec!["C.txt"]),
+        (json!({"blobId": t["C.txt"]["blobId"]}), vec!["C.txt"]),
+        (json!({"body": "Needle"}), vec!["d/e/deep.TXT"]),
+        (json!({"text": "PDF"}), vec!["b.pdf"]),
+        (json!({"modifiedBefore": "2020-01-01T00:00:00Z"}), vec![]),
+        (json!({"operator": "NOT", "conditions": [{"nodeType": "Directory"}, {"nameMatch": "*.txt"}]}), vec!["b.pdf"]),
+        (json!({"parentId": "f999999"}), vec![]),
+    ] {
+        assert_eq!(names(q(filter.clone(), json!({})).await), want, "{filter}");
+    }
+    assert_eq!(names(q(json!({}), json!({"depth": 0})).await), ["b.pdf", "C.txt", "d"]);
+    assert_eq!(names(q(json!({}), json!({"sort": [{"property": "tree"}]})).await), ["b.pdf", "C.txt", "d", "d/a.txt", "d/e", "d/e/deep.TXT"]);
+    let v = q(json!({}), json!({"position": -2, "limit": 1, "calculateTotal": true})).await;
+    assert_eq!((&v["position"], &v["total"], names(v.clone())), (&json!(4), &json!(6), vec!["d/e/deep.TXT".to_string()]));
+    assert_eq!(names(q(json!({}), json!({"anchor": id("C.txt"), "anchorOffset": -1, "limit": 2})).await), ["b.pdf", "C.txt"]);
+    for (args, error) in [
+        (json!({"filter": {"shoeSize": 9}}), "unsupportedFilter"),
+        (json!({"filter": {"isTopLevel": "yes"}}), "invalidArguments"),
+        (json!({"sort": [{"property": "shoeSize"}]}), "unsupportedSort"),
+        (json!({"anchor": "f999999"}), "anchorNotFound"),
+        (json!({"limit": -1}), "invalidArguments"),
+    ] {
+        assert_eq!(bob.call("FileNode/query", args.clone()).await["type"], error, "{args}");
+    }
+
+    // Followed from the change log, but for queries on where nodes are.
+    let texts = json!({"nameMatch": "*.txt"});
+    let v = q(texts.clone(), json!({})).await;
+    assert_eq!(v["canCalculateChanges"], true);
+    let since = v["queryState"].clone();
+    assert_eq!(bob.dav("PUT", "aa.txt", &[], "x").await.0, 201);
+    assert_eq!(bob.dav("DELETE", "C.txt", &[], "").await.0, 204);
+    let v = bob.call("FileNode/queryChanges", json!({"filter": texts, "sort": [{"property": "name"}], "sinceQueryState": since})).await;
+    let new = bob.tree().await["aa.txt"]["id"].clone();
+    assert_eq!(v["added"], json!([{"id": new, "index": 1}]), "{v}");
+    assert!(v["removed"].as_array().unwrap().contains(&id("C.txt")));
+    let beneath = json!({"ancestorId": id("d")});
+    assert_eq!(q(beneath.clone(), json!({})).await["canCalculateChanges"], false);
+    assert_eq!(bob.call("FileNode/queryChanges", json!({"filter": beneath, "sinceQueryState": since})).await["type"], "cannotCalculateChanges");
+
+    let v = bob.call("FileNode/get", json!({"ids": [id("d/e/deep.TXT")], "properties": ["name"], "fetchParents": true})).await;
+    assert_eq!(v["list"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect::<Vec<_>>(), ["deep.TXT", "e", "d"]);
+}
+
+#[tokio::test]
+async fn trees_are_copied() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let d = bob.make(&["d/"]).await.remove(0);
+    assert_eq!(bob.dav("PUT", "d/a.txt", &[], "a").await.0, 201);
+    assert_eq!(bob.dav("MKCOL", "d/e", &[], "").await.0, 201);
+    assert_eq!(bob.dav("PUT", "d/e/b.txt", &[], "b").await.0, 201);
+    bob.call("FileNode/set", json!({"update": {&d: {"role": "documents", "modified": "2020-01-01T00:00:00Z"}}})).await;
+    let copy = |args: Value| {
+        let mut a = args;
+        a["fromAccountId"] = json!(bob.account);
+        bob.call("FileNode/copy", a)
+    };
+    let v = copy(json!({"create": {"c": {"id": d}}})).await;
+    assert_eq!(v["notCreated"]["c"]["type"], "alreadyExists", "{v}");
+    let v = copy(json!({"create": {"c": {"id": d, "parentId": d}}})).await;
+    assert_eq!(v["notCreated"]["c"]["type"], "invalidProperties", "{v}");
+    let v = copy(json!({"onExists": "rename", "create": {"c": {"id": d}}})).await;
+    assert!(v["created"]["c"]["id"].is_string(), "{v}");
+    let t = bob.tree().await;
+    assert_eq!(t.keys().collect::<Vec<_>>(), ["d", "d (2)", "d (2)/a.txt", "d (2)/e", "d (2)/e/b.txt", "d/a.txt", "d/e", "d/e/b.txt"]);
+    assert_eq!((&t["d (2)"]["role"], &t["d (2)"]["modified"]), (&Value::Null, &json!("2020-01-01T00:00:00Z")));
+    // A copy that ends the original is a move, here into another name.
+    let from = t["d (2)"]["id"].clone();
+    let r = bob.calls(json!([["FileNode/copy", {"accountId": bob.account, "fromAccountId": bob.account, "onSuccessDestroyOriginal": true, "create": {"c": {"id": from, "name": "moved"}}}, "0"]])).await;
+    assert_eq!((&r[1][0], r[1][1]["destroyed"].as_array().map(Vec::len)), (&json!("FileNode/set"), Some(4)), "{r:?}");
+    let t = bob.tree().await;
+    assert!(t.contains_key("moved/e/b.txt") && !t.contains_key("d (2)"));
+    assert_eq!(s.state.db.dav_principal(BOB).await.unwrap().unwrap().used_bytes, 4);
+}
+
+/// Two apps saving at once: each file is kept, under its own name.
+#[tokio::test]
+async fn saving_at_once_loses_nothing() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let blobs = futures::future::join_all((0..6).map(|i| bob.upload(if i % 2 == 0 { b"even" } else { b"odd" }))).await;
+    let saves = blobs.iter().map(|b| bob.call("FileNode/set", json!({"onExists": "rename", "create": {"f": {"@type": "File", "name": "same.txt", "blobId": b}}})));
+    let made = futures::future::join_all(saves).await;
+    assert!(made.iter().all(|v| v["created"]["f"]["id"].is_string()), "{made:?}");
+    assert_eq!(bob.tree().await.len(), 6);
+}
+
+#[tokio::test]
+async fn changes_are_pushed() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let r = bob.http.get(bob.url("/jmap/eventsource?types=FileNode&closeafter=state&ping=0")).basic_auth(BOB, Some(PW)).send().await.unwrap();
+    assert_eq!(bob.dav("PUT", "a.txt", &[], "a").await.0, 201);
+    let events = tokio::time::timeout(std::time::Duration::from_secs(20), r.text()).await.unwrap().unwrap();
+    assert!(events.contains("\"FileNode\":"), "{events}");
+}
+
+/// The longest path taken is one PostgreSQL's indexes hold.
+#[tokio::test]
+async fn long_paths_are_stored_or_refused() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let name = || (0..8).map(|_| uuid::Uuid::new_v4().simple().to_string()).collect::<String>()[..255].to_string();
+    let mut create = json!({});
+    for i in 0..5 {
+        let parent = if i == 0 { Value::Null } else { json!(format!("#c{}", i - 1)) };
+        create[format!("c{i}")] = json!({"@type": "Directory", "name": name(), "parentId": parent});
+    }
+    let v = bob.call("FileNode/set", json!({ "create": create })).await;
+    assert!(v["notCreated"].is_null(), "{v}");
+    let last = v["created"]["c4"]["id"].as_str().unwrap();
+    let v = bob.call("FileNode/set", json!({"create": {"fits": {"@type": "Directory", "name": &name()[..14], "parentId": last}, "not": {"@type": "Directory", "name": name(), "parentId": last}}})).await;
+    assert!(v["created"]["fits"]["id"].is_string(), "{v}");
+    assert_eq!(v["notCreated"]["not"]["type"], "invalidProperties", "{v}");
+}
