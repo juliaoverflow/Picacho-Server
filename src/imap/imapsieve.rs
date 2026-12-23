@@ -68,6 +68,8 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
     let boxes = state.db.list_mailboxes(owner).await?;
     let folders: Vec<String> = boxes.iter().flat_map(|m| super::utf7::script_names(&m.name)).collect();
     let special_uses: Vec<(String, String)> = boxes.iter().flat_map(|m| super::utf7::script_names(&m.name).into_iter().flat_map(|n| m.special_use.split_whitespace().map(move |u| (n.clone(), u.to_string())))).collect();
+    let ids: Vec<(String, String)> = boxes.iter().map(|m| (format!("m{}", m.id), m.name.clone())).collect();
+    let book = if script.requires.iter().any(|r| r == "extlists") { crate::sieve::lists::address_book(state, owner).await? } else { None };
     let real = state.db.mailbox_by_id(mb.id).await?.unwrap_or_else(|| mb.clone());
     let lo = *uids.iter().min().unwrap_or(&0);
     let hi = *uids.iter().max().unwrap_or(&0);
@@ -93,7 +95,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
         }
         let before: Vec<String> = crate::imap::flags_without_recent(&row.flags).split_whitespace().map(String::from).collect();
         let raw_owned = raw.to_vec();
-        let (f2, s2, sc) = (folders.clone(), special_uses.clone(), script.clone());
+        let (f2, s2, sc, ids, book) = (folders.clone(), special_uses.clone(), script.clone(), ids.clone(), book.clone());
         let initial = before.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let text = crate::sieve::deliver::body_text(&raw_owned);
@@ -112,6 +114,9 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                 now: chrono::Utc::now(),
                 environment,
                 initial_flags: initial,
+                mailbox_ids: ids,
+                address_book: book,
+                calendar: None,
             };
             interp::run(&sc, &env)
         })
@@ -153,8 +158,13 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                     }
                     state.hub.notify(dst.id);
                 }
-                Action::Redirect { addr } => {
-                    crate::queue::enqueue(state, &user.email, std::slice::from_ref(&addr), &raw, "").await?;
+                Action::Redirect(r) => {
+                    crate::queue::enqueue_ext(state, &user.email, std::slice::from_ref(&r.addr), &raw, "", &r.dsn(), false).await?;
+                }
+                Action::Notify(n) => {
+                    if let Err(e) = crate::sieve::notify::send(state, owner, &user.email, &crate::sieve::deliver::headers(&raw), &n).await {
+                        state.event("warn", "sieve", &format!("imapsieve: account {owner}: notify: {e:#}"));
+                    }
                 }
                 Action::Discard => keep = false,
                 Action::Reject { .. } | Action::Vacation(_) => {

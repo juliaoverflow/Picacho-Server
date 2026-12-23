@@ -1,6 +1,6 @@
 //! Local delivery through Sieve: decide where a message goes (plan), then
 //! do it (execute): store, redirect, reject, discard and vacation replies.
-use super::interp::{self, Action, Env, Vacation};
+use super::interp::{self, Action, Env, Notice, Redirect, Vacation};
 use crate::imap::utf7::{script_names, stored_name};
 use crate::state::State;
 use std::collections::HashMap;
@@ -9,7 +9,8 @@ use std::collections::HashMap;
 pub struct Plan {
     /// Where to store the message.
     pub stores: Vec<Store>,
-    pub redirects: Vec<String>,
+    pub redirects: Vec<Redirect>,
+    pub notices: Vec<Notice>,
     pub reject: Option<String>,
     pub vacation: Option<Vacation>,
     /// Account address the message arrived for (vacation From).
@@ -103,7 +104,8 @@ fn spamtest(state: &State, hdrs: &[(String, String)]) -> u8 {
     (1.0 + (score.max(0.0) / reject * 9.0).round().min(9.0)) as u8
 }
 
-pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw: &[u8], junk: bool) -> Plan {
+/// `author`: the From address, where it's vouched for (`dav::imip::Mail`).
+pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw: &[u8], junk: bool, author: Option<&str>) -> Plan {
     let mut plan = Plan { rcpt: rcpt.to_string(), ..Default::default() };
     let active = state.db.sieve_active(account_id).await.ok().flatten();
     let vac = state.db.vacation(account_id).await.unwrap_or_default();
@@ -135,14 +137,42 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
     let special_uses: Vec<(String, String)> =
         mailboxes.iter().flat_map(|m| script_names(&m.name).into_iter().flat_map(|n| m.special_use.split_whitespace().map(move |u| (n.clone(), u.to_string())))).collect();
     let folders: Vec<String> = mailboxes.iter().flat_map(|m| script_names(&m.name)).collect();
+    let mailbox_ids: Vec<(String, String)> = mailboxes.iter().map(|m| (format!("m{}", m.id), m.name.clone())).collect();
+    let address_book = if script.requires.iter().any(|r| r == "extlists") {
+        super::lists::address_book(state, account_id).await.unwrap_or_else(|e| {
+            tracing::warn!("sieve: address book of account {account_id}: {e:#}");
+            None
+        })
+    } else {
+        None
+    };
     let raw_owned = raw.to_vec();
     let hdrs = headers(raw);
     let spam = spamtest(state, &hdrs);
     let virus = if hdrs.iter().any(|(n, _)| n == "x-spam-status") { 1 } else { 0 };
     let envelope_from = sender.to_string();
     let envelope_to = rcpt.to_string();
+    let (envelope_to_calendar, address_book_calendar) = (envelope_to.clone(), address_book.clone());
+    let (st, author, runtime) = (state.clone(), author.map(String::from), tokio::runtime::Handle::current());
     let outcome = tokio::task::spawn_blocking(move || {
         let text = body_text(&raw_owned);
+        // `:outcome` is for the rest of the script, so it's done here.
+        let calendar = |how: &interp::ProcessCalendar| {
+            let mail = crate::dav::imip::Mail { raw: &raw_owned, rcpt: &envelope_to_calendar, junk, author: author.as_deref() };
+            let organizers = if how.known_organizers { address_book_calendar.as_deref() } else { None };
+            match runtime.block_on(crate::dav::imip::process(&st, account_id, &mail, how, organizers)) {
+                Ok((outcome, reason)) => {
+                    if !reason.is_empty() {
+                        tracing::debug!("processcalendar for account {account_id}: {outcome}: {reason}");
+                    }
+                    (outcome.to_string(), reason)
+                }
+                Err(e) => {
+                    tracing::warn!("processcalendar for account {account_id}: {e:#}");
+                    ("error".to_string(), "server error".to_string())
+                }
+            }
+        };
         let env = Env {
             headers: hdrs,
             body_text: &text,
@@ -158,6 +188,9 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
             now: chrono::Utc::now(),
             environment: [("location".to_string(), "MDA".to_string()), ("phase".to_string(), "during".to_string())].into_iter().collect(),
             initial_flags: vec![],
+            mailbox_ids,
+            address_book,
+            calendar: Some(&calendar),
         };
         interp::run(&script, &env)
     })
@@ -174,7 +207,8 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
         match a {
             Action::FileInto { folder, flags, create, special_use } => plan.stores.push(Store { folder, flags, special_use, create }),
             Action::Keep { flags } => plan.stores.push(Store::kept(junk, flags)),
-            Action::Redirect { addr } => plan.redirects.push(addr),
+            Action::Redirect(r) => plan.redirects.push(r),
+            Action::Notify(n) => plan.notices.push(n),
             Action::Reject { reason } => plan.reject = Some(reason),
             Action::Discard => {}
             Action::Vacation(v) => plan.vacation = Some(v),
@@ -221,9 +255,17 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
     if looping && !plan.redirects.is_empty() {
         state.event("warn", "sieve", &format!("account {account_id}: not forwarding a message that already came through for {} (loop)", plan.rcpt));
     }
-    for addr in plan.redirects.iter().filter(|_| !looping) {
+    for r in plan.redirects.iter().filter(|_| !looping) {
         let env_from = if sender.is_empty() { String::new() } else { crate::smtp::delivery::srs_forward(state, sender).await };
-        crate::queue::enqueue(state, &env_from, std::slice::from_ref(addr), raw, "").await?;
+        crate::queue::enqueue_ext(state, &env_from, std::slice::from_ref(&r.addr), raw, "", &r.dsn(), false).await?;
+    }
+    if !looping && !plan.notices.is_empty() {
+        let hdrs = headers(raw);
+        for n in &plan.notices {
+            if let Err(e) = super::notify::send(state, account_id, sender, &hdrs, n).await {
+                state.event("warn", "sieve", &format!("account {account_id}: notify: {e:#}"));
+            }
+        }
     }
     if let Some(reason) = &plan.reject {
         if !sender.is_empty() {
@@ -340,7 +382,7 @@ async fn vacation_reply(state: &State, account_id: i64, sender: &str, rcpt: &str
     Ok(())
 }
 
-fn encode_header(s: &str) -> String {
+pub(super) fn encode_header(s: &str) -> String {
     use base64::Engine;
     if s.is_ascii() {
         s.to_string()

@@ -415,7 +415,26 @@ pub const EXTENSIONS: &[&str] = &[
     "imapsieve",
     "mime",
     "foreverypart",
+    "mailboxid",
+    "enotify",
+    "extlists",
+    "redirect-dsn",
+    "processcalendar",
 ];
+
+/// The string after tag `tag` among `args`.
+fn tag_string<'a>(args: &'a [Arg], tag: &str) -> Option<&'a str> {
+    let at = args.iter().position(|a| a == &Arg::Tag(tag.into()))?;
+    match args.get(at + 1) {
+        Some(Arg::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// `redirect :notify` (RFC 6009 §6): NEVER, or a list of the others.
+pub fn valid_notify(v: &str) -> bool {
+    v.eq_ignore_ascii_case("NEVER") || v.split(',').all(|w| ["SUCCESS", "FAILURE", "DELAY"].iter().any(|x| x.eq_ignore_ascii_case(w)))
+}
 
 /// A special-use attribute (RFC 6154): `\` followed by an IMAP atom.
 pub fn valid_special_use(s: &str) -> bool {
@@ -483,11 +502,61 @@ fn validate(s: &Script, cmds: &[Command]) -> Result<(), Error> {
                 }
             }
             "break" => need(c, "foreverypart")?,
+            // RFC 5435 §3.
+            "notify" => {
+                need(c, "enotify")?;
+                match c.args.last() {
+                    Some(Arg::Str(m)) if m.contains("${") || super::notify::mailto(m).is_some() => {}
+                    _ => return Err(Error { line: c.line, msg: "notify needs a mailto: address".into() }),
+                }
+                if tag_string(&c.args, "importance").is_some_and(|i| !i.contains("${") && !["1", "2", "3"].contains(&i)) {
+                    return Err(Error { line: c.line, msg: ":importance is \"1\", \"2\" or \"3\"".into() });
+                }
+            }
+            // RFC 9671 §4.
+            "processcalendar" => {
+                need(c, "processcalendar")?;
+                let has = |t: &str| c.args.iter().any(|a| a == &Arg::Tag(t.into()));
+                if has("updatesonly") && has("calendarid") {
+                    return Err(Error { line: c.line, msg: ":updatesonly and :calendarid don't go together".into() });
+                }
+                if has("organizers") {
+                    need(c, "extlists")?;
+                }
+                if has("outcome") || has("reason") {
+                    need(c, "variables")?;
+                }
+            }
             other => return Err(Error { line: c.line, msg: format!("unknown command \"{other}\"") }),
         }
         let has_tag = |t: &str| c.args.iter().any(|a| a == &Arg::Tag(t.into()));
         if has_tag("copy") {
             need(c, "copy")?;
+        }
+        if c.name == "redirect" {
+            if has_tag("notify") || has_tag("ret") {
+                need(c, "redirect-dsn")?;
+            }
+            let bad = |tag: &str, ok: &dyn Fn(&str) -> bool| has_tag(tag) && !tag_string(&c.args, tag).is_some_and(|v| v.contains("${") || ok(v));
+            if bad("notify", &valid_notify) || bad("ret", &|v| ["FULL", "HDRS"].iter().any(|r| r.eq_ignore_ascii_case(v))) {
+                return Err(Error { line: c.line, msg: "redirect :notify or :ret has a value it can't".into() });
+            }
+            if has_tag("list") {
+                need(c, "extlists")?;
+            }
+        }
+        if has_tag("encodeurl") {
+            need(c, "enotify")?;
+        }
+        // RFC 9042 §4 and §5.
+        if has_tag("mailboxid") {
+            if !matches!(c.name.as_str(), "fileinto" | "vacation") {
+                return Err(Error { line: c.line, msg: format!("{} has no :mailboxid", c.name) });
+            }
+            need(c, "mailboxid")?;
+            if has_tag("specialuse") {
+                return Err(Error { line: c.line, msg: ":mailboxid and :specialuse don't go together".into() });
+            }
         }
         if has_tag("flags") && matches!(c.name.as_str(), "fileinto" | "vacation") {
             need(c, "imap4flags")?;
@@ -502,8 +571,8 @@ fn validate(s: &Script, cmds: &[Command]) -> Result<(), Error> {
                 return Err(Error { line: c.line, msg: format!("{} has no :fcc", c.name) });
             }
             need(c, "fcc")?;
-        } else if c.name == "vacation" && ["create", "flags", "specialuse"].iter().any(|t| has_tag(t)) {
-            return Err(Error { line: c.line, msg: "vacation :create, :flags and :specialuse need :fcc".into() });
+        } else if c.name == "vacation" && ["create", "flags", "specialuse", "mailboxid"].iter().any(|t| has_tag(t)) {
+            return Err(Error { line: c.line, msg: "vacation :create, :flags, :specialuse and :mailboxid need :fcc".into() });
         }
         // RFC 8579: `fileinto :specialuse "\\Junk" "Junk"`.
         if has_tag("specialuse") {
@@ -548,6 +617,9 @@ fn validate_test(s: &Script, t: &Test) -> Result<(), Error> {
         "spamtest" => need("spamtest")?,
         "virustest" => need("virustest")?,
         "environment" => need("environment")?,
+        "mailboxidexists" => need("mailboxid")?,
+        "valid_notify_method" | "notify_method_capability" => need("enotify")?,
+        "valid_ext_list" => need("extlists")?,
         other => return Err(Error { line: t.line, msg: format!("unknown test \"{other}\"") }),
     }
     for a in &t.args {
@@ -557,6 +629,21 @@ fn validate_test(s: &Script, t: &Test) -> Result<(), Error> {
                 "value" | "count" => need("relational")?,
                 "user" | "detail" => need("subaddress")?,
                 "index" | "last" => need("index")?,
+                // RFC 6134 §2.2: in these tests, without a comparator, and
+                // for lists there are.
+                "list" => {
+                    need("extlists")?;
+                    let bad = |msg: &str| Err(Error { line: t.line, msg: msg.into() });
+                    if !matches!(t.name.as_str(), "address" | "envelope" | "header" | "string") {
+                        return bad(&format!("{} has no :list", t.name));
+                    }
+                    if t.args.contains(&Arg::Tag("comparator".into())) {
+                        return bad(":list and :comparator don't go together");
+                    }
+                    if t.args.last().and_then(|a| a.strings()).is_some_and(|l| l.iter().any(|n| !n.contains("${") && !super::lists::known(n))) {
+                        return bad("no such list; there's \":addrbook:default\"");
+                    }
+                }
                 "mime" | "anychild" | "type" | "subtype" | "contenttype" | "param" if matches!(t.name.as_str(), "header" | "address" | "exists") => need("mime")?,
                 _ => {}
             }

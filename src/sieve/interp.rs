@@ -10,11 +10,54 @@ pub enum Action {
     /// wins over `folder`, which is the fallback.
     FileInto { folder: String, flags: Vec<String>, create: bool, special_use: Option<String> },
     Keep { flags: Vec<String> },
-    Redirect { addr: String },
+    Redirect(Redirect),
     Reject { reason: String },
     Discard,
     Vacation(Vacation),
+    Notify(Notice),
 }
+
+/// `redirect`, with what RFC 6009 has it ask of the next server.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Redirect {
+    pub addr: String,
+    pub notify: Option<String>,
+    pub ret: Option<String>,
+}
+
+impl Redirect {
+    /// Its envelope parameters (RFC 3461).
+    pub fn dsn(&self) -> crate::outbound::Dsn {
+        let mut d = crate::outbound::Dsn { ret: self.ret.clone().unwrap_or_default(), ..Default::default() };
+        if let Some(n) = &self.notify {
+            d.rcpts.insert(self.addr.clone(), crate::outbound::RcptDsn { notify: n.clone(), ..Default::default() });
+        }
+        d
+    }
+}
+
+/// `notify` (RFC 5435).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Notice {
+    pub method: String,
+    pub message: Option<String>,
+    pub importance: Option<u8>,
+}
+
+/// `processcalendar` (RFC 9671).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProcessCalendar {
+    pub allow_public: bool,
+    pub addresses: Vec<String>,
+    pub updates_only: bool,
+    pub calendar: Option<String>,
+    pub delete_cancelled: bool,
+    /// Only what organizers in the address book send.
+    pub known_organizers: bool,
+}
+
+/// Runs a [`ProcessCalendar`]: its outcome and the reason.
+pub type CalendarRunner<'a> = &'a dyn Fn(&ProcessCalendar) -> (String, String);
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Vacation {
@@ -65,6 +108,13 @@ pub struct Env<'a> {
     /// The message's flags before the script (IMAPSIEVE): imap4flags
     /// starts from them.
     pub initial_flags: Vec<String>,
+    /// (MAILBOXID, stored name) of the account's folders (RFC 9042).
+    pub mailbox_ids: Vec<(String, String)>,
+    /// The addresses in the account's address books, for scripts that use
+    /// `extlists`; `None` where they can't be read.
+    pub address_book: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    /// Puts calendar data in the account's calendar, where mail arrives.
+    pub calendar: Option<CalendarRunner<'a>>,
 }
 
 pub struct Outcome {
@@ -89,6 +139,7 @@ struct Run<'a, 'e> {
     included: BTreeSet<String>,
     depth: usize,
     returned: bool,
+    calendar_done: bool,
     /// The message's MIME parts in depth-first order, the message itself
     /// first (RFC 5703; filled when the script requires mime/foreverypart).
     parts: Vec<MimePart>,
@@ -140,6 +191,8 @@ fn header_params(v: &str) -> Vec<(String, String)> {
 
 const MAX_STEPS: usize = 100_000;
 const MAX_ACTIONS: usize = 64;
+/// Addresses `redirect :list` sends to.
+const MAX_LIST_REDIRECTS: usize = 8;
 
 pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
     let mut r = Run {
@@ -155,6 +208,7 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         included: BTreeSet::new(),
         depth: 0,
         returned: false,
+        calendar_done: false,
         parts: if script.requires.iter().any(|r| r == "mime" || r == "foreverypart") { mime_parts(env.raw) } else { vec![] },
         cur: None,
         loops: vec![],
@@ -188,6 +242,8 @@ enum MatchType {
     Regex,
     Value(String),
     Count(String),
+    /// RFC 6134: in an external list.
+    List,
 }
 
 struct Opts {
@@ -213,6 +269,7 @@ fn opts(args: &[Arg], with_value: &[&str]) -> Opts {
                     "contains" => o.mtype = MatchType::Contains,
                     "matches" => o.mtype = MatchType::Matches,
                     "regex" => o.mtype = MatchType::Regex,
+                    "list" => o.mtype = MatchType::List,
                     "value" | "count" => {
                         let op = match args.get(i + 1) {
                             Some(Arg::Str(s)) => s.to_ascii_lowercase(),
@@ -360,7 +417,7 @@ fn match_one(o: &Opts, value: &str, key: &str, caps: &mut Vec<String>) -> bool {
             }
         }
         MatchType::Value(op) => relational(op, compare(o.comparator, value, key)),
-        MatchType::Count(_) => false,
+        MatchType::Count(_) | MatchType::List => false,
     }
 }
 
@@ -643,7 +700,7 @@ impl Run<'_, '_> {
                 let keys = self.strs(o.positional.get(1));
                 let mut vals = self.mime_values(&o, &names);
                 self.apply_index(&o, &mut vals);
-                match_any(&o, &vals, &keys, &mut caps)
+                self.matching(&o, &vals, &keys, &mut caps)?
             }
             "address" | "envelope" => {
                 let o = opts(&t.args, &["index", "param"]);
@@ -667,7 +724,7 @@ impl Run<'_, '_> {
                     .iter()
                     .filter_map(|a| if a.is_empty() && o.part != "all" { None } else { address_part(a, &o.part) })
                     .collect();
-                match_any(&o, &parts, &keys, &mut caps)
+                self.matching(&o, &parts, &keys, &mut caps)?
             }
             "body" => {
                 let o = opts(&t.args, &["content"]);
@@ -693,7 +750,7 @@ impl Run<'_, '_> {
                 let src = self.strs(o.positional.first());
                 let keys = self.strs(o.positional.get(1));
                 let src: Vec<String> = if matches!(o.mtype, MatchType::Count(_)) { src.into_iter().filter(|s| !s.is_empty()).collect() } else { src };
-                match_any(&o, &src, &keys, &mut caps)
+                self.matching(&o, &src, &keys, &mut caps)?
             }
             "hasflag" => {
                 let o = opts(&t.args, &[]);
@@ -711,6 +768,15 @@ impl Run<'_, '_> {
             "mailboxexists" => {
                 let names = self.strs(t.args.first());
                 names.iter().all(|n| self.env.folders.iter().any(|f| f.eq_ignore_ascii_case(n) || (n.eq_ignore_ascii_case("inbox") && f.eq_ignore_ascii_case("inbox"))))
+            }
+            "mailboxidexists" => self.strs(t.args.first()).iter().all(|n| self.env.mailbox_ids.iter().any(|(id, _)| id == n)),
+            "valid_ext_list" => self.strs(t.args.first()).iter().all(|n| super::lists::known(n)),
+            "valid_notify_method" => self.strs(t.args.first()).iter().all(|m| super::notify::mailto(m).is_some()),
+            // RFC 5436 §2.2: whether someone is online isn't known.
+            "notify_method_capability" => {
+                let o = opts(&t.args, &[]);
+                let known = super::notify::mailto(&self.str1(o.positional.first())).is_some() && self.str1(o.positional.get(1)).eq_ignore_ascii_case("online");
+                known && match_any(&o, &["maybe".into()], &self.strs(o.positional.get(2)), &mut caps)
             }
             "specialuse_exists" => {
                 // RFC 8579 §5: `specialuse_exists [<mailbox>] <attributes>`.
@@ -779,6 +845,33 @@ impl Run<'_, '_> {
             self.set_matches(caps);
         }
         Ok(r)
+    }
+
+    /// `match_any`, or for `:list` whether a value is in one of the lists.
+    fn matching(&self, o: &Opts, values: &[String], keys: &[String], caps: &mut Vec<String>) -> Result<bool, String> {
+        if o.mtype != MatchType::List {
+            return Ok(match_any(o, values, keys, caps));
+        }
+        let book = self.list(keys)?;
+        let hit = values.iter().map(|v| v.trim().to_lowercase()).find(|v| book.contains(v));
+        if let Some(v) = &hit {
+            *caps = vec![v.clone()];
+        }
+        Ok(hit.is_some())
+    }
+
+    /// The external list `names` stand for: all are the address book.
+    fn list(&self, names: &[String]) -> Result<&std::collections::HashSet<String>, String> {
+        if let Some(n) = names.iter().find(|n| !super::lists::known(n)) {
+            return Err(format!("no list {n}"));
+        }
+        self.env.address_book.as_deref().ok_or_else(|| "the address book can't be read".into())
+    }
+
+    /// RFC 9042: the folder with `:mailboxid`'s id, by its stored name.
+    fn by_mailbox_id(&self, o: &Opts) -> Option<String> {
+        let id = self.str1(Some(o.tag_values.get("mailboxid")?));
+        self.env.mailbox_ids.iter().find(|(i, _)| *i == id).map(|(_, name)| name.clone())
     }
 
     fn apply_index(&self, o: &Opts, vals: &mut Vec<String>) {
@@ -900,8 +993,8 @@ impl Run<'_, '_> {
                     self.add_action(Action::Discard)?;
                 }
                 "fileinto" => {
-                    let o = opts(&c.args, &["flags", "specialuse"]);
-                    let folder = self.str1(o.positional.first());
+                    let o = opts(&c.args, &["flags", "specialuse", "mailboxid"]);
+                    let folder = self.by_mailbox_id(&o).unwrap_or_else(|| self.str1(o.positional.first()));
                     let flags = self.explicit_flags(&o);
                     let create = o.tags.iter().any(|t| t == "create");
                     let special_use = self.special_use_arg(&o)?;
@@ -911,17 +1004,36 @@ impl Run<'_, '_> {
                     }
                 }
                 "redirect" => {
-                    let o = opts(&c.args, &[]);
-                    let addr = self.str1(o.positional.first());
-                    if crate::util::normalize_address(&addr).is_none() {
-                        return Err(format!("redirect: invalid address {addr}"));
+                    let o = opts(&c.args, &["notify", "ret"]);
+                    let sv = |k: &str| o.tag_values.get(k).map(|a| self.str1(Some(a)).to_ascii_uppercase());
+                    let (notify, ret) = (sv("notify"), sv("ret"));
+                    if notify.as_ref().is_some_and(|n| !super::parse::valid_notify(n)) || ret.as_ref().is_some_and(|r| r != "FULL" && r != "HDRS") {
+                        return Err("redirect: :notify or :ret has a value it can't".into());
                     }
-                    self.add_action(Action::Redirect { addr })?;
+                    let addrs = if o.mtype == MatchType::List {
+                        let mut all: Vec<String> = self.list(&self.strs(o.positional.first()))?.iter().cloned().collect();
+                        all.sort();
+                        if all.len() > MAX_LIST_REDIRECTS {
+                            return Err(format!("redirect :list: more than {MAX_LIST_REDIRECTS} addresses"));
+                        }
+                        all
+                    } else {
+                        vec![self.str1(o.positional.first())]
+                    };
+                    for addr in addrs {
+                        if crate::util::normalize_address(&addr).is_none() {
+                            return Err(format!("redirect: invalid address {addr}"));
+                        }
+                        self.add_action(Action::Redirect(Redirect { addr, notify: notify.clone(), ret: ret.clone() }))?;
+                    }
                     if !o.tags.iter().any(|t| t == "copy") {
                         self.cancel_keep = true;
                     }
                 }
                 "reject" | "ereject" => {
+                    if self.calendar_done {
+                        return Err(format!("{} doesn't go with processcalendar", c.name));
+                    }
                     let reason = self.str1(c.args.iter().find(|a| matches!(a, Arg::Str(_) | Arg::List(_))));
                     self.add_action(Action::Reject { reason })?;
                     self.cancel_keep = true;
@@ -973,13 +1085,59 @@ impl Run<'_, '_> {
                     if has("quotewildcard") {
                         v = v.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?");
                     }
+                    if has("encodeurl") {
+                        // RFC 5435 §6: all but unreserved characters.
+                        v = v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+                    }
                     if has("length") {
                         v = v.chars().count().to_string();
                     }
                     self.vars.insert(name, v);
                 }
+                "notify" => {
+                    let o = opts(&c.args, &["from", "importance", "options", "message", "fcc"]);
+                    let sv = |k: &str| o.tag_values.get(k).map(|a| self.str1(Some(a)));
+                    let method = self.str1(o.positional.first());
+                    if super::notify::mailto(&method).is_none() {
+                        return Err(format!("notify: {method} isn't a mailto: address"));
+                    }
+                    self.add_action(Action::Notify(Notice { method, message: sv("message"), importance: sv("importance").and_then(|i| i.parse().ok()) }))?;
+                }
+                "processcalendar" => {
+                    // RFC 9671 §4.9.
+                    if self.calendar_done {
+                        return Err("processcalendar can run once".into());
+                    }
+                    if self.actions.iter().any(|a| matches!(a, Action::Reject { .. })) {
+                        return Err("processcalendar doesn't go with reject".into());
+                    }
+                    self.calendar_done = true;
+                    let o = opts(&c.args, &["addresses", "calendarid", "organizers", "outcome", "reason"]);
+                    let has = |t: &str| o.tags.iter().any(|x| x == t);
+                    let sv = |k: &str| o.tag_values.get(k).map(|a| self.str1(Some(a)));
+                    if let Some(l) = sv("organizers") {
+                        self.list(&[l])?;
+                    }
+                    let how = ProcessCalendar {
+                        allow_public: has("allowpublic"),
+                        addresses: o.tag_values.get("addresses").map(|a| self.strs(Some(a))).unwrap_or_default(),
+                        updates_only: has("updatesonly"),
+                        calendar: sv("calendarid"),
+                        delete_cancelled: has("deletecancelled"),
+                        known_organizers: o.tag_values.contains_key("organizers"),
+                    };
+                    let (outcome, reason) = match self.env.calendar {
+                        Some(run) => run(&how),
+                        None => ("no_action".into(), "only mail being delivered is processed".into()),
+                    };
+                    for (name, value) in [(sv("outcome"), outcome), (sv("reason"), reason)] {
+                        if let Some(n) = name {
+                            self.vars.insert(n.to_ascii_lowercase(), value);
+                        }
+                    }
+                }
                 "vacation" => {
-                    let o = opts(&c.args, &["days", "seconds", "subject", "from", "addresses", "handle", "fcc", "flags", "specialuse"]);
+                    let o = opts(&c.args, &["days", "seconds", "subject", "from", "addresses", "handle", "fcc", "flags", "specialuse", "mailboxid"]);
                     let num = |k: &str| match o.tag_values.get(k) {
                         Some(Arg::Num(n)) => Some(*n as i64),
                         _ => None,
@@ -992,7 +1150,7 @@ impl Run<'_, '_> {
                     // only explicit :flags, not the internal flags variable.
                     let fcc = match sv("fcc") {
                         Some(folder) => Some(Fcc {
-                            folder,
+                            folder: self.by_mailbox_id(&o).unwrap_or(folder),
                             flags: o.tag_values.get("flags").map(|a| self.strs(Some(a)).iter().flat_map(|s| s.split_whitespace().map(|x| x.to_string()).collect::<Vec<_>>()).collect()).unwrap_or_default(),
                             create: o.tags.iter().any(|t| t == "create"),
                             special_use: self.special_use_arg(&o)?,
@@ -1089,7 +1247,64 @@ mod tests {
             now: chrono::Utc::now(),
             environment: HashMap::new(),
             initial_flags: vec![],
+            mailbox_ids: vec![("m7".into(), "Entw&APw-rfe".into())],
+            address_book: Some(std::sync::Arc::new(["alice@example.com".to_string()].into_iter().collect())),
+            calendar: None,
         }
+    }
+
+    /// Scripts as the Picacho app writes them (sync/sieve.rs).
+    #[test]
+    fn the_apps_newer_actions() {
+        let go = |src: &str| run(&parse(src).unwrap_or_else(|e| panic!("{src}: {e}")), &env(b"", ""));
+        let o = go("require [\"fileinto\", \"mailboxid\", \"mailbox\"];\r\nfileinto :mailboxid \"m7\" :create \"Drafts\";");
+        assert!(matches!(&o.actions[..], [Action::FileInto { folder, .. }] if folder == "Entw&APw-rfe"));
+        let o = go("require [\"fileinto\", \"mailboxid\"];\r\nif not mailboxidexists \"m8\" { fileinto :mailboxid \"m8\" \"Drafts\"; }");
+        assert!(matches!(&o.actions[..], [Action::FileInto { folder, .. }] if folder == "Drafts"));
+        let o = go("require [\"redirect-dsn\", \"copy\"];\r\nredirect :copy :notify \"NEVER\" \"a@b.example\";");
+        assert_eq!(o.actions, [Action::Redirect(Redirect { addr: "a@b.example".into(), notify: Some("NEVER".into()), ret: None })]);
+        let o = go("require \"enotify\";\r\nnotify :message \"From the \\\"boss\\\"\" \"mailto:me+mail@example.org\";");
+        assert!(o.keep, "the message is kept as it would be");
+        assert_eq!(o.actions, [Action::Notify(Notice { method: "mailto:me+mail@example.org".into(), message: Some("From the \"boss\"".into()), importance: None })]);
+        // The sender is alice+lists@; the envelope's is in the address book.
+        for (test, hit) in [("address :list \"from\" \":addrbook:default\"", false), ("envelope :list \"from\" [\":AddrBook:%44efault\"]", true), ("valid_ext_list [\":addrbook:default\", \"tag:x,2020:y\"]", false)] {
+            let o = go(&format!("require [\"extlists\", \"envelope\", \"imap4flags\"];\r\nif {test} {{ addflag \"\\\\Flagged\"; }}"));
+            assert!(o.errors.is_empty(), "{:?}", o.errors);
+            assert_eq!(o.flags.contains(&"\\Flagged".to_string()), hit, "{test}");
+        }
+        for bad in [
+            "require [\"fileinto\", \"mailboxid\", \"special-use\"]; fileinto :mailboxid \"m7\" :specialuse \"\\\\Junk\" \"x\";",
+            "require \"redirect-dsn\"; redirect :notify \"SOMETIMES\" \"a@b.example\";",
+            "redirect :notify \"NEVER\" \"a@b.example\";",
+            "require \"enotify\"; notify \"xmpp:a@b.example\";",
+            "require \"extlists\"; if address :list :comparator \"i;octet\" \"from\" \":addrbook:default\" { stop; }",
+            "require \"extlists\"; if address :list \"from\" \"tag:example.com,2010:x\" { stop; }",
+            "require [\"extlists\", \"body\"]; if body :list \":addrbook:default\" { stop; }",
+            "require \"processcalendar\"; processcalendar :updatesonly :calendarid \"c1\";",
+            "require \"processcalendar\"; processcalendar :outcome \"x\";",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn processcalendar_runs_once_and_says_what_came_of_it() {
+        let seen = std::cell::RefCell::new(vec![]);
+        let run_it = |p: &ProcessCalendar| {
+            seen.borrow_mut().push(p.clone());
+            ("added".to_string(), String::new())
+        };
+        let mut e = env(b"", "");
+        e.calendar = Some(&run_it);
+        let s = parse("require [\"processcalendar\", \"variables\", \"imap4flags\"];\r\nprocesscalendar :allowpublic :addresses [\"me@x.example\"] :updatesonly :deletecancelled :outcome \"o\";\r\nif string :is \"${o}\" \"added\" { addflag \"$Added\"; }").unwrap();
+        let o = run(&s, &e);
+        assert!(o.keep && o.flags == ["$Added"], "{:?}", o.errors);
+        assert_eq!(seen.borrow()[0], ProcessCalendar { allow_public: true, addresses: vec!["me@x.example".into()], updates_only: true, delete_cancelled: true, ..Default::default() });
+        let s = parse("require \"processcalendar\"; processcalendar; processcalendar;").unwrap();
+        assert!(!run(&s, &e).errors.is_empty());
+        let s = parse("require [\"processcalendar\", \"reject\"]; processcalendar; reject \"no\";").unwrap();
+        let o = run(&s, &e);
+        assert!(o.keep && !o.errors.is_empty());
     }
 
     #[test]

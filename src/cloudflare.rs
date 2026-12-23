@@ -260,6 +260,7 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
         return Ok(Ingested::Rejected(msg.clone()));
     }
     let junk = verdict.junk || (sec.quarantine_to_junk && auth.as_ref().is_some_and(|a| a.dmarc == "fail"));
+    let author = auth.as_ref().filter(|a| a.dmarc == "pass").and_then(|_| crate::dav::imip::author_of(&raw));
     let host = state.hostname();
     let id = uuid::Uuid::new_v4().simple().to_string();
     let mut message = format!("Return-Path: <{sender}>\r\n").into_bytes();
@@ -269,7 +270,7 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
     message.extend_from_slice(&raw);
     for t in targets {
         match t {
-            Target::Local(acc) => crate::smtp::deliver_local_from(state, acc, sender, rcpt, &message, junk).await?,
+            Target::Local(acc) => crate::smtp::deliver_vouched(state, acc, sender, rcpt, &message, junk, author.as_deref()).await?,
             other => crate::smtp::deliver_target(state, sender, &message, other, junk).await?,
         }
     }

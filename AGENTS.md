@@ -30,7 +30,7 @@ cargo test --locked          # slow: run a subset first, e.g. `cargo test --lock
 ```
 
 - The tree isn't rustfmt-formatted. Don't run `cargo fmt`; match the surrounding style.
-- Changes to SQL: set `PICACHO_TEST_POSTGRES=postgres://user@host:port` and run `--test server_extras --test client_extensions` against PostgreSQL too.
+- Changes to SQL: set `PICACHO_TEST_POSTGRES=postgres://user@host:port` and run `--test server_extras --test client_extensions --test app_requests` against PostgreSQL too.
 - Console changes: `npm run build` in `web/` must pass.
 - `scripts/imaptest.sh`, `scripts/davtest.sh` and `cargo test --test kerberos -- --ignored` need Docker or a Kerberos realm; run them only when asked or when touching that protocol.
 

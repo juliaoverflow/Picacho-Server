@@ -27,6 +27,7 @@ pub mod attach;
 mod bind;
 pub mod ical;
 pub mod rscale;
+pub mod imip;
 pub mod itip;
 pub mod jcal;
 pub mod jscal;

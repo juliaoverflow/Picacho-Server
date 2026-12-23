@@ -1365,6 +1365,11 @@ impl Session {
         if let Some(stripped) = crate::bimi::strip_own_results(&body, &self.hostname) {
             body = stripped;
         }
+        let author = match &self.account {
+            Some(a) => sent_by(&self.state, a, &body),
+            None if summary.as_ref().is_some_and(|s: &crate::filter::AuthSummary| s.dmarc == "pass") => crate::dav::imip::author_of(&body),
+            None => None,
+        };
         // Content filter.
         let ctx = crate::filter::Context {
             ip: Some(self.peer),
@@ -1405,7 +1410,7 @@ impl Session {
 
         let mut delivered_local = vec![];
         for acc in local {
-            deliver_local_from(&self.state, acc, &sender, local_rcpt.get(&acc).map(|s| s.as_str()).unwrap_or(""), &message, junk || self.masked_junk.contains(&acc))
+            deliver_vouched(&self.state, acc, &sender, local_rcpt.get(&acc).map(|s| s.as_str()).unwrap_or(""), &message, junk || self.masked_junk.contains(&acc), author.as_deref())
                 .await
                 .map_err(DataError::Internal)?;
             delivered_local.push(acc);
@@ -1610,9 +1615,22 @@ pub async fn deliver_local(state: &State, account_id: i64, message: &[u8], junk:
     deliver_local_from(state, account_id, "", "", message, junk).await
 }
 
+/// The author of mail `account` sent signed in, where that vouches for the
+/// From address: it's the account's own, or its right to it was checked.
+pub fn sent_by(state: &State, account: &crate::db::Account, message: &[u8]) -> Option<String> {
+    let checked = state.settings().security.enforce_sender_ownership && !account.is_admin();
+    crate::dav::imip::author_of(message).filter(|a| checked || a.eq_ignore_ascii_case(&account.email))
+}
+
 /// Local delivery with the envelope: runs the account's Sieve script (and
 /// vacation responder), then stores the message where it says.
 pub async fn deliver_local_from(state: &State, account_id: i64, sender: &str, rcpt: &str, message: &[u8], junk: bool) -> anyhow::Result<()> {
+    deliver_vouched(state, account_id, sender, rcpt, message, junk, None).await
+}
+
+/// `deliver_local_from` for mail whose From address is known to be right
+/// (`author`): it passed DMARC, or its owner sent it from here.
+pub async fn deliver_vouched(state: &State, account_id: i64, sender: &str, rcpt: &str, message: &[u8], junk: bool, author: Option<&str>) -> anyhow::Result<()> {
     // RFC 9228: the address the message was delivered to, which also shows
     // when the same message comes back around (a forwarding loop).
     let with_header;
@@ -1624,7 +1642,7 @@ pub async fn deliver_local_from(state: &State, account_id: i64, sender: &str, rc
         with_header = m;
         &with_header[..]
     };
-    let plan = crate::sieve::deliver::plan(state, account_id, sender, rcpt, message, junk).await;
+    let plan = crate::sieve::deliver::plan(state, account_id, sender, rcpt, message, junk, author).await;
     crate::sieve::deliver::execute(state, account_id, sender, message, plan).await
 }
 

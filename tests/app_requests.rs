@@ -28,6 +28,18 @@ async fn server() -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
+    // `PICACHO_TEST_POSTGRES=postgres://user@host:port` runs these tests on
+    // PostgreSQL instead of SQLite, each in a database of its own.
+    if let Ok(admin) = std::env::var("PICACHO_TEST_POSTGRES") {
+        use sqlx::Connection;
+        let admin = admin.trim_end_matches('/');
+        let name = format!("picacho_test_{}", uuid::Uuid::new_v4().simple());
+        let mut conn = sqlx::PgConnection::connect(&format!("{admin}/postgres")).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut conn).await.unwrap();
+        cfg.storage.database.kind = picacho_server::config::DatabaseKind::Postgres;
+        cfg.storage.database.url = Some(format!("{admin}/{name}"));
+        cfg.storage.database.max_connections = 4;
+    }
     let state = AppState::new(cfg).await.unwrap();
     let mut s = (*state.settings()).clone();
     s.server.setup_complete = true;
@@ -699,4 +711,89 @@ async fn snoozed_mail_comes_back_by_itself() {
     // Unsnoozed by moving it, as the app does.
     let r = s.jmap(BOB, json!([["Email/set", {"accountId": bob, "update": {ids[1].clone(): {"mailboxIds": {inbox.clone(): true}}}}, "u"], get])).await;
     assert_eq!(r[1][1]["list"][1]["snoozed"], Value::Null, "{r}");
+}
+
+#[tokio::test]
+async fn filters_put_verified_invitations_in_the_calendar() {
+    let s = server().await;
+    let (bob, alice) = (s.id(BOB).await, s.id(ALICE).await);
+    let acc = s.state.db.get_account(alice).await.unwrap().unwrap();
+    s.state.db.sieve_put(alice, "main", "require [\"processcalendar\"];\r\nprocesscalendar :deletecancelled;\r\n").await.unwrap();
+    s.state.db.sieve_activate(alice, Some("main")).await.unwrap();
+    let mail = |from: &str, method: &str, seq: u32, extra: &str| {
+        format!(
+            "From: {from}\r\nTo: {ALICE}\r\nSubject: Invitation\r\nMIME-Version: 1.0\r\nContent-Type: text/calendar; method={method}; charset=utf-8\r\n\r\nBEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\nUID:inv-1\r\nDTSTAMP:2027010{seq}T000000Z\r\nSEQUENCE:{seq}\r\nDTSTART:20270105T1{seq}0000Z\r\nSUMMARY:Plan {seq}\r\nORGANIZER:mailto:{BOB}\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:{BOB}\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:{ALICE}\r\n{extra}BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nDESCRIPTION:x\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let db = s.state.db.clone();
+    let there = || {
+        let (st, db, acc) = (s.state.clone(), db.clone(), acc.clone());
+        async move {
+            let p = picacho_server::dav::principal_for_account(&st, &acc).await.unwrap().unwrap();
+            match db.dav_by_uid(p.id, "calendars/default", "inv-1").await.unwrap() {
+                Some(n) => picacho_server::dav::store::read(&st, &n).await.unwrap(),
+                None => String::new(),
+            }
+        }
+    };
+    // From outside without a DMARC pass, though it says it's from Bob.
+    s.send(None, BOB, ALICE, &mail(BOB, "REQUEST", 1, "")).await;
+    assert_eq!(there().await, "");
+    // From Bob, signed in. Alice's answer is hers to give, and no alarm.
+    s.send(Some(BOB), BOB, ALICE, &mail(BOB, "REQUEST", 1, "")).await;
+    let e = there().await;
+    assert!(e.contains("SUMMARY:Plan 1") && !e.contains("VALARM") && !e.contains("METHOD"), "{e}");
+    assert!(!e.contains("PARTSTAT=ACCEPTED"), "{e}");
+    // Older news, and someone else's, change nothing.
+    s.send(Some(BOB), BOB, ALICE, &mail(BOB, "REQUEST", 0, "")).await;
+    let d = db.domain_by_name("example.test").await.unwrap().unwrap().id;
+    let hash = picacho_server::auth::hash_password(PASSWORD).unwrap();
+    db.create_account("eve@example.test", d, &hash, "Eve", "user", 0).await.unwrap();
+    s.send(Some("eve@example.test"), "eve@example.test", ALICE, &mail("eve@example.test", "REQUEST", 3, "")).await;
+    s.send(Some("eve@example.test"), "eve@example.test", ALICE, &mail("eve@example.test", "CANCEL", 3, "")).await;
+    assert!(there().await.contains("SUMMARY:Plan 1"));
+    s.send(Some(BOB), BOB, ALICE, &mail(BOB, "REQUEST", 2, "")).await;
+    let e = there().await;
+    assert!(e.contains("SUMMARY:Plan 2") && !e.contains("PARTSTAT=ACCEPTED"), "{e}");
+    s.send(Some(BOB), BOB, ALICE, &mail(BOB, "CANCEL", 3, "STATUS:CANCELLED\r\n")).await;
+    assert_eq!(there().await, "");
+    // Each message is kept as well.
+    let inbox = db.mailbox(alice, "INBOX").await.unwrap().unwrap();
+    assert_eq!(db.view(inbox.id).await.unwrap().len(), 7);
+    let _ = bob;
+}
+
+#[tokio::test]
+async fn filters_know_the_address_book_and_notify() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let bob = format!("a{id}");
+    let r = s.jmap(BOB, json!([["AddressBook/get", {"accountId": bob}, "b"]])).await;
+    let book = r[0][1]["list"][0]["id"].as_str().unwrap().to_string();
+    let script = "require [\"extlists\", \"imap4flags\", \"enotify\", \"redirect-dsn\", \"copy\"];\r\n\
+        if address :list \"from\" \":addrbook:default\" { addflag \"\\\\Flagged\"; }\r\n\
+        else { notify :message \"New sender\" \"mailto:pager@elsewhere.test\"; notify \"mailto:alice@example.test\"; redirect :copy :notify \"NEVER\" \"copy@elsewhere.test\"; }\r\n";
+    let r = s.jmap(BOB, json!([["ContactCard/set", {"accountId": bob, "create": {"c": {"addressBookIds": {book: true}, "name": {"full": "Cy"}, "emails": {"e": {"address": "Cy@Elsewhere.test"}}}}}, "s"]])).await;
+    assert!(r[0][1]["created"]["c"]["id"].is_string(), "{r}");
+    s.state.db.sieve_put(id, "main", script).await.unwrap();
+    s.state.db.sieve_activate(id, Some("main")).await.unwrap();
+    for (from, extra) in [("cy@elsewhere.test", ""), ("new@elsewhere.test", ""), ("bot@elsewhere.test", "Auto-Submitted: auto-replied\r\n")] {
+        s.send(None, from, BOB, &format!("From: <{from}>\r\nTo: {BOB}\r\nSubject: about you\r\nMessage-ID: <{from}>\r\n{extra}\r\nsecret text")).await;
+    }
+    let inbox = s.state.db.mailbox(id, "INBOX").await.unwrap().unwrap();
+    let flags: Vec<bool> = s.state.db.view(inbox.id).await.unwrap().iter().map(|e| e.flags.contains("\\Flagged")).collect();
+    assert_eq!(flags, [true, false, false]);
+    let q = s.state.db.list_queue().await.unwrap();
+    let to = |a: &str| q.iter().filter(|i| i.recipients == [a.to_string()]).collect::<Vec<_>>();
+    // One notice, about the one that wasn't automatic itself.
+    let notices = to("pager@elsewhere.test");
+    assert_eq!(notices.len(), 1);
+    let raw = String::from_utf8_lossy(&s.state.blobs.get(&notices[0].blob).await.unwrap()).into_owned();
+    assert!(raw.contains("Auto-Submitted: auto-notified") && raw.contains("Subject: New sender") && raw.contains("References: <new@elsewhere.test>") && !raw.contains("secret"), "{raw}");
+    let local = s.newest(ALICE, "INBOX").await;
+    assert!(local.contains("Subject: about you") && local.contains("auto-notified"), "{local}");
+    let sent_on = to("copy@elsewhere.test");
+    assert_eq!(sent_on.len(), 2);
+    let dsn: String = sqlx::query_scalar("SELECT dsn FROM queue WHERE id = $1").bind(sent_on[0].id).fetch_one(&s.state.db.pool).await.unwrap();
+    assert!(dsn.contains("NEVER"), "{dsn}");
 }

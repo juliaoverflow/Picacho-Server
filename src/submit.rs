@@ -492,6 +492,7 @@ fn initial_delivery(rcpts: &[String]) -> String {
 /// Send to every recipient, recording what happened to each.
 async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<u8>) {
     file_delegated_copy(state, account, &message).await;
+    let author = crate::smtp::sent_by(state, account, &message);
     let signed = crate::smtp::delivery::dkim_sign(state, crate::util::domain_of(&s.sender), message).await;
     let dsn = Dsn::from_json(&s.dsn);
     for r in &s.recipients {
@@ -501,7 +502,7 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
                 let mut outcome = ("yes", "250 2.0.0 Delivered".to_string());
                 for t in targets {
                     let res = match t {
-                        Target::Local(acc) => crate::smtp::deliver_local_from(state, acc, &s.sender, r, &signed, false).await.map(|_| None),
+                        Target::Local(acc) => crate::smtp::deliver_vouched(state, acc, &s.sender, r, &signed, false, author.as_deref()).await.map(|_| None),
                         Target::Remote(to) => {
                             crate::queue::enqueue_ext(state, &s.sender, &[to], &signed, "", &dsn, s.requiretls).await.map(Some)
                         }

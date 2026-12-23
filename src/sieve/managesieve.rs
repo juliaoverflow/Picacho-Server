@@ -150,7 +150,7 @@ impl Session {
         if !self.tls() {
             self.conn.push("\"STARTTLS\"\r\n");
         }
-        self.conn.push(&format!("\"MAXREDIRECTS\" \"8\"\r\n\"NOTIFY\" \"\"\r\n\"VERSION\" \"1.0\"\r\n\"OWNER\" {}\r\n", quote(self.account.as_ref().map(|a| a.email.as_str()).unwrap_or(&host))));
+        self.conn.push(&format!("\"MAXREDIRECTS\" \"8\"\r\n\"NOTIFY\" \"mailto\"\r\n\"EXTLISTS\" \"urn\"\r\n\"VERSION\" \"1.0\"\r\n\"OWNER\" {}\r\n", quote(self.account.as_ref().map(|a| a.email.as_str()).unwrap_or(&host))));
     }
 
     /// A SASL continuation (a quoted base64 string), the client's answer back.

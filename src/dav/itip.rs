@@ -74,11 +74,11 @@ pub async fn own_addresses(state: &State, p: &Principal) -> Result<Vec<String>> 
 }
 
 /// The event components (masters and overrides), not VTIMEZONEs.
-fn events(cal: &Comp) -> impl Iterator<Item = &Comp> {
+pub(super) fn events(cal: &Comp) -> impl Iterator<Item = &Comp> {
     cal.comps.iter().filter(|c| matches!(c.name.as_str(), "VEVENT" | "VTODO"))
 }
 
-fn organizer_of(cal: &Comp) -> Option<&Prop> {
+pub(super) fn organizer_of(cal: &Comp) -> Option<&Prop> {
     events(cal).find_map(|c| c.prop("ORGANIZER"))
 }
 
@@ -87,11 +87,11 @@ fn server_agent(p: &Prop) -> bool {
     p.param("SCHEDULE-AGENT").map(|a| a.eq_ignore_ascii_case("SERVER")).unwrap_or(true)
 }
 
-fn mk(name: &str, value: impl Into<String>) -> Prop {
+pub(super) fn mk(name: &str, value: impl Into<String>) -> Prop {
     Prop { name: name.into(), params: vec![], value: value.into() }
 }
 
-fn set_param(prop: &mut Prop, k: &str, v: &str) {
+pub(super) fn set_param(prop: &mut Prop, k: &str, v: &str) {
     prop.params.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
     prop.params.push((k.into(), v.into()));
 }
@@ -110,11 +110,11 @@ fn significant(c: &Comp) -> String {
 }
 
 /// A component's RECURRENCE-ID, normalized (None for the master).
-fn rid(c: &Comp) -> Option<i64> {
+pub(super) fn rid(c: &Comp) -> Option<i64> {
     c.prop("RECURRENCE-ID").and_then(ical::prop_when).map(|w| w.utc().timestamp())
 }
 
-fn partstat_of(c: &Comp, who: &str) -> String {
+pub(super) fn partstat_of(c: &Comp, who: &str) -> String {
     c.props_named("ATTENDEE").find(|a| address(&a.value) == who).and_then(|a| a.param("PARTSTAT")).unwrap_or("NEEDS-ACTION").to_ascii_uppercase()
 }
 
@@ -252,7 +252,7 @@ async fn deliver_local(state: &State, p: &Principal, to: &str, msg: &Comp) -> Re
 }
 
 /// Where a principal keeps the event with this UID, if anywhere.
-async fn find_event(state: &State, pid: i64, uid: &str) -> Result<Option<Node>> {
+pub(super) async fn find_event(state: &State, pid: i64, uid: &str) -> Result<Option<Node>> {
     for cal in state.db.dav_children(pid, "calendars").await?.into_iter().filter(|c| c.collection && c.is_calendar()) {
         if let Some(n) = state.db.dav_by_uid(pid, &cal.path, uid).await? {
             return Ok(Some(n));
@@ -269,7 +269,7 @@ async fn write_event(state: &State, p: &Principal, path: &str, cal: &Comp) -> Re
 }
 
 /// An invitation (or its cancellation) in the attendee's own calendar.
-async fn apply_to_attendee(state: &State, p: &Principal, me: &str, uid: &str, msg: &Comp, cancel: bool) -> Result<()> {
+pub(super) async fn apply_to_attendee(state: &State, p: &Principal, me: &str, uid: &str, msg: &Comp, cancel: bool) -> Result<()> {
     let existing = find_event(state, p.id, uid).await?;
     let old = match &existing {
         Some(n) => ical::parse(&store::read(state, n).await?).ok(),
@@ -344,13 +344,13 @@ async fn apply_to_attendee(state: &State, p: &Principal, me: &str, uid: &str, ms
     write_event(state, p, &path, &cal).await
 }
 
-fn safe_name(uid: &str) -> String {
+pub(super) fn safe_name(uid: &str) -> String {
     let s: String = uid.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')).take(100).collect();
     if s.is_empty() { uuid::Uuid::new_v4().simple().to_string() } else { s }
 }
 
 /// An attendee's answer, written into the organizer's copy.
-async fn apply_reply(state: &State, p: &Principal, uid: &str, msg: &Comp) -> Result<()> {
+pub(super) async fn apply_reply(state: &State, p: &Principal, uid: &str, msg: &Comp) -> Result<()> {
     let Some(n) = find_event(state, p.id, uid).await? else { return Ok(()) };
     let Ok(mut cal) = ical::parse(&store::read(state, &n).await?) else { return Ok(()) };
     let mut changed = false;
