@@ -1,6 +1,7 @@
 //! Sign-in features the Picacho app uses: SCRAM bound to the
 //! TLS connection by `tls-exporter` (RFC 9266) and `tls-server-end-point`,
-//! and passwords prepared as RFC 8265 and RFC 4013 say.
+//! passwords prepared as RFC 8265 and RFC 4013 say, and POP3 `UTF8 USER`
+//! (RFC 6856).
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use picacho_server::config::Config;
@@ -376,4 +377,64 @@ async fn credentials_from_unprepared_passwords_keep_working() {
         imap(addr).await.scram(BOB, old, "n", b"").await.unwrap();
         assert!(imap(addr).await.plain(BOB, old).await);
     }
+}
+
+// ------------------------------------------------------------ POP3
+
+async fn pop(addr: SocketAddr) -> Client<TcpStream> {
+    Client::ready(Proto::Pop3, TcpStream::connect(addr).await.unwrap()).await
+}
+
+#[tokio::test]
+async fn pop3_takes_utf8_names_and_passwords() {
+    let s = server().await;
+    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap().id;
+    s.state.db.create_account("jörg@example.test", d, "!", "Jörg", "user", 0).await.unwrap();
+    s.set_password("jörg@example.test", "Grüße-aus-9").await;
+    let addr = s.listen(Proto::Pop3).await;
+    // As the app signs in: CAPA, UTF8, then USER and PASS.
+    let mut c = pop(addr).await;
+    let mut caps = vec![c.cmd("CAPA").await];
+    while caps.last().unwrap() != "." {
+        caps.push(c.line().await);
+    }
+    assert!(caps.iter().any(|l| l == "UTF8 USER"), "{caps:?}");
+    assert!(c.cmd("UTF8").await.starts_with("+OK"));
+    assert!(c.cmd("USER jörg@example.test").await.starts_with("+OK"));
+    assert!(c.cmd("PASS Grüße-aus-9").await.starts_with("+OK"));
+    // RFC 6856 2.2: also before UTF8, and prepared: decomposed, capitals.
+    let mut c = pop(addr).await;
+    assert!(c.cmd("USER JO\u{308}RG@example.test").await.starts_with("+OK"));
+    assert!(c.cmd("PASS Gru\u{308}ße-aus-9").await.starts_with("+OK"));
+    // A no-break space at the end is part of the password.
+    s.set_password("jörg@example.test", "Grüße-aus-9\u{A0}").await;
+    let mut c = pop(addr).await;
+    c.cmd("USER jörg@example.test").await;
+    assert!(c.cmd("PASS Grüße-aus-9\u{A0}").await.starts_with("+OK"));
+}
+
+#[tokio::test]
+async fn pop3_refuses_what_isnt_utf8() {
+    let s = server().await;
+    s.set_password(BOB, "odd-password-\u{FFFD}").await;
+    let addr = s.listen(Proto::Pop3).await;
+    let mut c = pop(addr).await;
+    c.send(b"USER j\xf6rg@example.test\r\n").await;
+    assert!(c.line().await.starts_with("-ERR"));
+    assert!(c.cmd(&format!("USER {BOB}")).await.starts_with("+OK"));
+    c.send(b"PASS odd-password-\xff\r\n").await;
+    assert!(c.line().await.starts_with("-ERR"));
+}
+
+/// Keys made in the background by a sign-in with the old password don't
+/// outlive a change of password.
+#[tokio::test]
+async fn an_old_passwords_keys_arent_kept() {
+    let s = server().await;
+    let old = s.state.db.get_account(s.bob).await.unwrap().unwrap().password_hash;
+    s.set_password(BOB, "Another-Horse-9").await;
+    scram::remember_typed(&s.state, s.bob, PW, &old).await;
+    let addr = s.listen(Proto::Imap).await;
+    assert!(imap(addr).await.scram(BOB, PW, "n", b"").await.is_err());
+    imap(addr).await.scram(BOB, "Another-Horse-9", "n", b"").await.unwrap();
 }

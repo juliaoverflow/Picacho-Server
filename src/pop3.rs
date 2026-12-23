@@ -5,6 +5,7 @@
 //! with DELE are removed only when the session ends with QUIT (the UPDATE
 //! state); a dropped connection removes nothing. UIDL identities are
 //! `<uidvalidity>.<uid>`, so they never repeat for different messages.
+//! User names and passwords may be UTF-8 (RFC 6856 `UTF8 USER`).
 //! Signing in works as for IMAP (passwords, app passwords, directory
 //! passwords and access tokens); read-only access can't delete.
 use crate::auth::{Access, Service};
@@ -15,6 +16,7 @@ use crate::state::State;
 use base64::Engine;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
 
 struct Msg {
     uid: i64,
@@ -137,11 +139,19 @@ impl Session {
                     continue;
                 }
                 Ok(Err(_)) => return Ok(()),
-                Ok(Ok(l)) => String::from_utf8_lossy(&l).trim_end_matches(['\r', '\n']).to_string(),
+                Ok(Ok(l)) => match String::from_utf8(l) {
+                    Ok(l) => l.trim_end_matches(['\r', '\n']).to_string(),
+                    // RFC 6856 2.2: never a user name or password.
+                    Err(_) => {
+                        self.user = None;
+                        self.err("Not UTF-8.");
+                        continue;
+                    }
+                },
             };
             let (cmd, arg) = line.split_once(' ').unwrap_or((line.as_str(), ""));
             let cmd = cmd.to_ascii_uppercase();
-            if let Err(e) = self.dispatch(&cmd, arg.trim()).await {
+            if let Err(e) = self.dispatch(&cmd, arg.trim_ascii()).await {
                 tracing::warn!("pop3 {cmd}: {e:#}");
                 self.err("[SYS/TEMP] Internal error.");
             }
@@ -149,7 +159,7 @@ impl Session {
     }
 
     fn capa(&mut self) {
-        let mut c = String::from("+OK Capability list follows\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nAUTH-RESP-CODE\r\nPIPELINING\r\nEXPIRE NEVER\r\nUTF8\r\nLANG\r\n");
+        let mut c = String::from("+OK Capability list follows\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nAUTH-RESP-CODE\r\nPIPELINING\r\nEXPIRE NEVER\r\nUTF8 USER\r\nLANG\r\n");
         if self.account.is_none() {
             if self.auth_ok() {
                 let mut sasl = String::from("USER\r\nSASL PLAIN XOAUTH2 OAUTHBEARER");
@@ -365,6 +375,7 @@ impl Session {
                     self.err("USER first.");
                     return Ok(());
                 };
+                let user = self.known_name(user).await;
                 self.login(&user, arg).await?;
             }
             "AUTH" => {
@@ -601,6 +612,15 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// USER's name as addresses are kept (RFC 6856 2.2 has it prepared):
+    /// composed and in lower case, unless it's an address as it is.
+    async fn known_name(&self, user: String) -> String {
+        if user.is_ascii() || matches!(self.state.db.account_by_email(&user).await, Ok(Some(_))) {
+            return user;
+        }
+        user.nfc().collect::<String>().to_lowercase()
     }
 
     async fn login(&mut self, user: &str, pass: &str) -> anyhow::Result<()> {
