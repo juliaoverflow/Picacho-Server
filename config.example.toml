@@ -152,7 +152,7 @@
 
 [crypto]
 # TLS always offers post-quantum key exchange first (X25519MLKEM768, then
-# ML-KEM-1024), with X25519, P-384 and P-256 for clients without it. Turn on
+# ML-KEM-1024), with P-384, X25519 and P-256 for clients without it. Turn on
 # to allow only what NSA's CNSA 2.0/1.0 suites approve where this server
 # chooses: TLS 1.3 with AES-256-GCM-SHA384 and ML-KEM-1024 or P-384 on the
 # listeners, RSA-3072 DKIM keys, ES384/RSA-3072+ access tokens, no Web

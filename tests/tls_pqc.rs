@@ -89,7 +89,7 @@ async fn listeners_negotiate_post_quantum_key_exchange_first() {
     for (g, want) in [(kx::X25519, rustls::NamedGroup::X25519), (kx::SECP384R1, rustls::NamedGroup::secp384r1), (kx::SECP256R1, rustls::NamedGroup::secp256r1)] {
         assert_eq!(handshake(s.imaps, vec![g], BOTH).await.unwrap().group, want);
     }
-    assert_eq!(handshake(s.imaps, vec![kx::SECP256R1, kx::SECP384R1], TLS13).await.unwrap().group, rustls::NamedGroup::secp256r1, "the client's key share is used, no round trip");
+    assert_eq!(handshake(s.imaps, vec![kx::SECP256R1, kx::SECP384R1], TLS13).await.unwrap().group, rustls::NamedGroup::secp384r1, "P-384 wins over the group the client lists first, even at the cost of a round trip");
     // TLS 1.2 stays available by default.
     assert_eq!(handshake(s.imaps, vec![kx::X25519], &[&rustls::version::TLS12]).await.unwrap().version, rustls::ProtocolVersion::TLSv1_2);
     // The generated certificate's key is ECDSA P-384.

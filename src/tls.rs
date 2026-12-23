@@ -95,10 +95,14 @@ pub fn policy(cfg: &Config) -> Policy {
 }
 
 /// The TLS crypto provider (AWS-LC):
-/// - `Standard`: key exchange X25519MLKEM768 (hybrid post-quantum), then
-///   ML-KEM-1024, then the classical X25519, P-384 and, last, P-256 for
-///   peers that have nothing else; rustls' default cipher suites
-///   (AES-256-GCM first).
+/// - `Standard`: key exchange X25519MLKEM768 (hybrid post-quantum),
+///   ML-KEM-1024, and the classical X25519, P-384 and P-256 for peers
+///   without ML-KEM; rustls' default cipher suites (AES-256-GCM first).
+///   Outgoing connections offer them in this order. On listeners rustls
+///   ranks them itself (since 0.23.49): post-quantum, then P-384, then the
+///   others, and the client's order decides only between equals. A TLS 1.3
+///   client that sent no key share for the chosen group is asked for one
+///   (HelloRetryRequest), one more round trip.
 /// - `Cnsa`: ML-KEM-1024 (CNSA 2.0) or P-384 (CNSA 1.0) key exchange and
 ///   TLS_AES_256_GCM_SHA384 only, so TLS 1.3 only.
 ///

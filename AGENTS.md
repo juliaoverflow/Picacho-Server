@@ -36,7 +36,7 @@ cargo test --locked          # slow: run a subset first, e.g. `cargo test --lock
 
 ## Don't
 
-- Edit `[patch.crates-io]` or switch path/git deps in `Cargo.toml` unless asked. `mail-auth` points at `../Picacho-Patches` on purpose for now.
+- Edit `[patch.crates-io]` or switch path/git deps in `Cargo.toml` unless asked. `mail-auth` and `pgp` point at `../Picacho-Patches` on purpose for now.
 - Change the `edition` or the rustls/aws-lc provider features (post-quantum TLS depends on them).
 - Commit `config.toml`, `.env`, `data/`, keys or `web/dist`. Don't read or print `.env`.
 - Remove protocol limits or timeouts (line, literal, message, recipient, per-IP connection, MIME nesting).

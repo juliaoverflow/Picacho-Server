@@ -973,7 +973,7 @@ fn test_key() -> pgp::composed::SignedSecretKey {
         .can_encrypt(EncryptionCaps::None)
         .primary_user_id("Amy <amy@example.test>".into())
         .subkeys(vec![encrypt.build().unwrap()]);
-    params.build().unwrap().generate(rand08::thread_rng()).unwrap()
+    params.build().unwrap().generate(&mut rand::rng()).unwrap()
 }
 
 /// Open a stored message as the Picacho app does (manage/crypto.rs
@@ -1105,7 +1105,7 @@ async fn web_key_directory_publishes_account_keys() {
         .primary_user_id("Amy <amy@example.test>".into())
         .user_ids(vec!["Amy Sales <sales@example.test>".into(), "amy@home.test".into()])
         .subkeys(vec![encrypt.build().unwrap()]);
-    let public = SignedPublicKey::from(params.build().unwrap().generate(rand08::thread_rng()).unwrap());
+    let public = SignedPublicKey::from(params.build().unwrap().generate(&mut rand::rng()).unwrap());
     let amy = s.state.db.account_by_email("amy@example.test").await.unwrap().unwrap();
     let (token, h, p) = picacho_server::auth::generate_token();
     s.state.db.create_token(amy.id, "settings", &h, &p, "account", None).await.unwrap();

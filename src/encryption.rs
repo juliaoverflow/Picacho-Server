@@ -104,7 +104,7 @@ pub fn encrypt_message(raw: &[u8], key: &SignedPublicKey) -> anyhow::Result<Vec<
     inner.extend_from_slice(b"\r\n");
     inner.extend_from_slice(root.body_bytes(raw));
 
-    let mut rng = rand08::thread_rng();
+    let mut rng = rand::rng();
     let mut builder = MessageBuilder::from_bytes("", inner).seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
     let subkeys = encryption_subkeys(key);
     if subkeys.is_empty() {
@@ -167,7 +167,7 @@ mod tests {
             .primary_user_id(primary.into())
             .user_ids(others.iter().map(|s| s.to_string()).collect())
             .subkeys(vec![encrypt.build().unwrap()]);
-        let secret = params.build().unwrap().generate(rand08::thread_rng()).unwrap();
+        let secret = params.build().unwrap().generate(&mut rand::rng()).unwrap();
         SignedPublicKey::from(secret).to_armored_string(ArmorOptions::default()).unwrap()
     }
 
