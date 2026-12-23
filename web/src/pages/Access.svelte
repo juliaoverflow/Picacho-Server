@@ -267,7 +267,7 @@
               <li><code>mail.read</code> read-only IMAP and JMAP; with <code>mail.labels</code> and <code>mail.compose</code>, full access</li>
               <li><code>mail.send</code> SMTP submission</li>
               <li><code>mail.settings</code> filters, forwarding and vacation</li>
-              <li><code>calendar.*</code> CalDAV, <code>contacts.*</code> CardDAV</li>
+              <li><code>calendar.*</code> CalDAV, <code>contacts.*</code> CardDAV; with <code>mail.read</code>, over JMAP too</li>
             </ul>
           </div>
         </div>

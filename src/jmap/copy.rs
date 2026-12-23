@@ -338,7 +338,7 @@ async fn blob_exists(ctx: &Ctx, a: &Account, blob: &str) -> anyhow::Result<bool>
     if let Some(key) = blob.strip_prefix('b') {
         return ctx.state.db.account_owns_blob(a.id, &key.replacen("a_", "a/", 1)).await;
     }
-    Ok(blob_bytes(&ctx.state, a, blob).await?.is_some())
+    Ok(blob_bytes(&ctx.state, a, ctx.reach, blob).await?.is_some())
 }
 
 /// The media type a blob copied into another account is stored with.
@@ -388,8 +388,8 @@ pub async fn blob_copy(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
             continue;
         }
         let found = match &view {
-            Some(v) => super::shared::blob_bytes(&ctx.state, &from, v, &blob).await?,
-            None => blob_bytes(&ctx.state, &from, &blob).await?,
+            Some(v) => super::shared::blob_bytes(&ctx.state, &from, v, ctx.reach, &blob).await?,
+            None => blob_bytes(&ctx.state, &from, ctx.reach, &blob).await?,
         };
         let Some(data) = found else {
             not_copied.insert(blob, set_error("notFound", "No such blob"));

@@ -37,6 +37,7 @@ mod rest;
 pub(crate) use mail::keyword_to_flag;
 
 use crate::db::Account;
+use crate::auth::Reach;
 use crate::external::PeerCert;
 use crate::state::State;
 use axum::body::{Body, Bytes};
@@ -127,8 +128,8 @@ fn secure(state: &State, headers: &HeaderMap, peer: SocketAddr) -> bool {
 
 /// Authenticate a JMAP request. `allow_cookie` for GET endpoints only.
 #[allow(clippy::result_large_err)]
-async fn authenticate(state: &State, headers: &HeaderMap, peer: SocketAddr, cert: &PeerCert, allow_cookie: bool) -> Result<Account, Response> {
-    authenticate_access(state, headers, peer, cert, allow_cookie).await.map(|x| x.0)
+async fn authenticate(state: &State, headers: &HeaderMap, peer: SocketAddr, cert: &PeerCert, allow_cookie: bool) -> Result<(Account, Reach), Response> {
+    authenticate_access(state, headers, peer, cert, allow_cookie).await.map(|x| (x.0, x.2))
 }
 
 /// Like `authenticate`, also returning the access level (read-only tokens).
@@ -139,7 +140,7 @@ async fn authenticate_access(
     peer: SocketAddr,
     cert: &PeerCert,
     allow_cookie: bool,
-) -> Result<(Account, crate::auth::Access), Response> {
+) -> Result<(Account, crate::auth::Access, Reach), Response> {
     use crate::auth::{access, Access, AuthError, Service};
     // A verified client certificate (src/external.rs) signs in with full
     // access, as a password does: here when Basic names the account, after
@@ -153,7 +154,7 @@ async fn authenticate_access(
     }
     if headers.contains_key(header::AUTHORIZATION) {
         if let Some(r) = crate::external::http_login(state, cert, headers, Service::Jmap).await {
-            return r.map(|a| (a, Access::Write)).map_err(refused);
+            return r.map(|a| (a, Access::Write, Reach::ALL)).map_err(refused);
         }
     }
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -164,7 +165,7 @@ async fn authenticate_access(
             Some(p) if crate::za::is_zero_access(state, p.account.id).await => Err(problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS)),
             Some(p) => match access(&p.scopes, Service::Jmap) {
                 Access::None => Err(problem(StatusCode::FORBIDDEN, "about:blank", "This token doesn't grant JMAP access.")),
-                lvl => Ok((p.account, lvl)),
+                lvl => Ok((p.account, lvl, Reach::of(&p.scopes))),
             },
             None => {
                 let mut r = unauthorized();
@@ -184,7 +185,12 @@ async fn authenticate_access(
         let s = String::from_utf8_lossy(&decoded).to_string();
         let (user, pass) = s.split_once(':').ok_or_else(unauthorized)?;
         return match crate::auth::login_service(state, user, pass, peer.ip(), Service::Jmap).await {
-            Ok(x) => Ok(x),
+            Ok((a, lvl)) if crate::auth::is_token(pass) => {
+                let scopes = crate::auth::bearer_principal(state, pass).await.map(|p| p.scopes);
+                // It may have run out since the line above.
+                Ok((a, lvl, scopes.map_or(Reach::MAIL, |s| Reach::of(&s))))
+            }
+            Ok((a, lvl)) => Ok((a, lvl, Reach::ALL)),
             Err(crate::auth::AuthError::PasswordDisabled) => {
                 Err(problem(StatusCode::FORBIDDEN, "about:blank", "Account passwords are turned off; use an app password or OAuth."))
             }
@@ -202,7 +208,7 @@ async fn authenticate_access(
                             return Err(problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS));
                         }
                         if a.active {
-                            return Ok((a, Access::Write));
+                            return Ok((a, Access::Write, Reach::ALL));
                         }
                     }
                 }
@@ -210,7 +216,7 @@ async fn authenticate_access(
         }
     }
     if let Some(r) = crate::external::http_login(state, cert, headers, Service::Jmap).await {
-        return r.map(|a| (a, Access::Write)).map_err(refused);
+        return r.map(|a| (a, Access::Write, Reach::ALL)).map_err(refused);
     }
     Err(unauthorized())
 }
@@ -233,7 +239,7 @@ pub fn base_url(state: &State, headers: &HeaderMap) -> String {
 }
 
 async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<SocketAddr>, cert: PeerCert, headers: HeaderMap) -> Response {
-    let a = match authenticate(&state, &headers, peer, &cert, true).await {
+    let (a, reach) = match authenticate(&state, &headers, peer, &cert, true).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -272,7 +278,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
     if let Some(k) = push::application_server_key(&state).await {
         caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
     }
-    let files = if filenode::allowed(&headers) {
+    let files = if reach.files > crate::auth::Access::None {
         filenode::capability(&state, &a).await.unwrap_or_else(|e| {
             tracing::warn!("jmap: files of {}: {e:#}", a.id);
             None
@@ -349,11 +355,24 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         session["accounts"][&own]["accountCapabilities"][FILENODE] = f;
         session["primaryAccounts"][FILENODE] = json!(own);
     }
+    let hidden = [(reach.calendars, CALENDARS), (reach.calendars, TASKS), (reach.calendars, PRINCIPALS_AVAILABILITY), (reach.contacts, CONTACTS)];
+    for (_, cap) in hidden.iter().filter(|(a, _)| *a == crate::auth::Access::None) {
+        let own = account_id(&a);
+        for listed in ["/capabilities".to_string(), "/primaryAccounts".into(), format!("/accounts/{own}/accountCapabilities")] {
+            if let Some(o) = session.pointer_mut(&listed).and_then(Value::as_object_mut) {
+                o.remove(*cap);
+            }
+        }
+    }
     for (owner, view) in &shared {
-        let kinds = shared::dav_kinds(&state, owner, view).await.unwrap_or_else(|e| {
+        let mut kinds = shared::dav_kinds(&state, owner, view).await.unwrap_or_else(|e| {
             tracing::warn!("jmap: shared collections of {}: {e:#}", owner.id);
             Default::default()
         });
+        kinds.within(reach);
+        if !view.has_mail() && kinds == Default::default() && reach != Reach::ALL {
+            continue;
+        }
         session["accounts"][account_id(owner)] = shared::session_account(owner, view, &kinds, max_upload as i64);
     }
     Json(session).into_response()
@@ -407,8 +426,7 @@ pub struct Ctx {
     pub using: Vec<String>,
     /// `jmap:read` tokens may not change anything.
     pub read_only: bool,
-    /// The sign-in reaches the person's files (`filenode::allowed`).
-    pub files: bool,
+    pub reach: Reach,
     /// Set when `account` is another's, shared with the sign-in: the
     /// mailboxes it may see and what it may do in them (`shared.rs`).
     pub view: Option<std::sync::Arc<shared::SharedView>>,
@@ -488,7 +506,7 @@ async fn api(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (account, level) = match authenticate_access(&state, &headers, peer, &cert, false).await {
+    let (account, level, reach) = match authenticate_access(&state, &headers, peer, &cert, false).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -496,7 +514,7 @@ async fn api(
         Ok(v) => v,
         Err(e) => return problem(StatusCode::BAD_REQUEST, "urn:ietf:params:jmap:error:notJSON", &e.to_string()),
     };
-    match process(&state, account, level, filenode::allowed(&headers), &req).await {
+    match process(&state, account, level, reach, &req).await {
         Ok(out) => Json(out).into_response(),
         Err((kind, detail)) => problem(StatusCode::BAD_REQUEST, kind, &detail),
     }
@@ -504,7 +522,7 @@ async fn api(
 
 /// Run a JMAP request object (HTTP POST or a WebSocket Request). An error
 /// is a request-level problem: (type, detail).
-pub async fn process(state: &State, account: Account, level: crate::auth::Access, files: bool, req: &Value) -> Result<Value, (&'static str, String)> {
+pub async fn process(state: &State, account: Account, level: crate::auth::Access, reach: Reach, req: &Value) -> Result<Value, (&'static str, String)> {
     let (Some(using), Some(calls)) = (req.get("using").and_then(|v| v.as_array()), req.get("methodCalls").and_then(|v| v.as_array())) else {
         return Err(("urn:ietf:params:jmap:error:notRequest", "using and methodCalls are required".into()));
     };
@@ -517,7 +535,7 @@ pub async fn process(state: &State, account: Account, level: crate::auth::Access
     if calls.len() > MAX_CALLS {
         return Err(("urn:ietf:params:jmap:error:limit", "Too many method calls".into()));
     }
-    let mut ctx = Ctx { state: state.clone(), account, created: HashMap::new(), using, read_only: level == crate::auth::Access::Read, files, view: None };
+    let mut ctx = Ctx { state: state.clone(), account, created: HashMap::new(), using, read_only: level == crate::auth::Access::Read, reach, view: None };
     if let Some(c) = req.get("createdIds").and_then(|v| v.as_object()) {
         for (k, v) in c {
             if let Some(v) = v.as_str() {
@@ -567,7 +585,7 @@ async fn upload(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let a = match authenticate(&state, &headers, peer, &cert, false).await {
+    let (a, _) = match authenticate(&state, &headers, peer, &cert, false).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -622,16 +640,16 @@ async fn download(
     Query(q): Query<DownloadQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let a = match authenticate(&state, &headers, peer, &cert, true).await {
+    let (a, reach) = match authenticate(&state, &headers, peer, &cert, true).await {
         Ok(a) => a,
         Err(r) => return r,
     };
     // The sign-in's own account, or one sharing mailboxes with it.
     let found = if account == account_id(&a) {
-        mail::blob_bytes(&state, &a, &blob).await
+        mail::blob_bytes(&state, &a, reach, &blob).await
     } else {
         match shared::shared_account(&state, &a, &account).await {
-            Ok(Some((owner, view))) => shared::blob_bytes(&state, &owner, &view, &blob).await,
+            Ok(Some((owner, view))) => shared::blob_bytes(&state, &owner, &view, reach, &blob).await,
             Ok(None) => return problem(StatusCode::NOT_FOUND, "about:blank", "No such account."),
             Err(e) => Err(e),
         }
@@ -701,7 +719,7 @@ async fn eventsource(
     Query(q): Query<EventQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let a = match authenticate(&state, &headers, peer, &cert, true).await {
+    let (a, _) = match authenticate(&state, &headers, peer, &cert, true).await {
         Ok(a) => a,
         Err(r) => return r,
     };

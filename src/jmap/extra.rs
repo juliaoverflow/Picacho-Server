@@ -177,7 +177,7 @@ async fn sieve_query(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
 
 /// Script text from a blob id (an upload, or another script).
 async fn blob_text(ctx: &Ctx, blob: &str) -> Result<Option<String>, MethodError> {
-    let b = super::mail::blob_bytes(&ctx.state, &ctx.account, blob).await?;
+    let b = super::mail::blob_bytes(&ctx.state, &ctx.account, ctx.reach, blob).await?;
     Ok(b.map(|v| String::from_utf8_lossy(&v).to_string()))
 }
 

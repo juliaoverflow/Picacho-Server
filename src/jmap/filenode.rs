@@ -45,23 +45,6 @@ const SEARCHED_FILES: usize = 5000;
 /// One FileNode/set or /copy at a time per person (by principal id).
 static WRITING: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
 
-/// Whether a sign-in reaches files. The identity provider has no scope for
-/// them, so nobody consented to its tokens reading any: not as a bearer
-/// token, nor as the password of Basic.
-pub fn allowed(headers: &axum::http::HeaderMap) -> bool {
-    use base64::Engine;
-    let auth = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let provider = match auth.split_once(' ') {
-        Some(("Basic", b)) => {
-            let given = base64::engine::general_purpose::STANDARD.decode(b.trim()).unwrap_or_default();
-            String::from_utf8_lossy(&given).split_once(':').is_some_and(|(_, p)| crate::resource::looks_like_jwt(p))
-        }
-        Some((_, t)) => crate::resource::looks_like_jwt(t.trim()),
-        None => false,
-    };
-    !provider
-}
-
 /// The account's capability, where it has files.
 pub async fn capability(state: &State, a: &crate::db::Account) -> anyhow::Result<Option<Value>> {
     let s = state.settings().dav.clone();

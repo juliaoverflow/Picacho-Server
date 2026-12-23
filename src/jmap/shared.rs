@@ -418,7 +418,7 @@ pub fn ctx_for(ctx: &Ctx, owner: Account, view: SharedView) -> Ctx {
 
 /// A Ctx for `account`: the sign-in's own (no `view`), or a shared one.
 pub fn ctx_in(ctx: &Ctx, account: Account, view: Option<SharedView>) -> Ctx {
-    Ctx { state: ctx.state.clone(), account, created: ctx.created.clone(), using: ctx.using.clone(), read_only: ctx.read_only, files: ctx.files, view: view.map(Arc::new) }
+    Ctx { state: ctx.state.clone(), account, created: ctx.created.clone(), using: ctx.using.clone(), read_only: ctx.read_only, reach: ctx.reach, view: view.map(Arc::new) }
 }
 
 /// A method called on a shared account; what isn't here isn't offered.
@@ -472,7 +472,7 @@ pub fn is_dav_method(name: &str) -> bool {
 /// mailbox it may read, or part of one; an event, task or card (`D<node>`)
 /// in a calendar or address book shared with it; or the sign-in's own
 /// upload. Sieve scripts aren't shared this way.
-pub async fn blob_bytes(state: &State, owner: &Account, view: &SharedView, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
+pub async fn blob_bytes(state: &State, owner: &Account, view: &SharedView, reach: crate::auth::Reach, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
     if let Some(id) = num_id(blob, 'u') {
         let Some((key, _, _)) = state.db.upload(view.me, id).await? else { return Ok(None) };
         return Ok(Some(state.blobs.get(&key).await?.to_vec()));
@@ -481,7 +481,7 @@ pub async fn blob_bytes(state: &State, owner: &Account, view: &SharedView, blob:
         let Some(p) = crate::dav::principal_for_account(state, owner).await? else { return Ok(None) };
         let Some(n) = state.db.dav_node_by_id(p.id, id).await?.filter(|n| !n.collection) else { return Ok(None) };
         let Some(c) = state.db.dav_node(p.id, &n.parent).await? else { return Ok(None) };
-        if view.dav_access(c.id).is_none() {
+        if view.dav_access(c.id).is_none() || reach.section(n.section()) == crate::auth::Access::None {
             return Ok(None);
         }
         return Ok(Some(crate::dav::read_blob(state, &n).await?));
@@ -503,12 +503,12 @@ pub async fn blob_bytes(state: &State, owner: &Account, view: &SharedView, blob:
         if !rows.first().is_some_and(|r| view.can_read(r.mailbox_id) && !r.blob.starts_with("z/")) {
             return Ok(None);
         }
-        return super::mail::blob_bytes(state, owner, blob).await;
+        return super::mail::blob_bytes(state, owner, reach, blob).await;
     }
     if let Some(rest) = blob.strip_prefix('P') {
         let Some((src, path)) = rest.rsplit_once('~') else { return Ok(None) };
         let path: Vec<usize> = path.split('-').filter_map(|x| x.parse().ok()).collect();
-        let Some(raw) = Box::pin(blob_bytes(state, owner, view, src)).await? else { return Ok(None) };
+        let Some(raw) = Box::pin(blob_bytes(state, owner, view, reach, src)).await? else { return Ok(None) };
         let root = crate::mime::parse(&raw);
         let Some(p) = crate::mime::find_part(&root, &path) else { return Ok(None) };
         return Ok(Some(if p.message.is_some() { p.body_bytes(&raw).to_vec() } else { super::mail::decoded(&raw, p) }));
@@ -558,6 +558,16 @@ pub struct DavKinds {
     pub calendars: bool,
     pub tasks: bool,
     pub books: bool,
+}
+
+impl DavKinds {
+    /// Leaves out what the sign-in's token doesn't reach.
+    pub fn within(&mut self, reach: crate::auth::Reach) {
+        let none = crate::auth::Access::None;
+        self.calendars &= reach.calendars > none;
+        self.tasks &= reach.calendars > none;
+        self.books &= reach.contacts > none;
+    }
 }
 
 /// What's shared in `owner`'s account: calendars (taking events), task

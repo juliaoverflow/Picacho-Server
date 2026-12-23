@@ -138,6 +138,38 @@ pub fn dav_access(scopes: &str, section: &str) -> Access {
     }
 }
 
+/// What a sign-in may reach over JMAP besides mail. Tokens made here with
+/// `jmap` reach all of it, as a password does. The identity provider's are
+/// held to their calendar and contacts scopes, as over DAV; it has none for
+/// files, so nobody consented to its tokens reading any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reach {
+    pub calendars: Access,
+    pub contacts: Access,
+    pub files: Access,
+}
+
+impl Reach {
+    pub const ALL: Reach = Reach { calendars: Access::Write, contacts: Access::Write, files: Access::Write };
+    pub const MAIL: Reach = Reach { calendars: Access::None, contacts: Access::None, files: Access::None };
+
+    pub fn of(scopes: &str) -> Reach {
+        if !scopes.split([',', ' ']).any(|s| s == crate::resource::EXTERNAL) {
+            return Reach::ALL;
+        }
+        Reach { calendars: dav_access(scopes, "calendars"), contacts: dav_access(scopes, "addressbooks"), files: Access::None }
+    }
+
+    /// Access to what's in one DAV section.
+    pub fn section(&self, section: &str) -> Access {
+        match section {
+            "calendars" => self.calendars,
+            "addressbooks" => self.contacts,
+            _ => self.files,
+        }
+    }
+}
+
 pub const VALID_SCOPES: [&str; 12] = ["admin", "imap", "imap:read", "smtp", "jmap", "jmap:read", "mail", "sieve", "dav", "dav:read", "account", "account:read"];
 
 /// A bearer credential: an API token / app password (`pmk_`) or an access

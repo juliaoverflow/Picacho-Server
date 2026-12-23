@@ -433,6 +433,91 @@ async fn provisioning_and_protocol_access() {
     assert!(session["capabilities"]["urn:ietf:params:jmap:mail"].is_object(), "{session}");
     assert!(session["capabilities"].get("urn:ietf:params:jmap:filenode").is_none(), "{session}");
 
+    // Calendars and contacts over JMAP: each by its own scope, as over DAV.
+    let person = s.state.db.account_by_email("sam@sonoran.exchange").await.unwrap().unwrap();
+    let put = |path: &'static str, ctype: &'static str, body: &'static str| {
+        let (http, url, t) = (http.clone(), format!("{}/dav/{path}", s.base), idp.token("user-sam", "calendar.write contacts.write"));
+        async move { http.put(url).bearer_auth(t).header("Content-Type", ctype).body(body).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(put("calendars/sam@sonoran.exchange/default/own.ics", "text/calendar", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:own\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270106T100000Z\r\nSUMMARY:Dentist\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").await, 201);
+    assert_eq!(put("addressbooks/sam@sonoran.exchange/contacts/own.vcf", "text/vcard", "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:own\r\nFN:Bea\r\nEND:VCARD\r\n").await, 201);
+    let mine = picacho_server::dav::store::principal(&s.state, &person).await.unwrap().unwrap();
+    let mut blobs = vec![];
+    for path in ["calendars/default/own.ics", "addressbooks/contacts/own.vcf"] {
+        blobs.push(format!("D{}", s.state.db.dav_node(mine.id, path).await.unwrap().unwrap().id));
+    }
+    let caps = ["core", "mail", "blob", "calendars", "contacts", "tasks", "principals", "principals:availability"].map(|c| format!("urn:ietf:params:jmap:{c}"));
+    let mail = "mail.read mail.labels mail.compose";
+    // (scopes, calendars: read and written, contacts: read and written)
+    for (scopes, cal, con) in [
+        (mail.to_string(), (false, false), (false, false)),
+        (format!("{mail} calendar.write"), (true, true), (false, false)),
+        (format!("{mail} calendar.read contacts.write"), (true, false), (true, true)),
+        ("mail.read calendar.write contacts.write".to_string(), (true, false), (true, false)),
+    ] {
+        let t = idp.token("user-sam", &scopes);
+        let pid = format!("P{}", person.id);
+        let calls = json!([
+            ["Calendar/get", {"accountId": aid}, "0"],
+            ["CalendarEvent/query", {"accountId": aid}, "1"],
+            ["TaskList/get", {"accountId": aid}, "2"],
+            ["ParticipantIdentity/get", {"accountId": aid}, "3"],
+            ["Principal/getAvailability", {"accountId": aid, "id": pid, "utcStart": "2027-01-01T00:00:00Z", "utcEnd": "2027-01-31T00:00:00Z"}, "4"],
+            ["AddressBook/get", {"accountId": aid}, "5"],
+            ["ContactCard/query", {"accountId": aid}, "6"],
+            ["Calendar/set", {"accountId": aid, "create": {"c": {"name": "Made"}}}, "7"],
+            ["AddressBook/set", {"accountId": aid, "create": {"b": {"name": "Made"}}}, "8"],
+            ["ShareNotification/get", {"accountId": aid}, "9"],
+            ["Blob/get", {"accountId": aid, "ids": blobs}, "10"],
+            ["Principal/get", {"accountId": aid}, "11"],
+            ["Mailbox/get", {"accountId": aid}, "12"],
+        ]);
+        let body = json!({"using": caps, "methodCalls": calls});
+        for basic in [false, true] {
+            let r = http.post(&url);
+            let r = if basic { r.basic_auth("sam@sonoran.exchange", Some(&t)) } else { r.bearer_auth(&t) };
+            let r: Value = r.json(&body).send().await.unwrap().json().await.unwrap();
+            let ok = |i: usize| r["methodResponses"][i][0] != "error";
+            for (i, may) in [(0, cal.0), (1, cal.0), (2, cal.0), (3, cal.0), (4, cal.0), (5, con.0), (6, con.0), (7, cal.1), (8, con.1), (9, cal.0 && con.0), (11, true), (12, true)] {
+                assert_eq!(ok(i), may, "{scopes}: {}", r["methodResponses"][i]);
+            }
+            let found: Vec<bool> = blobs.iter().map(|b| r["methodResponses"][10][1]["list"].as_array().unwrap().iter().any(|x| x["id"] == **b)).collect();
+            assert_eq!(found, [cal.0, con.0], "{scopes}: {}", r["methodResponses"][10]);
+        }
+        for (b, may) in blobs.iter().zip([cal.0, con.0]) {
+            let r = http.get(format!("{}/jmap/download/{aid}/{b}/x", s.base)).bearer_auth(&t).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), if may { 200 } else { 404 }, "{scopes}: {b}");
+        }
+        let session: Value = http.get(format!("{}/.well-known/jmap", s.base)).bearer_auth(&t).send().await.unwrap().json().await.unwrap();
+        for (cap, may) in [("calendars", cal.0), ("tasks", cal.0), ("principals:availability", cal.0), ("contacts", con.0), ("mail", true), ("principals", true)] {
+            let cap = format!("urn:ietf:params:jmap:{cap}");
+            for listed in [&session["capabilities"], &session["accounts"][&aid]["accountCapabilities"], &session["primaryAccounts"]] {
+                assert_eq!(listed.get(&cap).is_some(), may, "{scopes}: {cap}");
+            }
+        }
+    }
+
+    // A calendar someone shares: the same scope, and without it, no account.
+    let boss = "postmaster@sonoran.exchange";
+    let theirs = |m: &str, path: &str| http.request(reqwest::Method::from_bytes(m.as_bytes()).unwrap(), format!("{}/dav/{path}", s.base)).basic_auth(boss, Some("Correct-Horse-9"));
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:b\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270107T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    assert_eq!(theirs("PUT", &format!("calendars/{boss}/default/b.ics")).header("Content-Type", "text/calendar").body(ics).send().await.unwrap().status().as_u16(), 201);
+    let acl = "<?xml version=\"1.0\"?><d:acl xmlns:d=\"DAV:\"><d:ace><d:principal><d:href>/dav/principals/sam@sonoran.exchange/</d:href></d:principal><d:grant><d:privilege><d:read/></d:privilege></d:grant></d:ace></d:acl>";
+    assert_eq!(theirs("ACL", &format!("calendars/{boss}/default/")).header("Content-Type", "application/xml").body(acl).send().await.unwrap().status().as_u16(), 200);
+    let owner = s.state.db.account_by_email(boss).await.unwrap().unwrap();
+    let node = s.state.db.dav_principal_for_account(owner.id).await.unwrap().unwrap().id;
+    let blob = format!("D{}", s.state.db.dav_node(node, "calendars/default/b.ics").await.unwrap().unwrap().id);
+    let shared = format!("a{}", owner.id);
+    for (scopes, may) in [(mail.to_string(), false), (format!("{mail} contacts.write"), false), (format!("{mail} calendar.read"), true)] {
+        let t = idp.token("user-sam", &scopes);
+        let session: Value = http.get(format!("{}/.well-known/jmap", s.base)).bearer_auth(&t).send().await.unwrap().json().await.unwrap();
+        assert_eq!(session["accounts"].get(&shared).is_some(), may, "{scopes}: {}", session["accounts"]);
+        let r: Value = http.post(&url).bearer_auth(&t).json(&json!({"using": caps, "methodCalls": [["CalendarEvent/query", {"accountId": shared}, "0"]]})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["methodResponses"][0][0] != "error", may, "{scopes}: {r}");
+        let r = http.get(format!("{}/jmap/download/{shared}/{blob}/x", s.base)).bearer_auth(&t).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), if may { 200 } else { 404 }, "{scopes}");
+    }
+
     // DAV: calendar scope reaches calendars only.
     let cal = idp.token("user-sam", "calendar.write contacts.read");
     let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:ev1\r\nDTSTAMP:20270101T000000Z\r\nDTSTART:20270105T100000Z\r\nDURATION:PT1H\r\nSUMMARY:Planning\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";

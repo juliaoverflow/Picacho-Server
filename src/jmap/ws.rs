@@ -18,14 +18,13 @@ pub async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let (account, level) = match authenticate_access(&state, &headers, peer, &cert, false).await {
+    let (account, level, reach) = match authenticate_access(&state, &headers, peer, &cert, false).await {
         Ok(a) => a,
         Err(r) => return r,
     };
-    let files = super::filenode::allowed(&headers);
     ws.protocols(["jmap"])
         .max_message_size(super::MAX_REQUEST)
-        .on_upgrade(move |socket| session(state, account, level, files, socket))
+        .on_upgrade(move |socket| session(state, account, level, reach, socket))
         .into_response()
 }
 
@@ -37,7 +36,7 @@ fn problem(kind: &str, detail: &str, id: Option<&Value>) -> String {
     p.to_string()
 }
 
-async fn session(state: State, account: crate::db::Account, level: crate::auth::Access, files: bool, mut socket: WebSocket) {
+async fn session(state: State, account: crate::db::Account, level: crate::auth::Access, reach: crate::auth::Reach, mut socket: WebSocket) {
     let mut push: Option<i64> = None;
     // The contact directory changes when other people do; look every few seconds.
     let mut dir_seen: Option<i64> = None;
@@ -87,7 +86,7 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
                         // Accounts can be disabled while connected.
                         let fresh = state.db.get_account(account.id).await.ok().flatten().filter(|a| a.active);
                         let Some(acc) = fresh else { return };
-                        match process(&state, acc, level, files, &v).await {
+                        match process(&state, acc, level, reach, &v).await {
                             Ok(mut out) => {
                                 out["@type"] = json!("Response");
                                 if let Some(id) = &id {

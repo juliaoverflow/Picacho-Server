@@ -6,6 +6,7 @@
 //! mailbox (`maxMailboxesPerEmail` = 1).
 use super::mailbox_query::{self, query_state, Query, Tree, TreeFlags};
 use super::{account_id, search, Ctx, MethodError, MAX_OBJECTS};
+use crate::auth::Access;
 use crate::db::{Account, Mailbox, MessageRow};
 use crate::imap::utf7;
 use crate::mime::{self, EmailAddr, Meta, Part};
@@ -43,7 +44,7 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     if name.starts_with("FileNode/") {
         need(super::FILENODE)?;
         ctx.check_account(args)?;
-        if !ctx.files {
+        if ctx.reach.files == Access::None {
             return Err(MethodError("accountNotSupportedByMethod", "This app wasn't given access to files.".into()));
         }
         if ctx.read_only && matches!(name, "FileNode/set" | "FileNode/copy") {
@@ -61,12 +62,24 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     };
     if let Some(cap) = dav_cap {
         need(cap)?;
+        // Free/busy is read out of calendars; a ShareNotification names a
+        // calendar or an address book.
+        let reach = match cap {
+            super::CONTACTS => ctx.reach.contacts,
+            super::PRINCIPALS if name == "Principal/getAvailability" => ctx.reach.calendars,
+            super::PRINCIPALS if name.starts_with("ShareNotification/") => ctx.reach.calendars.min(ctx.reach.contacts),
+            super::PRINCIPALS => Access::Write,
+            _ => ctx.reach.calendars,
+        };
+        if reach == Access::None {
+            return Err(MethodError("accountNotSupportedByMethod", "This app wasn't given access to this.".into()));
+        }
         // Another's account sharing calendars or address books (shared.rs).
         let shared = if super::shared::is_dav_method(name) { super::shared::resolve(ctx, args).await? } else { None };
         if shared.is_none() {
             ctx.check_account(args)?;
         }
-        if ctx.read_only && (name.ends_with("/set") || name.ends_with("/copy")) {
+        if (ctx.read_only || reach == Access::Read) && (name.ends_with("/set") || name.ends_with("/copy")) {
             return Err(MethodError("forbidden", "This token has read-only access.".into()));
         }
         if let Some((owner, view)) = shared {
@@ -1734,7 +1747,7 @@ async fn snippets(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
 }
 
 /// Bytes for a JMAP blob id, if the account may read it.
-pub async fn blob_bytes(state: &State, a: &Account, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
+pub async fn blob_bytes(state: &State, a: &Account, reach: crate::auth::Reach, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
     if let Some(id) = num_id(blob, 'S') {
         return Ok(state.db.sieve_script_by_id(a.id, id).await?.map(|s| s.content.into_bytes()));
     }
@@ -1753,19 +1766,22 @@ pub async fn blob_bytes(state: &State, a: &Account, blob: &str) -> anyhow::Resul
     }
     // A file's content: F<resource>-<hash>.
     if blob.starts_with('F') {
+        if reach.files == Access::None {
+            return Ok(None);
+        }
         return super::filenode::blob_bytes(state, a, blob).await;
     }
     // A calendar or contact resource: D<node>.
     if let Some(id) = num_id(blob, 'D') {
         let Some(p) = crate::dav::store::principal(state, a).await? else { return Ok(None) };
-        let Some(n) = state.db.dav_node_by_id(p.id, id).await? else { return Ok(None) };
+        let Some(n) = state.db.dav_node_by_id(p.id, id).await?.filter(|n| reach.section(n.section()) > Access::None) else { return Ok(None) };
         return Ok(Some(crate::dav::read_blob(state, &n).await?));
     }
     // A part of another blob (Email/parse): P<blob>~<1-2-3>.
     if let Some(rest) = blob.strip_prefix('P') {
         let Some((src, path)) = rest.rsplit_once('~') else { return Ok(None) };
         let path: Vec<usize> = path.split('-').filter_map(|x| x.parse().ok()).collect();
-        let Some(raw) = Box::pin(blob_bytes(state, a, src)).await? else { return Ok(None) };
+        let Some(raw) = Box::pin(blob_bytes(state, a, reach, src)).await? else { return Ok(None) };
         let root = mime::parse(&raw);
         let Some(p) = mime::find_part(&root, &path) else { return Ok(None) };
         return Ok(Some(if p.message.is_some() { p.body_bytes(&raw).to_vec() } else { decoded(&raw, p) }));
@@ -2107,8 +2123,8 @@ pub(super) async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, Meth
 /// account, what's shared there and the sign-in's own uploads.
 pub(super) async fn readable_blob(ctx: &Ctx, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
     match &ctx.view {
-        Some(v) => super::shared::blob_bytes(&ctx.state, &ctx.account, v, blob).await,
-        None => blob_bytes(&ctx.state, &ctx.account, blob).await,
+        Some(v) => super::shared::blob_bytes(&ctx.state, &ctx.account, v, ctx.reach, blob).await,
+        None => blob_bytes(&ctx.state, &ctx.account, ctx.reach, blob).await,
     }
 }
 
@@ -2204,7 +2220,7 @@ async fn quota_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
         all.push(json!({"id": "q1", "resourceType": "count", "used": count, "hardLimit": limit,
             "scope": "account", "name": "Mail messages", "types": ["Email"], "warnLimit": Value::Null, "softLimit": Value::Null}));
     }
-    if ctx.files {
+    if ctx.reach.files > Access::None {
         all.extend(super::filenode::quota(&ctx.state, &a).await?);
     }
     let ids = ids_arg(ctx, args)?;

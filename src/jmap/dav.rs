@@ -1876,7 +1876,7 @@ async fn event_parse(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
     let ids: Vec<String> = args.get("blobIds").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(|s| ctx.id(s))).collect();
     let (mut parsed, mut not_parsable, mut not_found) = (Map::new(), vec![], vec![]);
     for id in ids {
-        let Some(raw) = super::mail::blob_bytes(&ctx.state, &ctx.account, &id).await? else {
+        let Some(raw) = super::mail::blob_bytes(&ctx.state, &ctx.account, ctx.reach, &id).await? else {
             not_found.push(id);
             continue;
         };

@@ -39,7 +39,7 @@ pub async fn blob_upload(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodErr
                 }
             } else if let Some(id) = src.get("blobId").and_then(|v| v.as_str()) {
                 let id = ctx.id(id);
-                let Some(bytes) = blob_bytes(&ctx.state, &ctx.account, &id).await? else {
+                let Some(bytes) = blob_bytes(&ctx.state, &ctx.account, ctx.reach, &id).await? else {
                     not_created.insert(cid.clone(), set_error("blobNotFound", format!("No blob {id}")));
                     continue 'each;
                 };
@@ -88,7 +88,7 @@ pub async fn blob_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError>
     let length = args.get("length").and_then(|v| v.as_u64()).map(|l| l as usize);
     let (mut list, mut not_found) = (vec![], vec![]);
     for id in ids {
-        let Some(bytes) = blob_bytes(&ctx.state, &ctx.account, &id).await? else {
+        let Some(bytes) = blob_bytes(&ctx.state, &ctx.account, ctx.reach, &id).await? else {
             not_found.push(id);
             continue;
         };
@@ -149,7 +149,7 @@ pub async fn email_parse(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodErr
     let opts = BodyOpts::from_args(args);
     let (mut parsed, mut not_parsable, mut not_found) = (Map::new(), vec![], vec![]);
     for id in ids {
-        let Some(raw) = blob_bytes(&ctx.state, &ctx.account, &id).await? else {
+        let Some(raw) = blob_bytes(&ctx.state, &ctx.account, ctx.reach, &id).await? else {
             not_found.push(id);
             continue;
         };
@@ -381,7 +381,7 @@ pub async fn mdn_parse(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
     let ids: Vec<String> = args.get("blobIds").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(|s| ctx.id(s))).collect();
     let (mut parsed, mut not_parsable, mut not_found) = (Map::new(), vec![], vec![]);
     for id in ids {
-        let Some(raw) = blob_bytes(&ctx.state, &ctx.account, &id).await? else {
+        let Some(raw) = blob_bytes(&ctx.state, &ctx.account, ctx.reach, &id).await? else {
             not_found.push(id);
             continue;
         };
