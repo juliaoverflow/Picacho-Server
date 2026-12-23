@@ -11,13 +11,19 @@
 //! - `r`: its emails can be read (Email/get, /query, /changes, Thread/get,
 //!   SearchSnippet/get, downloads) and copied out of it (Email/copy and
 //!   Blob/copy with this account as `fromAccountId`);
+//! - `s` and `w`: its emails' `$seen`, and their other keywords, can be
+//!   changed (Email/set);
+//! - `i`: emails can be put in it (Email/set, /import and /copy). They
+//!   count against the owner's quota;
 //! - `t` and `e`: its emails can be destroyed (Email/set `destroy`, and
-//!   Email/copy's `onSuccessDestroyOriginal`, which makes a copy a move).
+//!   Email/copy's `onSuccessDestroyOriginal`, which makes a copy a move),
+//!   or moved to another mailbox of the account that grants `i`.
 //!
-//! Nothing else is written in a shared account over JMAP: creating and
-//! updating there are `forbidden`, and other methods are
-//! `accountNotSupportedByMethod`. An account with no mailbox granting `t`
-//! and `e` is `isReadOnly`. Zero-access accounts are never listed: their
+//! The mailboxes themselves aren't changed here over JMAP, and other
+//! methods are `accountNotSupportedByMethod`. Files uploaded for a shared
+//! account are the sign-in's own: nobody else reads them by their id. An
+//! account granting none of `s`, `w`, `i` or `t` and `e` is `isReadOnly`.
+//! Zero-access accounts are never listed: their
 //! mail is sealed to their owner's keys.
 //!
 //! Calendars, task lists and address books shared with the sign-in (WebDAV
@@ -50,7 +56,7 @@
 //! `<owner's state>.<the sign-in's own>`. Push (EventSource, WebSocket and
 //! Web Push) reports shared accounts' states as they move, alongside the
 //! sign-in's own (`push_states`).
-use super::mail::{num_id, set_error, state_str};
+use super::mail::num_id;
 use super::{account_id, Ctx, MethodError, MAX_OBJECTS};
 use crate::db::Account;
 use crate::state::State;
@@ -122,6 +128,11 @@ impl SharedView {
         self.rights(mailbox).is_some_and(|r| r.contains('r') && r.contains('t') && r.contains('e'))
     }
 
+    /// The mailbox grants `right` (an RFC 4314 letter).
+    pub fn has(&self, mailbox: i64, right: char) -> bool {
+        self.rights(mailbox).is_some_and(|r| r.contains(right))
+    }
+
     /// The mailboxes whose emails can be read, in id order.
     pub fn readable(&self) -> Vec<i64> {
         let mut v: Vec<i64> = self.rights.iter().filter(|(_, r)| r.contains('r')).map(|(m, _)| *m).collect();
@@ -131,14 +142,14 @@ impl SharedView {
 
     /// No mailbox, calendar or address book lets anything be changed (`isReadOnly`).
     pub fn read_only(&self) -> bool {
-        !self.rights.keys().any(|m| self.can_remove(*m)) && !self.dav.values().any(|a| *a == crate::dav::share::Access::ReadWrite)
+        !self.rights.keys().any(|m| self.can_remove(*m) || self.has(*m, 'i') || self.can_read(*m) && (self.has(*m, 's') || self.has(*m, 'w'))) && !self.dav.values().any(|a| *a == crate::dav::share::Access::ReadWrite)
     }
 
     /// RFC 8621 `myRights`: what JMAP lets the sign-in do here.
     pub fn my_rights(&self, mailbox: i64) -> Value {
         let read = self.can_read(mailbox);
-        json!({"mayReadItems": read, "mayAddItems": false, "mayRemoveItems": self.can_remove(mailbox), "maySetSeen": false,
-            "maySetKeywords": false, "mayCreateChild": false, "mayRename": false, "mayDelete": false, "maySubmit": false, "mayShare": false})
+        json!({"mayReadItems": read, "mayAddItems": self.has(mailbox, 'i'), "mayRemoveItems": self.can_remove(mailbox), "maySetSeen": read && self.has(mailbox, 's'),
+            "maySetKeywords": read && self.has(mailbox, 'w'), "mayCreateChild": false, "mayRename": false, "mayDelete": false, "maySubmit": false, "mayShare": false})
     }
 }
 
@@ -372,32 +383,50 @@ pub async fn resolve(ctx: &Ctx, args: &Value) -> Result<Option<(Account, SharedV
 
 /// A Ctx for working in a shared account: its owner's data, through `view`.
 pub fn ctx_for(ctx: &Ctx, owner: Account, view: SharedView) -> Ctx {
-    Ctx { state: ctx.state.clone(), account: owner, created: ctx.created.clone(), using: ctx.using.clone(), read_only: ctx.read_only, view: Some(Arc::new(view)) }
+    ctx_in(ctx, owner, Some(view))
 }
 
-/// A method called on a shared account. Only these read, plus Email/set's
-/// destroy; everything else isn't offered here.
+/// A Ctx for `account`: the sign-in's own (no `view`), or a shared one.
+pub fn ctx_in(ctx: &Ctx, account: Account, view: Option<SharedView>) -> Ctx {
+    Ctx { state: ctx.state.clone(), account, created: ctx.created.clone(), using: ctx.using.clone(), read_only: ctx.read_only, view: view.map(Arc::new) }
+}
+
+/// A method called on a shared account; what isn't here isn't offered.
 pub async fn call(ctx: &mut Ctx, owner: Account, view: SharedView, name: &str, args: &Value) -> Result<Vec<(String, Value)>, MethodError> {
     let mut sub = ctx_for(ctx, owner, view);
+    let out = call_in(&mut sub, name, args).await;
+    // Ids made here can be referred to by the request's later calls.
+    ctx.created = sub.created;
+    out
+}
+
+async fn call_in(sub: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String, Value)>, MethodError> {
     match name {
         "Mailbox/get" | "Mailbox/query" | "Mailbox/changes" | "Email/get" | "Email/query" | "Email/changes" | "Thread/get" | "Thread/changes"
         | "SearchSnippet/get" => {
             if !sub.view.as_ref().is_some_and(|v| v.has_mail()) {
                 return Err(MethodError("accountNotSupportedByMethod", "No mail is shared with you here.".into()));
             }
-            super::mail::read_call(&mut sub, name, args).await
+            super::mail::read_call(sub, name, args).await
         }
         // Shared calendars, task lists and address books.
         _ if is_dav_method(name) => {
             if !sub.view.as_ref().is_some_and(|v| v.has_dav()) {
                 return Err(MethodError("accountNotSupportedByMethod", "Nothing of this kind is shared with you here.".into()));
             }
-            super::dav::call(&mut sub, name, args).await
+            super::dav::call(sub, name, args).await
         }
         // Following a query needs the log of what left the shared mailboxes,
         // which isn't kept: the client runs the query again.
         "Mailbox/queryChanges" | "Email/queryChanges" => Err(MethodError("cannotCalculateChanges", "Run the query again in a shared account.".into())),
-        "Email/set" => Ok(vec![(name.to_string(), email_set(&mut sub, args).await?)]),
+        "Email/set" => {
+            if args.get("destroy").and_then(|d| d.as_array()).is_some_and(|d| d.len() > MAX_OBJECTS) {
+                return Err(MethodError("requestTooLarge", "Too many ids.".into()));
+            }
+            Ok(vec![(name.to_string(), super::mail::email_set(sub, args).await?)])
+        }
+        "Email/import" => Ok(vec![(name.to_string(), super::mail::email_import(sub, args).await?)]),
+        "Email/copy" => super::copy::email_copy(sub, args).await,
         _ => Err(MethodError("accountNotSupportedByMethod", format!("{name} isn't offered in shared accounts."))),
     }
 }
@@ -408,52 +437,15 @@ pub fn is_dav_method(name: &str) -> bool {
     matches!(name.split('/').next().unwrap_or(""), "Calendar" | "CalendarEvent" | "TaskList" | "Task" | "AddressBook" | "ContactCard") && !name.ends_with("/parse")
 }
 
-/// Email/set in a shared account: destroying, where the rights allow it.
-pub async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
-    let Some(view) = ctx.view.clone() else { return Err(MethodError("serverFail", "Not a shared account.".into())) };
-    let old_state = state_str(ctx).await?;
-    match args.get("ifInState") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(s)) if *s == old_state => {}
-        Some(Value::String(_)) => return Err(MethodError("stateMismatch", "State changed.".into())),
-        Some(_) => return Err(MethodError::invalid("ifInState must be a string or null")),
-    }
-    let forbidden = || set_error("forbidden", "Emails can't be created or changed in a shared account.");
-    let not_created: Map<String, Value> = args.get("create").and_then(|v| v.as_object()).into_iter().flatten().map(|(k, _)| (k.clone(), forbidden())).collect();
-    let not_updated: Map<String, Value> = args.get("update").and_then(|v| v.as_object()).into_iter().flatten().map(|(k, _)| (k.clone(), forbidden())).collect();
-    let ids: Vec<String> = match args.get("destroy") {
-        None | Some(Value::Null) => vec![],
-        Some(Value::Array(a)) if a.len() <= MAX_OBJECTS => a.iter().filter_map(|v| v.as_str().map(|s| ctx.id(s))).collect(),
-        Some(Value::Array(_)) => return Err(MethodError("requestTooLarge", "Too many ids.".into())),
-        Some(_) => return Err(MethodError::invalid("destroy must be a list")),
-    };
-    let nums: Vec<i64> = ids.iter().filter_map(|s| num_id(s, 'e')).collect();
-    let rows: HashMap<i64, crate::db::MessageRow> = ctx.state.db.messages_by_ids(ctx.account.id, &nums).await?.into_iter().map(|r| (r.id, r)).collect();
-    let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
-    for id in ids {
-        match num_id(&id, 'e').and_then(|n| rows.get(&n)).filter(|r| view.can_read(r.mailbox_id)) {
-            None => {
-                not_destroyed.insert(id, set_error("notFound", "No such email"));
-            }
-            Some(r) if !view.can_remove(r.mailbox_id) => {
-                not_destroyed.insert(id, set_error("forbidden", "You may not remove emails from this mailbox."));
-            }
-            Some(r) => {
-                super::mail::destroy_email(ctx, r).await?;
-                destroyed.push(id);
-            }
-        }
-    }
-    Ok(json!({"accountId": account_id(&ctx.account), "oldState": old_state, "newState": state_str(ctx).await?,
-        "created": {}, "updated": {}, "destroyed": destroyed,
-        "notCreated": not_created, "notUpdated": not_updated, "notDestroyed": not_destroyed}))
-}
-
 /// A blob of a shared account the sign-in may read: a message in a
 /// mailbox it may read, or part of one; an event, task or card (`D<node>`)
-/// in a calendar or address book shared with it. Uploads and Sieve
-/// scripts aren't shared this way.
+/// in a calendar or address book shared with it; or the sign-in's own
+/// upload. Sieve scripts aren't shared this way.
 pub async fn blob_bytes(state: &State, owner: &Account, view: &SharedView, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    if let Some(id) = num_id(blob, 'u') {
+        let Some((key, _, _)) = state.db.upload(view.me, id).await? else { return Ok(None) };
+        return Ok(Some(state.blobs.get(&key).await?.to_vec()));
+    }
     if let Some(id) = num_id(blob, 'D') {
         let Some(p) = crate::dav::principal_for_account(state, owner).await? else { return Ok(None) };
         let Some(n) = state.db.dav_node_by_id(p.id, id).await?.filter(|n| !n.collection) else { return Ok(None) };

@@ -5,7 +5,7 @@
 //!
 //! What can't be used is refused by name rather than left out: a client
 //! told `created` takes the message to be all it asked for.
-use super::mail::{blob_bytes, encode_header_text, set_error};
+use super::mail::{encode_header_text, readable_blob, set_error};
 use super::{Ctx, MethodError};
 use base64::Engine;
 use serde_json::{json, Map, Value};
@@ -47,7 +47,7 @@ pub(super) async fn build(ctx: &Ctx, obj: &Map<String, Value>) -> Result<Result<
     let (mut missing, mut total) = (vec![], 0u64);
     for id in wanted {
         if !blobs.contains_key(&id) {
-            match blob_bytes(&ctx.state, &ctx.account, &ctx.id(&id)).await? {
+            match readable_blob(ctx, &ctx.id(&id)).await? {
                 Some(b) => {
                     blobs.insert(id.clone(), b);
                 }

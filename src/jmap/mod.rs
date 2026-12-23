@@ -539,8 +539,18 @@ async fn upload(
         Ok(a) => a,
         Err(r) => return r,
     };
+    // For an account shared with the sign-in, it's still the sign-in's own
+    // upload (shared.rs, `blob_bytes`).
     if account != account_id(&a) {
-        return problem(StatusCode::NOT_FOUND, "about:blank", "No such account.");
+        match shared::shared_account(&state, &a, &account).await {
+            Ok(Some((_, view))) if !view.read_only() => {}
+            Ok(Some(_)) => return problem(StatusCode::FORBIDDEN, "about:blank", "You may only read this account."),
+            Ok(None) => return problem(StatusCode::NOT_FOUND, "about:blank", "No such account."),
+            Err(e) => {
+                tracing::error!("upload: {e:#}");
+                return problem(StatusCode::INTERNAL_SERVER_ERROR, "about:blank", "Storage error.");
+            }
+        }
     }
     let ctype = headers
         .get(header::CONTENT_TYPE)

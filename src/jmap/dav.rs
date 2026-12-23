@@ -1297,11 +1297,7 @@ async fn embed_photos(ctx: &Ctx, o: &mut Map<String, Value>) -> Result<Result<()
         if !kind.strip_prefix("image/").is_some_and(|k| !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))) {
             return refuse("A photo's mediaType is an image's");
         }
-        let data = match &ctx.view {
-            Some(v) => super::shared::blob_bytes(&ctx.state, &ctx.account, v, &blob).await?,
-            None => super::mail::blob_bytes(&ctx.state, &ctx.account, &blob).await?,
-        };
-        let Some(data) = data else { return refuse("The photo's blob wasn't found") };
+        let Some(data) = super::mail::readable_blob(ctx, &blob).await? else { return refuse("The photo's blob wasn't found") };
         m["uri"] = json!(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)));
     }
     Ok(Ok(()))

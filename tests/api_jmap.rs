@@ -469,7 +469,7 @@ async fn jmap_copies_from_a_shared_account() {
     assert!(r.text().await.unwrap().contains("Body of shared"));
     assert_eq!(dl(aid.clone(), private_blob.clone()).await.status(), 404);
 
-    // Writing there isn't offered; following queries means running them again.
+    // Reading is all Bob may do there; following queries means running them again.
     let r = jmap(&c, &s.base, bob, json!([
         ["Email/set", {"accountId": aid, "create": {"n": {"mailboxIds": {format!("m{}", a_inbox.id): true}, "subject": "x"}}, "update": {sid.clone(): {"keywords/$flagged": true}}}, "s"],
         ["Mailbox/set", {"accountId": aid, "create": {"n": {"name": "x"}}}, "ms"],
@@ -481,7 +481,7 @@ async fn jmap_copies_from_a_shared_account() {
     assert_eq!(resp[0][1]["notUpdated"][&sid]["type"], "forbidden", "{r}");
     assert_eq!(resp[1][1]["type"], "accountNotSupportedByMethod", "{r}");
     assert_eq!(resp[2][1]["type"], "cannotCalculateChanges", "{r}");
-    assert_eq!(resp[3][1]["type"], "accountNotSupportedByMethod", "{r}");
+    assert_eq!(resp[3][0], "Email/copy", "{r}");
 
     // Email/changes: an email arriving where Bob can't look isn't mentioned.
     let state0 = jmap(&c, &s.base, bob, json!([["Email/get", {"accountId": aid, "ids": []}, "g"]])).await["methodResponses"][0][1]["state"].as_str().unwrap().to_string();

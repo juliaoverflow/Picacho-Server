@@ -24,12 +24,18 @@ fn rights_decide_what_is_listed_read_and_removed() {
 
 #[test]
 fn my_rights_say_what_jmap_allows() {
-    let v = view(&[(1, "lrswipkxtea"), (2, "l")]);
+    let v = view(&[(1, "lrswipkxtea"), (2, "l"), (3, "lrs"), (4, "li"), (5, "lsw")]);
     let r = v.my_rights(1);
     assert_eq!(r["mayReadItems"], true);
     assert_eq!(r["mayRemoveItems"], true);
-    // Writing in a shared account isn't offered over JMAP, whatever IMAP allows.
-    for k in ["mayAddItems", "maySetSeen", "maySetKeywords", "mayCreateChild", "mayRename", "mayDelete", "maySubmit"] {
+    let on = |m: i64| v.my_rights(m).as_object().unwrap().iter().filter(|(_, b)| **b == json!(true)).map(|(k, _)| k.clone()).collect::<std::collections::BTreeSet<_>>();
+    assert!(["mayAddItems", "maySetSeen", "maySetKeywords"].iter().all(|k| on(1).contains(*k)));
+    assert_eq!(on(3).into_iter().collect::<Vec<_>>(), ["mayReadItems", "maySetSeen"]);
+    assert_eq!(on(4).into_iter().collect::<Vec<_>>(), ["mayAddItems"]);
+    assert!(on(5).is_empty(), "what can't be read can't be marked");
+    assert!(!view(&[(1, "lrs")]).read_only() && !view(&[(1, "li")]).read_only() && view(&[(1, "lsw")]).read_only());
+    // The mailboxes themselves aren't changed over JMAP, whatever IMAP allows.
+    for k in ["mayCreateChild", "mayRename", "mayDelete", "maySubmit"] {
         assert_eq!(r[k], false, "{k}");
     }
     assert_eq!(v.my_rights(2)["mayReadItems"], false);

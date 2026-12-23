@@ -2993,6 +2993,7 @@ impl Session {
         let needs_content = atts.iter().any(|a| a.needs_content());
         let needs_parse = atts.iter().any(|a| a.needs_parse());
         let sets_seen = atts.iter().any(|a| a.sets_seen());
+        let may_see = self.sel.as_ref().is_some_and(|s| s.rights.contains('s'));
         let (mb_id, read_only) = {
             let sel = self.sel.as_ref().unwrap();
             (sel.mb.id, sel.read_only)
@@ -3023,7 +3024,7 @@ impl Session {
             };
             let mut flags = eflags;
             let mut add_flags = false;
-            if sets_seen && !read_only && !has_flag(&flags, "\\Seen") {
+            if sets_seen && !read_only && may_see && !has_flag(&flags, "\\Seen") {
                 flags = if flags.is_empty() { "\\Seen".into() } else { format!("{flags} \\Seen") };
                 seen_updates.push(FlagUpdate { uid: euid, flags: flags.clone() });
                 if let Some(e) = self.sel.as_mut().unwrap().view.get_mut(i) {
@@ -3225,6 +3226,20 @@ impl Session {
         let sel = self.sel.as_ref().unwrap();
         if sel.read_only {
             return Ok(Resp::No("[READ-ONLY] Mailbox is read-only.".into()));
+        }
+        // RFC 4314 §4: flags there's no right to are left alone; it fails
+        // only where that leaves nothing, or `FLAGS` would change them.
+        let denied = Resp::No("[NOPERM] You may not change those flags here.".into());
+        if mode == '=' {
+            let new = flags.join(" ");
+            if !idx.iter().filter(|&&i| !sel.view[i].expunged).all(|&i| acl::may_reflag(&sel.rights, &sel.view[i].flags, &new)) {
+                return Ok(denied);
+            }
+        } else if !flags.is_empty() {
+            flags.retain(|f| sel.rights.contains(acl::flag_right(f)));
+            if flags.is_empty() {
+                return Ok(denied);
+            }
         }
         let mb_id = sel.mb.id;
         let targets: Vec<(usize, i64)> = idx.iter().filter(|&&i| !sel.view[i].expunged).map(|&i| (i, sel.view[i].uid)).collect();

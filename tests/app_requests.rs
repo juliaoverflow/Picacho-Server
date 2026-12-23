@@ -528,3 +528,126 @@ async fn contact_labels_are_kept() {
     assert_eq!((&c["emails"]["e1"]["address"], &c["emails"]["e1"]["contexts"]), (&json!("cy@new.test"), &json!({"work": true})), "{r}");
     assert_eq!(c["emails"]["e2"]["contexts"], json!({"private": true}), "{r}");
 }
+
+#[tokio::test]
+async fn badly_named_folders_are_repaired_once() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let db = &s.state.db;
+    for n in ["Entwürfe", "Entw&APw-rfe", "A & B", "A & B/Größe", "Sent &- Co", "plain/Ä", "plain"] {
+        db.create_mailbox(id, n, "").await.unwrap();
+    }
+    db.subscribe(id, "A & B/Größe").await.unwrap();
+    for (n, subject) in [("Entwürfe", "one"), ("Entw&APw-rfe", "two")] {
+        let mb = db.mailbox(id, n).await.unwrap().unwrap();
+        picacho_server::server::store_message(&s.state, id, &mb, format!("Subject: {subject}\r\n\r\nx\r\n").as_bytes(), "\\Seen", None).await.unwrap();
+    }
+    let used = db.get_account(id).await.unwrap().unwrap().used_bytes;
+    assert_eq!(picacho_server::ops::repair_mailbox_names(&s.state).await.unwrap(), 4);
+    let names: Vec<String> = db.list_mailboxes(id).await.unwrap().into_iter().map(|m| m.name).collect();
+    for n in ["Entw&APw-rfe", "A &- B", "A &- B/Gr&APYA3w-e", "Sent &- Co", "plain/&AMQ-", "plain"] {
+        assert!(names.iter().any(|x| x == n), "{n}: {names:?}");
+    }
+    assert!(names.iter().all(|n| n.is_ascii() && n != "A & B"), "{names:?}");
+    let mb = db.mailbox(id, "Entw&APw-rfe").await.unwrap().unwrap();
+    let kept = db.view(mb.id).await.unwrap();
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|e| e.flags.contains("\\Seen")));
+    assert_eq!(db.get_account(id).await.unwrap().unwrap().used_bytes, used);
+    assert!(db.subscriptions(id).await.unwrap().contains(&"A &- B/Gr&APYA3w-e".to_string()));
+    let mut c = Imap::login(&s, BOB).await;
+    c.ok("ENABLE UTF8=ACCEPT").await;
+    c.ok("SELECT \"A & B/Größe\"").await;
+    assert_eq!(picacho_server::ops::repair_mailbox_names(&s.state).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_shared_mailbox_is_worked_in_as_its_rights_allow() {
+    let s = server().await;
+    let (bob_id, alice_id) = (s.id(BOB).await, s.id(ALICE).await);
+    let (bob, alice) = (format!("a{bob_id}"), format!("a{alice_id}"));
+    let db = &s.state.db;
+    // Bob's inbox and Done are shared with Alice; his Archive isn't.
+    let done = db.create_mailbox(bob_id, "Done", "").await.unwrap();
+    let inbox = db.mailbox(bob_id, "INBOX").await.unwrap().unwrap().id;
+    let archive = db.mailbox_by_special(bob_id, "\\Archive").await.unwrap().unwrap().id;
+    for n in 1..=3 {
+        s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: m{n}\r\n\r\nhi")).await;
+    }
+    let ids: Vec<String> = db.messages_in_mailboxes(&[inbox]).await.unwrap().iter().map(|r| format!("e{}", r.id)).collect();
+    let update = |patch: Value| json!([["Email/set", {"accountId": bob, "update": {ids[0].clone(): patch}}, "u"], ["Email/get", {"accountId": bob, "ids": [ids[0]], "properties": ["keywords", "mailboxIds"]}, "g"]]);
+    let refused = |r: &Value| r[0][1]["notUpdated"][&ids[0]]["type"].clone();
+    let m = |id: i64| format!("m{id}");
+
+    // Seen alone.
+    db.set_acl(inbox, ALICE, "lrs").await.unwrap();
+    let r = s.jmap(ALICE, update(json!({"keywords/$seen": true}))).await;
+    assert_eq!(r[1][1]["list"][0]["keywords"], json!({"$seen": true}), "{r}");
+    for patch in [json!({"keywords/$flagged": true}), json!({"keywords": {"$flagged": true}}), json!({"mailboxIds": {m(done): true}})] {
+        let r = s.jmap(ALICE, update(patch.clone())).await;
+        assert!(["forbidden", "invalidProperties"].contains(&refused(&r).as_str().unwrap_or_default()), "{patch}: {r}");
+        assert_eq!(r[1][1]["list"][0], json!({"id": ids[0], "keywords": {"$seen": true}, "mailboxIds": {m(inbox): true}}), "{patch}");
+    }
+    // The same over IMAP.
+    let mut c = Imap::login(&s, ALICE).await;
+    c.ok(&format!("SELECT Shared/{BOB}/INBOX")).await;
+    for cmd in ["STORE 2 +FLAGS (\\Flagged)", "STORE 2 +FLAGS (\\Deleted)", "STORE 2 FLAGS (\\Seen \\Flagged)"] {
+        assert!(c.cmd(cmd).await.contains("NOPERM"), "{cmd}");
+    }
+    let r = c.ok("STORE 2 +FLAGS (\\Seen \\Flagged)").await;
+    assert!(r.contains("\\Seen") && !r.contains("\\Flagged"), "{r}");
+    c.ok("STORE 2 FLAGS ()").await;
+
+    // Keywords, as the app marks a team's status and assignee.
+    db.set_acl(inbox, ALICE, "lrsw").await.unwrap();
+    let r = s.jmap(ALICE, update(json!({"keywords/$flagged": true, "keywords/picacho-assigned": true}))).await;
+    assert_eq!(r[1][1]["list"][0]["keywords"], json!({"$seen": true, "$flagged": true, "picacho-assigned": true}), "{r}");
+
+    // Moving takes removing here and adding there.
+    db.set_acl(done, ALICE, "lr").await.unwrap();
+    db.set_acl(inbox, ALICE, "lrswte").await.unwrap();
+    let r = s.jmap(ALICE, update(json!({"mailboxIds": {m(done): true}}))).await;
+    assert_eq!(refused(&r), "forbidden", "{r}");
+    db.set_acl(done, ALICE, "lri").await.unwrap();
+    let r = s.jmap(ALICE, update(json!({"mailboxIds": {m(archive): true}}))).await;
+    assert_eq!(refused(&r), "invalidProperties", "not shown to her: {r}");
+    let r = s.jmap(ALICE, update(json!({"mailboxIds": {m(done): true}}))).await;
+    assert_eq!(r[1][1]["list"][0]["mailboxIds"], json!({m(done): true}), "{r}");
+
+    // Adding: made there, uploaded and imported, and copied from her own.
+    let session: Value = s.http.get(format!("{}/.well-known/jmap", s.base)).basic_auth(ALICE, Some(PASSWORD)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(session["accounts"][&bob]["isReadOnly"], false, "{session}");
+    let r = s.http.post(format!("{}/jmap/upload/{bob}", s.base)).basic_auth(ALICE, Some(PASSWORD)).body("Subject: imported\r\n\r\nx\r\n").send().await.unwrap();
+    let blob = r.json::<Value>().await.unwrap()["blobId"].as_str().unwrap().to_string();
+    assert!(!blob.is_empty());
+    s.send(None, "cy@elsewhere.test", ALICE, &format!("From: cy@elsewhere.test\r\nTo: {ALICE}\r\nSubject: hers\r\n\r\nhi")).await;
+    let own = db.mailbox(alice_id, "INBOX").await.unwrap().unwrap().id;
+    let hers = format!("e{}", db.messages_in_mailboxes(&[own]).await.unwrap()[0].id);
+    let text = json!({"bodyStructure": {"type": "text/plain", "partId": "1"}, "bodyValues": {"1": {"value": "x"}}, "subject": "made", "keywords": {"$flagged": true}});
+    let made = |to: i64| {
+        let mut e = text.clone();
+        e["mailboxIds"] = json!({m(to): true});
+        e
+    };
+    let r = s.jmap(ALICE, json!([
+        ["Email/set", {"accountId": bob, "create": {"a": made(done), "b": made(inbox)}}, "c"],
+        ["Email/import", {"accountId": bob, "emails": {"i": {"blobId": blob, "mailboxIds": {m(done): true}}, "j": {"blobId": blob, "mailboxIds": {m(inbox): true}}}}, "i"],
+        ["Email/copy", {"fromAccountId": alice, "accountId": bob, "onSuccessDestroyOriginal": true, "create": {"k": {"id": hers, "mailboxIds": {m(done): true}}}}, "k"],
+        ["Email/get", {"accountId": bob, "ids": ["#a", "#i", "#k"], "properties": ["subject", "keywords"]}, "g"],
+    ])).await;
+    assert_eq!(r[0][1]["notCreated"]["b"]["type"], "forbidden", "{r}");
+    assert_eq!(r[1][1]["notCreated"]["j"]["type"], "forbidden", "{r}");
+    assert_eq!(r[3][1]["destroyed"], json!([hers]), "{r}");
+    let subjects: Vec<&str> = r[4][1]["list"].as_array().unwrap().iter().map(|e| e["subject"].as_str().unwrap()).collect();
+    assert_eq!(subjects, ["made", "imported", "hers"], "{r}");
+    assert_eq!(r[4][1]["list"][0]["keywords"], json!({}), "no right to flag in Done: {r}");
+    // Her upload isn't Bob's to read.
+    let r = s.http.get(format!("{}/jmap/download/{bob}/{blob}/x", s.base)).basic_auth(BOB, Some(PASSWORD)).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+
+    // With no rights left there's no account.
+    db.set_acl(inbox, ALICE, "").await.unwrap();
+    db.set_acl(done, ALICE, "").await.unwrap();
+    let r = s.jmap(ALICE, update(json!({"keywords/$seen": null}))).await;
+    assert_eq!(r[0][0], "error", "{r}");
+}

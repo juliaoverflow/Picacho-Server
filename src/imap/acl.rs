@@ -63,6 +63,24 @@ pub fn effective<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> S
     normalize(&grant).unwrap_or_default().chars().filter(|c| !deny.contains(*c)).collect()
 }
 
+/// The right that lets someone set or clear `flag` (RFC 4314 §4).
+pub fn flag_right(flag: &str) -> char {
+    if flag.eq_ignore_ascii_case("\\Seen") {
+        's'
+    } else if flag.eq_ignore_ascii_case("\\Deleted") {
+        't'
+    } else {
+        'w'
+    }
+}
+
+/// Whether `rights` allow every difference between two flag lists.
+pub fn may_reflag(rights: &str, old: &str, new: &str) -> bool {
+    let has = |l: &str, f: &str| l.split_whitespace().any(|x| x.eq_ignore_ascii_case(f));
+    let changed = old.split_whitespace().filter(|f| !has(new, f)).chain(new.split_whitespace().filter(|f| !has(old, f)));
+    changed.filter(|f| !f.eq_ignore_ascii_case("\\Recent")).all(|f| rights.contains(flag_right(f)))
+}
+
 /// Rows of the `acl` table that may apply to `$1` (an address); `$2` is the
 /// same address with a leading `-`.
 const APPLIES_TO: &str = "acl.identifier IN ($1, $2, 'anyone', 'authenticated', '-anyone', '-authenticated')";

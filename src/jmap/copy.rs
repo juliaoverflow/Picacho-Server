@@ -21,7 +21,7 @@
 //! - Blob/copy within one account changes nothing: a blob the account can
 //!   read keeps its id. From another account, the data is stored as an
 //!   upload of the sign-in's account (`u<n>`), deduplicated by content.
-use super::mail::{blob_bytes, email_set, keyword_to_flag, meta_of_row, num_id, parse_utc, set_error, state_str};
+use super::mail::{blob_bytes, email_set, no_adding, keyword_to_flag, meta_of_row, num_id, parse_utc, set_error, state_str};
 use super::shared::SharedView;
 use super::{account_id, Ctx, MethodError, MAX_OBJECTS};
 use crate::db::{Account, Mailbox, MessageRow};
@@ -34,17 +34,22 @@ type R = Result<Vec<(String, Value)>, MethodError>;
 const COPY_PROPS: &[&str] = &["id", "mailboxIds", "keywords", "receivedAt"];
 
 /// The account a /copy reads from: `fromAccountId`, which must be the
-/// sign-in's own or one shared with it (with what it may do there).
+/// sign-in's own or one shared with it (with what it may do there). `ctx`
+/// may be working in a shared account itself.
 pub(super) async fn from_account(ctx: &Ctx, args: &Value) -> Result<(Account, Option<SharedView>), MethodError> {
     let from = match args.get("fromAccountId") {
         Some(Value::String(s)) => s,
         None | Some(Value::Null) => return Err(MethodError::invalid("fromAccountId is required")),
         Some(_) => return Err(MethodError::invalid("fromAccountId must be a string")),
     };
-    if *from == account_id(&ctx.account) {
-        return Ok((ctx.account.clone(), None));
+    let me = match &ctx.view {
+        Some(v) => ctx.state.db.get_account(v.me).await?.ok_or_else(|| MethodError("serverFail", "Your account is gone.".into()))?,
+        None => ctx.account.clone(),
+    };
+    if *from == account_id(&me) {
+        return Ok((me, None));
     }
-    match super::shared::shared_account(&ctx.state, &ctx.account, from).await? {
+    match super::shared::shared_account(&ctx.state, &me, from).await? {
         Some((owner, view)) => Ok((owner, Some(view))),
         None => Err(MethodError("fromAccountNotFound", "This sign-in can't copy from that account.".into())),
     }
@@ -230,9 +235,22 @@ pub async fn email_copy(ctx: &mut Ctx, args: &Value) -> R {
             not_created.insert(cid.clone(), set_error("notFound", "No such email"));
             continue;
         };
-        let Some(mb) = mailbox_cached(ctx, &mut mailboxes, plan.mailbox).await?.filter(|m| m.account_id == ctx.account.id) else {
-            not_created.insert(cid.clone(), invalid_props(&["mailboxIds"], "mailboxIds must name one of your mailboxes"));
+        let mb = mailbox_cached(ctx, &mut mailboxes, plan.mailbox).await?;
+        if let Some(mut e) = no_adding(ctx, mb.as_ref()) {
+            if e["type"] == "invalidProperties" {
+                e["properties"] = json!(["mailboxIds"]);
+            }
+            not_created.insert(cid.clone(), e);
             continue;
+        }
+        let Some(mb) = mb else { continue };
+        // In a shared account, the flags the rights there allow.
+        let flags = match &ctx.view {
+            Some(v) => {
+                let all = plan.flags.clone().unwrap_or_else(|| crate::imap::flags_without_recent(&row.flags));
+                Some(all.split_whitespace().filter(|f| v.has(mb.id, crate::imap::acl::flag_right(f))).collect::<Vec<_>>().join(" "))
+            }
+            None => plan.flags.clone(),
         };
         if across && row.blob.starts_with("z/") {
             not_created.insert(cid.clone(), set_error("forbidden", "This email is sealed to its owner's keys."));
@@ -247,7 +265,7 @@ pub async fn email_copy(ctx: &mut Ctx, args: &Value) -> R {
             continue;
         }
         let refs = if across { thread_refs(row) } else { vec![] };
-        let Some(c) = ctx.state.db.copy_message(row.id, from.id, mb.id, plan.flags.as_deref(), plan.received_at, &refs).await? else {
+        let Some(c) = ctx.state.db.copy_message(row.id, from.id, mb.id, flags.as_deref(), plan.received_at, &refs).await? else {
             // Destroyed since it was read.
             not_created.insert(cid.clone(), set_error("notFound", "No such email"));
             continue;
@@ -297,11 +315,9 @@ pub async fn email_copy(ctx: &mut Ctx, args: &Value) -> R {
         if let Some(s) = destroy_if {
             set["ifInState"] = json!(s);
         }
-        let res = match view {
-            None => email_set(ctx, &set).await,
-            // Destroying in a shared account goes by the rights there.
-            Some(v) => super::shared::email_set(&mut super::shared::ctx_for(ctx, from.clone(), v), &set).await,
-        };
+        // By the rights there, where it's a shared account.
+        let mut there = super::shared::ctx_in(ctx, from.clone(), view);
+        let res = email_set(&mut there, &set).await;
         out.push(match res {
             Ok(v) => ("Email/set".to_string(), v),
             Err(e) => ("error".to_string(), json!({"type": e.0, "description": e.1})),

@@ -1804,6 +1804,19 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
         }
         target_mailboxes = Some(set);
     }
+    // In a shared account, only the keywords the rights allow.
+    let old_kws = keywords_of(&row.flags);
+    let changed: Vec<String> = old_kws.keys().filter(|k| !kws.contains_key(*k)).chain(kws.keys().filter(|k| !old_kws.contains_key(*k))).filter_map(|k| keyword_to_flag(k)).collect();
+    let view = ctx.view.clone();
+    let no_reflagging = |mailbox: i64| {
+        let refused = view.as_ref().is_some_and(|v| changed.iter().any(|f| !v.has(mailbox, crate::imap::acl::flag_right(f))));
+        refused.then(|| set_error("forbidden", "You may not change these keywords in this mailbox."))
+    };
+    if target_mailboxes.is_none() {
+        if let Some(e) = no_reflagging(row.mailbox_id) {
+            return Ok(Some(e));
+        }
+    }
     let mut mailbox_id = row.mailbox_id;
     let mut uid = row.uid;
     if let Some(set) = target_mailboxes {
@@ -1823,6 +1836,17 @@ async fn update_email(ctx: &mut Ctx, row: &MessageRow, patch: &Map<String, Value
         let owner = db.mailbox_by_id(mailbox_id).await?;
         if owner.as_ref().is_none_or(|m| m.account_id != ctx.account.id) {
             return Ok(Some(set_error("invalidProperties", "unknown mailbox")));
+        }
+        if mailbox_id != row.mailbox_id {
+            if let Some(e) = no_adding(ctx, owner.as_ref()) {
+                return Ok(Some(e));
+            }
+            if ctx.view.as_ref().is_some_and(|v| !v.can_remove(row.mailbox_id)) {
+                return Ok(Some(set_error("forbidden", "You may not remove emails from this mailbox.")));
+            }
+        }
+        if let Some(e) = no_reflagging(mailbox_id) {
+            return Ok(Some(e));
         }
         if mailbox_id != row.mailbox_id {
             // Train the spam filter from moves into and out of Junk.
@@ -1906,20 +1930,22 @@ pub(super) async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, Meth
     let (mut updated, mut not_updated) = (Map::new(), Map::new());
     let (mut destroyed, mut not_destroyed) = (vec![], Map::new());
     if let Some(c) = args.get("create").and_then(|v| v.as_object()) {
-        for (cid, obj) in c {
-            let Some(obj) = obj.as_object() else { continue };
+        for (cid, given) in c {
+            let Some(obj) = given.as_object() else { continue };
             let mailbox = obj
                 .get("mailboxIds")
                 .and_then(|v| v.as_object())
                 .and_then(|m| m.iter().find(|(_, b)| b.as_bool() == Some(true)).map(|(k, _)| ctx.id(k)))
                 .and_then(|k| num_id(&k, 'm'));
-            let Some(mb) = (match mailbox {
-                Some(id) => ctx.state.db.mailbox_by_id(id).await?.filter(|m| m.account_id == ctx.account.id),
+            let mb = match mailbox {
+                Some(id) => ctx.state.db.mailbox_by_id(id).await?,
                 None => None,
-            }) else {
-                not_created.insert(cid.clone(), set_error("invalidProperties", "mailboxIds must name one of your mailboxes"));
-                continue;
             };
+            if let Some(e) = no_adding(ctx, mb.as_ref()) {
+                not_created.insert(cid.clone(), e);
+                continue;
+            }
+            let Some(mb) = mb else { continue };
             let raw = match super::compose::build(ctx, obj).await? {
                 Ok(r) => r,
                 Err(e) => {
@@ -1927,11 +1953,7 @@ pub(super) async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, Meth
                     continue;
                 }
             };
-            let flags: Vec<String> = obj
-                .get("keywords")
-                .and_then(|v| v.as_object())
-                .map(|k| k.iter().filter(|(_, b)| b.as_bool() == Some(true)).filter_map(|(k, _)| keyword_to_flag(k)).collect())
-                .unwrap_or_default();
+            let flags = new_flags(ctx, given, mb.id);
             let date = obj.get("receivedAt").and_then(|v| v.as_str()).and_then(parse_utc);
             match crate::server::store_message(&ctx.state, ctx.account.id, &mb, &raw, &flags.join(" "), date).await {
                 Ok(uid) => {
@@ -1953,7 +1975,7 @@ pub(super) async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, Meth
         for (id, patch) in u {
             let rid = ctx.id(id);
             let rows = match num_id(&rid, 'e') {
-                Some(n) => ctx.state.db.messages_by_ids(ctx.account.id, &[n]).await?,
+                Some(n) => readable_by_ids(ctx, &[n]).await?,
                 None => vec![],
             };
             let Some(row) = rows.into_iter().next() else {
@@ -1977,10 +1999,13 @@ pub(super) async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, Meth
     if let Some(d) = args.get("destroy").and_then(|v| v.as_array()) {
         for id in d.iter().filter_map(|v| v.as_str()) {
             let rows = match num_id(&ctx.id(id), 'e') {
-                Some(n) => ctx.state.db.messages_by_ids(ctx.account.id, &[n]).await?,
+                Some(n) => readable_by_ids(ctx, &[n]).await?,
                 None => vec![],
             };
             match rows.first() {
+                Some(r) if ctx.view.as_ref().is_some_and(|v| !v.can_remove(r.mailbox_id)) => {
+                    not_destroyed.insert(id.to_string(), set_error("forbidden", "You may not remove emails from this mailbox."));
+                }
                 Some(r) => {
                     destroy_email(ctx, r).await?;
                     destroyed.push(id.to_string());
@@ -1996,29 +2021,60 @@ pub(super) async fn email_set(ctx: &mut Ctx, args: &Value) -> Result<Value, Meth
         "notCreated": not_created, "notUpdated": not_updated, "notDestroyed": not_destroyed}))
 }
 
-async fn email_import(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
+/// A blob the request may read: the account's own, or, in a shared
+/// account, what's shared there and the sign-in's own uploads.
+pub(super) async fn readable_blob(ctx: &Ctx, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    match &ctx.view {
+        Some(v) => super::shared::blob_bytes(&ctx.state, &ctx.account, v, blob).await,
+        None => blob_bytes(&ctx.state, &ctx.account, blob).await,
+    }
+}
+
+/// Why an email can't be put in `mb`, if it can't. `None` for a mailbox
+/// not of the account, or not shown to the sign-in.
+pub(super) fn no_adding(ctx: &Ctx, mb: Option<&Mailbox>) -> Option<Value> {
+    match (mb.filter(|m| m.account_id == ctx.account.id), &ctx.view) {
+        (None, _) => Some(set_error("invalidProperties", "mailboxIds must name one of your mailboxes")),
+        (Some(m), Some(v)) if !v.lists(m.id) => Some(set_error("invalidProperties", "mailboxIds must name a mailbox shared with you")),
+        (Some(m), Some(v)) if !v.has(m.id, 'i') => Some(set_error("forbidden", "You may not add emails to this mailbox.")),
+        _ => None,
+    }
+}
+
+/// The keywords given for a new email in `mailbox`, as flags: in a shared
+/// account those the rights there allow, as IMAP APPEND does.
+fn new_flags(ctx: &Ctx, obj: &Value, mailbox: i64) -> Vec<String> {
+    obj["keywords"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, b)| b.as_bool() == Some(true))
+        .filter_map(|(k, _)| keyword_to_flag(k))
+        .filter(|f| ctx.view.as_ref().is_none_or(|v| v.has(mailbox, crate::imap::acl::flag_right(f))))
+        .collect()
+}
+
+pub(super) async fn email_import(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let old_state = state_str(ctx).await?;
     let (mut created, mut not_created) = (Map::new(), Map::new());
     if let Some(e) = args.get("emails").and_then(|v| v.as_object()) {
         for (cid, obj) in e {
             let blob = obj.get("blobId").and_then(|v| v.as_str()).map(|s| ctx.id(s)).unwrap_or_default();
-            let Some(data) = blob_bytes(&ctx.state, &ctx.account, &blob).await? else {
+            let Some(data) = readable_blob(ctx, &blob).await? else {
                 not_created.insert(cid.clone(), set_error("blobNotFound", "Blob not found"));
                 continue;
             };
             let mb_id = obj.get("mailboxIds").and_then(|v| v.as_object()).and_then(|m| m.keys().next().map(|k| ctx.id(k))).and_then(|k| num_id(&k, 'm'));
-            let Some(mb) = (match mb_id {
-                Some(id) => ctx.state.db.mailbox_by_id(id).await?.filter(|m| m.account_id == ctx.account.id),
+            let mb = match mb_id {
+                Some(id) => ctx.state.db.mailbox_by_id(id).await?,
                 None => None,
-            }) else {
-                not_created.insert(cid.clone(), set_error("invalidProperties", "mailboxIds must name one of your mailboxes"));
-                continue;
             };
-            let flags: Vec<String> = obj
-                .get("keywords")
-                .and_then(|v| v.as_object())
-                .map(|k| k.iter().filter(|(_, b)| b.as_bool() == Some(true)).filter_map(|(k, _)| keyword_to_flag(k)).collect())
-                .unwrap_or_default();
+            if let Some(e) = no_adding(ctx, mb.as_ref()) {
+                not_created.insert(cid.clone(), e);
+                continue;
+            }
+            let Some(mb) = mb else { continue };
+            let flags = new_flags(ctx, obj, mb.id);
             let date = obj.get("receivedAt").and_then(|v| v.as_str()).and_then(parse_utc);
             let raw = crate::util::normalize_crlf(&data);
             match crate::server::store_message(&ctx.state, ctx.account.id, &mb, &raw, &flags.join(" "), date).await {
