@@ -37,6 +37,7 @@ pub(crate) mod locks;
 mod ocs;
 pub(crate) mod participant;
 mod props;
+mod proxy;
 pub mod push;
 pub(crate) mod recurrence;
 mod report;
@@ -725,6 +726,8 @@ pub enum Target {
     Root,
     Principals,
     Principal(String),
+    /// One of a principal's delegate groups (proxy.rs): the writing one or not.
+    Proxy(String, bool),
     /// A user's section root listing (e.g. /dav/calendars/) without a user.
     SectionRoot(String),
     /// (user, node path like "calendars/default/x.ics")
@@ -785,6 +788,8 @@ pub fn target(path: &str) -> Option<Target> {
         Some("principals") => match segs.get(1) {
             None => Some(Target::Principals),
             Some(u) if segs.len() == 2 => Some(Target::Principal(u.to_ascii_lowercase())),
+            Some(u) if segs.len() == 3 && segs[2] == proxy::READ => Some(Target::Proxy(u.to_ascii_lowercase(), false)),
+            Some(u) if segs.len() == 3 && segs[2] == proxy::WRITE => Some(Target::Proxy(u.to_ascii_lowercase(), true)),
             _ => None,
         },
         Some(sec @ ("calendars" | "addressbooks" | "files")) => match segs.get(1) {
@@ -1012,7 +1017,8 @@ fn options(state: &State) -> Response {
     };
     // Web Push needs algorithms CNSA doesn't allow (`push::off`).
     let classes = if state.config.crypto.cnsa { classes.trim_end_matches(", webdav-push") } else { classes };
-    h.insert("DAV", HeaderValue::from_static(classes));
+    let classes = if proxy::on(state) { format!("{classes}, calendar-proxy") } else { classes.to_string() };
+    h.insert("DAV", HeaderValue::from_str(&classes).unwrap_or(HeaderValue::from_static("1, 2, 3")));
     h.insert(header::ALLOW, HeaderValue::from_static(ALLOW));
     h.insert("MS-Author-Via", HeaderValue::from_static("DAV"));
     r
@@ -1060,6 +1066,8 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
             match t {
                 Target::SectionRoot(s) => vec![s.clone()],
                 Target::Node(_, p) => vec![p.split('/').next().unwrap_or("").to_string()],
+                // Who reaches one's calendars, as their ACL is.
+                Target::Proxy(..) => vec!["calendars".into()],
                 _ => vec![],
             }
         };
@@ -1132,6 +1140,15 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
             }
         }
     }
+    // Delegates are the account's own business, not even theirs.
+    if let Target::Proxy(u, _) = &t {
+        if !proxy::on(&ctx.state) {
+            return empty(StatusCode::NOT_FOUND);
+        }
+        if u != &ctx.principal.username {
+            return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
+        }
+    }
     if let Target::Node(u, p) = &t {
         if u != &ctx.principal.username {
             let Ok(Some(owner)) = ctx.state.db.dav_principal(u).await else { return empty(StatusCode::NOT_FOUND) };
@@ -1162,7 +1179,10 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     let quiet = if writes { push::quiet(&ctx.state, ctx.me(), &headers, &t).await } else { None };
     let r = match method.as_str() {
         "PROPFIND" => props::propfind(&ctx, &t, &headers, &body).await,
-        "PROPPATCH" => props::proppatch(&ctx, &t, &headers, &body).await,
+        "PROPPATCH" => match &t {
+            Target::Proxy(_, writes) => proxy::proppatch(&ctx, *writes, &body).await,
+            _ => props::proppatch(&ctx, &t, &headers, &body).await,
+        },
         "REPORT" => report::report(&ctx, &t, &headers, &body).await,
         "LOCK" => locks::lock(&ctx, &t, &headers, &body).await,
         "UNLOCK" => locks::unlock(&ctx, &t, &headers).await,

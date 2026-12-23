@@ -204,6 +204,12 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         s("CREATE TABLE IF NOT EXISTS participant_identities (id {id}, principal_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
             address TEXT NOT NULL, name TEXT, removed {int} NOT NULL DEFAULT 0, is_default {int} NOT NULL DEFAULT 0,
             UNIQUE (principal_id, address))"),
+        // ---- calendar delegates (src/dav/proxy.rs): someone may be in both
+        // of an owner's groups.
+        s("CREATE TABLE IF NOT EXISTS dav_proxies (owner_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
+            delegate_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, writes {int} NOT NULL,
+            PRIMARY KEY (owner_id, delegate_id, writes))"),
+        s("CREATE INDEX IF NOT EXISTS dav_proxies_delegate ON dav_proxies (delegate_id)"),
     ]
 }
 

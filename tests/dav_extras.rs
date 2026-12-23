@@ -319,3 +319,218 @@ async fn calendar_addresses_list_aliases_preferred_first() {
     let r = s.req(AMY, "POST", &cal(AMY, "outbox"), &[("content-type", "text/calendar; charset=utf-8")], ask).await;
     assert!(r.status == 200 && r.body.contains("20261228T090000Z/20261228T100000Z"), "{}", r.body);
 }
+
+const CS: &str = "xmlns:cs=\"http://calendarserver.org/ns/\"";
+
+fn principal(user: &str) -> String {
+    format!("/dav/principals/{user}/")
+}
+
+/// Replace a group's members, as the app does; the propstat statuses.
+async fn set_members(s: &Srv, user: &str, group: &str, members: &[&str]) -> Answer {
+    let hrefs: String = members.iter().map(|m| format!("<d:href>{m}</d:href>")).collect();
+    let body = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propertyupdate xmlns:d=\"DAV:\"><d:set><d:prop><d:group-member-set>{hrefs}</d:group-member-set></d:prop></d:set></d:propertyupdate>");
+    s.req(user, "PROPPATCH", group, &[("depth", "0"), ("content-type", "application/xml; charset=utf-8")], &body).await
+}
+
+/// `expand-property` for `property` of `path`, as the app asks it.
+async fn expanded(s: &Srv, user: &str, path: &str, property: &str, ns: &str) -> Vec<String> {
+    let body = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:expand-property xmlns:d=\"DAV:\"><d:property name=\"{property}\" namespace=\"{ns}\"><d:property name=\"displayname\" namespace=\"DAV:\"/><d:property name=\"calendar-home-set\" namespace=\"urn:ietf:params:xml:ns:caldav\"/></d:property></d:expand-property>");
+    let a = s.req(user, "REPORT", path, &[("depth", "0"), ("content-type", "application/xml; charset=utf-8")], &body).await;
+    assert_eq!(a.status, 207, "{}", a.body);
+    // The response's own href comes first.
+    texts(&a.body, "href").into_iter().skip(1).collect()
+}
+
+fn event(uid: &str) -> String {
+    format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261101T120000Z\r\nDTSTART:20261124T090000Z\r\nDTEND:20261124T100000Z\r\nSUMMARY:{uid}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+}
+
+/// Everyone's principals made, lookups between people off.
+async fn office() -> Srv {
+    let s = server().await;
+    let mut st = (*s.state.settings()).clone();
+    st.dav.free_busy_lookup = false;
+    s.state.save_settings(st).await.unwrap();
+    for u in [BOB, AMY, CAT] {
+        assert_eq!(s.propfind(u, "/dav/", "0", "<d:current-user-principal/>").await.status, 207);
+    }
+    assert_eq!(s.req(BOB, "MKCALENDAR", &cal(BOB, "work"), &[], "").await.status, 201);
+    assert_eq!(s.put(BOB, &format!("{}e1.ics", cal(BOB, "default")), &event("e1")).await, 201);
+    s
+}
+
+async fn jmap_accounts(s: &Srv, user: &str) -> Value {
+    s.http.get(format!("http://{}/.well-known/jmap", s.web)).basic_auth(user, Some(PW)).send().await.unwrap().json::<Value>().await.unwrap()["accounts"].take()
+}
+
+#[tokio::test]
+async fn delegates_read_or_write_the_owners_calendars() {
+    let s = office().await;
+    let opts = s.req(BOB, "OPTIONS", &principal(BOB), &[], "").await;
+    assert!(opts.headers["dav"].to_str().unwrap().split(',').any(|c| c.trim() == "calendar-proxy"));
+
+    // The two groups, found as the app finds them.
+    let b = s.propfind(BOB, &principal(BOB), "1", "<d:resourcetype/>").await.body;
+    let (read, write) = (format!("{}calendar-proxy-read/", principal(BOB)), format!("{}calendar-proxy-write/", principal(BOB)));
+    for (group, kind) in [(&read, "calendar-proxy-read"), (&write, "calendar-proxy-write")] {
+        let one = b.split("response>").find(|r| r.contains(&format!("href>{group}</"))).unwrap_or_else(|| panic!("{group}: {b}"));
+        assert!(one.contains(&format!("CS:{kind}/>")), "{one}");
+        assert!(expanded(&s, BOB, group, "group-member-set", "DAV:").await.is_empty());
+    }
+    assert_eq!(s.get(AMY, &format!("{}e1.ics", cal(BOB, "default"))).await.status, 403);
+
+    // Amy may read.
+    let r = set_members(&s, BOB, &read, &[&principal(AMY)]).await;
+    assert!(r.status == 207 && r.body.contains("200 OK") && !r.body.contains("403"), "{}", r.body);
+    assert_eq!(texts(&s.propfind(BOB, &read, "0", "<d:group-member-set/>").await.body, "href"), [read.clone(), principal(AMY)]);
+    let ns = "http://calendarserver.org/ns/";
+    assert_eq!(expanded(&s, AMY, &principal(AMY), "calendar-proxy-read-for", ns).await, [principal(BOB)]);
+    assert!(expanded(&s, AMY, &principal(AMY), "calendar-proxy-write-for", ns).await.is_empty());
+    let b = s.propfind(AMY, &principal(AMY), "0", "<d:group-membership/>").await.body;
+    assert_eq!(texts(&b, "href"), [principal(AMY), read.clone()]);
+    // Each sees who the other is, though lookups are off; Cat doesn't.
+    let info = "<d:displayname/><c:calendar-user-address-set/><c:calendar-home-set/>";
+    let b = s.propfind(AMY, &principal(BOB), "0", info).await.body;
+    assert!(b.contains(">Bob<") && b.contains("mailto:bob@example.test") && texts(&b, "href").contains(&format!("/dav/calendars/{BOB}/")), "{b}");
+    assert_eq!(s.propfind(BOB, &principal(AMY), "0", info).await.status, 207);
+    assert_eq!(s.propfind(CAT, &principal(BOB), "0", info).await.status, 403);
+
+    // All his calendars, read-only, at their own addresses; Amy's own home
+    // list stays hers. Not his contacts or files.
+    let home = format!("/dav/calendars/{BOB}/");
+    let b = s.propfind(AMY, &home, "1", "<d:resourcetype/><d:current-user-privilege-set/>").await.body;
+    for c in ["default", "work"] {
+        assert!(texts(&b, "href").contains(&cal(BOB, c)), "{b}");
+    }
+    assert!(!b.contains("inbox") && !b.contains("D:write"), "{b}");
+    assert!(!s.propfind(AMY, &principal(AMY), "0", "<c:calendar-home-set/>").await.body.contains(BOB));
+    let e1 = format!("{}e1.ics", cal(BOB, "default"));
+    assert_eq!(s.get(AMY, &e1).await.status, 200);
+    let refused = async |method: &str, path: &str| {
+        let a = s.req(AMY, method, path, &[("content-type", "text/calendar")], &event("x")).await;
+        assert_eq!(a.status, 403, "{method} {path}");
+    };
+    for (m, p) in [("PUT", e1.clone()), ("PUT", format!("{}new.ics", cal(BOB, "work"))), ("DELETE", e1.clone()), ("DELETE", cal(BOB, "work")), ("MKCALENDAR", cal(BOB, "mine")), ("PROPPATCH", cal(BOB, "work")), ("ACL", cal(BOB, "work")), ("PROPFIND", format!("/dav/addressbooks/{BOB}/")), ("PROPFIND", format!("/dav/files/{BOB}/")), ("PROPFIND", cal(BOB, "inbox")), ("PROPFIND", read.clone()), ("PROPPATCH", write.clone())] {
+        refused(m, &p).await;
+    }
+    // The same over JMAP.
+    let bob = format!("a{}", s.id(BOB).await);
+    let account = jmap_accounts(&s, AMY).await[&bob].clone();
+    assert!(account["isReadOnly"] == true && account["accountCapabilities"].get("urn:ietf:params:jmap:contacts").is_none(), "{account}");
+    let jmap = async |user: &str, method: &str, mut args: Value| {
+        args["accountId"] = json!(bob);
+        let r = s.http.post(format!("http://{}/jmap/api", s.web)).basic_auth(user, Some(PW)).json(&json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"], "methodCalls": [[method, args, "0"]]})).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["methodResponses"][0][1].take()
+    };
+    let list = jmap(AMY, "CalendarEvent/get", json!({"ids": null})).await;
+    let id = list["list"][0]["id"].as_str().unwrap_or_else(|| panic!("{list}")).to_string();
+    let r = jmap(AMY, "CalendarEvent/set", json!({"update": {id.clone(): {"title": "Mine"}}})).await;
+    assert_eq!(r["notUpdated"][&id]["type"], "forbidden", "{r}");
+    // She's told each calendar is shared with her.
+    let told = s.jmap(AMY, "ShareNotification/get", json!({"ids": null})).await;
+    assert_eq!(told["list"].as_array().unwrap().len(), 2, "{told}");
+    // Amy can ask when Bob is busy.
+    let r = s.jmap(AMY, "Principal/getAvailability", json!({"id": format!("P{}", s.id(BOB).await), "utcStart": "2026-11-24T00:00:00Z", "utcEnd": "2026-11-25T00:00:00Z"})).await;
+    assert_eq!(r["list"].as_array().unwrap().len(), 1, "{r}");
+
+    // Now she may write: out of one group, then into the other.
+    set_members(&s, BOB, &read, &[]).await;
+    set_members(&s, BOB, &write, &[&format!("http://{}{}", s.web, principal(AMY))]).await;
+    assert_eq!(expanded(&s, AMY, &principal(AMY), "calendar-proxy-write-for", ns).await, [principal(BOB)]);
+    let new = format!("{}new.ics", cal(BOB, "work"));
+    assert_eq!(s.put(AMY, &new, &event("new")).await, 201);
+    assert_eq!(s.get(BOB, &new).await.status, 200);
+    let r = jmap(AMY, "CalendarEvent/set", json!({"update": {id.clone(): {"title": "Mine"}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert_eq!(s.req(AMY, "DELETE", &new, &[], "").await.status, 204);
+    // What's in the calendars, not the calendars nor who else gets in.
+    for (m, p) in [("DELETE", cal(BOB, "work")), ("MKCALENDAR", cal(BOB, "mine")), ("PROPPATCH", cal(BOB, "work")), ("ACL", cal(BOB, "work")), ("PROPFIND", format!("/dav/addressbooks/{BOB}/")), ("PROPFIND", write.clone())] {
+        refused(m, &p).await;
+    }
+    assert_eq!(set_members(&s, AMY, &write, &[&principal(AMY), &principal(CAT)]).await.status, 403);
+
+    // Taken away: out at once, everywhere.
+    set_members(&s, BOB, &write, &[]).await;
+    refused("GET", &e1).await;
+    refused("PUT", &new).await;
+    refused("PROPFIND", &home).await;
+    assert!(expanded(&s, AMY, &principal(AMY), "calendar-proxy-write-for", ns).await.is_empty());
+    assert!(jmap_accounts(&s, AMY).await.get(&bob).is_none());
+    assert_eq!(jmap(AMY, "CalendarEvent/get", json!({"ids": null})).await["type"], "accountNotFound");
+}
+
+#[tokio::test]
+async fn delegation_is_between_people_and_stops_there() {
+    let s = office().await;
+    let group = |u: &str, w: &str| format!("{}calendar-proxy-{w}/", principal(u));
+    // Not oneself, a group, a stranger, a calendar, or anything else set.
+    for (href, why) in [(principal(BOB), "your own delegate"), (group(AMY, "read"), "not groups"), (principal("nobody@example.test"), "No such principal"), (cal(AMY, "default"), "No such principal"), (String::new(), "No such principal")] {
+        let r = set_members(&s, BOB, &group(BOB, "write"), &[&principal(CAT), &href]).await;
+        assert!(r.status == 207 && r.body.contains("403 Forbidden") && r.body.contains(why), "{href}: {}", r.body);
+    }
+    let many: Vec<String> = vec![principal(AMY); 101];
+    assert!(set_members(&s, BOB, &group(BOB, "write"), &many.iter().map(String::as_str).collect::<Vec<_>>()).await.body.contains("Too many"));
+    let mixed = format!("<d:propertyupdate xmlns:d=\"DAV:\" {CS}><d:set><d:prop><d:group-member-set><d:href>{}</d:href></d:group-member-set><d:displayname>x</d:displayname></d:prop></d:set></d:propertyupdate>", principal(CAT));
+    let r = s.req(BOB, "PROPPATCH", &group(BOB, "write"), &[], &mixed).await;
+    assert!(r.body.contains("424") && r.body.contains("403"), "{}", r.body);
+    assert_eq!(s.req(BOB, "PROPPATCH", &group(BOB, "write"), &[], "<x").await.status, 400);
+    assert_eq!(texts(&s.propfind(BOB, &group(BOB, "write"), "0", "<d:group-member-set/>").await.body, "href").len(), 1, "nothing was kept");
+
+    // Bob lets Amy write, Amy lets Cat: Cat reaches Amy's, not Bob's.
+    set_members(&s, BOB, &group(BOB, "write"), &[&principal(AMY)]).await;
+    set_members(&s, AMY, &group(AMY, "write"), &[&principal(CAT)]).await;
+    assert_eq!(s.put(CAT, &format!("{}c.ics", cal(AMY, "default")), &event("c")).await, 201);
+    assert_eq!(s.get(CAT, &format!("{}e1.ics", cal(BOB, "default"))).await.status, 403);
+    assert_eq!(s.propfind(CAT, &format!("/dav/calendars/{BOB}/"), "1", "<d:resourcetype/>").await.status, 403);
+    // Nor does it go back: Bob isn't Amy's.
+    assert_eq!(s.get(BOB, &format!("{}c.ics", cal(AMY, "default"))).await.status, 403);
+
+    // In both groups, writing counts; one grant doesn't take from the other.
+    set_members(&s, BOB, &group(BOB, "read"), &[&principal(AMY)]).await;
+    assert_eq!(s.put(AMY, &format!("{}a.ics", cal(BOB, "default")), &event("a")).await, 201);
+    set_members(&s, BOB, &group(BOB, "write"), &[]).await;
+    assert_eq!(s.put(AMY, &format!("{}b.ics", cal(BOB, "default")), &event("b")).await, 403);
+    assert_eq!(s.get(AMY, &format!("{}a.ics", cal(BOB, "default"))).await.status, 200);
+
+    // Meetings a delegate makes are the owner's.
+    set_members(&s, BOB, &group(BOB, "write"), &[&principal(AMY)]).await;
+    let meet = event("meet").replace("SUMMARY", "ORGANIZER:mailto:bob@example.test\r\nATTENDEE:mailto:cat@example.test\r\nSUMMARY");
+    assert_eq!(s.put(AMY, &format!("{}meet.ics", cal(BOB, "default")), &meet).await, 201);
+    let got = inbox(&s, CAT).await;
+    assert!(got.len() == 1 && got[0].contains("METHOD:REQUEST") && got[0].contains("ORGANIZER:mailto:bob@example.test"), "{got:?}");
+
+    // With sharing off there are no delegates.
+    let mut st = (*s.state.settings()).clone();
+    st.dav.sharing = false;
+    s.state.save_settings(st.clone()).await.unwrap();
+    assert_eq!(s.get(AMY, &format!("{}a.ics", cal(BOB, "default"))).await.status, 403);
+    assert_eq!(s.propfind(BOB, &group(BOB, "write"), "0", "<d:group-member-set/>").await.status, 404);
+    assert!(!s.req(BOB, "OPTIONS", "/dav/", &[], "").await.headers["dav"].to_str().unwrap().contains("calendar-proxy"));
+    st.dav.sharing = true;
+    s.state.save_settings(st).await.unwrap();
+    assert_eq!(s.get(AMY, &format!("{}a.ics", cal(BOB, "default"))).await.status, 200);
+}
+
+#[tokio::test]
+async fn zero_access_calendars_cant_be_delegated() {
+    let s = office().await;
+    let write = format!("{}calendar-proxy-write/", principal(BOB));
+    set_members(&s, BOB, &write, &[&principal(AMY)]).await;
+    let e1 = format!("{}e1.ics", cal(BOB, "default"));
+    assert_eq!(s.get(AMY, &e1).await.status, 200);
+    // Bob's account becomes zero-access: the delegate is out at once.
+    let bob = s.id(BOB).await;
+    sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, $2, 'private', 0)").bind(bob).bind(picacho_server::za::b64(&[7u8; 32])).execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(s.get(AMY, &e1).await.status, 403);
+    assert_eq!(s.put(AMY, &e1, &event("e1")).await, 403);
+    assert!(texts(&s.propfind(AMY, &principal(AMY), "0", "<cs:calendar-proxy-write-for/>").await.body, "href").iter().all(|h| !h.contains("bob")));
+    assert!(jmap_accounts(&s, AMY).await.get(format!("a{bob}")).is_none());
+    // And no one new is let in.
+    let (token, hash, prefix) = picacho_server::auth::generate_token();
+    s.state.db.create_token(bob, "app", &hash, &prefix, "dav,calendar.write", None).await.unwrap();
+    let body = format!("<d:propertyupdate xmlns:d=\"DAV:\"><d:set><d:prop><d:group-member-set><d:href>{}</d:href></d:group-member-set></d:prop></d:set></d:propertyupdate>", principal(CAT));
+    let r = s.http.request("PROPPATCH".parse().unwrap(), format!("http://{}{write}", s.web)).bearer_auth(&token).body(body).send().await.unwrap();
+    let (status, text) = (r.status().as_u16(), r.text().await.unwrap());
+    assert!(status == 207 && text.contains("Zero-access calendars can") && text.contains("be delegated") && text.contains("403 Forbidden"), "{status} {text}");
+}

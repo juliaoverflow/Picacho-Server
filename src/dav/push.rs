@@ -123,7 +123,7 @@ async fn may_follow(state: &State, me: i64, n: &Node) -> Result<bool> {
         return Ok(true);
     }
     let shared = state.settings().dav.sharing && (n.is_calendar() || n.is_addressbook());
-    Ok(shared && state.db.dav_grants(n.id).await?.iter().any(|(g, a)| *g == me && *a >= share::Access::Read))
+    Ok(shared && share::granted(state, n, me).await? >= Some(share::Access::Read))
 }
 
 /// Registers or renews a subscription.

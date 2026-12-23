@@ -9,6 +9,8 @@ pub enum Res {
     Root,
     Principals,
     Principal(Principal),
+    /// One of a principal's delegate groups (proxy.rs).
+    Proxy(Principal, bool),
     SectionRoot(String),
     Node(Node),
 }
@@ -19,6 +21,7 @@ impl Res {
             Res::Root => "/dav/".into(),
             Res::Principals => "/dav/principals/".into(),
             Res::Principal(p) => href_principal(&p.username),
+            Res::Proxy(p, writes) => proxy::href_group(&p.username, *writes),
             Res::SectionRoot(s) => format!("/dav/{s}/"),
             Res::Node(n) => href_node(user, &n.path, n.collection),
         }
@@ -262,6 +265,10 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             }
             match res {
                 Res::Principal(_) => w.empty(DAV, "principal"),
+                Res::Proxy(_, writes) => {
+                    w.empty(DAV, "principal");
+                    w.empty(CS, proxy::group_name(*writes));
+                }
                 Res::Node(n) if n.is_calendar() => w.empty(CALDAV, "calendar"),
                 Res::Node(n) if n.kind == "schedule-inbox" => w.empty(CALDAV, "schedule-inbox"),
                 Res::Node(n) if n.is_addressbook() => w.empty(CARDDAV, "addressbook"),
@@ -272,6 +279,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         (DAV, "displayname") => {
             let v = match res {
                 Res::Principal(p) => if p.display_name.is_empty() { p.username.clone() } else { p.display_name.clone() },
+                Res::Proxy(_, writes) => proxy::group_name(*writes).to_string(),
                 Res::Node(n) => match n.prop_str("displayname") {
                     Some(d) => d,
                     None if n.collection && !n.is_home() => n.name().to_string(),
@@ -367,9 +375,9 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             w.close(DAV, "current-user-principal");
         }
         (DAV, "principal-URL") => match res {
-            Res::Principal(p) => {
+            Res::Principal(_) | Res::Proxy(..) => {
                 w.open(DAV, "principal-URL");
-                w.text_el(DAV, "href", &href_principal(&p.username));
+                w.text_el(DAV, "href", &res.href(&user));
                 w.close(DAV, "principal-URL");
             }
             _ => return false,
@@ -534,7 +542,25 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 if name == "alternate-URI-set" && !p.email.is_empty() {
                     w.text_el(DAV, "href", &format!("mailto:{}", p.email));
                 }
+                if name == "group-membership" && p.id == ctx.me().id {
+                    proxy::write_for(st, p, None, w).await;
+                }
                 w.close(DAV, name);
+            }
+            Res::Proxy(p, writes) => {
+                w.open(DAV, name);
+                if name == "group-member-set" {
+                    proxy::write_members(st, p, *writes, w).await;
+                }
+                w.close(DAV, name);
+            }
+            _ => return false,
+        },
+        (CS, "calendar-proxy-read-for") | (CS, "calendar-proxy-write-for") => match res {
+            Res::Principal(p) if p.id == ctx.me().id && proxy::on(st) => {
+                w.open(CS, name);
+                proxy::write_for(st, p, Some(name == "calendar-proxy-write-for"), w).await;
+                w.close(CS, name);
             }
             _ => return false,
         },
@@ -926,6 +952,7 @@ pub async fn resolve(ctx: &Ctx, t: &Target) -> Result<Option<Res>> {
         Target::Root => Some(Res::Root),
         Target::Principals => Some(Res::Principals),
         Target::Principal(u) => ctx.state.db.dav_principal(u).await?.map(Res::Principal),
+        Target::Proxy(u, writes) => ctx.state.db.dav_principal(u).await?.map(|p| Res::Proxy(p, *writes)),
         Target::SectionRoot(s) => Some(Res::SectionRoot(s.clone())),
         Target::Node(_, p) => directory::lookup(ctx, p).await?.map(Res::Node),
     })
@@ -945,6 +972,7 @@ async fn children(ctx: &Ctx, res: &Res, infinite: bool) -> Result<Vec<Res>> {
             v
         }
         Res::Principals => vec![Res::Principal(me)],
+        Res::Principal(p) if p.id == ctx.me().id && proxy::on(st) => [false, true].map(|writes| Res::Proxy(p.clone(), writes)).into(),
         Res::SectionRoot(s) => st.db.dav_node(me.id, s).await?.map(Res::Node).into_iter().collect(),
         Res::Node(n) if directory::is_virtual(n) => directory::book(ctx).await?.map(|b| b.1).unwrap_or_default().into_iter().map(Res::Node).collect(),
         // A sharee listing an owner's home sees only what's shared with them.

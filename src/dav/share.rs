@@ -11,6 +11,10 @@
 //! aren't listed, they only answer free-busy queries and lookups through
 //! the scheduling outbox).
 //!
+//! A calendar delegate (proxy.rs) reaches all the owner's calendars the
+//! same way, but finds them through `calendar-proxy-read-for` and
+//! `calendar-proxy-write-for` instead: `granted` counts both.
+//!
 //! Changes a sharee makes are announced to the owner (JMAP
 //! CalendarEventNotification and TaskNotification), and new or changed
 //! grants to the sharee (ShareNotification).
@@ -112,7 +116,7 @@ impl crate::db::Db {
         Ok(())
     }
     /// The calendars and address books shared with a principal at Read or
-    /// more, by active owners: (node id, owner's JMAP account, access; see
+    /// more, or reached as a delegate, by active owners: (node id, owner's JMAP account, access; see
     /// `jmap_account_of`). One query, by the grantee index; for JMAP shared
     /// accounts.
     pub async fn dav_shared_collections(&self, grantee: i64) -> Result<Vec<(i64, i64, Access)>> {
@@ -124,13 +128,20 @@ impl crate::db::Db {
         .bind(grantee)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
+        let mut out: Vec<(i64, i64, Access)> = rows
             .iter()
             .filter_map(|r| {
                 let owner = r.try_get::<Option<i64>, _>(2).ok().flatten().unwrap_or(-r.get::<i64, _>(1));
                 Some((r.get::<i64, _>(0), owner, Access::parse(&r.get::<String, _>(3))?))
             })
-            .collect())
+            .collect();
+        for (node, owner, account, access) in self.dav_delegated_calendars(grantee).await? {
+            match out.iter_mut().find(|x| x.0 == node) {
+                Some(x) => x.2 = x.2.max(access),
+                None => out.push((node, account.unwrap_or(-owner), access)),
+            }
+        }
+        Ok(out)
     }
     /// What's shared with a principal: (collection node, its owner, access).
     pub async fn dav_shared_with(&self, grantee: i64) -> Result<Vec<(Node, i64, Access)>> {
@@ -186,14 +197,23 @@ pub async fn access(state: &State, owner: &Principal, me: &Principal, path: &str
             return Ok(None);
         }
         let any = state.db.dav_shared_with(me.id).await?.into_iter().any(|(n, o, a)| o == owner.id && n.section() == path && a >= Access::Read);
-        return Ok(any.then_some(Access::Read));
+        let delegate = path == "calendars" && state.db.dav_proxy_access(owner.id, me.id).await?.is_some();
+        return Ok((any || delegate).then_some(Access::Read));
     }
     let Some(coll) = collection_of(path) else { return Ok(None) };
     let Some(n) = state.db.dav_node(owner.id, &coll).await? else { return Ok(None) };
     if !(n.is_calendar() || n.is_addressbook()) {
         return Ok(None);
     }
-    Ok(state.db.dav_grants(n.id).await?.into_iter().find(|(g, _)| *g == me.id).map(|x| x.1))
+    granted(state, &n, me.id).await
+}
+
+/// What `who` may do in someone else's calendar or address book: its
+/// grant, or what the owner lets a delegate do, whichever is more.
+pub async fn granted(state: &State, n: &Node, who: i64) -> Result<Option<Access>> {
+    let grant = state.db.dav_grants(n.id).await?.into_iter().find(|(g, _)| *g == who).map(|x| x.1);
+    let delegate = if n.is_calendar() { state.db.dav_proxy_access(n.principal_id, who).await? } else { None };
+    Ok(grant.max(delegate))
 }
 
 /// Whether a request is within a grant: `depth` is the number of path
@@ -232,8 +252,12 @@ pub async fn shared_homes(state: &State, me: &Principal, section: &str) -> Vec<S
     out
 }
 
-/// Collections of an owner's home a sharee may list.
+/// Collections of an owner's home a sharee may list: for a delegate, every
+/// calendar.
 pub async fn visible_in_home(state: &State, owner: i64, me: i64, section: &str) -> Vec<i64> {
+    if section == "calendars" && proxy::on(state) && matches!(state.db.dav_proxy_access(owner, me).await, Ok(Some(_))) {
+        return state.db.dav_children(owner, section).await.unwrap_or_default().into_iter().filter(|c| c.is_calendar()).map(|c| c.id).collect();
+    }
     state.db.dav_shared_with(me).await.unwrap_or_default().into_iter().filter(|(n, o, a)| *o == owner && n.section() == section && *a >= Access::Read).map(|x| x.0.id).collect()
 }
 
@@ -244,15 +268,15 @@ pub async fn may_see(state: &State, me: &Principal, other: &Principal) -> bool {
     if state.settings().dav.free_busy_lookup && !state.settings().directory.enabled {
         return true;
     }
-    let mine = state.db.dav_grants_by(me.id).await.unwrap_or_default();
-    if mine.iter().any(|(_, g, _)| *g == other.id) {
-        return true;
-    }
-    state.db.dav_shared_with(me.id).await.unwrap_or_default().iter().any(|(_, o, _)| *o == other.id)
+    shares_with(state, me, other).await
 }
 
-/// Whether one of them shares something with the other.
+/// Whether one of them shares something with the other, or is the other's
+/// delegate.
 pub async fn shares_with(state: &State, me: &Principal, other: &Principal) -> bool {
+    if proxy::between(state, me.id, other.id).await {
+        return true;
+    }
     state.db.dav_grants_by(me.id).await.unwrap_or_default().iter().any(|(_, g, _)| *g == other.id) || state.db.dav_shared_with(me.id).await.unwrap_or_default().iter().any(|(_, o, _)| *o == other.id)
 }
 
@@ -270,7 +294,11 @@ pub async fn free_busy_owners(state: &State, me: i64) -> Vec<i64> {
     if !state.settings().dav.sharing {
         return vec![];
     }
-    state.db.dav_calendar_sharers(me).await.unwrap_or_default()
+    let mut out = state.db.dav_calendar_sharers(me).await.unwrap_or_default();
+    out.extend(state.db.dav_proxy_for(me).await.unwrap_or_default().into_iter().map(|x| x.0));
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The ACL method (RFC 3744 8.1) on one's own calendar or address book.
