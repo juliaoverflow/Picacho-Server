@@ -406,3 +406,71 @@ async fn threads_by_references_alone() {
     let r = c.cmd("UID THREAD REFERENCES UTF-8 ALL").await;
     assert!(r.contains("* THREAD ((1 (4 5)(3))(2))\r\n"), "{r}");
 }
+
+// ------------------------------------------------- CONVERT (RFC 5259)
+
+/// A message with `data` attached as part 2.
+fn with_attachment(ctype: &str, name: &str, data: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+    format!("From: a@x.test\r\nSubject: =?koi8-r?Q?=D7?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-2\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nz=B1b\r\n--b\r\nContent-Type: {ctype}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--b--\r\n")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_are_converted_for_the_app() {
+    use std::io::Write;
+    let s = server().await;
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    z.start_file("QuickLook/Preview.pdf", zip::write::SimpleFileOptions::default()).unwrap();
+    let pdf = b"%PDF-1.7\n\0\xffplan";
+    z.write_all(pdf).unwrap();
+    let pages = z.finish().unwrap().into_inner();
+    let mut c = Imap::login(s.imap).await;
+    let caps = c.cmd("CAPABILITY").await;
+    assert!(caps.contains(" CONVERT ") && caps.contains(" BINARY "), "{caps}");
+    let r = c.cmd("CONVERSIONS \"text/plain\" \"text/plain\"").await;
+    assert!(r.starts_with("* CONVERSION \"text/plain\" \"text/plain\" (\"charset\" \"unknown-character-replacement\")\r\n"), "{r}");
+    let r = c.cmd("CONVERSIONS \"*\" \"application/*\"").await;
+    assert!(r.contains("* CONVERSION \"application/vnd.apple.pages\" \"application/pdf\"\r\n") && !r.contains("text/plain"), "{r}");
+    assert!(!c.cmd("CONVERSIONS \"image/*\" \"*\"").await.contains("* CONVERSION"));
+    assert!(c.cmd("CONVERSIONS \"text\" \"*\"").await.contains(" BAD "));
+    c.append("", &mail("a@x.test", "first", "1", "")).await;
+    c.append("", &with_attachment("application/vnd.apple.pages", "plan.pages", &pages)).await;
+    c.append("", &with_attachment("application/x-other", "x.bin", b"\0")).await;
+    c.cmd("SELECT INBOX").await;
+    // As the app's available_conversions and convert_part send it.
+    let r = c.cmd("UID CONVERT 2 (NIL) (AVAILABLECONVERSIONS[2])").await;
+    let tag = c.tag();
+    assert_eq!(r, format!("* 2 CONVERTED (TAG \"{tag}\") (UID 2 AVAILABLECONVERSIONS[2] ((\"application/pdf\")))\r\n{tag} OK Convert completed.\r\n"));
+    let r = c.cmd_raw("UID CONVERT 2 (\"application/pdf\") BINARY[2]").await;
+    let head = format!("* 2 CONVERTED (TAG \"{}\") (UID 2 BINARY[2] ~{{{}}}\r\n", c.tag(), pdf.len());
+    assert!(r.starts_with(&[head.as_bytes(), pdf, b")\r\n"].concat()), "{}", String::from_utf8_lossy(&r));
+    let r = c.cmd("UID CONVERT 2 (\"text/plain\" (\"charset\" \"utf-8\" \"unknown-character-replacement\" \"?\")) BINARY[1]").await;
+    assert!(r.contains("(UID 2 BINARY[1] {4}\r\nząb)\r\n"), "{r}");
+    // Nothing for this one: an empty list, then an ERROR and NO.
+    let r = c.cmd("UID CONVERT 3 (NIL) (AVAILABLECONVERSIONS[2])").await;
+    assert!(r.contains("AVAILABLECONVERSIONS[2] (()))\r\n") && r.contains(" OK "), "{r}");
+    let r = c.cmd("UID CONVERT 3 (\"application/pdf\") BINARY[2]").await;
+    assert!(r.contains("(UID 3 BINARY[2] (ERROR \"This part can't be converted to that.\" BADPARAMETERS \"application/x-other\" \"application/pdf\"))\r\n") && r.contains(" NO "), "{r}");
+    // Pieces, sizes and structure agree; by message number there's no UID.
+    let r = c.cmd("CONVERT 2 (\"text/plain\" (\"charset\" \"iso-8859-2\")) (BINARY.SIZE[1] BODYPARTSTRUCTURE[1])").await;
+    assert!(r.contains(") (BINARY.SIZE[1] 3 BODYPARTSTRUCTURE[1] (\"TEXT\" \"PLAIN\" (\"charset\" \"iso-8859-2\") NIL NIL \"8BIT\" 3 0 NIL NIL NIL NIL))\r\n"), "{r}");
+    let r = c.cmd_raw("CONVERT 2 (NIL) BINARY[2]<1.3>").await;
+    assert!(String::from_utf8_lossy(&r).contains("(BINARY[2]<1> {3}\r\nPDF)"));
+    let r = c.cmd("CONVERT 2 (\"text/plain\" (\"charset\" \"us-ascii\")) (BINARY[1] UID BINARY[2])").await;
+    assert!(r.contains("(UID 2 BINARY[1] (ERROR \"Some characters aren't in that charset.\" BADPARAMETERS \"text/plain\" \"text/plain\" (\"charset\" \"us-ascii\")) BINARY[2] (ERROR ") && r.contains(" NO All conversions failed."), "{r}");
+    let r = c.cmd("CONVERT 2 (NIL (\"CHARSET\" \"utf-8\")) BODY[HEADER]").await;
+    assert!(r.contains("Subject: =?utf-8?B?0LI=?=\r\n"), "{r}");
+    // Limits, and what isn't CONVERT.
+    for i in 0..9 {
+        c.append("", &mail("a@x.test", "more", &format!("more{i}"), "")).await;
+    }
+    assert!(c.cmd("CONVERT 1:* (NIL) BINARY[1]").await.contains(" NO [MAXCONVERTMESSAGES 10] "));
+    assert!(c.cmd("CONVERT 1 (NIL) (BINARY[1] BINARY[2] BINARY[3] BINARY[4] BINARY[5])").await.contains(" NO [MAXCONVERTPARTS 4] "));
+    for bad in ["CONVERT 1 (NIL) FLAGS", "CONVERT 1 (NIL) ()", "CONVERT 1 (\"text\") BINARY[1]", "CONVERT 1 (NIL)", "CONVERT 1 (\"text/plain\") BODY[HEADER]"] {
+        assert!(c.cmd(bad).await.contains(" BAD "), "{bad}");
+    }
+    // Reading this way leaves mail unread (6), and gone mail isn't an error.
+    assert!(c.cmd("UID SEARCH SEEN").await.contains("* SEARCH\r\n"));
+    assert!(c.cmd("UID CONVERT 999 (NIL) BINARY[1]").await.contains(" OK "));
+}

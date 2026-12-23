@@ -110,7 +110,7 @@ pub fn parse_atts(arg: &Arg) -> Result<Vec<Att>, String> {
     }
 }
 
-fn parse_att(a: &str) -> Result<Att, String> {
+pub(super) fn parse_att(a: &str) -> Result<Att, String> {
     let up = a.to_ascii_uppercase();
     Ok(match up.as_str() {
         "UID" => Att::Uid,

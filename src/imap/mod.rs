@@ -1,11 +1,11 @@
 //! IMAP4rev1 server (RFC 3501) with LITERAL+, SASL-IR, IDLE, NAMESPACE,
 //! UIDPLUS, MOVE, UNSELECT, CHILDREN, SPECIAL-USE, CREATE-SPECIAL-USE, ID,
 //! ENABLE, CONDSTORE, QRESYNC, ESEARCH, ESORT, CONTEXT=SEARCH, CONTEXT=SORT,
-//! SORT, SORT=DISPLAY,
-//! THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, THREAD=REFS, BINARY, MULTIAPPEND, CATENATE,
-//! LIST-EXTENDED, LIST-STATUS, QUOTA, WITHIN, STATUS=SIZE, OBJECTID,
-//! SAVEDATE, PREVIEW, APPENDLIMIT, REPLACE, SEARCHRES, UTF8=ACCEPT, UIDONLY,
-//! UIDBATCHES, PARTIAL, NOTIFY, URLAUTH, and IMAP4rev2 (RFC 9051) once ENABLEd; also
+//! SORT, SORT=DISPLAY, THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, THREAD=REFS,
+//! BINARY, CONVERT, MULTIAPPEND, CATENATE, LIST-EXTENDED, LIST-STATUS, QUOTA,
+//! WITHIN, STATUS=SIZE, OBJECTID, SAVEDATE, PREVIEW, APPENDLIMIT, REPLACE,
+//! SEARCHRES, UTF8=ACCEPT, UIDONLY, UIDBATCHES, PARTIAL, NOTIFY, URLAUTH, and
+//! IMAP4rev2 (RFC 9051) once ENABLEd; also
 //! MESSAGELIMIT/SAVELIMIT, UNAUTHENTICATE, LANGUAGE and I18NLEVEL=2,
 //! LIST-METADATA, FILTERS, ANNOTATE-EXPERIMENT-1, URLAUTH=BINARY,
 //! LOGIN-REFERRALS, MAILBOX-REFERRALS, IMAPSIEVE and SCRAM (SHA-1/256/512, -PLUS).
@@ -13,6 +13,7 @@ pub mod acl;
 pub mod annotate;
 pub mod batches;
 pub mod context;
+pub mod convert;
 pub mod imapsieve;
 pub mod lang;
 pub mod fetch;
@@ -20,6 +21,7 @@ pub mod proto;
 pub mod search;
 pub mod seq;
 pub mod sort;
+pub mod transcode;
 pub mod utf7;
 pub mod notify;
 pub mod urlauth;
@@ -157,6 +159,8 @@ struct Selected {
     contexts: Vec<context::Context>,
     /// UIDBATCHES already answered here.
     batches: batches::Batches,
+    /// The last results of CONVERT.
+    converted: convert::Results,
 }
 
 enum Resp {
@@ -276,7 +280,7 @@ impl Session {
     fn capabilities(&mut self) -> String {
         let mut c = String::from(
             "IMAP4rev1 IMAP4rev2 SASL-IR LITERAL+ ID ENABLE IDLE NAMESPACE UNSELECT CHILDREN UIDPLUS MOVE SPECIAL-USE CREATE-SPECIAL-USE \
-             CONDSTORE QRESYNC ESEARCH ESORT CONTEXT=SEARCH CONTEXT=SORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES THREAD=REFS BINARY MULTIAPPEND \
+             CONDSTORE QRESYNC ESEARCH ESORT CONTEXT=SEARCH CONTEXT=SORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES THREAD=REFS BINARY CONVERT MULTIAPPEND \
              CATENATE LIST-EXTENDED LIST-STATUS QUOTA QUOTA=RES-STORAGE QUOTA=RES-DELETED-STORAGE QUOTA=RES-MESSAGE WITHIN STATUS=SIZE ACL RIGHTS=texk METADATA \
              OBJECTID SAVEDATE PREVIEW REPLACE SEARCHRES UTF8=ACCEPT UIDONLY UIDBATCHES PARTIAL NOTIFY URLAUTH LIST-MYRIGHTS \
              METADATA-SERVER MULTISEARCH SEARCH=FUZZY JMAPACCESS INPROGRESS UNAUTHENTICATE LANGUAGE I18NLEVEL=2 \
@@ -449,7 +453,7 @@ impl Session {
         let authed = self.account.is_some();
         let selected = self.sel.is_some();
         // RFC 9586 3: with UIDONLY, message sequence numbers are refused.
-        if self.uidonly && selected && matches!(name, "FETCH" | "STORE" | "COPY" | "MOVE" | "SEARCH" | "SORT" | "THREAD") {
+        if self.uidonly && selected && matches!(name, "FETCH" | "STORE" | "COPY" | "MOVE" | "SEARCH" | "SORT" | "THREAD" | "CONVERT") {
             return Ok(Resp::Bad("[UIDREQUIRED] Use the UID form of this command.".into()));
         }
         let r = match name {
@@ -531,6 +535,7 @@ impl Session {
                 Resp::Ok("GETJMAPACCESS completed.".into())
             }
             "GENURLAUTH" | "RESETKEY" | "URLFETCH" => self.urlauth_cmd(name, &args).await?,
+            "CONVERSIONS" => self.conversions(&args),
             "GETMETADATA" => self.getmetadata(&args).await?,
             "SETMETADATA" => self.setmetadata(&args).await?,
             "COMPRESS" => {
@@ -562,7 +567,7 @@ impl Session {
             "STATUS" => self.status(&args).await?,
             "APPEND" => self.append(&args).await?,
             "CHECK" | "CLOSE" | "UNSELECT" | "EXPUNGE" | "SEARCH" | "FETCH" | "STORE" | "COPY" | "MOVE" | "UID" | "SORT"
-            | "THREAD" | "REPLACE" | "CANCELUPDATE" | "UIDBATCHES"
+            | "THREAD" | "REPLACE" | "CANCELUPDATE" | "UIDBATCHES" | "CONVERT"
                 if !selected =>
             {
                 Resp::Bad("No mailbox selected.".into())
@@ -586,6 +591,7 @@ impl Session {
             "EXPUNGE" => self.expunge(None).await?,
             "CANCELUPDATE" => self.cancel_update(&args),
             "UIDBATCHES" => self.uid_batches(&args),
+            "CONVERT" => self.convert(&args, false).await?,
             "SEARCH" => self.search(&args, false).await?,
             "SORT" => self.sort(&args, false).await?,
             "THREAD" => self.thread(&args, false).await?,
@@ -599,6 +605,7 @@ impl Session {
                 let rest = args.get(1..).unwrap_or(&[]);
                 match sub.as_str() {
                     "FETCH" => self.fetch(rest, true).await?,
+                    "CONVERT" => self.convert(rest, true).await?,
                     "SEARCH" => self.search(rest, true).await?,
                     "SORT" => self.sort(rest, true).await?,
                     "THREAD" => self.thread(rest, true).await?,
@@ -634,7 +641,7 @@ impl Session {
             if sel.contexts.last_mut().is_some_and(|c| std::mem::take(&mut c.fresh)) {
                 return Ok(r);
             }
-            let allow_expunge = !matches!(name, "FETCH" | "STORE" | "SEARCH" | "SORT" | "THREAD");
+            let allow_expunge = !matches!(name, "FETCH" | "STORE" | "SEARCH" | "SORT" | "THREAD" | "CONVERT");
             self.sync(allow_expunge).await?;
         }
         Ok(r)
@@ -1259,7 +1266,7 @@ impl Session {
         self.conn.push(&format!("* OK [MAILBOXID (m{})] Ok\r\n", mb.id));
         let (validity, uidnext) = (mb.uidvalidity, mb.uidnext);
         let mb_id = mb.id;
-        self.sel = Some(Selected { mb, read_only, view, modseq, rx, recent, keywords, rights, contexts: vec![], batches: Default::default() });
+        self.sel = Some(Selected { mb, read_only, view, modseq, rx, recent, keywords, rights, contexts: vec![], batches: Default::default(), converted: Default::default() });
         if let Some((v, m, known)) = qr {
             if v == validity {
                 let mut vanished = self.state.db.vanished_since(mb_id, m).await?;
