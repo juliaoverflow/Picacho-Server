@@ -14,6 +14,8 @@ use crate::auth::Principal;
 use crate::settings::OidcSettings;
 use crate::state::State;
 use crate::util::now;
+use axum::http::{header, HeaderValue};
+use axum::response::Response;
 use base64::Engine;
 use dashmap::DashMap;
 use serde_json::Value;
@@ -41,6 +43,8 @@ pub const SCOPES: [&str; 10] = [
 ];
 
 const MAX_TOKEN: usize = 8192;
+
+pub const WELL_KNOWN: &str = "/.well-known/oauth-protected-resource";
 
 /// A compact JWS: three base64url segments, a JSON header first.
 pub fn looks_like_jwt(t: &str) -> bool {
@@ -431,13 +435,35 @@ pub fn metadata(state: &State) -> Option<Value> {
     }))
 }
 
+/// The path of the resource identifier, which its metadata's address ends
+/// with (RFC 9728 §3.1); empty when it has none.
+pub fn path(state: &State) -> String {
+    let u = url::Url::parse(state.settings().auth.oidc.resource.trim());
+    u.ok().filter(|u| !u.cannot_be_a_base()).map(|u| u.path().trim_end_matches('/').to_string()).unwrap_or_default()
+}
+
+/// Where `metadata` is served, on the server reached at `base`.
+pub fn metadata_url(state: &State, base: &str) -> Option<String> {
+    state.settings().auth.oidc.access_tokens.then(|| format!("{base}{WELL_KNOWN}{}", path(state)))
+}
+
+/// Offers the provider's tokens next to the Basic challenge `r` has, when
+/// they're accepted (RFC 9728 §5.1). In a field line of its own: older apps
+/// read the first one only.
+pub fn offer(state: &State, base: &str, error: Option<&str>, r: &mut Response) {
+    if !state.settings().auth.oidc.access_tokens {
+        return;
+    }
+    if let Ok(v) = HeaderValue::from_str(&challenge(state, base, error)) {
+        r.headers_mut().append(header::WWW_AUTHENTICATE, v);
+    }
+}
+
 /// `WWW-Authenticate` for a 401 on a bearer-capable endpoint.
 pub fn challenge(state: &State, base: &str, error: Option<&str>) -> String {
     let mut v = String::from("Bearer");
-    if state.settings().auth.oidc.access_tokens {
-        v.push_str(&format!(
-            " resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
-        ));
+    if let Some(u) = metadata_url(state, base) {
+        v.push_str(&format!(" resource_metadata=\"{u}\""));
     }
     if let Some(e) = error {
         v.push_str(&format!(

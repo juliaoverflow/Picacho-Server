@@ -8,6 +8,8 @@
 //! - Thunderbird autoconfig, Outlook Autodiscover, Apple configuration
 //!   profiles (.mobileconfig) with IMAP, SMTP, CalDAV and CardDAV.
 //! - `/.well-known/user-agent-configuration.json`: PACC (pacc.rs), HTTPS only.
+//! - `/.well-known/webfinger`: a domain's identity provider (webfinger.rs),
+//!   HTTPS only.
 //! - `/healthz` (liveness), `/readyz` (database reachable, not shutting down).
 //! - `/metrics` (Prometheus), for allowed addresses or a bearer token.
 //! - `/.well-known/oauth-protected-resource` (RFC 9728) and, on the HTTPS
@@ -38,21 +40,23 @@ pub fn routes(state: State) -> Router {
         .route("/Autodiscover/Autodiscover.xml", get(autodiscover).post(autodiscover))
         .route("/.well-known/picacho/mobileconfig", get(mobileconfig))
         .route("/.well-known/picacho", get(discovery))
-        .route("/.well-known/oauth-protected-resource", get(protected_resource))
+        .route(crate::resource::WELL_KNOWN, get(protected_resource))
+        .route(&format!("{}/{{*path}}", crate::resource::WELL_KNOWN), get(protected_resource_at))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .with_state(state)
 }
 
-/// The identity provider's authorization server metadata and the domain's
-/// configuration (pacc.rs), served on the HTTPS listener only: over plain
+/// The identity provider's authorization server metadata, the domain's
+/// configuration (pacc.rs) and WebFinger (webfinger.rs), served on the HTTPS listener only: over plain
 /// HTTP they could be altered on the way, so on port 80 these paths redirect to HTTPS like any other.
 pub fn https_routes(state: State) -> Router {
     Router::new()
         .route("/.well-known/oauth-authorization-server", get(authorization_server))
         .route("/.well-known/openid-configuration", get(authorization_server))
         .route("/.well-known/user-agent-configuration.json", get(super::pacc::get))
+        .route("/.well-known/webfinger", get(super::webfinger::get))
         .with_state(state)
 }
 
@@ -259,7 +263,7 @@ async fn endpoints(state: &State, headers: &HeaderMap, email: &str) -> serde_jso
         "caldav": format!("{base}/dav/"),
         "carddav": format!("{base}/dav/"),
         "webdav": format!("{base}/dav/files/"),
-        "oauth_resource": crate::resource::metadata(state).map(|_| format!("{base}/.well-known/oauth-protected-resource")),
+        "oauth_resource": crate::resource::metadata_url(state, &base),
         "rest": format!("{base}/v1"),
     })
 }
@@ -270,6 +274,17 @@ async fn protected_resource(AxState(state): AxState<State>) -> Response {
         Some(m) => ([(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], axum::Json(m)).into_response(),
         None => (axum::http::StatusCode::NOT_FOUND, "").into_response(),
     }
+}
+
+/// The same at an address with a path, which is only the metadata's where
+/// it's the resource identifier's: apps must refuse a document that names
+/// another resource (RFC 9728 §3.3), and ask without the path after a 404.
+async fn protected_resource_at(state: AxState<State>, uri: axum::http::Uri) -> Response {
+    let path = uri.path().strip_prefix(crate::resource::WELL_KNOWN).unwrap_or_default().trim_end_matches('/');
+    if path != crate::resource::path(&state.0) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    protected_resource(state).await
 }
 
 /// RFC 8414 / OpenID Connect Discovery: the identity provider's metadata,

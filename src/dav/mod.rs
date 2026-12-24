@@ -1041,6 +1041,16 @@ fn options(state: &State) -> Response {
     r
 }
 
+/// Whether `path` is in the files section, which none of the identity
+/// provider's scopes cover: its tokens aren't offered there.
+fn in_files(path: &str) -> bool {
+    match target(path) {
+        Some(Target::SectionRoot(s)) => s == "files",
+        Some(Target::Node(_, p)) => p.split('/').next() == Some("files"),
+        _ => false,
+    }
+}
+
 async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request<Body>) -> Response {
     crate::metrics::DAV_REQUESTS.inc();
     if !state.settings().dav.enabled {
@@ -1056,7 +1066,13 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     let cert = crate::external::PeerCert(req.extensions().get::<crate::external::ClientCert>().cloned());
     let (principal, mut read_only, grant) = match authenticate(&state, &headers, peer, &cert).await {
         Ok(p) => p,
-        Err(r) => return r,
+        Err(mut r) => {
+            if r.status() == StatusCode::UNAUTHORIZED && !in_files(&path) {
+                let bearer = header_str(&headers, "authorization").is_some_and(|v| v.starts_with("Bearer "));
+                crate::resource::offer(&state, &crate::jmap::base_url(&state, &headers), bearer.then_some("invalid_token"), &mut r);
+            }
+            return r;
+        }
     };
     let base = crate::jmap::base_url(&state, &headers);
     let max = state.settings().dav.max_resource_bytes as usize;

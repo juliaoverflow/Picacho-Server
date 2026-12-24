@@ -1223,3 +1223,179 @@ async fn dpop_bound_tokens_need_their_keys_proof() {
     let m: Value = http.get(format!("{}/.well-known/oauth-protected-resource", s.base)).send().await.unwrap().json().await.unwrap();
     assert!(m["dpop_signing_alg_values_supported"].as_array().unwrap().contains(&json!("ES256")), "{m}");
 }
+
+/// The `WWW-Authenticate` field lines of an answer.
+fn challenges(r: &reqwest::Response) -> Vec<String> {
+    r.headers().get_all("www-authenticate").iter().map(|v| v.to_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn sign_in_hints() {
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    let http = reqwest::Client::new();
+    let ask = |m: &str, path: &str| {
+        let r = http.request(reqwest::Method::from_bytes(m.as_bytes()).unwrap(), format!("{}{path}", s.base));
+        if path == "/jmap/ws" {
+            r.header("connection", "upgrade").header("upgrade", "websocket").header("sec-websocket-version", "13").header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        } else {
+            r.header("ocs-apirequest", "true")
+        }
+    };
+    let basic = "Basic realm=\"Picacho Server\", charset=\"UTF-8\"";
+    let metadata = format!("resource_metadata=\"{}/.well-known/oauth-protected-resource\"", s.base);
+    let taken = [
+        ("PROPFIND", "/dav/"),
+        ("PROPFIND", "/dav/principals/sam@sonoran.exchange/"),
+        ("REPORT", "/dav/calendars/sam@sonoran.exchange/default/"),
+        ("GET", "/dav/addressbooks/sam@sonoran.exchange/contacts/a.vcf"),
+        ("PROPFIND", "/remote.php/dav/"),
+        ("GET", "/.well-known/jmap"),
+        ("GET", "/jmap/session"),
+        ("POST", "/jmap/api"),
+        ("POST", "/jmap/upload/a1"),
+        ("GET", "/jmap/download/a1/b/x"),
+        ("GET", "/jmap/eventsource"),
+        ("GET", "/jmap/ws"),
+    ];
+    // No scope of the provider's covers files.
+    let files = [
+        ("PROPFIND", "/dav/files/"),
+        ("GET", "/dav/files/sam@sonoran.exchange/a.txt"),
+        ("PROPFIND", "/remote.php/dav/files/sam@sonoran.exchange/"),
+        ("GET", "/ocs/v2.php/apps/files_sharing/api/v1/shares"),
+        ("GET", "/ocs/v2.php/cloud/capabilities"),
+    ];
+    for (m, path) in taken {
+        let jmap = path.contains("jmap");
+        // Without credentials, and with wrong ones that aren't a token: no error.
+        for r in [ask(m, path), ask(m, path).basic_auth("sam@sonoran.exchange", Some("wrong"))] {
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status(), 401, "{path}");
+            let c = challenges(&r);
+            assert_eq!(c.len(), 3, "{path}: {c:?}");
+            assert_eq!(c[0], basic, "{path}");
+            assert_eq!(c[1], format!("Bearer {metadata}"), "{path}");
+            assert!(c[2].starts_with("DPoP algs="), "{path}: {c:?}");
+        }
+        s.state.limiter.success("127.0.0.1".parse().unwrap());
+        let r = ask(m, path).bearer_auth(idp.token("nobody", "mail.read calendar.read")).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{path}");
+        let c = challenges(&r);
+        let bearer = format!("Bearer {metadata}, error=\"invalid_token\"");
+        let want: &[&str] = if jmap { &[&bearer] } else { &[basic, &bearer] };
+        assert_eq!(&c[..c.len() - 1], want, "{path}");
+        assert!(c[c.len() - 1].starts_with("DPoP algs="), "{path}: {c:?}");
+    }
+    for (m, path) in files {
+        for r in [ask(m, path), ask(m, path).bearer_auth(idp.token("nobody", "calendar.read"))] {
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status(), 401, "{path}");
+            assert_eq!(challenges(&r), [basic], "{path}");
+        }
+    }
+    // Where a browser wasn't asked for a password, it still isn't.
+    for path in ["/api/me", "/ocs/v2.php/cloud/capabilities"] {
+        let r = http.get(format!("{}{path}", s.base)).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{path}");
+        assert!(challenges(&r).is_empty(), "{path}");
+    }
+
+    // The metadata is only at the address its resource identifier gives (RFC 9728 §3.1).
+    let get = |path: &str| http.get(format!("{}/.well-known/oauth-protected-resource{path}", s.base)).send();
+    for path in ["/dav", "/dav/", "/jmap", "/jmap/api"] {
+        assert_eq!(get(path).await.unwrap().status(), 404, "{path}");
+    }
+    let mut set = (*s.state.settings()).clone();
+    set.auth.oidc.resource = format!("{RESOURCE}/dav/");
+    s.state.save_settings(set.clone()).await.unwrap();
+    for path in ["", "/dav", "/dav/"] {
+        let r = get(path).await.unwrap();
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+        assert_eq!(r.json::<Value>().await.unwrap()["resource"], format!("{RESOURCE}/dav/"), "{path}");
+    }
+    assert_eq!(get("/jmap").await.unwrap().status(), 404);
+    let r = ask("PROPFIND", "/dav/").send().await.unwrap();
+    assert_eq!(challenges(&r)[1], format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/dav\"", s.base));
+
+    // Passwords off: refused as before, with nothing to ask again for.
+    set.auth.mail_password_login = false;
+    s.state.save_settings(set.clone()).await.unwrap();
+    let r = ask("GET", "/.well-known/jmap").basic_auth("postmaster@sonoran.exchange", Some("Correct-Horse-9")).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(challenges(&r).is_empty());
+
+    // The provider's tokens aren't accepted: Basic alone.
+    set.auth.oidc.access_tokens = false;
+    s.state.save_settings(set).await.unwrap();
+    for (m, path) in taken {
+        assert_eq!(challenges(&ask(m, path).send().await.unwrap()), [basic], "{path}");
+    }
+    assert_eq!(get("").await.unwrap().status(), 404);
+    assert_eq!(get("/dav").await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn webfinger() {
+    const ISSUER: &str = "http://openid.net/specs/connect/1.0/issuer";
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    for (name, mode) in [("relayed.example", "relay"), ("off.example", "local")] {
+        s.state.db.create_domain(name, mode, "").await.unwrap();
+    }
+    let mut off = s.state.db.domain_by_name("off.example").await.unwrap().unwrap();
+    off.active = false;
+    s.state.db.update_domain(&off).await.unwrap();
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let ask = |q: &str| http.get(format!("{}/.well-known/webfinger{q}", s.base)).header("host", "sonoran.exchange").send();
+    let doc = |subject: &str| json!({"subject": subject, "links": [{"rel": ISSUER, "href": idp.issuer}]});
+
+    let r = ask("?resource=acct%3Apostmaster%40sonoran.exchange&rel=http%3A%2F%2Fopenid.net%2Fspecs%2Fconnect%2F1.0%2Fissuer").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "application/jrd+json");
+    assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    assert_eq!(r.json::<Value>().await.unwrap(), doc("acct:postmaster@sonoran.exchange"));
+    // An address nobody has gets the same.
+    let r = ask("?resource=acct:nobody@sonoran.exchange").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap(), doc("acct:nobody@sonoran.exchange"));
+    assert_eq!(ask("?resource=https://sonoran.exchange/sam").await.unwrap().json::<Value>().await.unwrap(), doc("https://sonoran.exchange/sam"));
+    // `rel` leaves links out, not the subject.
+    let r = ask("?resource=acct:sam@sonoran.exchange&rel=avatar&rel=blog").await.unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap(), json!({"subject": "acct:sam@sonoran.exchange", "links": []}));
+
+    let status = |q: String| async move { (q.clone(), ask(&q).await.unwrap()) };
+    let long = format!("?resource=acct:{}@sonoran.exchange", "a".repeat(9000));
+    for q in ["", "?rel=x", "?resource=", "?resource=sam@sonoran.exchange", "?resource=acct:sam", "?resource=acct:%zz@sonoran.exchange", &long] {
+        let (q, r) = status(q.to_string()).await;
+        assert_eq!(r.status(), 400, "{q}");
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    }
+    for q in ["acct:sam@elsewhere.test", "acct:sam@relayed.example", "acct:sam@off.example", "acct:sam@sub.sonoran.exchange", "mailto:sam@sonoran.exchange"] {
+        let (q, r) = status(format!("?resource={q}")).await;
+        assert_eq!(r.status(), 404, "{q}");
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    }
+
+    // Never over plain HTTP: port 80 sends it on, query and all.
+    let plain = picacho_server::web::wellknown::serve_http(s.state.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let r = http.get(format!("http://{plain}/.well-known/webfinger?resource=acct:sam@sonoran.exchange")).header("host", "sonoran.exchange").send().await.unwrap();
+    assert_eq!(r.status(), 301);
+    assert_eq!(r.headers()["location"], "https://sonoran.exchange/.well-known/webfinger?resource=acct:sam@sonoran.exchange");
+
+    // By the settings: tokens or single sign-on, and the domains it's for.
+    let q = "?resource=acct:sam@sonoran.exchange";
+    for (tokens, enabled, allowed, want) in [
+        (false, false, vec![], 404),
+        (false, true, vec![], 200),
+        (true, false, vec!["Sonoran.exchange"], 200),
+        (true, true, vec!["other.example"], 404),
+    ] {
+        let mut set = (*s.state.settings()).clone();
+        set.auth.oidc.access_tokens = tokens;
+        set.auth.oidc.enabled = enabled;
+        set.auth.oidc.allowed_domains = allowed.iter().map(|d| d.to_string()).collect();
+        s.state.save_settings(set).await.unwrap();
+        assert_eq!(ask(q).await.unwrap().status(), want, "{tokens} {enabled} {allowed:?}");
+    }
+}

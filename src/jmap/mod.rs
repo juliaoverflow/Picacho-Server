@@ -118,9 +118,10 @@ fn problem(status: StatusCode, kind: &str, detail: &str) -> Response {
     (status, [(header::CONTENT_TYPE, "application/problem+json")], body.to_string()).into_response()
 }
 
-fn unauthorized() -> Response {
+fn unauthorized(state: &State, headers: &HeaderMap) -> Response {
     let mut r = problem(StatusCode::UNAUTHORIZED, "about:blank", "Authentication required.");
     r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"Picacho Server\", charset=\"UTF-8\""));
+    crate::resource::offer(state, &base_url(state, headers), None, &mut r);
     r
 }
 
@@ -154,13 +155,11 @@ async fn authenticate_access(
     // A verified client certificate (src/external.rs) signs in with full
     // access, as a password does: here when Basic names the account, after
     // the console cookie when there's no Authorization header.
-    fn refused(e: AuthError) -> Response {
-        match e {
-            AuthError::ZeroAccess => problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS),
-            AuthError::NotPermitted => problem(StatusCode::FORBIDDEN, "about:blank", "This client certificate can't sign in here."),
-            _ => unauthorized(),
-        }
-    }
+    let refused = |e: AuthError| match e {
+        AuthError::ZeroAccess => problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS),
+        AuthError::NotPermitted => problem(StatusCode::FORBIDDEN, "about:blank", "This client certificate can't sign in here."),
+        _ => unauthorized(state, headers),
+    };
     if headers.contains_key(header::AUTHORIZATION) {
         if let Some(r) = crate::external::http_login(state, cert, headers, Service::Jmap).await {
             return r.map(|a| (a, Access::Write, Reach::ALL)).map_err(refused);
@@ -177,7 +176,7 @@ async fn authenticate_access(
                 lvl => Ok((p.account, lvl, Reach::of(&p.scopes))),
             },
             None => {
-                let mut r = unauthorized();
+                let mut r = unauthorized(state, headers);
                 let c = crate::resource::challenge(state, &base_url(state, headers), Some("invalid_token"));
                 if let Ok(v) = HeaderValue::from_str(&c) {
                     r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
@@ -190,9 +189,9 @@ async fn authenticate_access(
         if !secure(state, headers, peer) {
             return Err(problem(StatusCode::FORBIDDEN, "about:blank", "Basic authentication requires HTTPS."));
         }
-        let decoded = base64::engine::general_purpose::STANDARD.decode(b.trim()).map_err(|_| unauthorized())?;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(b.trim()).map_err(|_| unauthorized(state, headers))?;
         let s = String::from_utf8_lossy(&decoded).to_string();
-        let (user, pass) = s.split_once(':').ok_or_else(unauthorized)?;
+        let (user, pass) = s.split_once(':').ok_or_else(|| unauthorized(state, headers))?;
         return match crate::auth::login_service(state, user, pass, peer.ip(), Service::Jmap).await {
             Ok((a, lvl)) if crate::auth::is_token(pass) => {
                 let scopes = crate::auth::bearer_principal(state, pass).await.map(|p| p.scopes);
@@ -205,7 +204,7 @@ async fn authenticate_access(
             }
             Err(crate::auth::AuthError::Banned) => Err(problem(StatusCode::TOO_MANY_REQUESTS, "about:blank", "Too many failed logins.")),
             Err(crate::auth::AuthError::ZeroAccess) => Err(problem(StatusCode::FORBIDDEN, "about:blank", ZERO_ACCESS)),
-            Err(_) => Err(unauthorized()),
+            Err(_) => Err(unauthorized(state, headers)),
         };
     }
     if allow_cookie {
@@ -227,7 +226,7 @@ async fn authenticate_access(
     if let Some(r) = crate::external::http_login(state, cert, headers, Service::Jmap).await {
         return r.map(|a| (a, Access::Write, Reach::ALL)).map_err(refused);
     }
-    Err(unauthorized())
+    Err(unauthorized(state, headers))
 }
 
 pub fn account_id(a: &Account) -> String {

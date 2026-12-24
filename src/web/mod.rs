@@ -6,6 +6,7 @@
 //! can't send; strict CSP and frame denial on every response.
 mod api;
 mod pacc;
+mod webfinger;
 pub mod wellknown;
 
 use crate::state::State;

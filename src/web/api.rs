@@ -1946,7 +1946,7 @@ async fn server_info(AxState(state): AxState<State>, headers: HeaderMap) -> R {
         "managesieve": addrs(&l.managesieve),
         "jmap": {"session": format!("{base}/.well-known/jmap"), "api": format!("{base}/jmap/api")},
         "dav": {"root": format!("{base}/dav/"), "caldav": format!("{base}/.well-known/caldav"), "carddav": format!("{base}/.well-known/carddav")},
-        "oauth_resource": crate::resource::metadata(&state).map(|_| format!("{base}/.well-known/oauth-protected-resource")),
+        "oauth_resource": crate::resource::metadata_url(&state, &base),
         "rest_api": format!("{base}/v1"),
         "account_api": format!("{base}/api/v1/me"),
         "admin_api": format!("{base}/api/v1"),
