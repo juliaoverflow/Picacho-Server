@@ -446,7 +446,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - S/MIME checks trust the system certificate bundle plus `[smime] trust_anchors`; revocation isn't checked.
 - Public file links (`dav.public_links`) can't have passwords and can't be to folders; the OCS share API refuses both with a reason. Their URLs can't be shown again after they're made, because only the token's hash is kept.
 - Sieve `snooze` looks its `:mailbox` up, or makes it with `:create`, when the mail arrives; if it doesn't exist then, the mail comes back to INBOX. Mail filtered as junk goes to Junk when the script names no folder.
-- Sieve body actions: a script changes a body at most 512 times and has at most 16 parts converted; one that goes over leaves the message as it came; variables are cut at 64 KiB. `foreverypart` doesn't visit a multipart message itself, only its parts. In IMAPSIEVE, body changes go with copies and redirects only.
+- Sieve body actions: a script that changes a body more than 512 times fails, which leaves the message as it came; after 16 converted parts `convert` fails; variables are cut at 64 KiB. `foreverypart` doesn't visit a multipart message itself, only its parts. In IMAPSIEVE, body changes go with copies and redirects only.
 - `security.no_soliciting` doesn't apply to mail pulled from a relay link's upstream, which has accepted it already, and SMTP relays (transports) aren't told `SOLICIT=`.
 - BIMI mark certificates aren't checked for revocation.
 - DMARC failure reports (`ruf`, RFC 9991) aren't sent. An aggregate report tells apart 5,000 kinds of mail a day for a domain (50,000 for all); past that, only mail like what was already seen is counted.
