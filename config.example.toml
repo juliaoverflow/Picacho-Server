@@ -100,6 +100,7 @@
 #   endpoint_resources = true       # /dav/, /dav/files/, /.well-known/jmap and /jmap/session are resources of their own (RFC 9728 §3.3); the provider must know them
 #   [reports]
 #   send_dmarc_failures = true      # DMARC failure reports (RFC 9991)
+#   send_partial_dmarc_failures = true  # also for mail that passed by SPF or DKIM alone, where fo= asks; shows domains where their mail is forwarded
 #   [sieve]
 #   foreverypart_message = true     # Sieve foreverypart starts with the message itself, as in Dovecot
 

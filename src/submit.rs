@@ -442,6 +442,23 @@ pub async fn refused_recipient(state: &State, account: &Account, rcpts: &[String
     None
 }
 
+/// The first recipient whose server (a relay link peer) doesn't take mail of
+/// a class the message names (RFC 3865), and why.
+pub async fn refused_solicitation(state: &State, account: &Account, rcpts: &[String], message: &[u8]) -> Option<(String, String)> {
+    let classes = crate::solicit::of_message(message);
+    if classes.is_empty() {
+        return None;
+    }
+    for r in rcpts {
+        let Ok(targets) = crate::smtp::delivery::resolve(state, r, account.can_send_external).await else { continue };
+        let refused = crate::relay::refused_by_peers(state, &targets, &classes).await;
+        if !refused.is_empty() {
+            return Some((r.clone(), format!("{r}: {}", crate::solicit::refusal(&refused))));
+        }
+    }
+    None
+}
+
 /// Why a recipient was refused, in words, starting with the address.
 pub fn describe_refusal(r: &str, e: &RcptError) -> String {
     match e {
@@ -502,6 +519,7 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
     let signed = crate::smtp::delivery::dkim_sign(state, crate::util::domain_of(&s.sender), message).await;
     let mut dsn = Dsn::from_json(&s.dsn);
     dsn.own_sender = !s.sender.is_empty() && owns_address(state, account, &s.sender).await;
+    let mut notes = vec![];
     for r in &s.recipients {
         // Handed to a relay peer, nothing here follows it further.
         let mut known = true;
@@ -509,7 +527,10 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
             Err(e) => ("no", format!("550 5.1.1 Not sent: {e:?}")),
             Ok(targets) => {
                 let mut outcome = ("yes", "250 2.0.0 Delivered".to_string());
-                for t in targets {
+                let to = (r.clone(), targets);
+                let (dsn, told) = crate::smtp::expansion::expand(&dsn, std::slice::from_ref(&to));
+                notes.extend(told);
+                for t in to.1 {
                     let res = match t {
                         Target::Local(acc) => crate::smtp::deliver_vouched(state, acc, &s.sender, r, &signed, false, &arrival).await.map(|_| None),
                         Target::Remote(to) => {
@@ -544,6 +565,7 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
         };
         let _ = state.db.set_submission_delivery(s.id, r, delivered, &reply, known).await;
     }
+    let _ = crate::queue::report(state, &s.sender, &signed, &dsn, &notes).await;
     state.event("info", "smtp", &format!("{} sent a message to {} recipient(s)", account.email, s.recipients.len()));
 }
 

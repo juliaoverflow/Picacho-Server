@@ -14,7 +14,7 @@
 //! (RFC 3461) and REQUIRETLS.
 pub mod dane;
 pub mod mtasts;
-pub mod solicited;
+pub mod smtp_relay;
 pub mod tlsrpt;
 
 use crate::state::State;
@@ -142,6 +142,56 @@ impl Dsn {
         let lost = self.by.is_some() && self.by_mode == "N" && !passed_on && !self.late();
         (self.by_trace || lost) && !self.rcpt(rcpt).notify.eq_ignore_ascii_case("NEVER")
     }
+    /// Whether the sender gets a "relayed" report from here: DELIVERBY says
+    /// so, or success was asked about and the next server doesn't do DSN
+    /// (RFC 3461 §5.2.2). One that does reports by itself (§5.2.1).
+    pub fn relay_reported(&self, rcpt: &str, outcome: &RcptOutcome) -> bool {
+        let RcptOutcome::Sent { relayed, by, .. } = outcome else { return false };
+        self.reports_relay(rcpt, *by) || (*relayed && self.rcpt(rcpt).wants("SUCCESS"))
+    }
+    /// ` BY=` with the time left, for a next server with DELIVERBY; below
+    /// zero once it passed, in N mode (RFC 2852 4.1.4).
+    fn by_parameter(&self) -> String {
+        let Some(by) = self.by else { return String::new() };
+        let most = 10i64.pow(BY_DIGITS as u32) - 1;
+        let (mode, least) = if self.by_mode == "N" { ("N", -most) } else { ("R", 1) };
+        let left = by.saturating_sub(crate::util::now()).clamp(least, most);
+        format!(" BY={left};{mode}{}", if self.by_trace { "T" } else { "" })
+    }
+    /// ` RET=` and ` ENVID=`, for a next server with DSN.
+    fn mail_parameters(&self) -> String {
+        let mut out = String::new();
+        if !self.ret.is_empty() {
+            out.push_str(&format!(" RET={}", self.ret));
+        }
+        if !self.envid.is_empty() {
+            out.push_str(&format!(" ENVID={}", xtext(&self.envid)));
+        }
+        out
+    }
+    /// ` NOTIFY=` and ` ORCPT=`, for a next server with DSN; `by_ok`: with
+    /// DELIVERBY too.
+    fn rcpt_parameters(&self, rcpt: &str, by_ok: bool) -> String {
+        let mut d = self.rcpt(rcpt);
+        // RFC 2852 4.1.4.2: a server that doesn't take N's time is asked to
+        // report its own delays.
+        if self.by.is_some() && self.by_mode == "N" && !by_ok && !self.late() {
+            if d.notify.is_empty() {
+                d.notify = "FAILURE,DELAY".into();
+            } else if !d.wants("DELAY") && !d.wants("NEVER") {
+                d.notify.push_str(",DELAY");
+            }
+        }
+        let mut out = String::new();
+        if !d.notify.is_empty() {
+            out.push_str(&format!(" NOTIFY={}", d.notify));
+        }
+        if !d.orcpt.is_empty() {
+            let (t, a) = d.orcpt.split_once(';').unwrap_or(("rfc822", &d.orcpt));
+            out.push_str(&format!(" ORCPT={t};{}", xtext(a)));
+        }
+        out
+    }
     pub fn to_json(&self) -> String {
         if self.is_empty() {
             String::new()
@@ -164,7 +214,7 @@ pub(crate) const BY_DIGITS: usize = 9;
 #[derive(Debug, Clone, PartialEq)]
 pub enum RcptOutcome {
     /// Accepted. `relayed`: the next hop doesn't do DSN, so a SUCCESS
-    /// notification must say "relayed" instead of "delivered". `tracked`:
+    /// notification ("relayed") comes from here. `tracked`:
     /// the next hop took the message's MTRK, so tracking follows it there
     /// (its host name). `by`: the next hop took the DELIVERBY time.
     Sent { relayed: bool, tracked: Option<String>, by: bool },
@@ -463,14 +513,9 @@ impl Client {
         if m.requiretls {
             mail.push_str(" REQUIRETLS");
         }
-        // DELIVERBY: the time left, where the next server takes it; below
-        // zero once it passed, in N mode (RFC 2852 4.1.4).
         let by_ok = self.has("DELIVERBY");
-        if let (Some(by), true) = (m.dsn.by, by_ok) {
-            let most = 10i64.pow(BY_DIGITS as u32) - 1;
-            let (mode, least) = if m.dsn.by_mode == "N" { ("N", -most) } else { ("R", 1) };
-            let left = by.saturating_sub(crate::util::now()).clamp(least, most);
-            mail.push_str(&format!(" BY={left};{mode}{}", if m.dsn.by_trace { "T" } else { "" }));
+        if by_ok {
+            mail.push_str(&m.dsn.by_parameter());
         }
         if let (Some(p), true) = (m.dsn.priority, self.has("MT-PRIORITY")) {
             mail.push_str(&format!(" MT-PRIORITY={p}"));
@@ -498,12 +543,7 @@ impl Client {
             }
         }
         if dsn_ok {
-            if !m.dsn.ret.is_empty() {
-                mail.push_str(&format!(" RET={}", m.dsn.ret));
-            }
-            if !m.dsn.envid.is_empty() {
-                mail.push_str(&format!(" ENVID={}", xtext(&m.dsn.envid)));
-            }
+            mail.push_str(&m.dsn.mail_parameters());
         }
         // RRVS (RFC 7293 3.3): a next server that can't check it fails the
         // recipient, unless the sender said to carry on (`;C`).
@@ -536,23 +576,7 @@ impl Client {
                     l.push_str(&format!(" RRVS={rv}"));
                 }
                 if dsn_ok {
-                    let mut d = m.dsn.rcpt(r);
-                    // RFC 2852 4.1.4.2: a server that doesn't take N's time
-                    // is asked to report its own delays.
-                    if m.dsn.by.is_some() && m.dsn.by_mode == "N" && !by_ok && !m.dsn.late() {
-                        if d.notify.is_empty() {
-                            d.notify = "FAILURE,DELAY".into();
-                        } else if !d.wants("DELAY") && !d.wants("NEVER") {
-                            d.notify.push_str(",DELAY");
-                        }
-                    }
-                    if !d.notify.is_empty() {
-                        l.push_str(&format!(" NOTIFY={}", d.notify));
-                    }
-                    if !d.orcpt.is_empty() {
-                        let (t, a) = d.orcpt.split_once(';').unwrap_or(("rfc822", &d.orcpt));
-                        l.push_str(&format!(" ORCPT={t};{}", xtext(a)));
-                    }
+                    l.push_str(&m.dsn.rcpt_parameters(r, by_ok));
                 }
                 l
             })

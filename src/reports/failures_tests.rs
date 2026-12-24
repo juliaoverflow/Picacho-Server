@@ -5,6 +5,7 @@ const KEY: &[u8] = b"key";
 
 fn sample(head: &str) -> Failure {
     Failure {
+        about: About::Dmarc,
         row: Row {
             source_ip: "2001:db8::1".into(),
             disposition: "reject".into(),
@@ -14,30 +15,45 @@ fn sample(head: &str) -> Failure {
         },
         author: Some("Ann.Lee@example.com".into()),
         sender: "bounce+bob=here.test@example.com".into(),
-        signature: Some(("example.com".into(), "ann.lee@example.com".into(), "s1".into())),
-        spf_aligned: true,
+        signature: Some(Broken { domain: "example.com".into(), identity: "ann.lee@example.com".into(), selector: "s1".into(), result: "fail", failure: "signature" }),
+        spf_records: true,
         head: head.as_bytes().to_vec(),
         arrived: 0,
         incidents: 3,
     }
 }
 
+pub(crate) fn pending() -> Pending {
+    let record = mail_auth::dns::TxtRecordParser::parse(b"v=DMARC1; p=none").unwrap();
+    Pending { failure: sample("From: x@example.com\r\n\r\n"), author: "example.com".into(), record: Arc::new(record) }
+}
+
 #[test]
 fn alike_failures_are_told_once_and_counted() {
     let mut l = Limits::default();
-    assert_eq!(l.admit(0, "a"), Some(1));
-    assert_eq!([l.admit(5, "a"), l.admit(ALIKE_SECS - 1, "a")], [None, None]);
-    assert_eq!(l.admit(ALIKE_SECS, "a"), Some(3), "the two held back, and this one");
-    assert_eq!(l.admit(2 * ALIKE_SECS, "a"), Some(1));
+    assert_eq!(l.admit(0, "a", false), Some(1));
+    assert_eq!([l.admit(5, "a", false), l.admit(ALIKE_SECS - 1, "a", false)], [None, None]);
+    assert_eq!(l.admit(ALIKE_SECS, "a", false), Some(3), "the two held back, and this one");
+    assert_eq!(l.admit(2 * ALIKE_SECS, "a", false), Some(1));
     // So many an hour, whatever they are.
     let t = 10 * ALIKE_SECS;
-    let n = (0..500).filter(|i| l.admit(t, &format!("k{i}")).is_some()).count();
+    let n = (0..500).filter(|i| l.admit(t, &format!("k{i}"), false).is_some()).count();
     assert_eq!(n, MAX_PER_HOUR);
-    assert_eq!(l.admit(t + 3599, "late"), None);
-    assert_eq!(l.admit(t + 3600, "late"), Some(1));
+    assert_eq!(l.admit(t + 3599, "late", false), None);
+    assert_eq!(l.admit(t + 3600, "late", false), Some(1));
     // And to each address.
-    assert_eq!((0..50).filter(|_| l.admit_to(t, "x@y.test")).count(), MAX_PER_ADDRESS);
-    assert!(l.admit_to(t, "z@y.test") && !l.admit_to(t + 3599, "x@y.test") && l.admit_to(t + 3600, "x@y.test"));
+    assert_eq!((0..50).filter(|_| l.admit_to(t, "x@y.test", false)).count(), MAX_PER_ADDRESS);
+    assert!(l.admit_to(t, "z@y.test", false) && !l.admit_to(t + 3599, "x@y.test", false) && l.admit_to(t + 3600, "x@y.test", false));
+}
+
+#[test]
+fn mail_that_passed_leaves_room_for_the_rest() {
+    let mut l = Limits::default();
+    let n = |l: &mut Limits, partial| (0..500).filter(|i| l.admit(0, &format!("{partial}{i}"), partial).is_some()).count();
+    assert_eq!((n(&mut l, true), n(&mut l, false)), (MAX_PARTIAL_PER_HOUR, MAX_PER_HOUR - MAX_PARTIAL_PER_HOUR));
+    assert_eq!(l.admit(5, "late", true), None);
+    let n = |l: &mut Limits, partial| (0..50).filter(|_| l.admit_to(0, "x@y.test", partial)).count();
+    assert_eq!((n(&mut l, true), n(&mut l, false)), (MAX_PARTIAL_PER_ADDRESS, MAX_PER_ADDRESS - MAX_PARTIAL_PER_ADDRESS));
 }
 
 #[test]
@@ -46,9 +62,9 @@ fn what_is_kept_of_kinds_is_bounded() {
     for i in 0..MAX_ALIKE {
         l.alike.insert(format!("k{i}"), (100, 0));
     }
-    assert_eq!(l.admit(200, "new"), None);
+    assert_eq!(l.admit(200, "new", false), None);
     assert_eq!(l.alike.len(), MAX_ALIKE);
-    assert_eq!(l.admit(100 + ALIKE_SECS, "new"), Some(1), "old kinds are forgotten");
+    assert_eq!(l.admit(100 + ALIKE_SECS, "new", false), Some(1), "old kinds are forgotten");
     assert_eq!(l.alike.len(), 1);
 }
 
@@ -119,4 +135,77 @@ async fn spf_records_follow_includes_and_stop() {
     assert_eq!(names("example.com").await, ["example.com", "_spf.example.com"]);
     assert_eq!(names("n0.test").await.len(), MAX_SPF_RECORDS);
     assert!(names("nowhere.test").await.is_empty());
+}
+
+/// What's wanted of a message from `ip` with these DKIM signatures, and the
+/// machine-readable part of each report.
+async fn asked(auth: &MessageAuthenticator, ip: &str, raw: &str, partial: bool) -> Vec<(About, String)> {
+    use mail_auth::spf::verify::SpfParameters;
+    let msg = mail_auth::AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+    let ip = ip.parse().unwrap();
+    let sender = crate::dav::imip::author_of(raw.as_bytes()).unwrap();
+    let domain = crate::util::domain_of(&sender);
+    let spf = auth.verify_spf(SpfParameters::mail_from(ip, "helo.test", "mx.here.test", &sender)).await;
+    let dkim = auth.verify_dkim(&msg).await;
+    let dmarc = auth.verify_dmarc(mail_auth::dmarc::verify::DmarcParameters::new(&msg, &dkim, domain, &spf)).await;
+    let seen = Seen { ip, dmarc: &dmarc, dkim: &dkim, spf: &spf, envelope_from: domain, spf_domain: domain, applied: mail_auth::dmarc::Policy::None };
+    let rec = dmarc.record().unwrap();
+    let told = |a| feedback(&failure(a, &seen, rec, &sender, raw.as_bytes()).unwrap(), KEY, "mx.here.test", &[]);
+    wanted(&seen, rec, partial).into_iter().map(|a| (a, told(a))).collect()
+}
+
+#[tokio::test]
+async fn fo_decides_what_is_reported() {
+    use base64::Engine;
+    let (private, public) = crate::smtp::delivery::generate_dkim_ed25519().unwrap();
+    let mut zone: HashMap<String, Vec<String>> = HashMap::new();
+    let domains = [("f0.test", "0"), ("f1.test", "1"), ("fd.test", "d"), ("fs.test", "s"), ("fds.test", "d:s")];
+    for (d, fo) in domains {
+        zone.insert(format!("_dmarc.{d}"), vec![format!("v=DMARC1; p=none; fo={fo}; ruf=mailto:r@{d}")]);
+        zone.insert(d.into(), vec!["v=spf1 ip4:192.0.2.1 -all".into()]);
+        zone.insert(format!("k._domainkey.{d}"), vec![format!("v=DKIM1; k=ed25519; p={public}")]);
+    }
+    zone.insert("k._domainkey.list.test".into(), vec![format!("v=DKIM1; k=ed25519; p={public}")]);
+    let auth = authenticator(fake_dns(zone).await);
+    let sign = |d: &str, raw: String| {
+        let der = base64::engine::general_purpose::STANDARD.decode(&private).unwrap();
+        let key = mail_auth::crypto::Ed25519Key::from_pkcs8_der(&der).unwrap();
+        let s = mail_auth::dkim::DkimSigner::from_key(key).domain(d).selector("k").headers(["From", "Subject"]).sign(raw.as_bytes()).unwrap();
+        mail_auth::headers::HeaderWriter::to_header(&s) + &raw
+    };
+    let plain = |d: &str| format!("From: <ann@{d}>\r\nSubject: hi\r\n\r\nHello\r\n");
+    let changed = |raw: String| raw.replace("Hello", "Hullo");
+    use About::*;
+    let (home, away) = ("192.0.2.1", "192.0.2.9");
+    type Case<'a> = (&'a str, &'a str, &'a dyn Fn(&str) -> String, [&'a [About]; 5]);
+    let cases: [Case<'_>; 6] = [
+        ("both pass", home, &|d| sign(d, plain(d)), [&[], &[], &[], &[], &[]]),
+        ("forwarded", away, &|d| sign(d, plain(d)), [&[], &[Dmarc], &[], &[Spf], &[Spf]]),
+        ("changed", home, &|d| changed(sign(d, plain(d))), [&[], &[Dmarc], &[Dkim], &[], &[Dkim]]),
+        ("unsigned", home, &plain, [&[], &[Dmarc], &[], &[], &[]]),
+        ("a list's signature broken", home, &|d| sign(d, changed(sign("list.test", plain(d)))), [&[], &[], &[Dkim], &[], &[Dkim]]),
+        ("nothing passes", away, &|d| changed(sign(d, plain(d))), [&[Dmarc], &[Dmarc], &[Dmarc], &[Dmarc], &[Dmarc]]),
+    ];
+    let mut told: HashMap<(&str, &str), String> = HashMap::new();
+    for (name, ip, raw, wants) in cases {
+        for ((d, _), want) in domains.iter().zip(wants) {
+            let got = asked(&auth, ip, &raw(d), true).await;
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want, "{name} {d}");
+            let off = asked(&auth, ip, &raw(d), false).await;
+            assert_eq!(off.len(), usize::from(name == "nothing passes"), "{name} {d}");
+            told.extend(got.into_iter().map(|g| ((name, *d), g.1)));
+        }
+    }
+    for (case, parts) in [
+        (("forwarded", "f1.test"), ["Auth-Failure: dmarc\r\n", "\tdmarc=pass header.from=f1.test\r\n", "Identity-Alignment: spf\r\n"]),
+        (("forwarded", "fs.test"), ["Auth-Failure: spf\r\n", "\tspf=fail smtp.mailfrom=fs.test\r\n", "Identity-Alignment: spf\r\n"]),
+        (("changed", "f1.test"), ["Auth-Failure: dmarc\r\n", "DKIM-Domain: f1.test\r\nDKIM-Identity: @f1.test\r\nDKIM-Selector: k\r\n", "Identity-Alignment: dkim\r\n"]),
+        (("changed", "fd.test"), ["Auth-Failure: bodyhash\r\n", "\tdkim=neutral header.d=fd.test header.s=k\r\n", "DKIM-Domain: fd.test\r\n"]),
+        (("a list's signature broken", "fd.test"), ["Auth-Failure: bodyhash\r\n", "DKIM-Domain: list.test\r\n", "Identity-Alignment: none\r\n"]),
+        (("nothing passes", "fd.test"), ["Auth-Failure: dmarc\r\n", "\tdmarc=fail header.from=fd.test\r\n", "Identity-Alignment: dkim, spf\r\n"]),
+    ] {
+        for part in parts {
+            assert!(told[&case].contains(part), "{case:?} {part}: {}", told[&case]);
+        }
+    }
 }

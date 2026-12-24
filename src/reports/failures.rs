@@ -3,16 +3,20 @@
 //! told to the addresses its domain's `ruf=` names. They go to third
 //! parties, so they say little: never the body, and of the header the fields
 //! that authentication is about, with addresses hidden (RFC 6590). Mail for
-//! zero-access accounts, or for anyone not on this server, isn't reported.
+//! zero-access accounts isn't reported, nor mail that goes on to other
+//! servers, except relay link peers that agree (src/reports/questions.rs).
+//! Mail that passed by one check is, as `fo=` asks, only with
+//! `reports.send_partial_dmarc_failures`.
 use super::dmarc::{self, Row, Seen};
 use super::org;
 use crate::state::State;
 use crate::util::now;
 use hmac::{Hmac, Mac};
 use mail_auth::dmarc::{Alignment, DmarcRecord, FailureOptions, Psd};
-use mail_auth::{DkimResult, DmarcResult, MessageAuthenticator, SpfResult};
+use mail_auth::dkim::DkimError;
+use mail_auth::{DkimResult, DmarcResult, Error, MessageAuthenticator, SpfResult};
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -23,8 +27,14 @@ const MAX_ALIKE: usize = 5_000;
 /// The most reports an hour, in all and to one address (§5.1).
 const MAX_PER_HOUR: usize = 60;
 const MAX_PER_ADDRESS: usize = 10;
+/// Of these, the most about mail that passed DMARC by one check. There's
+/// much more of that, and it mustn't crowd out the rest.
+const MAX_PARTIAL_PER_HOUR: usize = 20;
+const MAX_PARTIAL_PER_ADDRESS: usize = 4;
 const MAX_FIELDS: usize = 200;
 const MAX_HEADER: usize = 32 * 1024;
+/// The most of a message's header kept until its report is written.
+const MAX_KEPT: usize = 2 * MAX_HEADER;
 /// The most of a line the header is folded to (RFC 5322 §2.1.1 has 998).
 const LINE: usize = 900;
 /// RFC 7208 §4.6.4.
@@ -45,14 +55,15 @@ struct Limits {
 
 impl Limits {
     /// How many failures a report about this one stands for, if one's due.
-    fn admit(&mut self, now: i64, kind: &str) -> Option<u32> {
+    fn admit(&mut self, now: i64, kind: &str, partial: bool) -> Option<u32> {
         while self.all.front().is_some_and(|t| *t <= now - 3600) {
             self.all.pop_front();
         }
         if self.alike.len() >= MAX_ALIKE {
             self.alike.retain(|_, (t, _)| *t > now - ALIKE_SECS);
         }
-        let (busy, full) = (self.all.len() >= MAX_PER_HOUR, self.alike.len() >= MAX_ALIKE);
+        let most = if partial { MAX_PARTIAL_PER_HOUR } else { MAX_PER_HOUR };
+        let (busy, full) = (self.all.len() >= most, self.alike.len() >= MAX_ALIKE);
         let more = match self.alike.get_mut(kind) {
             Some((t, more)) if *t > now - ALIKE_SECS || busy => {
                 *more = more.saturating_add(1);
@@ -67,9 +78,14 @@ impl Limits {
         Some(more.saturating_add(1))
     }
 
-    fn admit_to(&mut self, now: i64, address: &str) -> bool {
+    fn told(&self, now: i64, kind: &str) -> bool {
+        self.alike.get(kind).is_some_and(|(t, _)| *t > now - ALIKE_SECS)
+    }
+
+    fn admit_to(&mut self, now: i64, address: &str, partial: bool) -> bool {
         self.to.retain(|(t, _)| *t > now - 3600);
-        let ok = self.to.iter().filter(|(_, a)| a == address).count() < MAX_PER_ADDRESS;
+        let most = if partial { MAX_PARTIAL_PER_ADDRESS } else { MAX_PER_ADDRESS };
+        let ok = self.to.iter().filter(|(_, a)| a == address).count() < most;
         if ok {
             self.to.push_back((now, address.into()));
         }
@@ -85,11 +101,12 @@ fn limits() -> &'static Mutex<Limits> {
 // --- which
 
 /// Whether failures of a message may be told to others: all its recipients
-/// are mailboxes here, and none is zero-access. Where it goes on to another
-/// server, that isn't known, and the report would tell of the forwarding
-/// (§7.1).
-pub async fn may_report(state: &State, local: &BTreeSet<i64>, elsewhere: bool) -> bool {
-    if !state.settings().reports.send_dmarc_failures || elsewhere {
+/// are mailboxes here, none zero-access, or relay peers' (`peers`, who are
+/// asked). Where it goes on to another server (`elsewhere`), that isn't
+/// known, and the report would tell of the forwarding (§7.1).
+pub async fn may_report(state: &State, local: &BTreeSet<i64>, peers: &BTreeMap<String, Vec<String>>, elsewhere: bool) -> bool {
+    // ODMR's customers can't be asked.
+    if !state.settings().reports.send_dmarc_failures || elsewhere || peers.keys().any(|p| crate::odmr::is_peer(p)) {
         return false;
     }
     for id in local {
@@ -97,7 +114,7 @@ pub async fn may_report(state: &State, local: &BTreeSet<i64>, elsewhere: bool) -
             return false;
         }
     }
-    !local.is_empty()
+    !(local.is_empty() && peers.is_empty())
 }
 
 /// Reports, receipts and automatic replies: a report about a report could go
@@ -113,58 +130,153 @@ fn automatic(head: &[u8]) -> bool {
     })
 }
 
-/// Whether the domain wants this failure reported. Mail that passed by one
-/// mechanism isn't reported, though `fo=1` would take that: it's mostly
-/// people's own mail, forwarded.
-fn wanted(seen: &Seen<'_>, rec: &DmarcRecord) -> bool {
+/// What a report is about (§3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum About {
+    Dmarc,
+    Dkim,
+    Spf,
+}
+
+/// The reports the domain wants of this message. `partial`: also where it
+/// passed DMARC by one mechanism.
+fn wanted(seen: &Seen<'_>, rec: &DmarcRecord, partial: bool) -> Vec<About> {
     let d = seen.dmarc;
     // §2: nor for a public suffix.
     if rec.ruf().is_empty() || rec.ruf().len() > dmarc::MAX_DESTINATIONS || rec.psd == Psd::Yes {
-        return false;
+        return vec![];
     }
-    let passed = [d.dkim_result(), d.spf_result()].contains(&&DmarcResult::Pass);
-    if passed || matches!(d.result(), DmarcResult::TempError(_)) {
-        return false;
+    let temporary = |r: &DmarcResult| matches!(r, DmarcResult::TempError(_));
+    if temporary(&d.result()) {
+        return vec![];
     }
-    // RFC 9989 §4.7: d and s ask about what was there and failed.
-    let dkim = seen.dkim.iter().any(|o| o.signature().is_some() && o.result() != &DkimResult::Pass);
+    // RFC 9989 §4.7: d and s ask about what was there and failed, whatever
+    // its alignment.
     let spf = !matches!(seen.spf.result(), SpfResult::Pass | SpfResult::None);
-    match rec.fo {
-        FailureOptions::All | FailureOptions::Any => true,
-        FailureOptions::Dkim => dkim,
-        FailureOptions::Spf => spf,
-        FailureOptions::DkimSpf => dkim || spf,
+    if ![d.dkim_result(), d.spf_result()].contains(&&DmarcResult::Pass) {
+        let dkim = seen.dkim.iter().any(|o| o.signature().is_some() && o.result() != &DkimResult::Pass);
+        let asked = match rec.fo {
+            FailureOptions::All | FailureOptions::Any => true,
+            FailureOptions::Dkim => dkim,
+            FailureOptions::Spf => spf,
+            FailureOptions::DkimSpf => dkim || spf,
+        };
+        // One report tells all of it.
+        return if asked { vec![About::Dmarc] } else { vec![] };
     }
+    if !partial {
+        return vec![];
+    }
+    let dkim = seen.dkim.iter().any(|o| o.signature().is_some() && signature_failed(o.result()));
+    // DNS that didn't answer is no failure of the sender's.
+    let spf = spf && seen.spf.result() != SpfResult::TempError;
+    let any = [d.dkim_result(), d.spf_result()].iter().any(|r| **r != DmarcResult::Pass && !temporary(r));
+    let (dkim_asked, spf_asked) = match rec.fo {
+        FailureOptions::All => (false, false),
+        FailureOptions::Any => return if any { vec![About::Dmarc] } else { vec![] },
+        FailureOptions::Dkim => (true, false),
+        FailureOptions::Spf => (false, true),
+        FailureOptions::DkimSpf => (true, true),
+    };
+    [(dkim && dkim_asked, About::Dkim), (spf && spf_asked, About::Spf)].into_iter().filter(|(yes, _)| *yes).map(|(_, a)| a).collect()
+}
+
+fn signature_failed(r: &DkimResult) -> bool {
+    matches!(r, DkimResult::Neutral(_) | DkimResult::Fail(_) | DkimResult::PermError(_))
 }
 
 // --- what
 
+/// A signature that failed, and how: the DKIM result, and RFC 6591 §3.3's
+/// name for it.
+struct Broken {
+    domain: String,
+    identity: String,
+    selector: String,
+    result: &'static str,
+    failure: &'static str,
+}
+
 /// A failed message, as far as it's told.
 struct Failure {
+    about: About,
     row: Row,
     /// The author's address and the envelope sender, hidden when written.
     author: Option<String>,
     sender: String,
-    /// An aligned signature that failed: domain, identity, selector.
-    signature: Option<(String, String, String)>,
-    /// SPF failed for a domain aligned with the author's.
-    spf_aligned: bool,
+    /// The signature that failed; about DMARC, an aligned one.
+    signature: Option<Broken>,
+    /// The records SPF failed by are told.
+    spf_records: bool,
     head: Vec<u8>,
     arrived: i64,
     incidents: u32,
+}
+
+impl Failure {
+    /// Passed DMARC by one mechanism.
+    fn partial(&self) -> bool {
+        self.row.dkim_aligned || self.row.spf_aligned
+    }
+}
+
+/// A failure that may be reported, if its relay peers agree and it's due.
+pub struct Pending {
+    failure: Failure,
+    author: String,
+    record: Arc<DmarcRecord>,
+}
+
+impl Pending {
+    pub(super) fn partial(&self) -> bool {
+        self.failure.partial()
+    }
+
+    /// Failures alike in this are told once a day.
+    fn kind(&self) -> String {
+        let f = &self.failure;
+        let row = &f.row;
+        let signature = f.signature.as_ref().map(|s| (&s.domain, &s.selector));
+        format!("{} {} {:?} {:?} {} {:?} {} {}", row.header_from, row.source_ip, row.spf, signature, row.disposition, f.about, row.dkim_aligned, row.spf_aligned)
+    }
 }
 
 fn aligned(mode: Alignment, domain: &str, author: &str) -> bool {
     domain == author || (mode == Alignment::Relaxed && crate::bimi::same_org(domain, author))
 }
 
-fn failure(seen: &Seen<'_>, rec: &DmarcRecord, sender: &str, raw: &[u8]) -> Option<Failure> {
+fn failure(about: About, seen: &Seen<'_>, rec: &DmarcRecord, sender: &str, raw: &[u8]) -> Option<Failure> {
     let row = dmarc::row(seen, rec, seen.dmarc.domain())?;
-    let failed = seen.dkim.iter().filter(|o| o.result() != &DkimResult::Pass).filter_map(|o| o.signature());
-    let signature = failed.filter_map(|s| Some((dmarc::dns_name(&s.d)?, s.i.clone(), dmarc::dns_name(&s.s)?))).find(|s| aligned(rec.adkim, &s.0, &row.header_from));
-    let spf_aligned = row.spf.as_ref().is_some_and(|(d, _)| aligned(rec.aspf, d, &row.header_from));
+    let failed = seen.dkim.iter().filter(|o| match about {
+        About::Dmarc => !row.dkim_aligned && o.result() != &DkimResult::Pass,
+        About::Dkim => signature_failed(o.result()),
+        About::Spf => false,
+    });
+    let broken = failed.filter_map(|o| {
+        let s = o.signature()?;
+        let failure = match o.result() {
+            DkimResult::Neutral(e) | DkimResult::Fail(e) | DkimResult::PermError(e) => match e {
+                Error::Dkim(DkimError::BodyHashMismatch) => "bodyhash",
+                Error::Dkim(DkimError::PublicKeyRevoked) => "revoked",
+                _ => "signature",
+            },
+            _ => "signature",
+        };
+        Some(Broken { domain: dmarc::dns_name(&s.d)?, identity: s.i.clone(), selector: dmarc::dns_name(&s.s)?, result: dmarc::dkim_result(o.result()), failure })
+    });
+    let signature = broken.into_iter().find(|s| about == About::Dkim || aligned(rec.adkim, &s.domain, &row.header_from));
+    if about == About::Dkim && signature.is_none() {
+        return None;
+    }
+    let spf_records = match about {
+        About::Dmarc => !row.spf_aligned && row.spf.as_ref().is_some_and(|(d, _)| aligned(rec.aspf, d, &row.header_from)),
+        About::Dkim => false,
+        About::Spf => true,
+    };
     let head = &raw[..crate::submit::header_end(raw)];
-    Some(Failure { signature, spf_aligned, author: crate::dav::imip::author_of(head), sender: sender.into(), head: head.to_vec(), arrived: now(), incidents: 1, row })
+    let author = crate::dav::imip::author_of(head);
+    let head = head[..head.len().min(MAX_KEPT)].to_vec();
+    Some(Failure { about, signature, spf_records, author, sender: sender.into(), head, arrived: now(), incidents: 1, row })
 }
 
 /// RFC 6590: the same address always looks the same, so whoever it belongs
@@ -236,11 +348,23 @@ fn header_block(f: &Failure, key: &[u8]) -> String {
 /// The machine-readable part (RFC 6591 §3, RFC 9991 §4).
 fn feedback(f: &Failure, key: &[u8], host: &str, spf_dns: &[(String, String)]) -> String {
     let domain = &f.row.header_from;
+    // Each report has one method's result only (RFC 6591 §3.1).
+    let (kind, result) = match (f.about, &f.signature, &f.row.spf) {
+        (About::Dkim, Some(s), _) => (s.failure, format!("dkim={} header.d={} header.s={}", s.result, s.domain, s.selector)),
+        (About::Spf, _, Some((d, r))) => ("spf", format!("spf={r} smtp.mailfrom={d}")),
+        _ => ("dmarc", format!("dmarc={} header.from={domain}", if f.partial() { "pass" } else { "fail" })),
+    };
+    let unaligned = match (f.row.dkim_aligned, f.row.spf_aligned) {
+        (false, false) => "dkim, spf",
+        (false, true) => "dkim",
+        (true, false) => "spf",
+        (true, true) => "none",
+    };
     let mut out = format!(
-        "Feedback-Type: auth-failure\r\nUser-Agent: PicachoServer/{}\r\nVersion: 1\r\nAuth-Failure: dmarc\r\nAuthentication-Results: {host};\r\n\tdmarc=fail header.from={domain}\r\nIdentity-Alignment: dkim, spf\r\n",
+        "Feedback-Type: auth-failure\r\nUser-Agent: PicachoServer/{}\r\nVersion: 1\r\nAuth-Failure: {kind}\r\nAuthentication-Results: {host};\r\n\t{result}\r\nIdentity-Alignment: {unaligned}\r\n",
         env!("CARGO_PKG_VERSION")
     );
-    if let Some((d, i, s)) = &f.signature {
+    if let Some(Broken { domain: d, identity: i, selector: s, .. }) = &f.signature {
         let identity = if i.starts_with('@') || i.is_empty() { format!("@{d}") } else { hide(key, i).unwrap_or_else(|| format!("@{d}")) };
         out.push_str(&format!("DKIM-Domain: {d}\r\nDKIM-Identity: {identity}\r\nDKIM-Selector: {s}\r\n"));
     }
@@ -268,10 +392,16 @@ fn message(f: &Failure, key: &[u8], host: &str, contact: &str, to: &str, spf_dns
     let boundary = format!("fail-{}", uuid::Uuid::new_v4().simple());
     let (domain, ip) = (&f.row.header_from, &f.row.source_ip);
     let spf = f.row.spf.as_ref().map_or(String::new(), |(d, r)| format!("SPF for {d}: {r}\r\n"));
+    let about = match f.about {
+        About::Dmarc => "DMARC",
+        About::Dkim => "DKIM",
+        About::Spf => "SPF",
+    };
+    let what = if f.partial() { "passed DMARC, but not every check" } else { "failed DMARC" };
     let dkim: String = f.row.signatures.iter().take(10).map(|s| format!("DKIM signature of {} ({}): {}\r\n", s.domain, s.selector, s.result)).collect();
     format!(
-        "From: <{contact}>\r\nTo: <{to}>\r\nSubject: DMARC failure report for {domain}\r\nDate: {date}\r\nMessage-ID: <{id}@{host}>\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=feedback-report;\r\n\tboundary=\"{boundary}\"\r\n\r\n\
-         --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA message from {domain}, received from {ip} on {arrived}, failed DMARC.\r\n{spf}{dkim}Its content and addresses are left out.\r\n\r\n\
+        "From: <{contact}>\r\nTo: <{to}>\r\nSubject: {about} failure report for {domain}\r\nDate: {date}\r\nMessage-ID: <{id}@{host}>\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=feedback-report;\r\n\tboundary=\"{boundary}\"\r\n\r\n\
+         --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nA message from {domain}, received from {ip} on {arrived}, {what}.\r\n{spf}{dkim}Its content and addresses are left out.\r\n\r\n\
          --{boundary}\r\nContent-Type: message/feedback-report\r\n\r\n{feedback}\r\n\
          --{boundary}\r\nContent-Type: text/rfc822-headers\r\n\r\n{header}\r\n--{boundary}--\r\n",
         date = crate::time::rfc2822_now(),
@@ -306,20 +436,41 @@ async fn spf_records(auth: &MessageAuthenticator, domain: &str) -> Vec<(String, 
 // --- sending
 
 /// Reports a message that failed DMARC, in the background: the sender's
-/// server is waiting for its answer. The caller asked [`may_report`].
-pub fn report(state: &State, seen: &Seen<'_>, sender: &str, raw: &[u8]) {
-    let Some(rec) = seen.dmarc.record().filter(|r| wanted(seen, r)) else { return };
-    if sender.is_empty() || automatic(&raw[..crate::submit::header_end(raw)]) {
+/// server is waiting for its answer. The caller asked [`may_report`]. With
+/// `peers`, those relay peers and their recipients, once they agree.
+pub fn report(state: &State, seen: &Seen<'_>, sender: &str, raw: &[u8], peers: &BTreeMap<String, Vec<String>>) {
+    let Some(rec) = seen.dmarc.record() else { return };
+    let about = wanted(seen, rec, state.settings().reports.send_partial_dmarc_failures);
+    if about.is_empty() || sender.is_empty() || automatic(&raw[..crate::submit::header_end(raw)]) {
         return;
     }
-    let Some(mut f) = failure(seen, rec, sender, raw) else { return };
-    let row = &f.row;
-    let kind = format!("{} {} {:?} {:?} {}", row.header_from, row.source_ip, row.spf, f.signature.as_ref().map(|s| (&s.0, &s.2)), row.disposition);
-    let Some(incidents) = limits().lock().admit(now(), &kind) else { return };
-    f.incidents = incidents;
-    let (state, rec, author) = (state.clone(), rec.clone(), seen.dmarc.domain().to_string());
+    for about in about {
+        let Some(failure) = failure(about, seen, rec, sender, raw) else { continue };
+        let pending = Pending { failure, author: seen.dmarc.domain().to_string(), record: rec.clone() };
+        if peers.is_empty() {
+            dispatch(state, pending);
+        } else if !limits().lock().told(now(), &pending.kind()) {
+            state.dmarc_questions.add(peers.clone(), pending);
+            for p in peers.keys() {
+                if let Some(w) = state.peer_wake.get(p) {
+                    w.notify_waiters();
+                }
+            }
+        }
+    }
+}
+
+/// Sends the report, if one like it wasn't sent lately.
+pub fn dispatch(state: &State, mut p: Pending) {
+    // Turned off while a peer was asked.
+    if !state.settings().reports.send_dmarc_failures {
+        return;
+    }
+    let Some(incidents) = limits().lock().admit(now(), &p.kind(), p.partial()) else { return };
+    p.failure.incidents = incidents;
+    let state = state.clone();
     let tasks = state.tasks.clone();
-    tasks.spawn(async move { send(&state, &f, &author, &rec).await });
+    tasks.spawn(async move { send(&state, &p.failure, &p.author, &p.record).await });
 }
 
 async fn send(state: &State, f: &Failure, author: &str, rec: &Arc<DmarcRecord>) {
@@ -328,7 +479,7 @@ async fn send(state: &State, f: &Failure, author: &str, rec: &Arc<DmarcRecord>) 
         let domain = dmarc::dns_name(dmarc::find_policy_domain(auth, author, rec).await?)?;
         let to = dmarc::destinations(auth, &domain, rec, DmarcRecord::ruf).await;
         let spf = match &f.row.spf {
-            Some((d, _)) if f.spf_aligned && !to.is_empty() => spf_records(auth, d).await,
+            Some((d, _)) if f.spf_records && !to.is_empty() => spf_records(auth, d).await,
             _ => vec![],
         };
         Some((domain, to, spf))
@@ -339,7 +490,7 @@ async fn send(state: &State, f: &Failure, author: &str, rec: &Arc<DmarcRecord>) 
     let key = crate::smtp::delivery::srs_secret(state).await;
     let mut sent = vec![];
     for to in to {
-        if !limits().lock().admit_to(now(), &to) {
+        if !limits().lock().admit_to(now(), &to, f.partial()) {
             continue;
         }
         let mail = message(f, &key, &host, &contact, &to, &spf);
@@ -363,4 +514,4 @@ async fn send(state: &State, f: &Failure, author: &str, rec: &Arc<DmarcRecord>) 
 
 #[cfg(test)]
 #[path = "failures_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -245,6 +245,11 @@ pub struct ReportSettings {
     /// recipients (src/reports/failures.rs). The contact's domain needs a
     /// DKIM key.
     pub send_dmarc_failures: bool,
+    /// With `send_dmarc_failures`, also report mail that passed DMARC by one
+    /// check and failed another, where the domain asks for that (`fo=1`, `d`
+    /// or `s`). It's mostly forwarded mail, so the sender's domain learns
+    /// where it was forwarded to.
+    pub send_partial_dmarc_failures: bool,
     /// Send SMTP TLS reports (RFC 8460) to domains that ask for them.
     pub send_tls: bool,
     /// Parse DMARC/TLS reports arriving at these local addresses and keep
