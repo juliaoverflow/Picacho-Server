@@ -449,8 +449,9 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - JMAP `logs` name an error inside the server by a reference only; its text is in the server's log beside the same reference.
 - FileNode: PATCH at the write URL takes unified diffs (`text/x-diff`, named in `Accept-Patch`) on files up to 64 MiB; other formats answer 415. Folders are shared (`dav.file_sharing`) to read or to read and write, and never from zero-access accounts, whose files WebDAV doesn't copy or move to anyone else's either. Folders can be shared with groups set on accounts here (`dav.file_sharing_groups`), not with groups from single sign-on or LDAP: the server only learns that someone left one at their next sign-in. Searching in files reads text files up to 1 MiB, and is refused past 5000 files or 64 MiB.
 - CONVERT doesn't convert HEIC pictures, or iWork documents saved without a PDF preview. Pictures over 64 megapixels are refused.
-- CONVERT refuses SVG drawings with text or that need other files, and AVIF pictures in HDR or made of a grid of tiles.
-- An animation stays one only when a GIF or WebP is converted to GIF. As JPEG or PNG it's the first picture.
+- CONVERT draws SVG text in the server's own fonts (as wide as Arial, Times New Roman and Courier New), which have Latin, Greek, Cyrillic, Hebrew, Arabic, Armenian, Georgian and common symbols. Drawings with other characters (Chinese, Hindi, Thai, emoji), fonts of their own or HTML text are refused, as are those that need other files.
+- HDR pictures (AVIF in PQ or HLG) come out in ordinary sRGB, bright parts pressed together. Those in ICtCp or constant-luminance colors are refused.
+- An animation stays one only when a GIF or WebP is converted to GIF or APNG (`image/apng`), not to WebP. As JPEG or PNG it's the first picture, and so is an animated PNG as anything.
 - Zero-access calendars and address books shared with another zero-access
   account show over CalDAV and CardDAV only with `dav.zero_access_sharing`
   (off by default) and while both people use Open mode; otherwise over
@@ -540,6 +541,9 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/imap/context.rs`, `src/imap/batches.rs` | IMAP CONTEXT, UIDBATCHES |
 | `src/imap/convert.rs`, `src/imap/transcode.rs`, `src/imap/picture.rs` | IMAP CONVERT and its conversions |
 | `src/imap/apart.rs`, `src/imap/svg.rs`, `src/imap/avif.rs` | SVG and AVIF for CONVERT, read in a separate process with limits on time, memory and files |
+| `src/imap/heif.rs`, `src/imap/tone.rs` | The AV1 pictures an AVIF file is made of, tiles included, and HDR colors as sRGB |
+| `src/imap/apng.rs` | Animated PNG for CONVERT |
+| `assets/fonts/` | The fonts SVG text is drawn in, unmodified, with their licenses: Liberation 2.1.5 and DejaVu Sans 2.37 |
 | `src/mtrk.rs`, `src/odmr.rs` | SMTP message tracking (MTRK, MTQP server); On-Demand Mail Relay (ATRN) |
 | `src/smime.rs` | S/MIME signature checks for JMAP |
 | `src/revocation.rs` | Certificate revocation by CRL, for S/MIME signers and BIMI mark certificates |

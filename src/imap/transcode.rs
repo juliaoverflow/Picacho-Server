@@ -36,7 +36,7 @@ const fn picture(from: &'static str, to: &'static str) -> Conversion {
 }
 
 /// A type's first one is its default conversion.
-pub const CONVERSIONS: [Conversion; 26] = [
+pub const CONVERSIONS: [Conversion; 28] = [
     Conversion { from: "text/plain", to: "text/plain", params: TEXT_PARAMS },
     Conversion { from: "application/vnd.apple.pages", to: "application/pdf", params: &[] },
     Conversion { from: "application/vnd.apple.numbers", to: "application/pdf", params: &[] },
@@ -52,9 +52,11 @@ pub const CONVERSIONS: [Conversion; 26] = [
     picture("image/gif", "image/png"),
     picture("image/gif", "image/jpeg"),
     picture("image/gif", "image/gif"),
+    picture("image/gif", "image/apng"),
     picture("image/webp", "image/jpeg"),
     picture("image/webp", "image/png"),
     picture("image/webp", "image/gif"),
+    picture("image/webp", "image/apng"),
     picture("image/tiff", "image/jpeg"),
     picture("image/tiff", "image/png"),
     picture("image/bmp", "image/png"),

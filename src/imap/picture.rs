@@ -1,8 +1,9 @@
 //! Pictures for CONVERT (transcode.rs): JPEG, PNG, GIF, WebP, TIFF, BMP, AVIF
-//! and SVG as JPEG or PNG, and animations as GIF, made smaller if asked.
+//! and SVG as JPEG or PNG, and animations as GIF or APNG, made smaller if
+//! asked.
 //! Where a photo was taken and what else its metadata tells is left out; its
 //! colors and which way up it goes aren't.
-use super::apart;
+use super::{apart, apng};
 use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
 use image::codecs::webp::WebPDecoder;
 use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
@@ -70,14 +71,14 @@ fn side(params: &[(String, String)], name: &str) -> Result<Option<u32>, &'static
 
 /// `body` as `to`, as large as fits in `pix-x` by `pix-y`: never stretched or
 /// cropped, and only drawings (SVG) are enlarged. Of an animation, the first
-/// picture, unless `to` is GIF.
+/// picture, unless `to` is GIF or APNG.
 pub fn convert(body: &[u8], from: &str, to: &str, params: &[(String, String)]) -> Result<Vec<u8>, &'static str> {
     let (x, y) = (side(params, "pix-x")?, side(params, "pix-y")?);
     if apart::reads(from) {
         return apart::convert(body, from, to, x.unwrap_or(0), y.unwrap_or(0));
     }
-    if to == "image/gif" {
-        return animation(body, from, x, y);
+    if matches!(to, "image/gif" | "image/apng") {
+        return animation(body, from, to, x, y);
     }
     let mut d = decoder(body, from)?;
     let profile = d.icc_profile().ok().flatten();
@@ -119,12 +120,13 @@ pub fn write(picture: DynamicImage, profile: Option<Vec<u8>>, to: &str) -> Resul
     Ok(out)
 }
 
-/// A GIF or WebP as a GIF, moving if it does.
-fn animation(body: &[u8], from: &str, x: Option<u32>, y: Option<u32>) -> Result<Vec<u8>, &'static str> {
+/// A GIF or WebP as a GIF or APNG, moving if it does.
+fn animation(body: &[u8], from: &str, to: &str, x: Option<u32>, y: Option<u32>) -> Result<Vec<u8>, &'static str> {
     let deadline = Instant::now() + TIME;
     // Checks its size, which the decoders below don't.
     let mut still = decoder(body, from)?;
     let orientation = still.orientation().ok();
+    let profile = still.icc_profile().ok().flatten();
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_MEMORY);
     let (repeat, frames) = if from == "image/gif" {
@@ -155,12 +157,8 @@ fn animation(body: &[u8], from: &str, x: Option<u32>, y: Option<u32>) -> Result<
             (None, Frames::new(Box::new(std::iter::once(Ok(Frame::new(picture.into_rgba8()))))))
         }
     };
-    let mut out = Bounded(vec![]);
-    let mut e = GifEncoder::new_with_speed(&mut out, GIF_SPEED);
-    if let Some(r) = repeat {
-        e.set_repeat(r).map_err(|_| UNWRITABLE)?;
-    }
-    for frame in frames {
+    // Turned and made smaller, with how long it stays.
+    let pictures = frames.map(|frame| {
         if Instant::now() > deadline {
             return Err(TOO_LONG);
         }
@@ -170,7 +168,18 @@ fn animation(body: &[u8], from: &str, x: Option<u32>, y: Option<u32>) -> Result<
         if let Some(o) = orientation {
             picture.apply_orientation(o);
         }
-        let mut rgba = fit(picture, x, y).into_rgba8();
+        Ok((fit(picture, x, y).into_rgba8(), delay))
+    });
+    if to == "image/apng" {
+        return apng::write(pictures, repeat, profile);
+    }
+    let mut out = Bounded(vec![]);
+    let mut e = GifEncoder::new_with_speed(&mut out, GIF_SPEED);
+    if let Some(r) = repeat {
+        e.set_repeat(r).map_err(|_| UNWRITABLE)?;
+    }
+    for picture in pictures {
+        let (mut rgba, delay) = picture?;
         // GIF pixels are there or not, nothing between.
         for p in rgba.pixels_mut() {
             p.0 = if p[3] < 128 { [0; 4] } else { [p[0], p[1], p[2], 255] };
@@ -182,7 +191,7 @@ fn animation(body: &[u8], from: &str, x: Option<u32>, y: Option<u32>) -> Result<
 }
 
 /// Output that stops at `MAX_ANIMATION`.
-struct Bounded(Vec<u8>);
+pub struct Bounded(pub Vec<u8>);
 
 impl Write for Bounded {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {

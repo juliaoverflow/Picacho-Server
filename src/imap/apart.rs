@@ -24,7 +24,7 @@ const DAMAGED: &str = "This picture can't be read.";
 const TOO_LONG: &str = "This picture takes too long to convert.";
 /// What the process may answer, by number: nothing it writes is taken for
 /// text, as a hostile picture may have got the better of it.
-const REFUSALS: [&str; 9] = [
+const REFUSALS: [&str; 8] = [
     DAMAGED,
     picture::TOO_LARGE,
     picture::DAMAGED,
@@ -32,7 +32,6 @@ const REFUSALS: [&str; 9] = [
     svg::TEXT,
     svg::OUTSIDE,
     avif::GRID,
-    avif::HDR,
     avif::COLORS,
 ];
 /// Before a result: a number (0, or one more than a refusal's) and its length.
