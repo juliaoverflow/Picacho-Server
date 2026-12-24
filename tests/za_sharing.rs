@@ -419,6 +419,26 @@ async fn objects_in_several_calendars_open_in_the_shared_one() {
     }
 }
 
+/// What an app leaves out of a card is kept beside it (src/dav/card_parts.rs)
+/// for other accounts only, though in Open mode the server could read it.
+#[tokio::test]
+async fn nothing_is_kept_beside_a_zero_access_card() {
+    use sqlx::Row;
+    let _one = SERIAL.lock().await;
+    let s = server().await;
+    let bob = s.person(BOB, 40, true).await;
+    let (_, book) = s.collection(&bob, "addressbook", "Friends", 52).await;
+    let at = format!("{book}ana.vcf");
+    let card = |more: &str| format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ana\r\nFN:Ana Ek\r\nN:Ek;Ana;;;\r\nADR:;;5 Storgatan;Lund;;;\r\n{more}END:VCARD\r\n");
+    let left = card("");
+    for (card, status) in [(card("X-JSCONTACT-ADR:;;;Lund;;;;;;;5;Storgatan\r\n"), 201), (left.clone(), 204)] {
+        assert_eq!(s.dav(&bob, "PUT", &at, &[("content-type", "text/vcard")], &card).await.0, status);
+        assert_eq!(s.dav(&bob, "GET", &at, &[], "").await, (200, card));
+    }
+    let props: Vec<String> = sqlx::query("SELECT props FROM dav_nodes WHERE collection = 0").fetch_all(&s.state.db.pool).await.unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(props, ["{}"]);
+}
+
 /// Attachments go when no event links to them. Someone who can't read all
 /// the owner's calendars doesn't settle that.
 #[tokio::test]

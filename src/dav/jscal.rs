@@ -2415,8 +2415,11 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
     if let Some(n) = n_line {
         let only = c.props_named("N").filter(|x| !is_phonetic(x)).count() == 1;
         let phon_line = phonetic_for(c, "N", n, only);
-        let said = phon_line.map(|x| x.value.as_str());
-        let n = Parts::of(c, parts::N, &[n]).get(n).unwrap_or(n);
+        let in_parts = Parts::of(c, parts::N, &[n]);
+        let found = in_parts.get(n);
+        let said = phon_line.map(|x| found.map_or(x.value.as_str().into(), |f| f.said(&x.value)));
+        let said = said.as_deref();
+        let n = found.map_or(n, |f| &f.line);
         match Order::of(n, Of::Name) {
             Some(order) => {
                 order.read(n, said, Of::Name, &mut name);
@@ -2522,17 +2525,19 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
             }
             let mut x = json!({"@type": "Address"});
             let joined = components.iter().filter_map(|c| c["value"].as_str()).collect::<Vec<_>>().join(", ");
-            let parts_line = in_parts.get(a);
-            if let Some(l) = parts_line {
-                components = parts::components(l, phon_line.map(|l| l.value.as_str()));
+            let found = in_parts.get(a);
+            let said = phon_line.map(|l| found.map_or(l.value.as_str().into(), |f| f.said(&l.value)));
+            let said = said.as_deref();
+            if let Some(f) = found {
+                components = parts::components(&f.line, said);
             }
-            let line = parts_line.unwrap_or(a);
+            let line = found.map_or(a, |f| &f.line);
             if let Some(order) = Order::of(line, Of::Address) {
-                order.read(line, phon_line.map(|l| l.value.as_str()), Of::Address, &mut x);
+                order.read(line, said, Of::Address, &mut x);
                 components = x["components"].as_array().cloned().unwrap_or_default();
             }
             let has_phonetic = components.iter().any(|x| x.get("phonetic").is_some());
-            let label = a.param("LABEL").or(parts_line.and_then(|l| l.param("X-LABEL"))).map(param_untext).filter(|l| !l.trim().is_empty());
+            let label = a.param("LABEL").or(found.and_then(|f| f.line.param("X-LABEL"))).map(param_untext).filter(|l| !l.trim().is_empty());
             if components.is_empty() && label.is_none() {
                 return None;
             }
@@ -2561,7 +2566,7 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
             }
             mark_derived(a, &mut x);
             places.note(c, "addresses", &id, a);
-            for l in phon_line.into_iter().chain(parts_line) {
+            for l in phon_line.into_iter().chain(found.map(|f| f.own)) {
                 places.note(c, "addresses", &id, l);
             }
             Some((id, x))
@@ -2848,6 +2853,17 @@ pub fn update_jscontact(card: &Comp, o: &Map<String, Value>) -> Result<Comp, Str
     write_card(Some(card), &was.changed(o), Some(&was))
 }
 
+/// Whether a card has lines of the server's own with the parts of N or ADR.
+pub fn has_parts(card: &Comp) -> bool {
+    card.props.iter().any(parts::is_parts)
+}
+
+/// The server's own lines with the parts of N and ADR that a new version of
+/// a card leaves out, where they're still true of it.
+pub fn parts_left_out(old: &Comp, new: &Comp) -> Vec<Prop> {
+    parts::left_out(old, new)
+}
+
 fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) -> Result<Comp, String> {
     let version = if needs_vcard4(o) { "4.0" } else { "3.0" };
     let mut c = card.cloned().unwrap_or_else(|| Comp { name: "VCARD".into(), props: vec![p("VERSION", version)], comps: vec![] });
@@ -3002,7 +3018,7 @@ fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) ->
         let mut props = vec![];
         let known = ["full", "components", "countryCode", "coordinates", "timeZone", "contexts", "pref", "phoneticSystem", "phoneticScript", "isOrdered", "defaultSeparator"];
         // Lines that stay keep their pairing.
-        let mut taken: Vec<String> = card.filter(|_| was.is_some()).into_iter().flat_map(|c| c.props_named("ADR")).filter_map(|l| l.param("ALTID").or(l.param("X-ALTID"))).map(String::from).collect();
+        let mut taken: Vec<String> = card.filter(|_| was.is_some()).into_iter().flat_map(|c| c.props_named("ADR").chain(c.props_named(parts::ADR))).filter_map(|l| l.param("ALTID").or(l.param("X-ALTID"))).map(String::from).collect();
         for (index, (id, x)) in a.as_object().into_iter().flatten().enumerate() {
             if let Some(mut lines) = kept("addresses", id, x).filter(|l| !l.is_empty()) {
                 let main = lines.remove(0);

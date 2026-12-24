@@ -92,9 +92,7 @@ fn another_apps_edit_wins() {
     let new = changed(&card(""), json!({"addresses": {"a1": oak_st()}}));
     for (from, to, street) in [
         (":;;54321 Oak St 2;Reston;", ":;;1 Elm St;Reston;", "1 Elm St"),
-        (":;;54321 Oak St 2;Reston;", ":;;54321 Oak St 2;Vienna;", "54321 Oak St 2"),
         (":;;54321 Oak St 2;", ":;;54321 Oak St\\, 2;", "54321 Oak St, 2"),
-        (":;;54321 Oak St 2;", ":;Suite 1;54321 Oak St 2;", "54321 Oak St 2"),
         ("54321;Oak St;;;", "9;Oak St;;;", "54321 Oak St 2"),
     ] {
         let theirs = edited(&new, from, to);
@@ -201,11 +199,21 @@ fn names_keep_second_surnames_and_generations() {
     let plain = json!({"components": [c("given", "Ana"), c("surname", "García"), c("surname2", "López")]});
     let other = changed(&card(""), json!({ "name": plain }));
     assert_eq!(to_jscontact(&other)["name"]["components"], plain["components"]);
-    // Another app's name wins, and the line goes.
+    // Another app's surnames win; the suffixes it left are as they were.
     let theirs = edited(&new, ":García,García;Ana;;;Jr.,MD\r\n", ":García,López;Ana;;;Jr.,MD\r\n");
     let o = to_jscontact(&theirs);
-    assert!(o["name"]["components"].as_array().unwrap().iter().all(|c| !matches!(c["kind"].as_str(), Some("surname2" | "generation"))), "{o:?}");
-    assert!(o["name"].to_string().contains("López"));
+    let names = o["name"]["components"].as_array().unwrap();
+    assert!(names.iter().all(|c| c["kind"] != "surname2") && names.contains(&c("surname", "López")) && names.contains(&c("generation", "Jr.")), "{o:?}");
+    assert_eq!((names.len(), o["name"].get("isOrdered")), (5, None), "{o:?}");
+    // Another given name: all the rest stays, and how the old one was said
+    // doesn't.
+    let theirs = edited(&new, ":García,García;Ana;;;Jr.,MD\r\n", ":García,García;Eva;;;Jr.,MD\r\n");
+    let mut bare = theirs.clone();
+    bare.props.retain(|x| !x.is("X-PHONETIC-FIRST-NAME"));
+    let names = to_jscontact(&bare)["name"]["components"].clone();
+    assert_eq!(names, json!([c("given", "Eva"), said("surname", "García", "ɡaɾˈθi.a"), said("surname2", "García", "ɡaɾˈsi.a"), c("generation", "Jr."), c("credential", "MD")]));
+    // Both changed: the line goes.
+    let theirs = edited(&new, ":García,García;Ana;;;Jr.,MD\r\n", ":García,López;Ana;;;MD\r\n");
     assert!(!text(&changed(&theirs, json!({"keywords": {"a": true}}))).contains("X-JSCONTACT"));
     // A name 3.0 can say has no line, and takes the one there off.
     let new = changed(&new, json!({"name": {"components": [c("given", "Ana"), c("surname", "Ek")]}}));
@@ -248,6 +256,147 @@ fn many_lines_are_quick() {
         lines.push_str(&format!("ADR:;;{i} St;;;;\r\nX-JSCONTACT-ADR:;;;;;;;;;;{i};St\r\n"));
     }
     lines.push_str(&format!("X-JSCONTACT-ADR;X-JSCOMPS=\"{}\":;;;;;;;;;;{};x\r\n", ";10".repeat(200_000), "a,".repeat(200_000)));
+    let mut c = card(&lines);
+    drop_stale(&mut c);
+    assert_eq!(c.props_named(ADR).count(), 20_000);
+    assert!(at.elapsed() < std::time::Duration::from_secs(20), "{:?}", at.elapsed());
+}
+
+/// Each field's parts are true while its text is the same.
+#[test]
+fn an_edit_of_one_field_keeps_the_parts_of_the_others() {
+    let new = changed(&card(""), json!({"addresses": {"a1": oak_st()}}));
+    let with = |i: usize, value: &str| {
+        let mut a = oak_st();
+        a["components"][i]["value"] = json!(value);
+        a.as_object_mut().unwrap().remove("full");
+        a
+    };
+    let was = ":;;54321 Oak St 2;Reston;VA;20190;";
+    for (now, want, full) in [
+        (":;;54321 Oak St 2;Reston;VA;20191;", with(7, "20191"), "54321 Oak St, 2, Reston, VA 20191"),
+        (":;;54321 Oak St 2;Vienna;VA;20190;", with(4, "Vienna"), "54321 Oak St, 2, Vienna, VA 20190"),
+    ] {
+        let theirs = edited(&new, was, now);
+        let a = to_jscontact(&theirs)["addresses"]["a1"].clone();
+        assert!(same(&a, &want) && a["full"] == full, "{a}");
+        // Without ADR's parameter too, as the only one with that street.
+        let bare = edited(&theirs, "ADR;X-ALTID=1:", "ADR:");
+        assert!(same(&to_jscontact(&bare)["addresses"]["a1"], &want), "{}", text(&bare));
+        // Another change over JMAP leaves both lines, one of the address
+        // writes them anew, without the full text of before.
+        let more = changed(&theirs, json!({"notes": {"n1": {"note": "hi"}}}));
+        assert!(same(&to_jscontact(&more)["addresses"]["a1"], &want), "{}", text(&more));
+        let mut addresses = to_jscontact(&theirs)["addresses"].clone();
+        addresses["a1"]["contexts"] = json!({"work": true});
+        let more = changed(&theirs, json!({"addresses": addresses}));
+        assert!(same(&to_jscontact(&more)["addresses"]["a1"], &want) && !text(&more).contains("X-LABEL"), "{}", text(&more));
+        // Edited back, it's what it was.
+        assert!(same(&to_jscontact(&edited(&theirs, now, was))["addresses"]["a1"], &oak_st()));
+    }
+    // A field that comes or goes leaves the parts without an order.
+    for (from, to) in [(";VA;20190;", ";VA;;"), ("2;Reston;VA;20190;", "2;Reston;VA;20190;USA"), (":;;54321", ":;Suite 1;54321")] {
+        let theirs = text(&new).replacen(from, to, 1);
+        let a = to_jscontact(&ical::parse(&theirs).unwrap())["addresses"]["a1"].clone();
+        let parts = a["components"].as_array().unwrap();
+        assert!(a.get("isOrdered").is_none() && parts.contains(&c("floor", "2")) && parts.contains(&c("number", "54321")), "{to}: {a}");
+    }
+}
+
+/// How the changed field was said goes, the rest stays.
+#[test]
+fn pronunciations_stay_with_the_fields_that_do() {
+    let a = json!({"components": [said("name", "Hof", "hoːf"), c("number", "3"), said("locality", "Lund", "lɵnd")], "isOrdered": true, "phoneticSystem": "ipa"});
+    let new = changed(&card(""), json!({"addresses": {"a1": a}}));
+    let got = to_jscontact(&edited(&new, ":;;3 Hof;Lund;", ":;;3 Hof;Malmö;"))["addresses"]["a1"].clone();
+    assert_eq!(got["components"], json!([said("name", "Hof", "hoːf"), c("number", "3"), c("locality", "Malmö")]), "{got}");
+}
+
+/// A district is in ADR's city where there's none, else in its street.
+#[test]
+fn districts_follow_the_field_they_are_in() {
+    let parts = |c: &Comp| to_jscontact(c)["addresses"]["a1"]["components"].clone();
+    let new = changed(&card(""), json!({"addresses": {"a1": {"components": [c("number", "1"), c("name", "Hof"), c("district", "Mitte")]}}}));
+    assert_eq!(parts(&edited(&new, ":;;1 Hof;Mitte;", ":;;1 Hof;Berlin;")), json!([c("number", "1"), c("name", "Hof"), c("locality", "Berlin")]));
+    assert_eq!(parts(&edited(&new, ":;;1 Hof;Mitte;", ":;;2 Weg;Mitte;")), json!([c("name", "2 Weg"), c("district", "Mitte")]));
+    let new = changed(&card(""), json!({"addresses": {"a1": {"components": [c("number", "1"), c("name", "Hof"), c("district", "Mitte"), c("locality", "Berlin")]}}}));
+    assert_eq!(parts(&edited(&new, ":;;1 Hof Mitte;Berlin;", ":;;1 Hof Mitte;Hamburg;")), json!([c("number", "1"), c("name", "Hof"), c("district", "Mitte"), c("locality", "Hamburg")]));
+    // The city taken out: which the district is can't be told.
+    assert_eq!(parts(&edited(&new, ":;;1 Hof Mitte;Berlin;", ":;;1 Hof Mitte;;")), json!([c("name", "1 Hof Mitte")]));
+}
+
+/// Two addresses that could be meant: neither is guessed.
+#[test]
+fn changed_addresses_are_not_mixed_up() {
+    let list = json!({
+        "a1": {"components": [c("floor", "2"), c("name", "Oak St"), c("locality", "Reston")]},
+        "a2": {"components": [c("name", "2 Oak St"), c("locality", "Vienna")]},
+        "a3": {"components": [c("name", "Oak St 2"), c("locality", "Paris")]},
+    });
+    let new = changed(&card(""), json!({ "addresses": list }));
+    let floors = |c: &Comp| to_jscontact(c)["addresses"].as_object().unwrap().values().filter(|a| a.to_string().contains("\"floor\"")).count();
+    let moved = edited(&new, ":;;Oak St 2;Reston;", ":;;Oak St 2;Rome;");
+    assert_eq!((floors(&new), floors(&moved)), (1, 1));
+    let bare = |c: &Comp| {
+        let mut c = c.clone();
+        c.props.iter_mut().filter(|x| x.is("ADR")).for_each(|x| x.params.clear());
+        c
+    };
+    // Reston is still told by the whole text, Rome isn't from Paris.
+    assert_eq!((floors(&bare(&new)), floors(&bare(&moved))), (1, 0), "{}", text(&moved));
+    // Two with the same whole text, one of them never in parts.
+    let twins = edited(&bare(&new), ";Paris;", ";Reston;");
+    assert_eq!(floors(&twins), 0);
+}
+
+/// What another app leaves out of a card is still so where N and ADR are.
+#[test]
+fn lines_an_app_leaves_out() {
+    let name = json!({"components": [c("given", "Ana"), c("surname", "García"), c("surname2", "López")]});
+    let old = changed(&card(""), json!({ "addresses": {"a1": oak_st()}, "name": name }));
+    // As an app writes the card anew: neither our lines nor parameters.
+    let bare = |c: &Comp| {
+        let mut c = c.clone();
+        c.props.retain(|x| !x.name.starts_with("X-"));
+        c.props.iter_mut().for_each(|x| x.params.clear());
+        c
+    };
+    let read = |new: &Comp| {
+        let mut c = new.clone();
+        c.props.extend(left_out(&old, new));
+        let o = to_jscontact(&c);
+        (o["addresses"]["a1"].clone(), o["name"]["components"].clone())
+    };
+    let kept = left_out(&old, &bare(&old));
+    assert!(kept.len() == 2 && kept.iter().all(is_parts), "{kept:?}");
+    let (a, n) = read(&bare(&old));
+    assert!(same(&a, &oak_st()) && n == name["components"], "{a} {n}");
+    // Another postcode and given name.
+    let (a, n) = read(&edited(&edited(&bare(&old), ";20190;", ";20191;"), ";Ana;", ";Eva;"));
+    assert!(a["components"][7]["value"] == "20191" && a["components"][2] == c("name", "Oak St"), "{a}");
+    assert_eq!(n, json!([c("given", "Eva"), c("surname", "García"), c("surname2", "López")]));
+    // Another street and surname: nothing.
+    assert!(left_out(&old, &edited(&edited(&bare(&old), "Oak St", "Elm St"), "López", "Ruiz")).is_empty());
+    // An app that keeps any of the lines took the others off itself.
+    let mut one = old.clone();
+    one.props.retain(|x| !x.is(ADR));
+    assert!(left_out(&old, &one).is_empty());
+    // On a 4.0 card the app could say the parts itself.
+    assert!(left_out(&old, &edited(&bare(&old), "VERSION:3.0", "VERSION:4.0")).is_empty());
+    // The address was already another one.
+    let gone = edited(&old, ":;;54321 Oak St 2;", ":;;1 Elm St;");
+    assert_eq!(left_out(&gone, &bare(&old)).iter().filter(|x| x.is(ADR)).count(), 0);
+}
+
+/// Many addresses of one id, and one long line for it.
+#[test]
+fn many_changed_addresses_are_quick() {
+    let at = std::time::Instant::now();
+    let mut lines = "ADR;X-ALTID=1:;;St;;;;\r\n".repeat(50_000);
+    lines.push_str(&format!("X-JSCONTACT-ADR;X-ALTID=1:;;;;;x;;;;;{};St\r\n", "a,".repeat(500_000)));
+    for i in 0..20_000 {
+        lines.push_str(&format!("ADR:;;{i} Weg;;;{i};\r\nX-JSCONTACT-ADR:;;;;;;;;;;{i};Weg\r\n"));
+    }
     let mut c = card(&lines);
     drop_stale(&mut c);
     assert_eq!(c.props_named(ADR).count(), 20_000);
