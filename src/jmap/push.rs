@@ -605,7 +605,8 @@ pub fn spawn(state: State) {
                         shared_seen.insert(s.id, fresh);
                     }
                     if own_moved {
-                        let changed = super::push_types(st, None, s.types.as_deref());
+                        // Without a last state every type is new to it.
+                        let changed = super::push_types(&state, s.account_id, own_last.unwrap_or(-1), st, (None, false), s.types.as_deref()).await;
                         if !changed.is_empty() {
                             all.insert(account_id(&acc), Value::Object(changed));
                         }

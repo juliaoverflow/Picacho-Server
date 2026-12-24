@@ -24,8 +24,25 @@ fn parse_utc(v: &Value) -> Result<Option<i64>, String> {
     }
 }
 
-async fn state(ctx: &Ctx) -> Result<String, MethodError> {
-    Ok(ctx.state.db.jmap_state(ctx.account.id).await?.to_string())
+/// States of their own, made from what's kept: other apps' filter servers
+/// and the console change these without a line in the change log.
+async fn vacation_state(ctx: &Ctx) -> Result<String, MethodError> {
+    Ok(state_of(&ctx.state.db.vacation(ctx.account.id).await?))
+}
+
+async fn sieve_state(ctx: &Ctx) -> Result<String, MethodError> {
+    Ok(state_of(&ctx.state.db.sieve_scripts(ctx.account.id).await?))
+}
+
+fn state_of(v: &impl serde::Serialize) -> String {
+    crate::util::sha256_hex(json!(v).to_string().as_bytes())[..24].to_string()
+}
+
+fn in_state(args: &Value, state: &str) -> Result<(), MethodError> {
+    match args.get("ifInState").and_then(|v| v.as_str()) {
+        Some(s) if s != state => Err(MethodError("stateMismatch", "The state has changed.".into())),
+        _ => Ok(()),
+    }
 }
 
 pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
@@ -44,8 +61,11 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         "SieveScript/set" => sieve_set(ctx, args).await?,
         "SieveScript/validate" => sieve_validate(ctx, args).await?,
         "SieveScript/changes" | "VacationResponse/changes" => {
-            let st = state(ctx).await?;
-            json!({"accountId": account_id(&ctx.account), "oldState": args.get("sinceState"), "newState": st, "hasMoreChanges": false, "created": [], "updated": [], "destroyed": []})
+            let st = if cap == super::SIEVE { sieve_state(ctx).await? } else { vacation_state(ctx).await? };
+            if args.get("sinceState").and_then(|v| v.as_str()) != Some(st.as_str()) {
+                return Err(MethodError("cannotCalculateChanges", "Fetch them again.".into()));
+            }
+            json!({"accountId": account_id(&ctx.account), "oldState": st, "newState": st, "hasMoreChanges": false, "created": [], "updated": [], "destroyed": []})
         }
         _ => return Err(MethodError("unknownMethod", format!("Unknown method {name}"))),
     };
@@ -79,11 +99,12 @@ async fn vacation_get(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
             (l, nf)
         }
     };
-    Ok(json!({"accountId": account_id(&ctx.account), "state": state(ctx).await?, "list": list, "notFound": not_found}))
+    Ok(json!({"accountId": account_id(&ctx.account), "state": vacation_state(ctx).await?, "list": list, "notFound": not_found}))
 }
 
 async fn vacation_set(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
-    let old = state(ctx).await?;
+    let old = vacation_state(ctx).await?;
+    in_state(args, &old)?;
     let mut updated = Map::new();
     let mut not_updated = Map::new();
     let mut not_created = Map::new();
@@ -130,7 +151,7 @@ async fn vacation_set(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
         ctx.state.db.set_vacation(ctx.account.id, &v).await?;
         updated.insert(id, Value::Null);
     }
-    Ok(json!({"accountId": account_id(&ctx.account), "oldState": old, "newState": state(ctx).await?,
+    Ok(json!({"accountId": account_id(&ctx.account), "oldState": old, "newState": vacation_state(ctx).await?,
         "updated": updated, "notUpdated": not_updated, "notCreated": not_created, "notDestroyed": not_destroyed}))
 }
 
@@ -158,7 +179,7 @@ async fn sieve_get(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
             (l, nf)
         }
     };
-    Ok(json!({"accountId": account_id(&ctx.account), "state": state(ctx).await?, "list": list, "notFound": nf}))
+    Ok(json!({"accountId": account_id(&ctx.account), "state": sieve_state(ctx).await?, "list": list, "notFound": nf}))
 }
 
 async fn sieve_query(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
@@ -172,7 +193,7 @@ async fn sieve_query(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
         }
     }
     let ids: Vec<String> = all.iter().map(|s| format!("S{}", s.id)).collect();
-    Ok(json!({"accountId": account_id(&ctx.account), "queryState": state(ctx).await?, "canCalculateChanges": false, "position": 0, "total": ids.len(), "ids": ids}))
+    Ok(json!({"accountId": account_id(&ctx.account), "queryState": sieve_state(ctx).await?, "canCalculateChanges": false, "position": 0, "total": ids.len(), "ids": ids}))
 }
 
 /// Script text from a blob id (an upload, or another script).
@@ -194,7 +215,8 @@ async fn sieve_validate(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
 async fn sieve_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let acc = ctx.account.id;
     let db = ctx.state.db.clone();
-    let old = state(ctx).await?;
+    let old = sieve_state(ctx).await?;
+    in_state(args, &old)?;
     let mut created = Map::new();
     let mut not_created = Map::new();
     let mut updated = Map::new();
@@ -296,18 +318,30 @@ async fn sieve_set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
             }
         }
     }
-    // onSuccessActivateScript / onSuccessDeactivateScript.
-    if let Some(a) = args.get("onSuccessActivateScript").and_then(|v| v.as_str()) {
-        let a = ctx.id(a.trim_start_matches('#'));
-        if let Some(id) = sid(&a) {
-            if let Some(sc) = db.sieve_script_by_id(acc, id).await? {
-                db.sieve_activate(acc, Some(&sc.name)).await?;
+    // RFC 9661 §2.4: only if all of the above succeeded, deactivating first,
+    // and each script it turned on or off reported.
+    if not_created.is_empty() && not_updated.is_empty() && not_destroyed.is_empty() {
+        let activate = match args.get("onSuccessActivateScript").and_then(|v| v.as_str()).and_then(|a| sid(&ctx.id(a))) {
+            Some(id) => db.sieve_script_by_id(acc, id).await?,
+            None => None,
+        };
+        let deactivate = args.get("onSuccessDeactivateScript").and_then(|v| v.as_bool()) == Some(true);
+        if activate.is_some() || deactivate {
+            let was = db.sieve_active(acc).await?.map(|s| s.id);
+            db.sieve_activate(acc, activate.as_ref().map(|s| s.name.as_str())).await?;
+            let now = activate.map(|s| s.id);
+            for (id, on) in was.filter(|id| Some(*id) != now).map(|id| (id, false)).into_iter().chain(now.map(|id| (id, true))) {
+                let id = format!("S{id}");
+                match created.values_mut().find(|c| c["id"] == id) {
+                    Some(c) => c["isActive"] = json!(on),
+                    None => {
+                        updated.insert(id, json!({"isActive": on}));
+                    }
+                }
             }
         }
-    } else if args.get("onSuccessDeactivateScript").and_then(|v| v.as_bool()) == Some(true) {
-        db.sieve_activate(acc, None).await?;
     }
-    Ok(json!({"accountId": account_id(&ctx.account), "oldState": old, "newState": state(ctx).await?,
+    Ok(json!({"accountId": account_id(&ctx.account), "oldState": old, "newState": sieve_state(ctx).await?,
         "created": created, "notCreated": not_created, "updated": updated, "notUpdated": not_updated,
         "destroyed": destroyed, "notDestroyed": not_destroyed}))
 }

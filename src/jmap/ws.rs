@@ -154,8 +154,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(state: State, account: crate
                 }
                 if Some(now) != push || dir_moved || !shared_moved.is_empty() {
                     let mut changed = shared_moved;
-                    let own = super::push_types(now, dir_now.filter(|_| dir_on), data_types.as_deref());
-                    if (Some(now) != push || dir_moved) && !own.is_empty() {
+                    let own = super::push_types(&state, account.id, push.unwrap_or(now), now, (dir_now.filter(|_| dir_on), dir_moved), data_types.as_deref()).await;
+                    if !own.is_empty() {
                         changed.insert(super::account_id(&account), Value::Object(own));
                     }
                     push = Some(now);

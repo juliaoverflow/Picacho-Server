@@ -2451,6 +2451,20 @@ impl Db {
         Self::log_change_pool(&self.pool, account_id, kind, obj, op).await
     }
 
+    /// Whether object `obj` of `kind`, not destroyed since, is among the
+    /// account's latest changes.
+    pub async fn lately_logged(&self, account_id: i64, kind: &str, obj: i64) -> Result<bool> {
+        let from = self.jmap_state(account_id).await? - 500;
+        let r = sqlx::query("SELECT op FROM changes WHERE account_id = $1 AND kind = $2 AND id > $3 AND obj_id = $4 ORDER BY id DESC LIMIT 1")
+            .bind(account_id)
+            .bind(kind)
+            .bind(from)
+            .bind(obj)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(r.is_some_and(|r| r.get::<String, _>(0) != "d"))
+    }
+
     pub async fn jmap_state(&self, account_id: i64) -> Result<i64> {
         let r = sqlx::query("SELECT CAST(COALESCE(MAX(id), 0) AS BIGINT) FROM changes WHERE account_id = $1")
             .bind(account_id)
@@ -2479,6 +2493,17 @@ impl Db {
         let rows = &rows[..rows.len().min(limit as usize)];
         let new_state = if more { rows.last().map(|r| r.get::<i64, _>(0)).unwrap_or(since) } else { self.jmap_state(account_id).await? };
         Ok(Some((rows.iter().map(|r| (r.get::<i64, _>(1), r.get::<String, _>(2))).collect(), new_state, more)))
+    }
+
+    /// The kinds changed after `since`, each with its operations, or None
+    /// when `since` is older than the retained log.
+    pub async fn kinds_changed(&self, account_id: i64, since: i64) -> Result<Option<Vec<(String, String)>>> {
+        let pruned: i64 = self.get_setting("changes_pruned_below").await?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if since < pruned {
+            return Ok(None);
+        }
+        let rows = sqlx::query("SELECT DISTINCT kind, op FROM changes WHERE account_id = $1 AND id > $2").bind(account_id).bind(since).fetch_all(&self.pool).await?;
+        Ok(Some(rows.iter().map(|r| (r.get(0), r.get(1))).collect()))
     }
 
     /// Note that `viewer` changed something of its own about object `obj`

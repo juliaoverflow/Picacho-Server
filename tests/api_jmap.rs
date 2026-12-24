@@ -204,7 +204,7 @@ async fn jmap_compose_send_and_receive() {
     let mailboxes = r["methodResponses"][2][1]["list"].as_array().unwrap().clone();
     let sent = mailboxes.iter().find(|m| m["role"] == "sent").unwrap()["id"].as_str().unwrap().to_string();
     let identity = r["methodResponses"][3][1]["list"][0]["id"].as_str().unwrap().to_string();
-    let state0 = r["sessionState"].as_str().unwrap().to_string();
+    let state0 = r["methodResponses"][1][1]["state"].as_str().unwrap().to_string();
 
     // Create a draft and send it, moving it to Sent on success.
     let r = jmap(&c, &s.base, "bob@example.test", json!([

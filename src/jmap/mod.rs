@@ -258,10 +258,30 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         Ok(a) => a,
         Err(r) => return r,
     };
-    let base = base_url(&state, &headers);
-    let id = account_id(&a);
+    let mut session = session_object(&state, &a, reach, &base_url(&state, &headers)).await;
+    session["state"] = json!(session_state(&state, &a, reach).await);
+    Json(session).into_response()
+}
+
+/// The Session object's `state`, and what answers give as `sessionState`:
+/// it changes when anything in the object does (RFC 8620 §2), and with
+/// nothing else, as apps read the session again, over a new connection,
+/// when it moves.
+async fn session_state(state: &State, a: &Account, reach: Reach) -> String {
+    use sha2::Digest;
+    // The addresses are as the request came in.
+    let mut session = session_object(state, a, reach, "").await;
+    // This one is a time from now, given by the second.
+    if let Some(ext) = session.pointer_mut(&format!("/accounts/{}/accountCapabilities/urn:ietf:params:jmap:submission/submissionExtensions", account_id(a))).and_then(Value::as_object_mut) {
+        ext.remove("FUTURERELEASE");
+    }
+    hex::encode(&sha2::Sha256::digest(session.to_string())[..12])
+}
+
+/// The Session object (RFC 8620 §2) without its `state`.
+async fn session_object(state: &State, a: &Account, reach: Reach, base: &str) -> Value {
+    let id = account_id(a);
     let max_upload = state.settings().limits.max_message_bytes;
-    let jstate = state.db.jmap_state(a.id).await.unwrap_or(0);
     let mut caps = json!({
             CORE: {
                 "maxSizeUpload": max_upload,
@@ -280,7 +300,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
             SIEVE: {"implementation": "Picacho Server"},
             BLOB: {},
             MDN: {},
-            WEBSOCKET: {"url": ws_url(&base), "supportsPush": true},
+            WEBSOCKET: {"url": ws_url(base), "supportsPush": true},
             CALENDARS: {},
             CALENDAR_PREFERENCES: {},
             CONTACTS: {},
@@ -294,11 +314,11 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
             BACKEND_INFO: {"product": {"name": "Picacho Server", "version": env!("CARGO_PKG_VERSION")}, "backend": null, "environment": null, "capabilityOverrides": null},
             DEBUG: {},
     });
-    if let Some(k) = push::application_server_key(&state).await {
+    if let Some(k) = push::application_server_key(state).await {
         caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
     }
     let files = if reach.files > crate::auth::Access::None {
-        filenode::capability(&state, &base, &a).await.unwrap_or_else(|e| {
+        filenode::capability(state, base, a).await.unwrap_or_else(|e| {
             tracing::warn!("jmap: files of {}: {e:#}", a.id);
             None
         })
@@ -309,7 +329,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         caps[FILENODE] = json!({});
     }
     // Accounts that share mailboxes with this one (shared.rs).
-    let shared = shared::shared_accounts(&state, &a).await.unwrap_or_else(|e| {
+    let shared = shared::shared_accounts(state, a).await.unwrap_or_else(|e| {
         tracing::warn!("jmap: shared accounts of {}: {e:#}", a.id);
         vec![]
     });
@@ -329,7 +349,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                         "emailQuerySortOptions": ["receivedAt", "sentAt", "size", "from", "to", "subject", "hasKeyword"],
                         "mayCreateTopLevelMailbox": true,
                     },
-                    SUBMISSION: submission_caps(&state),
+                    SUBMISSION: submission_caps(state),
                     QUOTA: {},
                     VACATION: {},
                     BLOB: {
@@ -349,7 +369,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                     SMIME_VERIFY: {},
                     TASKS: {"minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00", "mayCreateTaskList": true},
                     MASKED_EMAIL: {},
-                    PRINCIPALS_OWNER: shared::owner_capability(&a, &a),
+                    PRINCIPALS_OWNER: shared::owner_capability(a, a),
                     SNOOZE: {},
                     REST: {},
                     DEBUG: {},
@@ -368,14 +388,13 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         "primaryAccounts": {MAIL: id, SUBMISSION: id, QUOTA: id, CORE: id, VACATION: id, SIEVE: id, BLOB: id, MDN: id, CALENDARS: id, CALENDAR_PREFERENCES: id, CONTACTS: id, PRINCIPALS: id, PRINCIPALS_AVAILABILITY: id, SMIME_VERIFY: id, TASKS: id, MASKED_EMAIL: id, SNOOZE: id},
         "username": a.email,
         "apiUrl": format!("{base}/jmap/api"),
-        "apiUrlRest": call::url(&base),
+        "apiUrlRest": call::url(base),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
         "uploadUrl": format!("{base}/jmap/upload/{{accountId}}/"),
         "eventSourceUrl": format!("{base}/jmap/eventsource?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
-        "state": jstate.to_string(),
     });
     if let Some(f) = files {
-        let own = account_id(&a);
+        let own = account_id(a);
         session["accounts"][&own]["accountCapabilities"][FILENODE] = f;
         session["primaryAccounts"][FILENODE] = json!(own);
     }
@@ -383,7 +402,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
     let (calendars, contacts) = (reach.calendars > none, reach.contacts > none);
     let offered = [(calendars, CALENDARS), (calendars, CALENDAR_PREFERENCES), (calendars, TASKS), (calendars, PRINCIPALS_AVAILABILITY), (contacts, CONTACTS), (reach.send, SUBMISSION), (reach.settings, VACATION), (reach.settings, SIEVE), (reach.settings, MASKED_EMAIL)];
     for (_, cap) in offered.iter().filter(|(on, _)| !on) {
-        let own = account_id(&a);
+        let own = account_id(a);
         for listed in ["/capabilities".to_string(), "/primaryAccounts".into(), format!("/accounts/{own}/accountCapabilities")] {
             if let Some(o) = session.pointer_mut(&listed).and_then(Value::as_object_mut) {
                 o.remove(*cap);
@@ -391,7 +410,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         }
     }
     for (owner, view) in &shared {
-        let mut kinds = shared::dav_kinds(&state, owner, view).await.unwrap_or_else(|e| {
+        let mut kinds = shared::dav_kinds(state, owner, view).await.unwrap_or_else(|e| {
             tracing::warn!("jmap: shared collections of {}: {e:#}", owner.id);
             Default::default()
         });
@@ -399,13 +418,13 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         if !view.has_mail() && kinds == Default::default() && reach != Reach::ALL {
             continue;
         }
-        session["accounts"][account_id(owner)] = shared::session_account(&a, owner, view, &kinds, max_upload as i64);
+        session["accounts"][account_id(owner)] = shared::session_account(a, owner, view, &kinds, max_upload as i64);
         if kinds.files {
-            session["accounts"][account_id(owner)]["accountCapabilities"][FILENODE] = filenode::offered(&base, owner, false);
+            session["accounts"][account_id(owner)]["accountCapabilities"][FILENODE] = filenode::offered(base, owner, false);
             session["capabilities"][FILENODE] = json!({});
         }
     }
-    Json(session).into_response()
+    session
 }
 
 /// `wss://` (or `ws://` for local http) for the WebSocket endpoint.
@@ -602,8 +621,7 @@ pub async fn process(state: &State, account: Account, level: crate::auth::Access
             Err(e) => responses.push(json!(["error", {"type": e.0, "description": e.1}, call_id])),
         }
     }
-    let session_state = state.db.jmap_state(ctx.account.id).await.unwrap_or(0).to_string();
-    let mut out = json!({"methodResponses": responses, "sessionState": session_state});
+    let mut out = json!({"methodResponses": responses, "sessionState": session_state(state, &ctx.account, reach).await});
     if req.get("createdIds").is_some() {
         out["createdIds"] = json!(ctx.created);
     }
@@ -728,12 +746,33 @@ const PUSH_TYPES: &[&str] = &[
     "FileNode", "ParticipantIdentity", "CalendarPreferences",
 ];
 
-/// The StateChange `changed` map for one account. Contacts states carry the
-/// directory's (see jmap/dav.rs); `wanted` limits the types (None: all).
-pub(crate) fn push_types(st: i64, dir: Option<i64>, wanted: Option<&[String]>) -> serde_json::Map<String, Value> {
+/// The StateChange `changed` map for one account that moved from `since` to
+/// `st`: the types that did (RFC 8620 §7.1), not every type whose state
+/// string is another now, or an app that follows calendars would read them
+/// again for each email. Contacts states carry the directory's (see
+/// jmap/dav.rs), which moves by itself (`dir_moved`); `wanted` limits the
+/// types (None: all).
+pub(crate) async fn push_types(state: &State, account: i64, since: i64, st: i64, (dir, dir_moved): (Option<i64>, bool), wanted: Option<&[String]>) -> serde_json::Map<String, Value> {
     let mut m = serde_json::Map::new();
+    let kinds = match since.cmp(&st) {
+        std::cmp::Ordering::Equal => Some(vec![]),
+        std::cmp::Ordering::Less => state.db.kinds_changed(account, since).await.ok().flatten(),
+        // Not a state of ours (the database was restored, say).
+        std::cmp::Ordering::Greater => None,
+    };
+    let moved = |t: &str| {
+        let Some(kinds) = &kinds else { return true };
+        let any = |kind: &str, ops: &[&str]| kinds.iter().any(|(k, op)| k == kind && (ops.is_empty() || ops.contains(&op.as_str())));
+        match t {
+            "EmailDelivery" => any("Email", &["c"]),
+            "Thread" => any("Thread", &[]) || any("Email", &["c", "d"]),
+            "CalendarPreferences" => any("Calendar", &[]) || any("ParticipantIdentity", &[]),
+            "AddressBook" | "ContactCard" => dir_moved || any(t, &[]),
+            _ => any(t, &[]),
+        }
+    };
     for t in PUSH_TYPES {
-        if wanted.is_some_and(|w| !w.iter().any(|x| x == t)) {
+        if wanted.is_some_and(|w| !w.iter().any(|x| x == t)) || !moved(t) {
             continue;
         }
         let v = match (dir, *t) {
@@ -825,12 +864,11 @@ async fn eventsource(
                 s.shared = fresh;
             }
             if now != s.last || dir != s.dir || !shared_moved.is_empty() {
-                let own_moved = now != s.last || dir != s.dir;
+                let mut all = shared_moved;
+                let changed = push_types(&s.state, s.account.id, s.last, now, (dir, dir != s.dir), s.wanted.as_deref()).await;
                 s.last = now;
                 s.dir = dir;
-                let mut all = shared_moved;
-                let changed = push_types(now, dir, s.wanted.as_deref());
-                if own_moved && !changed.is_empty() {
+                if !changed.is_empty() {
                     all.insert(account_id(&s.account), Value::Object(changed));
                 }
                 if all.is_empty() {

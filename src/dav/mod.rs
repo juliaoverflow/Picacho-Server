@@ -1847,6 +1847,10 @@ async fn log_jmap_kinds(state: &State, principal: i64, id: i64, kinds: &[&str], 
     let Ok(Some(p)) = state.db.dav_principal_by_id(principal).await else { return };
     let acc = jmap_account_of(&p);
     for k in kinds {
+        // Changed again within the second it was made (`jmap_change` tells
+        // new ones by their times): read as made again, then destroyed, it
+        // would seem never to have been there to who saw it in between.
+        let op = if op == "c" && state.db.lately_logged(acc, k, id).await.unwrap_or(false) { "u" } else { op };
         let _ = state.db.log_jmap_change(acc, k, id, op).await;
     }
 }
