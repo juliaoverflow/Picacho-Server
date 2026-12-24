@@ -38,10 +38,10 @@ impl Status {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tlv<'a> {
-    tag: u8,
-    content: &'a [u8],
+    pub(crate) tag: u8,
+    pub(crate) content: &'a [u8],
     /// The whole element, tag and length included.
-    raw: &'a [u8],
+    pub(crate) raw: &'a [u8],
     #[cfg_attr(not(test), allow(dead_code))]
     indefinite: bool,
 }
@@ -161,7 +161,7 @@ fn oid(dotted: &str) -> Vec<u8> {
     out
 }
 
-fn is_oid(t: &Tlv<'_>, dotted: &str) -> bool {
+pub(crate) fn is_oid(t: &Tlv<'_>, dotted: &str) -> bool {
     t.tag == 0x06 && t.content == oid(dotted).as_slice()
 }
 
@@ -520,12 +520,12 @@ fn check(raw: &[u8]) -> Option<(Status, Option<Chain>)> {
 /// couldn't be just now.
 pub async fn status(state: &State, raw: Vec<u8>) -> Option<(Status, bool)> {
     let (status, chain) = tokio::task::spawn_blocking(move || check(&raw)).await.ok()??;
-    let (on, required) = {
+    let (on, ocsp, required) = {
         let s = state.settings();
-        (s.security.smime_revocation, s.security.smime_revocation_required)
+        (s.security.smime_revocation, s.security.smime_ocsp, s.security.smime_revocation_required)
     };
     let Some(chain) = chain.filter(|_| on) else { return Some((status, true)) };
-    let found = revocation::check(chain).await;
+    let found = revocation::check(chain, ocsp).await;
     Some(match found {
         revocation::Status::Revoked => (Status::failed("the signer's certificate, or one it was issued with, was revoked"), true),
         revocation::Status::Unlisted if required => (Status::failed("the signer's certificate doesn't say where to check for revocation"), true),

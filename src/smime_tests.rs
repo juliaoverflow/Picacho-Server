@@ -21,8 +21,11 @@ fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
 
 /// A message from amy@example.test, signed with a certificate of `a`'s.
 fn signed(a: &Authority) -> Vec<u8> {
+    signed_with(a, a.params())
+}
+
+fn signed_with(a: &Authority, mut p: rcgen::CertificateParams) -> Vec<u8> {
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut p = a.params();
     p.subject_alt_names = vec![SanType::Rfc822Name("amy@example.test".try_into().unwrap())];
     let cert = p.signed_by(&key, &a.issuing).unwrap();
     let content = b"Content-Type: text/plain\r\n\r\nhi";
@@ -69,6 +72,13 @@ impl Srv {
         self.state.save_settings(s).await.unwrap();
     }
 
+    async fn ocsp(&self, revocation: bool, ocsp: bool) {
+        self.settings(revocation, revocation).await;
+        let mut s = (*self.state.settings()).clone();
+        s.security.smime_ocsp = ocsp;
+        self.state.save_settings(s).await.unwrap();
+    }
+
     async fn deliver(&self, raw: &[u8]) {
         crate::smtp::deliver_local(&self.state, self.bob, raw, false).await.unwrap();
     }
@@ -101,10 +111,10 @@ const FAILED: &str = "signed/failed";
 
 #[tokio::test]
 async fn revoked_signers_fail_where_thats_checked() {
-    let (a, gone) = (Authority::new("signer"), Authority::new("nolist"));
+    let (a, gone, asked) = (Authority::new("signer"), Authority::new("nolist"), Authority::new("answered"));
     // The one test here that sets the anchors, which are read once.
     let ca = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(ca.path(), format!("{}{}", a.root.pem(), gone.root.pem())).unwrap();
+    std::fs::write(ca.path(), format!("{}{}{}", a.root.pem(), gone.root.pem(), asked.root.pem())).unwrap();
     load_anchors(&[ca.path().to_path_buf()]);
     let s = server().await;
 
@@ -142,4 +152,27 @@ async fn revoked_signers_fail_where_thats_checked() {
     let (now, _, then, _) = s.seen().await;
     assert_eq!((now.as_str(), then.as_str()), (VERIFIED, VERIFIED));
     assert_eq!(s.recorded().await, before + 1);
+
+    // No list named: asked about by OCSP, where that's on too.
+    use crate::ocsp::tests::{params, say, times_asked, GOOD, REVOKED};
+    asked.publish(&[], &[]);
+    say(&asked, REVOKED);
+    s.deliver(&signed_with(&asked, params(&asked))).await;
+    assert_eq!(s.seen().await.0, VERIFIED);
+    s.settings(true, true).await;
+    let (now, errors, ..) = s.seen().await;
+    assert_eq!(now, FAILED);
+    assert!(errors[0].as_str().unwrap().contains("doesn't say where"), "{errors}");
+    s.ocsp(false, true).await;
+    assert_eq!(s.seen().await.0, VERIFIED);
+    assert_eq!(times_asked(&asked), 0, "asked though it's off");
+    s.ocsp(true, true).await;
+    let (now, errors, then, _) = s.seen().await;
+    assert_eq!((now.as_str(), then.as_str()), (FAILED, VERIFIED));
+    assert!(errors[0].as_str().unwrap().contains("revoked"), "{errors}");
+    assert_eq!(times_asked(&asked), 1);
+    say(&asked, GOOD);
+    s.deliver(&signed_with(&asked, params(&asked))).await;
+    let (now, errors, then, _) = s.seen().await;
+    assert_eq!((now.as_str(), errors, then.as_str()), (VERIFIED, Value::Null, VERIFIED));
 }

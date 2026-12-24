@@ -7,14 +7,18 @@
 //! certificate's issuer, whose key may sign CRLs, and covering the
 //! certificate. That's why plain HTTP, which CAs publish them over, will do.
 //! Lists past their nextUpdate aren't used. Indirect and delta CRLs, and
-//! ones split by reason, aren't read: the status is then unknown.
+//! ones split by reason, aren't read.
+//!
+//! For S/MIME, certificates that name no list to fetch can be asked about by
+//! OCSP instead (src/ocsp.rs).
+use crate::ocsp::Question;
 use crate::smime::{asn1_time, ber, children};
 use parking_lot::Mutex;
 use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use webpki::{BorrowedCertRevocationList, CertRevocationList, EndEntityCert, RevocationOptionsBuilder, UnknownStatusPolicy};
+use webpki::{BorrowedCertRevocationList, CertRevocationList, EndEntityCert, RevocationCheckDepth, RevocationOptionsBuilder, UnknownStatusPolicy};
 use x509_parser::extensions::{DistributionPointName, GeneralName, ParsedExtension};
 
 /// The largest list fetched, and the most kept of all of them.
@@ -23,13 +27,13 @@ const MAX_KEPT: usize = 64 * 1024 * 1024;
 const MAX_LISTS: usize = 256;
 const MAX_VERDICTS: usize = 4096;
 /// The most addresses tried for one certificate, and their length.
-const MAX_ADDRESSES: usize = 4;
-const MAX_ADDRESS: usize = 1024;
+pub(crate) const MAX_ADDRESSES: usize = 4;
+pub(crate) const MAX_ADDRESS: usize = 1024;
 const MAX_FETCHES: usize = 4;
 /// How long a list, and what it said, is used before it's fetched again.
-const REFRESH: Duration = Duration::from_secs(3600);
+pub(crate) const REFRESH: Duration = Duration::from_secs(3600);
 /// How long an address that failed is left alone.
-const RETRY: Duration = Duration::from_secs(120);
+pub(crate) const RETRY: Duration = Duration::from_secs(120);
 const FETCH: Duration = Duration::from_secs(8);
 /// How long one certificate's list is waited for.
 const WAIT: Duration = Duration::from_secs(10);
@@ -38,7 +42,7 @@ const WAIT: Duration = Duration::from_secs(10);
 pub enum Status {
     Good,
     Revoked,
-    /// A certificate in the chain doesn't say where its list is.
+    /// A certificate in the chain doesn't say where to check.
     Unlisted,
     /// A list couldn't be had or read, or a certificate has expired: a CA
     /// may drop those from its lists (RFC 5280 §3.3).
@@ -60,16 +64,20 @@ struct List {
     der: Vec<u8>,
     issuer: Vec<u8>,
     next_update: i64,
+    /// It has an issuing distribution point, so may not cover every
+    /// certificate of the issuer's (RFC 5280 §5.2.5).
+    scoped: bool,
 }
 
 impl List {
     fn read(der: Vec<u8>) -> Option<List> {
-        let issuer = BorrowedCertRevocationList::from_der(&der).ok().map(CertRevocationList::from)?.issuer().to_vec();
+        let list = BorrowedCertRevocationList::from_der(&der).ok().map(CertRevocationList::from)?;
+        let (issuer, scoped) = (list.issuer().to_vec(), list.issuing_distribution_point().is_some());
         // TBSCertList (RFC 5280 §5.1): version, signature, issuer,
         // thisUpdate, nextUpdate. webpki keeps nextUpdate to itself.
         let tbs = children(&ber(&der)?.0).into_iter().next()?;
         let next_update = children(&tbs).get(4).and_then(asn1_time)?.timestamp();
-        Some(List { der, issuer, next_update })
+        Some(List { der, issuer, next_update, scoped })
     }
 
     fn current(&self) -> bool {
@@ -146,20 +154,30 @@ fn client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-async fn fetch(address: &str) -> Result<List, String> {
+/// What's at `address`, or its answer to an OCSP request, up to `most` bytes.
+pub(crate) async fn download(address: &str, ocsp: Option<Vec<u8>>, most: usize) -> Result<Vec<u8>, String> {
     static FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_FETCHES);
     let u = url::Url::parse(address).ok().filter(address_ok).ok_or("the address isn't allowed")?;
     let client = client().ok_or("no HTTP client")?;
     let _turn = FETCHES.acquire().await.map_err(|e| e.to_string())?;
-    let mut r = client.get(u).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
-    let mut der = Vec::new();
+    let request = match ocsp {
+        // RFC 6960 A.1
+        Some(body) => client.post(u).header("content-type", "application/ocsp-request").body(body),
+        None => client.get(u),
+    };
+    let mut r = request.send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
+    let mut body = Vec::new();
     while let Some(chunk) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
-        if der.len() + chunk.len() > MAX_LIST {
+        if body.len() + chunk.len() > most {
             return Err("it's too large".into());
         }
-        der.extend_from_slice(&chunk);
+        body.extend_from_slice(&chunk);
     }
-    List::read(der).ok_or_else(|| "it isn't a CRL this server reads".into())
+    Ok(body)
+}
+
+async fn fetch(address: &str) -> Result<List, String> {
+    List::read(download(address, None, MAX_LIST).await?).ok_or_else(|| "it isn't a CRL this server reads".into())
 }
 
 /// The list at `address`, from memory if it's recent. One that can't be
@@ -197,7 +215,17 @@ impl webpki::ExtendedKeyUsageValidator for AnyUsage {
 struct Link {
     issuer: Vec<u8>,
     addresses: Vec<String>,
+    /// Asked where there are no addresses, if OCSP may be used.
+    question: Option<Question>,
     not_after: i64,
+}
+
+/// What was learned of a certificate in the chain.
+enum Found {
+    List(Arc<List>),
+    /// By OCSP, and until when (Unix seconds) it holds.
+    Answer(Status, i64),
+    Nothing,
 }
 
 impl Link {
@@ -216,22 +244,27 @@ impl Link {
             }
         }
         addresses.truncate(MAX_ADDRESSES);
-        Some(Link { issuer: cert.issuer().to_vec(), addresses, not_after: c.validity().not_after.timestamp() })
+        Some(Link { issuer: cert.issuer().to_vec(), addresses, question: None, not_after: c.validity().not_after.timestamp() })
     }
 
-    async fn list(&self) -> Option<Arc<List>> {
+    async fn find(&self) -> Found {
+        if let Some(q) = &self.question {
+            let (status, until) = q.ask().await;
+            return Found::Answer(status, until);
+        }
         for a in &self.addresses {
             if let Some(l) = list(a).await.filter(|l| l.issuer == self.issuer) {
-                return Some(l);
+                return Found::List(l);
             }
         }
-        None
+        Found::Nothing
     }
 }
 
 impl Chain {
-    fn key(&self) -> [u8; 32] {
+    fn key(&self, ocsp: bool) -> [u8; 32] {
         let mut c = ring::digest::Context::new(&ring::digest::SHA256);
+        c.update(&[ocsp as u8]);
         for part in self.certs.iter().map(|c| c.as_ref()).chain(self.anchors.iter().map(|a| a.subject_public_key_info.as_ref())) {
             c.update(&(part.len() as u64).to_be_bytes());
             c.update(part);
@@ -247,37 +280,63 @@ impl Chain {
 
     /// The path from the leaf to one anchor, without the certificates that
     /// aren't on it, and what to ask of each.
-    fn path(&self) -> Option<(Chain, Vec<Link>)> {
+    fn path(&self, ocsp: bool) -> Option<(Chain, Vec<Link>)> {
         let leaf = EndEntityCert::try_from(self.certs.first()?).ok()?;
         let path = leaf.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &self.anchors, &self.certs[1..], self.time(), AnyUsage, None, None).ok()?;
         let certs: Vec<&webpki::Cert<'_>> = std::iter::once(&**path.end_entity()).chain(path.intermediate_certificates()).collect();
-        let links = certs.iter().map(|c| Link::of(c)).collect::<Option<Vec<_>>>()?;
-        let certs = certs.iter().map(|c| c.der().into_owned()).collect();
-        Some((Chain { certs, anchors: vec![path.anchor().to_owned()], at: self.at }, links))
+        let mut links = certs.iter().map(|c| Link::of(c)).collect::<Option<Vec<_>>>()?;
+        let certs: Vec<CertificateDer<'static>> = certs.iter().map(|c| c.der().into_owned()).collect();
+        let anchor = path.anchor().to_owned();
+        for (i, link) in links.iter_mut().enumerate().filter(|(_, l)| ocsp && l.addresses.is_empty()) {
+            let issuer = match certs.get(i + 1) {
+                Some(c) => webpki::anchor_from_trusted_cert(c).ok()?.to_owned(),
+                None => anchor.clone(),
+            };
+            link.question = Question::of(&certs[i], issuer);
+        }
+        Some((Chain { certs, anchors: vec![anchor], at: self.at }, links))
     }
 
-    /// What `lists` say of a chain `path` gave.
-    fn judge(&self, links: &[Link], lists: &[Arc<List>]) -> Status {
+    /// What `found`, one for each of `links`, says of a chain `path` gave.
+    fn judge(&self, links: &[Link], found: &[Found]) -> Status {
         let Some(leaf) = self.certs.first().and_then(|c| EndEntityCert::try_from(c).ok()) else { return Status::Unknown };
-        let lists: Vec<CertRevocationList<'_>> = lists.iter().filter_map(|l| BorrowedCertRevocationList::from_der(&l.der).ok().map(Into::into)).collect();
+        let lists = found.iter().filter_map(|f| if let Found::List(l) = f { Some(l) } else { None });
+        let lists: Vec<CertRevocationList<'_>> = lists.filter_map(|l| BorrowedCertRevocationList::from_der(&l.der).ok().map(Into::into)).collect();
         let lists: Vec<&CertRevocationList<'_>> = lists.iter().collect();
-        let ask = |lists: &[&CertRevocationList<'_>], unknown| {
-            let options = RevocationOptionsBuilder::new(lists).ok()?.with_status_policy(unknown).build();
+        let ask = |lists: &[&CertRevocationList<'_>], depth, unknown| {
+            let options = RevocationOptionsBuilder::new(lists).ok()?.with_depth(depth).with_status_policy(unknown).build();
             Some(leaf.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &self.anchors, &self.certs[1..], self.time(), AnyUsage, Some(options), None).map(|_| ()))
         };
         // Each list alone first: trouble with one mustn't hide what another says.
-        if lists.iter().any(|l| ask(&[*l], UnknownStatusPolicy::Allow) == Some(Err(webpki::Error::CertRevoked))) {
+        if found.iter().any(|f| matches!(f, Found::Answer(Status::Revoked, _))) || lists.iter().any(|l| ask(&[*l], RevocationCheckDepth::Chain, UnknownStatusPolicy::Allow) == Some(Err(webpki::Error::CertRevoked))) {
             return Status::Revoked;
         }
-        if links.iter().any(|l| l.addresses.is_empty()) {
+        if links.iter().any(|l| l.addresses.is_empty() && l.question.is_none()) {
             return Status::Unlisted;
         }
         if links.iter().any(|l| l.not_after < crate::util::now()) {
             return Status::Unknown;
         }
-        match ask(&lists, UnknownStatusPolicy::Deny) {
-            Some(Ok(())) => Status::Good,
-            _ => Status::Unknown,
+        let good = if links.iter().all(|l| l.question.is_none()) {
+            ask(&lists, RevocationCheckDepth::Chain, UnknownStatusPolicy::Deny) == Some(Ok(()))
+        } else {
+            // webpki knows only of lists, and can want one for the leaf alone
+            // or for the whole chain, not for just the authorities. So theirs
+            // are judged with unknown ones allowed, and mustn't be scoped:
+            // webpki takes any other for all of the issuer's certificates,
+            // which leaves none unknown.
+            (lists.is_empty() || ask(&lists, RevocationCheckDepth::Chain, UnknownStatusPolicy::Allow) == Some(Ok(())))
+                && found.iter().enumerate().all(|(i, f)| match f {
+                    Found::Answer(status, _) => *status == Status::Good,
+                    Found::List(_) if i == 0 => ask(&lists, RevocationCheckDepth::EndEntity, UnknownStatusPolicy::Deny) == Some(Ok(())),
+                    Found::List(l) => !l.scoped,
+                    Found::Nothing => false,
+                })
+        };
+        if good {
+            Status::Good
+        } else {
+            Status::Unknown
         }
     }
 }
@@ -290,20 +349,26 @@ fn verdicts() -> &'static Verdicts {
     VERDICTS.get_or_init(Default::default)
 }
 
-/// Whether a certificate in `chain` has been revoked.
-pub async fn check(chain: Chain) -> Status {
+/// Whether a certificate in `chain` has been revoked. With `ocsp`, those that
+/// name no list are asked about.
+pub async fn check(chain: Chain, ocsp: bool) -> Status {
     if chain.certs.is_empty() {
         return Status::Good;
     }
-    let key = chain.key();
+    let key = chain.key(ocsp);
     let now = crate::util::now();
     if let Some((status, _)) = verdicts().lock().get(&key).filter(|(_, until)| *until > now) {
         return *status;
     }
-    let Ok(Some((path, links))) = tokio::task::spawn_blocking(move || chain.path()).await else { return Status::Unknown };
-    let lists: Vec<Arc<List>> = futures::future::join_all(links.iter().map(|l| tokio::time::timeout(WAIT, l.list()))).await.into_iter().filter_map(|l| l.ok().flatten()).collect();
-    let stale = lists.iter().map(|l| l.next_update).min().unwrap_or(i64::MAX);
-    let status = tokio::task::spawn_blocking(move || path.judge(&links, &lists)).await.unwrap_or(Status::Unknown);
+    let Ok(Some((path, links))) = tokio::task::spawn_blocking(move || chain.path(ocsp)).await else { return Status::Unknown };
+    let found: Vec<Found> = futures::future::join_all(links.iter().map(|l| tokio::time::timeout(WAIT, l.find()))).await.into_iter().map(|f| f.unwrap_or(Found::Nothing)).collect();
+    let until = found.iter().filter_map(|f| match f {
+        Found::List(l) => Some(l.next_update),
+        Found::Answer(_, until) => Some(*until),
+        Found::Nothing => None,
+    });
+    let stale = until.min().unwrap_or(i64::MAX);
+    let status = tokio::task::spawn_blocking(move || path.judge(&links, &found)).await.unwrap_or(Status::Unknown);
     let keep = if status == Status::Unknown { RETRY } else { REFRESH };
     let mut kept = verdicts().lock();
     if kept.len() >= MAX_VERDICTS {

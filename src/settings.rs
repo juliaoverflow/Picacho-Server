@@ -788,6 +788,9 @@ pub struct SecuritySettings {
     /// name (src/revocation.rs). Off by default: fetching those tells the
     /// authority that this server got mail from one of its customers.
     pub smime_revocation: bool,
+    /// Ask by OCSP about those that name no CRL (src/ocsp.rs). Tells the
+    /// authority whose mail this server got, not only that it got some.
+    pub smime_ocsp: bool,
     /// Fail signatures whose certificates can't be checked.
     pub smime_revocation_required: bool,
 }
@@ -812,6 +815,7 @@ impl Default for SecuritySettings {
             no_soliciting: vec![],
             trusted_senders: vec![],
             smime_revocation: false,
+            smime_ocsp: false,
             smime_revocation_required: false,
         }
     }
