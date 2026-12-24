@@ -546,7 +546,7 @@ async fn mailbox_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
     }
     let limit = args.get("limit").and_then(|v| v.as_i64()).map(|l| l.max(0));
     let page: Vec<&String> = ids.iter().skip(usize::try_from(position).unwrap_or(usize::MAX)).take(limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX))).collect();
-    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": query_state(state, flags), "canCalculateChanges": true,
+    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": query_state(state, flags), "canCalculateChanges": ctx.view.is_none(),
         "position": position, "ids": page, "total": total});
     if let Some(l) = limit {
         out["limit"] = json!(l);
@@ -1594,7 +1594,7 @@ async fn email_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
     let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(1000).clamp(0, 10_000);
     let ids: Vec<String> = hits.iter().skip(position as usize).take(limit as usize).map(|r| format!("e{}", r.id)).collect();
     let mut out = json!({"accountId": account_id(&ctx.account), "queryState": state_str(ctx).await?,
-        "canCalculateChanges": !args.get("collapseThreads").and_then(|v| v.as_bool()).unwrap_or(false),
+        "canCalculateChanges": ctx.view.is_none() && !args.get("collapseThreads").and_then(|v| v.as_bool()).unwrap_or(false),
         "position": position, "ids": ids});
     if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
         out["total"] = json!(total);
