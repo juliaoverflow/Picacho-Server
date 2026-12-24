@@ -66,11 +66,13 @@
 //! …/shares/a<sharee>` stops sharing (the owner, or the sharee leaving):
 //! the server stops serving it at once, but the sharee may have kept the
 //! folder key, so the owner's app should register a new folder key version
-//! (and reseal) after taking someone off. Objects bound into collections
-//! with different keys are sealed to the owner's service key, which
-//! sharees can't open; so are objects the server seals after the owner's
-//! service key rotates, until a folder key is registered under it. Shared
-//! collections are reached here only, not over CalDAV and CardDAV.
+//! (and reseal) after taking someone off. An object bound into collections
+//! with different keys comes to a sharee under the shared collection's
+//! (src/za_bindings.rs), unless an app stored it since. Objects the server
+//! seals after the owner's service key rotates, until a folder key is
+//! registered under it, are sealed to that service key, which sharees can't
+//! open. While both use Open mode, CalDAV and CardDAV may show shared
+//! collections too (src/za_dav_shares.rs).
 //!
 //! Folder keys (ZERO-ACCESS.md 3) work as for mail: a calendar or address
 //! book `c<id>` may have a folder key (folder `c<id>`, registered here with
@@ -82,6 +84,7 @@
 // Errors are axum responses, as in `rest.rs`.
 #![allow(clippy::result_large_err)]
 use super::rest::{bad, caller, err, Caller};
+use crate::za_collections::usable_share;
 use crate::dav::{NewNode, Node, Principal};
 use crate::state::State;
 use axum::body::Body;
@@ -419,20 +422,6 @@ impl Reached {
     }
 }
 
-/// The owner's DAV principal for a share the server should honour: sharing
-/// is on, both accounts are still zero-access, the owner is active, and the
-/// collection is still the owner's. `None` otherwise.
-pub(super) async fn usable_share(state: &State, share: &crate::za_collections::Share) -> anyhow::Result<Option<i64>> {
-    if !state.settings().dav.sharing || !crate::za::is_zero_access(state, share.owner).await || !crate::za::is_zero_access(state, share.sharee).await {
-        return Ok(None);
-    }
-    if !state.db.get_account(share.owner).await?.is_some_and(|a| a.active) {
-        return Ok(None);
-    }
-    let Some(p) = state.db.dav_principal_for_account(share.owner).await?.filter(|p| p.active) else { return Ok(None) };
-    Ok(state.db.dav_node_by_id(p.id, share.collection).await?.filter(|n| n.collection).map(|_| p.id))
-}
-
 /// One of the principal's calendars or address books, or one shared with
 /// the caller, by `c<id>`.
 async fn reachable_collection(state: &State, c: &Caller, p: &Principal, id: &str) -> Result<Reached, Response> {
@@ -498,7 +487,8 @@ fn b64(data: &[u8]) -> String {
 }
 
 /// A listed object: inline when small and sealed, else for fetching alone.
-async fn object_json(state: &State, n: &Node) -> Result<(Value, i64), Response> {
+/// `sharing`: the collection, when it's someone else's.
+async fn object_json(state: &State, n: &Node, sharing: Option<i64>) -> Result<(Value, i64), Response> {
     let mut o = json!({"name": n.name(), "etag": n.etag, "size": n.size, "updated": n.updated_at});
     if n.size > INLINE {
         o["inline"] = json!(false);
@@ -510,6 +500,10 @@ async fn object_json(state: &State, n: &Node) -> Result<(Value, i64), Response> 
         o["sealed"] = json!(false);
         return Ok((o, 0));
     }
+    let data = match sharing {
+        Some(coll) => crate::za_bindings::for_sharee(state, coll, &n.blob, data).await.map_err(internal)?,
+        None => data,
+    };
     let len = data.len() as i64;
     o["sealed"] = json!(true);
     if let Ok(k) = crate::za::dav_key_ref(&data) {
@@ -534,6 +528,7 @@ async fn objects(AxState(state): AxState<State>, headers: HeaderMap, Path(id): P
     done(async {
         let (c, p) = za_principal(&state, &headers).await?;
         let r = reachable_collection(&state, &c, &p, &id).await?;
+        let sharing = r.share.as_ref().map(|s| s.collection);
         let (coll, kind, p) = (r.node, r.kind, r.owner);
         if !readable(&c, kind) {
             return Err(forbidden(kind.read()[0]));
@@ -561,7 +556,7 @@ async fn objects(AxState(state): AxState<State>, headers: HeaderMap, Path(id): P
                 if out.len() >= limit || (bytes >= PAGE_BYTES && !out.is_empty()) {
                     break;
                 }
-                let (o, len) = object_json(&state, n).await?;
+                let (o, len) = object_json(&state, n, sharing).await?;
                 bytes += len;
                 next = Some(n.name().to_string());
                 out.push(o);
@@ -585,7 +580,7 @@ async fn objects(AxState(state): AxState<State>, headers: HeaderMap, Path(id): P
                 let node = if *gone { None } else { state.db.dav_node(p.id, &format!("{}/{name}", coll.path)).await.map_err(internal)? };
                 match node {
                     Some(n) if !n.collection => {
-                        let (o, len) = object_json(&state, &n).await?;
+                        let (o, len) = object_json(&state, &n, sharing).await?;
                         bytes += len;
                         out.push(o);
                     }
@@ -609,6 +604,7 @@ async fn object(AxState(state): AxState<State>, headers: HeaderMap, Path((id, na
     done(async {
         let (c, p) = za_principal(&state, &headers).await?;
         let r = reachable_collection(&state, &c, &p, &id).await?;
+        let sharing = r.share.as_ref().map(|s| s.collection);
         let (coll, kind, p) = (r.node, r.kind, r.owner);
         if !readable(&c, kind) {
             return Err(forbidden(kind.read()[0]));
@@ -627,6 +623,10 @@ async fn object(AxState(state): AxState<State>, headers: HeaderMap, Path((id, na
         if !crate::za::is_sealed_dav(&data) {
             return Err(err(StatusCode::CONFLICT, "not_sealed", "This object isn't sealed yet; try again soon."));
         }
+        let data = match sharing {
+            Some(coll) => crate::za_bindings::for_sharee(&state, coll, &n.blob, data).await.map_err(internal)?,
+            None => data,
+        };
         Ok(([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::ETAG, n.etag.clone())], Body::from(data)).into_response())
     }
     .await)
@@ -750,6 +750,13 @@ async fn put_object(AxState(state): AxState<State>, headers: HeaderMap, Path((id
         if target.as_ref().is_some_and(|t| *t != sealed_to) {
             crate::za::dirty(owner);
             crate::za::reseal_soon(&state, owner, crate::za::Scope::Collection(coll.id));
+        }
+        // In other collections too, which have keys of their own.
+        if let Some(old) = &existing {
+            if state.db.dav_bindings(p.id, old.resource_id).await.map_err(internal)?.len() > 1 {
+                crate::za::dirty(owner);
+                crate::za::reseal_soon(&state, owner, crate::za::Scope::All);
+            }
         }
         let status = if existing.is_some() { StatusCode::OK } else { StatusCode::CREATED };
         let mut out = json!({"name": name, "etag": etag, "size": data.len()});

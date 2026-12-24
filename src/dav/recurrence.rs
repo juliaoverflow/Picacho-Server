@@ -7,8 +7,8 @@
 //! Rules come from anyone: the work is bounded by a budget (`BUDGET`) that
 //! counts the times passed over as well as those returned.
 use super::ical::{self, parse_duration, parse_when, span, Comp, Prop, When};
-use super::rrule::{Freq, Rule};
-use super::rscale;
+use super::rrule::{Dates, Freq, Rule};
+use super::rscale::{self, Scale};
 use crate::time::{days, Utc};
 use jiff::civil::DateTime;
 use jiff::SignedDuration;
@@ -77,14 +77,6 @@ impl Frame {
             When::Custom(_, z) => When::Custom(t.civil(), z),
         }
     }
-    /// The series' start on its own clock.
-    fn local(self) -> DateTime {
-        match self.0 {
-            When::Date(d) => d.at(0, 0, 0, 0),
-            When::Utc(t) => t.civil(),
-            When::Local(n, _) | When::Custom(n, _) => n,
-        }
-    }
     /// A time on the series' clock.
     fn of_local(self, n: DateTime) -> Utc {
         match self.0 {
@@ -133,7 +125,7 @@ fn unreadable(rule: &str) -> bool {
     days * times > MAX_PER_PERIOD || count("BYSETPOS") as usize > MAX_SET_POS
 }
 
-/// The rule as [`Rule::parse`] takes it: no RSCALE, and UNTIL in UTC in
+/// The rule as [`Rule::parse_in`] takes it: no RSCALE, and UNTIL in UTC in
 /// the frame the start is in (a date's as the end of that day).
 fn plain_rule(rule: &str, frame: Frame) -> String {
     rscale::strip(rule)
@@ -160,7 +152,7 @@ fn plain_rule(rule: &str, frame: Frame) -> String {
 
 /// The times one rule gives, in order, in the frame.
 struct RuleDates {
-    dates: Box<dyn Iterator<Item = Utc>>,
+    dates: Dates,
     next: Option<Utc>,
     last: Utc,
     /// Seconds from one period of the rule to the next, and what going
@@ -170,36 +162,26 @@ struct RuleDates {
 }
 
 impl RuleDates {
-    /// None: a rule that can't be used. `end`: no times are needed past it.
-    fn new(rule: &str, frame: Frame, end: Utc) -> Option<RuleDates> {
+    /// None: a rule that can't be used.
+    fn new(rule: &str, frame: Frame) -> Option<RuleDates> {
         if unreadable(rule) {
             return None;
         }
         let first = frame.at(frame.0);
-        let (dates, period, weight): (Box<dyn Iterator<Item = Utc>>, i64, i64) = if rscale::needs_expansion(rule) {
-            let end = match frame.0 {
-                When::Local(_, Some(z)) => z.local(end),
-                _ => end.civil(),
-            };
-            let list = rscale::expand(rule, frame.local(), end, ical::MAX_INSTANCES + 1).ok()?;
-            (Box::new(list.into_iter().map(move |n| frame.of_local(n))), i64::MAX, 1)
-        } else {
-            let rule = Rule::parse(&plain_rule(rule, frame))?;
-            let (secs, weight) = match rule.freq {
-                Freq::Secondly => (1, 1),
-                Freq::Minutely => (60, 1),
-                Freq::Hourly => (3600, 1),
-                Freq::Daily => (86_400, 1),
-                Freq::Weekly => (7 * 86_400, 2),
-                Freq::Monthly => (28 * 86_400, 8),
-                Freq::Yearly => (365 * 86_400, 64),
-            };
-            let (period, weight) = (secs * i64::from(rule.interval).max(1), weight * (1 + rule.set_pos.len() as i64 / 8));
-            let dates = match frame.0 {
-                When::Local(n, Some(tz)) => rule.dates(n, Some(tz))?,
-                _ => rule.dates(first.civil(), None)?,
-            };
-            (Box::new(dates), period, weight)
+        let rule = Rule::parse_in(&plain_rule(rule, frame), Scale::of(rule).ok()?)?;
+        let (secs, weight) = match rule.freq {
+            Freq::Secondly => (1, 1),
+            Freq::Minutely => (60, 1),
+            Freq::Hourly => (3600, 1),
+            Freq::Daily => (86_400, 1),
+            Freq::Weekly => (7 * 86_400, 2),
+            Freq::Monthly => (28 * 86_400, 8),
+            Freq::Yearly => (365 * 86_400, 64),
+        };
+        let (period, weight) = (secs * i64::from(rule.interval).max(1), weight * (1 + rule.set_pos.len() as i64 / 8));
+        let dates = match frame.0 {
+            When::Local(n, Some(tz)) => rule.dates(n, Some(tz))?,
+            _ => rule.dates(first.civil(), None)?,
         };
         Some(RuleDates { dates, next: None, last: first, period, weight })
     }
@@ -220,15 +202,15 @@ impl RuleDates {
     }
 }
 
-fn rules(c: &Comp, name: &str, frame: Frame, end: Utc, budget: &mut i64) -> Vec<RuleDates> {
-    let mut out: Vec<RuleDates> = c.props_named(name).take(MAX_RULES).filter_map(|r| RuleDates::new(&r.value, frame, end)).collect();
+fn rules(c: &Comp, name: &str, frame: Frame, budget: &mut i64) -> Vec<RuleDates> {
+    let mut out: Vec<RuleDates> = c.props_named(name).take(MAX_RULES).filter_map(|r| RuleDates::new(&r.value, frame)).collect();
     out.iter_mut().for_each(|r| r.advance(budget));
     out
 }
 
 /// Whether a rule can be expanded for a component starting at `start`.
 pub fn usable(rule: &str, start: When) -> bool {
-    RuleDates::new(rule, Frame(start), Frame(start).at(start)).is_some()
+    RuleDates::new(rule, Frame(start)).is_some()
 }
 
 /// A component's start: DTSTART, or a task's DUE when it has none.
@@ -278,8 +260,8 @@ pub fn occurrences(c: &Comp, rs: Utc, re: Utc, max: usize) -> Expanded {
     added.dedup_by_key(|a| a.0);
     let mut added = added.into_iter().peekable();
     let mut budget = BUDGET;
-    let mut given = rules(c, "RRULE", frame, to, &mut budget);
-    let mut left_out = rules(c, "EXRULE", frame, to, &mut budget);
+    let mut given = rules(c, "RRULE", frame, &mut budget);
+    let mut left_out = rules(c, "EXRULE", frame, &mut budget);
     let excluded = exdates(c, frame);
     let mut out = Expanded { found: vec![], complete: true };
     loop {
@@ -332,11 +314,9 @@ pub fn places(c: &Comp, start: When, at: &[Utc]) -> (std::collections::HashMap<U
     let mut sorted = at.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let Some(end) = sorted.last().copied() else { return (Default::default(), true) };
-    let end = end.min(ical::max_date_time());
     let mut budget = BUDGET;
-    let mut given = rules(c, "RRULE", frame, end, &mut budget);
-    let mut left_out = rules(c, "EXRULE", frame, end, &mut budget);
+    let mut given = rules(c, "RRULE", frame, &mut budget);
+    let mut left_out = rules(c, "EXRULE", frame, &mut budget);
     let mut out = std::collections::HashMap::with_capacity(sorted.len());
     for t in sorted {
         let hit = given.iter_mut().fold(t == first, |hit, r| r.gives(t, &mut budget) || hit);

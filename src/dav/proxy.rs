@@ -11,7 +11,8 @@
 //!
 //! Members are people, never groups, so being a delegate of a delegate
 //! gives nothing. Nothing is cached: a delegate taken away is out at the
-//! next request. Zero-access calendars are sealed to their owner, so they
+//! next request. With `dav.delegates_manage_calendars` those who may write
+//! also make, delete and share the calendars (manage.rs). Zero-access calendars are sealed to their owner, so they
 //! can't be delegated.
 use super::share::Access;
 use super::*;
@@ -44,7 +45,7 @@ fn access_of(writes: i64) -> Access {
 
 /// Owners whose calendars aren't sealed: a zero-access account's
 /// delegates, from before it was one, have no access.
-const OPEN_OWNER: &str = "p.active = 1 AND NOT EXISTS (SELECT 1 FROM za_accounts z WHERE z.account_id = p.account_id)";
+pub(super) const OPEN_OWNER: &str = "p.active = 1 AND NOT EXISTS (SELECT 1 FROM za_accounts z WHERE z.account_id = p.account_id)";
 
 impl crate::db::Db {
     /// The members of one of an owner's groups.
@@ -239,7 +240,7 @@ async fn replace(ctx: &Ctx, writes: bool, members: &[i64]) -> Result<()> {
         for m in &changed {
             let (was, is) = (old.next().flatten(), share::granted(state, c, *m).await?);
             if was != is {
-                share::announce_share(state, owner, c, *m, was, is).await;
+                share::announce_share(state, owner, owner, c, *m, was, is).await;
             }
         }
     }

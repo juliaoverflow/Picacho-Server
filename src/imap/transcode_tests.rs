@@ -156,6 +156,25 @@ fn what_cant_be_converted_says_so() {
 }
 
 #[test]
+fn pictures_are_told_by_name_and_list_their_conversions() {
+    let part = |ctype, name| {
+        let raw = attached(ctype, name, b"x");
+        let root = mime::parse(&raw);
+        source_type(&raw, mime::find_part(&root, &[2]).unwrap())
+    };
+    assert_eq!(part("application/octet-stream", "Logo.SVG"), "image/svg+xml");
+    assert_eq!(part("application/octet-stream", "a.avif"), "image/avif");
+    // What the sender did know stays.
+    assert_eq!(part("image/png", "a.svg"), "image/png");
+    let targets = |from: &str| CONVERSIONS.iter().filter(|c| c.from == from).map(|c| c.to).collect::<Vec<_>>();
+    assert_eq!(targets("image/svg+xml"), ["image/png", "image/jpeg"]);
+    assert_eq!(targets("image/gif"), ["image/png", "image/jpeg", "image/gif"]);
+    // Without a program to read them, they wait for a server that has one.
+    let raw = attached("image/avif", "a.avif", b"x");
+    assert_eq!(convert(&raw, &[2], &to("NIL", &[])), Err(Failure::Temporary));
+}
+
+#[test]
 fn encoded_words_change_charset() {
     let utf8 = Charset::find("utf-8").unwrap();
     let h = b"From: =?KOI8-R?Q?=D7=C1=D3=D1_?= <v@x.test>\r\nSubject: =?iso-8859-1*fr?B?6Q==?= =?x-none?Q?a?= =?utf-8?Q?ok?= =? b\r\n\r\n";

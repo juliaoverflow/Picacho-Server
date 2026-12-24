@@ -636,7 +636,10 @@ async fn a_shared_mailbox_is_worked_in_as_its_rights_allow() {
     }
     let r = c.ok("STORE 2 +FLAGS (\\Seen \\Flagged)").await;
     assert!(r.contains("\\Seen") && !r.contains("\\Flagged"), "{r}");
-    assert!(c.cmd("STORE 2 FLAGS ()").await.contains("NOPERM"), "it has a keyword of the server's");
+    // What she can't change stays, and the rest is as she says.
+    let r = c.ok("STORE 2 FLAGS ()").await;
+    assert!(r.contains("$hasnoattachment") && !r.contains("\\Seen"), "{r}");
+    c.ok("STORE 2 FLAGS (\\Seen)").await;
     c.ok("STORE 2 FLAGS ($hasnoattachment)").await;
 
     // Keywords, as the app marks a team's status and assignee.
@@ -911,6 +914,7 @@ async fn filters_snooze_mail() {
     let until = picacho_server::time::parse_rfc3339(snoozed["until"].as_str().unwrap()).unwrap();
     assert!(until > picacho_server::time::Utc::now(), "{r}");
     assert_eq!(snoozed["setKeywords"], json!({"$flagged": true, "$held": false}), "{r}");
+    assert!(db.mailbox(id, "Work").await.unwrap().is_none() && snoozed.get("moveToMailboxId").is_none(), "it's made on waking: {r}");
 
     assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 0);
     sqlx::query("UPDATE snoozes SET until = 0").execute(&db.pool).await.unwrap();
@@ -919,6 +923,77 @@ async fn filters_snooze_mail() {
     let work = count("Work").await;
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].flags, "$hasnoattachment \\Flagged");
+    let w = db.mailbox(id, "Work").await.unwrap().unwrap().id;
+    let r = s.jmap(BOB, json!([["Email/get", {"accountId": bob, "ids": r[0][1]["ids"], "properties": ["snoozed"]}, "g"]])).await;
+    assert_eq!(r[0][1]["list"][0]["snoozed"]["moveToMailboxId"], format!("m{w}"), "where it went: {r}");
+}
+
+/// draft-ietf-extra-email-snooze §5.1.1: what counts is the folders there
+/// are when it wakes.
+#[tokio::test]
+async fn snoozed_mail_goes_to_the_folder_there_is_when_it_wakes() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let bob = format!("a{id}");
+    let db = &s.state.db;
+    let gone = db.create_mailbox(id, "Gone", "").await.unwrap();
+    let byid = db.create_mailbox(id, "By id", "").await.unwrap();
+    let mut n = 0;
+    let mut arrive = async |args: String| {
+        n += 1;
+        let script = format!("require [\"snooze\", \"mailbox\", \"special-use\", \"mailboxid\"]; snooze {args} \"08:00:00\";");
+        picacho_server::sieve::check(&script).unwrap();
+        db.sieve_put(id, "main", &script).await.unwrap();
+        db.sieve_activate(id, Some("main")).await.unwrap();
+        s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: m{n}\r\n\r\nhi")).await;
+    };
+    arrive(":mailbox \"Später\"".into()).await;
+    arrive(":mailbox \"Gone\"".into()).await;
+    arrive(format!(":mailboxid \"m{byid}\" :mailbox \"Nowhere\"")).await;
+    arrive(":mailbox \"Mine\" :specialuse \"\\\\Memos\" :create".into()).await;
+    arrive(":mailbox \"No*ne\" :create".into()).await;
+    arrive(":mailbox \"Snoozed\" :create".into()).await;
+    arrive(":mailbox \"Mine\" :create".into()).await;
+    let snoozed = async || {
+        let r = s.jmap(BOB, json!([["Email/query", {"accountId": bob, "sort": [{"property": "subject"}]}, "q"],
+            ["Email/get", {"accountId": bob, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}, "properties": ["snoozed"]}, "g"]])).await;
+        r[1][1]["list"].as_array().unwrap().iter().map(|e| e["snoozed"]["moveToMailboxId"].as_str().map(String::from)).collect::<Vec<_>>()
+    };
+    let to = |m: i64| Some(format!("m{m}"));
+    assert_eq!(snoozed().await, [None, to(gone), to(byid), None, None, None, None]);
+    // Meanwhile: one is made, one goes, one gets another name.
+    let later = db.create_mailbox(id, "Sp&AOQ-ter", "").await.unwrap();
+    db.delete_mailbox(gone).await.unwrap();
+    db.rename_mailbox(id, "By id", "Other", '/').await.unwrap();
+    assert_eq!(snoozed().await, [to(later), None, to(byid), None, None, None, None]);
+    sqlx::query("UPDATE snoozes SET until = 0").execute(&db.pool).await.unwrap();
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 7);
+    let boxes = db.list_mailboxes(id).await.unwrap();
+    let named = |name: &str| boxes.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let (inbox, mine) = (named("INBOX").id, named("Mine"));
+    assert_eq!(mine.special_use, "\\Memos");
+    assert_eq!(snoozed().await, [to(later), to(inbox), to(byid), to(mine.id), to(inbox), to(inbox), to(mine.id)]);
+    assert_eq!((db.view(inbox).await.unwrap().len(), db.view(mine.id).await.unwrap().len(), db.view(later).await.unwrap().len()), (3, 2, 1));
+    assert!(!boxes.iter().any(|m| m.name.contains('*') || m.name == "Nowhere"));
+}
+
+#[tokio::test]
+async fn mail_snoozed_before_an_upgrade_still_comes_back() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let db = &s.state.db;
+    let work = db.create_mailbox(id, "Work", "").await.unwrap();
+    db.sieve_put(id, "main", "require \"snooze\"; snooze \"08:00:00\";").await.unwrap();
+    db.sieve_activate(id, Some("main")).await.unwrap();
+    s.send(None, "cy@elsewhere.test", BOB, &format!("From: cy@elsewhere.test\r\nTo: {BOB}\r\nSubject: m\r\n\r\nhi")).await;
+    // As the version before wrote it.
+    sqlx::query("ALTER TABLE snoozes DROP COLUMN target").execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE snoozes SET until = 0, move_to = $1").bind(work).execute(&db.pool).await.unwrap();
+    for _ in 0..2 {
+        picacho_server::dbx::migrate(db, false).await.unwrap();
+    }
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 1);
+    assert_eq!(db.view(work).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1125,7 +1200,8 @@ fn openpgp_key(user: &str) -> (String, String) {
 }
 
 /// A resolver answering TXT queries from `zone`, SERVFAIL for names whose
-/// record is "SERVFAIL", and NXDOMAIN for everything else.
+/// record is "SERVFAIL", NXDOMAIN for everything else, and to any query with
+/// the alias for names whose record is "CNAME <target>".
 async fn resolver(zone: &[(&str, &str)]) -> mail_auth::MessageAuthenticator {
     use mail_auth::hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
     let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1142,16 +1218,22 @@ async fn resolver(zone: &[(&str, &str)]) -> mail_auth::MessageAuthenticator {
                 i += 1 + l;
             }
             let found = zone.get(&labels.join("."));
-            let txt = found.filter(|t| q[i + 2] == 16 && *t != "SERVFAIL");
+            let alias = found.and_then(|t| t.strip_prefix("CNAME "));
+            let txt = found.filter(|t| q[i + 2] == 16 && *t != "SERVFAIL" && alias.is_none());
             let rcode = match found {
                 Some(t) if t == "SERVFAIL" => 2,
                 Some(_) => 0,
                 None => 3,
             };
-            let mut r = [&q[..2], &[0x81, 0x80 | rcode, 0, 1, 0, u8::from(txt.is_some()), 0, 0, 0, 0], &q[12..i + 5]].concat();
+            let mut r = [&q[..2], &[0x81, 0x80 | rcode, 0, 1, 0, u8::from(txt.is_some() || alias.is_some()), 0, 0, 0, 0], &q[12..i + 5]].concat();
             if let Some(t) = txt {
                 r.extend([0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 0, 0, 0, t.len() as u8 + 1, t.len() as u8]);
                 r.extend(t.as_bytes());
+            }
+            if let Some(target) = alias {
+                let name: Vec<u8> = target.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat()).chain([0]).collect();
+                r.extend([0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 0, 0, name.len() as u8]);
+                r.extend(name);
             }
             let _ = sock.send_to(&r, peer).await;
         }
@@ -1224,4 +1306,122 @@ async fn dmarc_reports_go_to_the_policy_domain() {
     picacho_server::reports::run(&s.state).await;
     assert_eq!(s.queued().await.len(), 1);
     assert_eq!((count("SELECT COUNT(*) FROM dmarc_rows").await, count("SELECT COUNT(*) FROM dmarc_rows WHERE domain = 'broken.test'").await), (2, 2));
+}
+
+#[tokio::test]
+async fn dmarc_failures_are_reported_if_turned_on() {
+    let dns = resolver(&[
+        ("_dmarc.fails.test", "v=DMARC1; p=none; ruf=mailto:fail@fails.test,mailto:victim@elsewhere.test"),
+        ("fails.test", "v=spf1 ip4:192.0.2.1 -all"),
+        ("_dmarc.strict.test", "v=DMARC1; p=reject; ruf=mailto:fail@strict.test"),
+        ("_dmarc.sigs.test", "v=DMARC1; p=none; fo=d; ruf=mailto:fail@sigs.test"),
+        ("_dmarc.suffix.test", "v=DMARC1; p=none; psd=y; ruf=mailto:fail@suffix.test"),
+        ("_dmarc.passes.test", "v=DMARC1; p=none; fo=1; ruf=mailto:fail@passes.test"),
+        ("passes.test", "v=spf1 ip4:127.0.0.1 -all"),
+        ("_dmarc.broken.test", "SERVFAIL"),
+    ])
+    .await;
+    let s = server_with(|_| {}, Some(dns)).await;
+    let mut set = (*s.state.settings()).clone();
+    // Settings stored before this existed still load, with it off.
+    let mut old = serde_json::to_value(&set).unwrap();
+    assert_eq!(old["reports"].as_object_mut().unwrap().remove("send_dmarc_failures"), Some(json!(false)));
+    assert_eq!(serde_json::from_value::<picacho_server::settings::LiveSettings>(old).unwrap(), set);
+    set.security.verify_inbound = true;
+    s.state.save_settings(set.clone()).await.unwrap();
+    let settled = async || {
+        s.state.tasks.close();
+        s.state.tasks.wait().await;
+        s.state.tasks.reopen();
+        s.queued().await
+    };
+    let msg = |from: &str, extra: &str| format!("{extra}From: Ann Lee <{from}>\r\nTo: Bob <{BOB}>\r\nSubject: Secret plans\r\nMessage-ID: <m1@fails.test>\r\n\r\nMeet me at noon");
+    let (ann, bad) = ("ann@fails.test", "DKIM-Signature: v=1; a=rsa-sha256; d=fails.test; s=gone; i=ann@fails.test; c=relaxed/relaxed; h=From; bh=AAAA; b=AAAA\r\n");
+    s.send(None, ann, BOB, &msg(ann, bad)).await;
+    assert!(settled().await.is_empty(), "off by default");
+    set.reports.send_dmarc_failures = true;
+    s.state.save_settings(set).await.unwrap();
+    s.send(None, ann, BOB, &msg(ann, bad)).await;
+    assert!(settled().await.is_empty(), "nothing unsigned goes out");
+
+    let mut d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    (d.dkim_private, d.dkim_public) = picacho_server::smtp::delivery::generate_dkim(2048).unwrap();
+    d.dkim_selector = "s1".into();
+    s.state.db.update_domain(&d).await.unwrap();
+    let other = "eve@fails.test";
+    // Not about automatic mail, nor what passed or can't be told, nor for
+    // zero-access accounts or people elsewhere.
+    let zero = s.id(ALICE).await;
+    sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, $2, 'private', 0)").bind(zero).bind(picacho_server::za::b64(&[7u8; 32])).execute(&s.state.db.pool).await.unwrap();
+    s.state.db.create_alias("both@example.test", &format!("{BOB},{ALICE}")).await.unwrap();
+    s.state.db.create_alias("away@example.test", &format!("{BOB},carol@far.test")).await.unwrap();
+    let bounce = msg(ann, "Auto-Submitted: auto-replied\r\n");
+    s.send(None, other, BOB, &bounce).await;
+    s.send(None, "", BOB, &msg(ann, "")).await;
+    s.send(None, "a@suffix.test", BOB, &msg("a@suffix.test", "")).await;
+    s.send(None, "a@passes.test", BOB, &msg("a@passes.test", "")).await;
+    s.send(None, "a@broken.test", BOB, &msg("a@broken.test", "")).await;
+    s.send(None, "a@sigs.test", BOB, &msg("a@sigs.test", "")).await;
+    s.send(None, other, "both@example.test", &msg(other, "")).await;
+    s.send(None, other, "away@example.test", &msg(other, "")).await;
+    let q = settled().await;
+    assert_eq!(q.iter().map(|q| q.0.as_str()).collect::<Vec<_>>(), ["carol@far.test"], "only the forwarded copy");
+    for q in s.state.db.list_queue().await.unwrap() {
+        s.state.db.delete_queue(q.id).await.unwrap();
+    }
+
+    // Told once, to the address of the domain's own.
+    for _ in 0..3 {
+        s.send(None, other, BOB, &msg(other, "")).await;
+    }
+    let q = settled().await;
+    assert_eq!(q.iter().map(|q| q.0.as_str()).collect::<Vec<_>>(), ["fail@fails.test"], "the stranger never agreed");
+    let mail = &q[0].1;
+    assert!(s.state.db.list_queue().await.unwrap()[0].sender.is_empty());
+    assert!(mail.starts_with("DKIM-Signature: ") && mail.contains("Feedback-Type: auth-failure\r\n"), "{mail}");
+    for part in ["Reported-Domain: fails.test\r\n", "Source-IP: 127.0.0.1\r\n", "SPF-DNS: txt : fails.test :\r\n\t\"v=spf1 ip4:192.0.2.1 -all\"\r\n", "Subject: [REDACTED]\r\n", "Message-ID: <m1@fails.test>\r\n"] {
+        assert!(mail.contains(part), "{part}: {mail}");
+    }
+    for no in ["Secret", "noon", "bob@", "Bob", "Ann", "eve@"] {
+        assert!(!mail.contains(no), "{no}: {mail}");
+    }
+    // Refused mail is told of too, as refused.
+    let r = s.submit(None, "a@strict.test", BOB, &msg("a@strict.test", "")).await;
+    assert!(r.starts_with("550"), "{r}");
+    let q = settled().await;
+    let mail = &q.iter().find(|q| q.0 == "fail@strict.test").unwrap().1;
+    assert!(mail.contains("Delivery-Result: reject\r\n"), "{mail}");
+}
+
+/// The console's check of the records apps set themselves up from (PACC).
+#[tokio::test]
+async fn the_configurations_records_are_checked() {
+    // The document's digest, from the record suggested, goes into the zone.
+    let s = server().await;
+    let token = s.admin_token().await;
+    let d: Value = s.http.get(format!("{}/api/v1/domains/example.test", s.base)).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    let record = d["dns"].as_array().unwrap().iter().find(|r| r["name"] == "_ua-auto-config.example.test").unwrap()["value"].as_str().unwrap().to_string();
+    let old = "v=UAAC1; a=sha256; d=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    let (host, at) = ("ua-auto-config.example.test", "_ua-auto-config.example.test");
+    let check = async |zone: &[(&str, &str)]| -> Value {
+        let s = server_with(|_| {}, Some(resolver(zone).await)).await;
+        let token = s.admin_token().await;
+        let r = s.http.get(format!("{}/api/v1/domains/example.test/dns", s.base)).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+        s.http.get(format!("{}/api/v1/domains/example.test/dns", s.base)).bearer_auth(&token).send().await.unwrap().json::<Value>().await.unwrap()["pacc"].clone()
+    };
+
+    let v = check(&[(host, "CNAME mx.example.test"), (at, &record)]).await;
+    assert_eq!((&v["host"]["ok"], &v["host"]["found"], &v["record"]["ok"]), (&json!(true), &json!("mx.example.test"), &json!(true)), "{v}");
+    // Through an alias of its own (§5.2.2.4), to another server, and out of date.
+    let v = check(&[(host, "CNAME web.example.net"), (at, "CNAME _pacc.example.net"), ("_pacc.example.net", old)]).await;
+    assert_eq!((&v["host"]["ok"], &v["host"]["found"], &v["record"]["ok"], &v["record"]["found"]), (&json!(false), &json!("web.example.net"), &json!(false), &json!([old])), "{v}");
+    assert_eq!((v["host"]["issues"].as_array().unwrap().len(), v["record"]["issues"].as_array().unwrap().len()), (1, 1), "{v}");
+    // Neither: nobody has to. One alone is no use.
+    let v = check(&[]).await;
+    assert_eq!([&v["host"]["found"], &v["record"]["found"], &v["host"]["optional"], &v["record"]["optional"]], [&Value::Null, &Value::Null, &json!(true), &json!(true)], "{v}");
+    let v = check(&[(host, "CNAME mx.example.test")]).await;
+    assert_eq!((&v["record"]["found"], &v["record"]["optional"]), (&Value::Null, &json!(false)), "{v}");
+    let v = check(&[(host, "SERVFAIL"), (at, "SERVFAIL")]).await;
+    assert!(v["host"]["error"].is_string() && v["record"]["error"].is_string(), "{v}");
 }

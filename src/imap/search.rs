@@ -1,4 +1,5 @@
 //! SEARCH: key parsing and evaluation.
+use super::lang::{say, Text};
 use super::proto::{Arg, MAX_NESTING};
 use super::seq::{has_flag, SeqSet};
 use jiff::civil::Date;
@@ -193,27 +194,27 @@ impl<'a> KeyParser<'a> {
         Self { args, i: 0, depth: 0 }
     }
 
-    fn next(&mut self) -> Result<&'a Arg, String> {
+    fn next(&mut self) -> Result<&'a Arg, Text> {
         let a = self.args.get(self.i).ok_or("Missing search argument")?;
         self.i += 1;
         Ok(a)
     }
 
-    fn astring(&mut self) -> Result<Vec<u8>, String> {
-        self.next()?.bytes().ok_or_else(|| "Expected string".to_string())
+    fn astring(&mut self) -> Result<Vec<u8>, Text> {
+        self.next()?.bytes().ok_or_else(|| "Expected string".into())
     }
 
-    fn date(&mut self) -> Result<Date, String> {
+    fn date(&mut self) -> Result<Date, Text> {
         let s = self.next()?.string().ok_or("Expected date")?;
-        parse_date(&s).ok_or_else(|| "Invalid date".to_string())
+        parse_date(&s).ok_or_else(|| "Invalid date".into())
     }
 
-    fn number(&mut self) -> Result<i64, String> {
+    fn number(&mut self) -> Result<i64, Text> {
         let s = self.next()?.as_atom().ok_or("Expected number")?.to_string();
-        s.parse::<i64>().map_err(|_| "Invalid number".to_string())
+        s.parse::<i64>().map_err(|_| "Invalid number".into())
     }
 
-    pub fn parse_all(&mut self) -> Result<Key, String> {
+    pub fn parse_all(&mut self) -> Result<Key, Text> {
         let mut keys = vec![];
         while self.i < self.args.len() {
             keys.push(self.key()?);
@@ -224,7 +225,7 @@ impl<'a> KeyParser<'a> {
         Ok(if keys.len() == 1 { keys.pop().unwrap() } else { Key::And(keys) })
     }
 
-    pub fn key(&mut self) -> Result<Key, String> {
+    pub fn key(&mut self) -> Result<Key, Text> {
         if self.depth >= MAX_NESTING {
             return Err("Search keys nest too deep".into());
         }
@@ -234,7 +235,7 @@ impl<'a> KeyParser<'a> {
         key
     }
 
-    fn key_inner(&mut self) -> Result<Key, String> {
+    fn key_inner(&mut self) -> Result<Key, Text> {
         let a = self.next()?;
         let atom = match a {
             Arg::List(items) => {
@@ -322,7 +323,7 @@ impl<'a> KeyParser<'a> {
             }
             _ => match SeqSet::parse(&atom) {
                 Some(s) => Key::Seq(s),
-                None => return Err(format!("Unknown search key {atom}")),
+                None => return Err(say!("Unknown search key {}", atom)),
             },
         })
     }

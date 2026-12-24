@@ -521,7 +521,7 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
                                 .map(Some)
                         }
                         // Picked up by a relay peer: queued, without a queue entry to follow.
-                        Target::Peer(to, p) => crate::relay::hold_for_peer(state, &p, &s.sender, &[to], &signed).await.map(|_| Some(0)),
+                        Target::Peer(to, p) => crate::relay::hold_for_peer(state, &p, &s.sender, &[to], &signed, &dsn, s.requiretls).await.map(|_| Some(0)),
                     };
                     match res {
                         Ok(None) => {}

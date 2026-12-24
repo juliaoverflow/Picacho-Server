@@ -432,7 +432,9 @@ async fn attachments_are_converted_for_the_app() {
     assert!(r.starts_with("* CONVERSION \"text/plain\" \"text/plain\" (\"charset\" \"unknown-character-replacement\")\r\n"), "{r}");
     let r = c.cmd("CONVERSIONS \"*\" \"application/*\"").await;
     assert!(r.contains("* CONVERSION \"application/vnd.apple.pages\" \"application/pdf\"\r\n") && !r.contains("text/plain"), "{r}");
-    assert!(!c.cmd("CONVERSIONS \"image/*\" \"*\"").await.contains("* CONVERSION"));
+    let r = c.cmd("CONVERSIONS \"image/tiff\" \"*\"").await;
+    assert!(r.starts_with("* CONVERSION \"image/tiff\" \"image/jpeg\" (\"pix-x\" \"pix-y\")\r\n* CONVERSION \"image/tiff\" \"image/png\""), "{r}");
+    assert!(!c.cmd("CONVERSIONS \"image/heic\" \"*\"").await.contains("* CONVERSION"));
     assert!(c.cmd("CONVERSIONS \"text\" \"*\"").await.contains(" BAD "));
     c.append("", &mail("a@x.test", "first", "1", "")).await;
     c.append("", &with_attachment("application/vnd.apple.pages", "plan.pages", &pages)).await;
@@ -473,4 +475,102 @@ async fn attachments_are_converted_for_the_app() {
     // Reading this way leaves mail unread (6), and gone mail isn't an error.
     assert!(c.cmd("UID SEARCH SEEN").await.contains("* SEARCH\r\n"));
     assert!(c.cmd("UID CONVERT 999 (NIL) BINARY[1]").await.contains(" OK "));
+}
+
+/// SVG and AVIF are read in a process of their own, which hostile ones only
+/// take down with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn drawings_and_avif_are_converted_apart() {
+    picacho_server::imap::apart::set_program(env!("CARGO_BIN_EXE_picacho-server").into());
+    let photo = include_bytes!("fixtures/avif/photo.avif");
+    let svg = |inside: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'>{inside}</svg>").into_bytes();
+    // Ten to the eighth rectangles, each drawn, and a filter over memory's end.
+    let nested: String = (0..8).map(|i| format!("<g id='g{}'>{}</g>", i + 1, format!("<use href='#g{i}'/>").repeat(10))).collect();
+    let bomb = svg(&format!("<rect id='g0' width='40' height='20' stroke='red' stroke-dasharray='.0001'/>{nested}"));
+    // One byte, and rav1d 1.1.0 aborts.
+    let mut damaged = photo.to_vec();
+    let at = damaged.len() - 10;
+    damaged[at] ^= 0x55;
+    let s = server().await;
+    let mut c = Imap::login(s.imap).await;
+    for (ctype, name, data) in [
+        ("image/svg+xml", "a.svg", &svg("<rect width='20' height='20' fill='#c80a0a'/>")[..]),
+        ("application/octet-stream", "Photo.AVIF", photo),
+        ("image/svg+xml", "chart.svg", &svg("<text y='9'>Total</text>")),
+        ("image/svg+xml", "bomb.svg", &bomb),
+        ("image/avif", "damaged.avif", &damaged),
+        ("image/avif", "not.avif", b"not one"),
+    ] {
+        c.append("", &with_attachment(ctype, name, data)).await;
+    }
+    c.cmd("SELECT INBOX").await;
+    let r = c.cmd("CONVERSIONS \"image/avif\" \"*\"").await;
+    assert!(r.starts_with("* CONVERSION \"image/avif\" \"image/jpeg\" (\"pix-x\" \"pix-y\")\r\n* CONVERSION \"image/avif\" \"image/png\""), "{r}");
+    let r = c.cmd("CONVERT 1:3 (NIL) AVAILABLECONVERSIONS[2]").await;
+    for (n, types) in [(1, "\"image/png\" \"image/jpeg\""), (2, "\"image/jpeg\" \"image/png\""), (3, "")] {
+        assert!(r.contains(&format!("* {n} CONVERTED (TAG \"{}\") (AVAILABLECONVERSIONS[2] (({types})))\r\n", c.tag())), "{r}");
+    }
+    for (n, sides, size) in [(1, "", (40u32, 20u32)), (1, " (\"pix-x\" \"80\")", (80, 40)), (2, "", (64, 48)), (2, " (\"pix-x\" \"32\" \"pix-y\" \"32\")", (32, 24))] {
+        let r = c.cmd_raw(&format!("CONVERT {n} (\"image/png\"{sides}) BINARY[2]")).await;
+        let at = r.windows(4).position(|w| w == b"IHDR").expect("a PNG") + 4;
+        let side = |i: usize| u32::from_be_bytes(r[i..i + 4].try_into().unwrap());
+        assert_eq!((side(at), side(at + 4)), size);
+    }
+    let r = c.cmd("CONVERT 3 (NIL) BINARY[2]").await;
+    assert!(r.contains("(ERROR \"This drawing has text, which the server can't draw.\" BADPARAMETERS \"image/svg+xml\" \"image/png\")"), "{r}");
+    let start = std::time::Instant::now();
+    for n in 4..=6 {
+        let r = c.cmd(&format!("CONVERT {n} (NIL) BINARY[2]")).await;
+        assert!(r.contains("(BINARY[2] (ERROR \"This picture ") && r.contains(" NO All conversions failed."), "{r}");
+    }
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    assert!(c.cmd("NOOP").await.contains(" OK "));
+}
+
+/// The process on its own: what it can't do, and what damaged pictures do.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_picture_process_is_confined() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let start = |from: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_picacho-server"));
+        c.args(["convert-picture", from, "image/png", "0", "0"]).env_clear();
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+    };
+    let mut child = start("image/avif");
+    let limits = || std::fs::read_to_string(format!("/proc/{}/limits", child.id())).unwrap();
+    let has = |l: &str, name: &str, most: &str| l.lines().any(|r| r.starts_with(name) && r[name.len()..].split_whitespace().take(2).eq([most, most]));
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !has(&limits(), "Max processes", "0") && std::time::Instant::now() < give_up {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let l = limits();
+    for (name, most) in [("Max data size", "1073741824"), ("Max cpu time", "13"), ("Max open files", "0"), ("Max file size", "0"), ("Max core file size", "0"), ("Max processes", "0")] {
+        assert!(has(&l, name, most), "{name}: {l}");
+    }
+    drop(child.stdin.take());
+    let mut out = vec![];
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    child.wait().unwrap();
+    assert_eq!(out, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Any byte of a picture changed: an answer, or an abort that would have
+    // been the server's.
+    let photo = include_bytes!("fixtures/avif/clear10.avif");
+    let mut aborted = 0;
+    for i in (0..photo.len()).step_by(7) {
+        let mut body = photo.to_vec();
+        body[i] ^= 0x55;
+        let mut child = start("image/avif");
+        let _ = child.stdin.take().unwrap().write_all(&body);
+        let mut out = vec![];
+        child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+        let status = child.wait().unwrap();
+        match std::os::unix::process::ExitStatusExt::signal(&status) {
+            None => assert!(status.success() && out.len() >= 9, "{i}"),
+            Some(libc::SIGABRT) => aborted += 1,
+            other => panic!("{i}: {other:?}"),
+        }
+    }
+    assert!(aborted > 0, "rav1d no longer aborts: read AVIF in the server?");
 }

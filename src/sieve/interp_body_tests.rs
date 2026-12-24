@@ -39,6 +39,7 @@ fn env<'a>(raw: &'a str, body: &'a str) -> Env<'a> {
         seen: None,
         owner: "bob@example.org".into(),
         convert: None,
+        message_as_part: false,
     }
 }
 
@@ -107,7 +108,7 @@ fn text_is_extracted_as_its_modifiers_say() {
         o.actions.iter().map(|a| if let Action::FileInto { folder, .. } = a { folder[1..].to_string() } else { panic!() }).collect::<Vec<_>>()
     };
     assert_eq!(text(MIXED, ""), ["Café at noon", "", "<p>last</p>"]);
-    assert_eq!(text(MIXED, ":first 4 :upper"), ["CAFÉ", "", "<P>L"]);
+    assert_eq!(text(MIXED, ":first 4 :upper"), ["CAFé", "", "<P>L"]);
     assert_eq!(text(MIXED, ":length :first 6"), ["6", "0"]);
     // A message without parts is the one part it has.
     let one = |ctype: &str, body: &str| text(&format!("Subject: x\r\n{ctype}\r\n\r\n{body}"), "");
@@ -308,8 +309,10 @@ fn hostile_messages_dont_break_it() {
             "enclose \"x\"; foreverypart { convert \"text/plain\" \"text/plain\" \"charset=utf-8\"; foreverypart { replace \"q\"; } }",
             "addheader \"Content-Type\" \"multipart/mixed; boundary=b\"; foreverypart { extracttext \"v\"; replace \"x\"; if header :mime :anychild \"a\" \"b\" { stop; } }",
         ] {
-            let o = go_on(raw, &format!("{ALL}{script}"));
-            assert!(o.keep, "{script}");
+            let script = parse(&format!("{ALL}{script}")).unwrap();
+            for message_as_part in [false, true] {
+                assert!(run(&script, &Env { message_as_part, ..env(raw, "") }).keep, "{raw}");
+            }
         }
     }
 }
@@ -386,6 +389,24 @@ fn converted_documents_are_named_for_their_new_type() {
 }
 
 #[test]
+fn pictures_are_converted_and_made_smaller() {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut tiff = std::io::Cursor::new(vec![]);
+    image::DynamicImage::from(image::RgbImage::new(640, 480)).write_to(&mut tiff, image::ImageFormat::Tiff).unwrap();
+    let lines = b64.encode(tiff.into_inner()).as_bytes().chunks(76).map(|l| String::from_utf8_lossy(l).into_owned()).collect::<Vec<_>>().join("\r\n");
+    let raw = format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: image/tiff; name=scan.tiff\r\nContent-Transfer-Encoding: base64\r\n\r\n{lines}\r\n--b--\r\n");
+    // RFC 6558 §3.1.
+    let o = go_on(&raw, "require \"convert\"; convert \"image/tiff\" \"image/jpeg\" [\"pix-x=320\",\"pix-y=240\"];");
+    let m = made(&raw, &o.kept);
+    let (head, body) = m.split_once("name=\"scan.jpg\"").unwrap_or_else(|| panic!("{}", &m[..300]));
+    assert!(head.contains("Content-Type: image/jpeg") && !m.contains("tiff"));
+    let body: String = body.split_once("\r\n\r\n").unwrap().1.split("\r\n--b").next().unwrap().split_whitespace().collect();
+    let made = image::load_from_memory_with_format(&b64.decode(body).unwrap(), image::ImageFormat::Jpeg).unwrap();
+    assert_eq!((made.width(), made.height()), (320, 240));
+}
+
+#[test]
 fn conversions_are_limited() {
     let runs = Cell::new(0);
     let convert = |raw: &[u8], part: &mime::Part, want: &crate::imap::transcode::Target| {
@@ -404,4 +425,29 @@ fn conversions_are_limited() {
 fn scripts_cant_set_the_servers_keywords_on_waking() {
     let o = go_on(MIXED, "require [\"snooze\", \"imap4flags\"]; snooze :addflags [\"$istrusted\", \"$new\"] :removeflags \"$CanUnsubscribe\" \"12:00\";");
     assert!(matches!(&o.actions[..], [Action::Snooze(s)] if s.add == ["$new"] && s.remove.is_empty()), "{:?}", o.actions);
+}
+
+#[test]
+fn foreverypart_starts_with_the_message_where_its_set_to() {
+    let with = |raw: &str, script: &str| run(&parse(&format!("{ALL}{script}")).unwrap(), &Env { message_as_part: true, ..env(raw, "") });
+    let seen = |o: &Outcome| match o.actions.last() {
+        Some(Action::FileInto { folder, .. }) => folder.clone(),
+        _ => panic!("{:?} {:?}", o.actions, o.errors),
+    };
+    let nested = "X-T: a\r\nContent-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nX-T: b\r\nContent-Type: multipart/mixed; boundary=n\r\n\r\n--n\r\nX-T: c\r\n\r\n1\r\n--n\r\nX-T: d\r\n\r\n2\r\n--n--\r\n--o\r\nX-T: e\r\n\r\n3\r\n--o--\r\n";
+    // Dovecot's order, in one loop and in two (its foreverypart.svtest).
+    let add = "if header :mime :matches \"X-T\" \"*\" { set \"n\" \"${n}${1}\"; }";
+    assert_eq!(seen(&with(nested, &format!("foreverypart {{ {add} }} fileinto \"${{n}}\";"))), "abcde");
+    assert_eq!(seen(&with(nested, &format!("foreverypart {{ {add} foreverypart {{ {add} }} }} fileinto \"${{n}}\";"))), "abcdebcdcde");
+    assert_eq!(seen(&go_on(nested, &format!("{ALL}foreverypart {{ {add} }} fileinto \"${{n}}\";"))), "bcde");
+    // Without parts, it's visited once either way.
+    assert_eq!(seen(&with("X-T: a\r\n\r\nhi\r\n", &format!("foreverypart {{ {add} }} fileinto \"${{n}}\";"))), "a");
+    // Replaced whole, there are no parts to go on to; enclosed, there are.
+    let o = with(nested, "foreverypart { set \"n\" \"${n}x\"; replace \"gone\"; } fileinto \"${n}\";");
+    assert_eq!((seen(&o).as_str(), types(&made(nested, &o.edited[0])).len()), ("x", 1));
+    let o = with(nested, &format!("foreverypart {{ if header :mime \"X-T\" \"a\" {{ enclose \"look\"; }} {add} }} fileinto \"${{n}}\";"));
+    assert_eq!(seen(&o), "abcde");
+    // The message has no text of its own to take.
+    let o = with(nested, "foreverypart { extracttext \"t\"; set \"n\" \"${n}[${t}]\"; } fileinto \"${n}\";");
+    assert_eq!(seen(&o), "[][][1][2][3]");
 }

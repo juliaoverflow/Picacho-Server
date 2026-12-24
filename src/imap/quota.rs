@@ -16,7 +16,7 @@ fn limits(list: &[Arg]) -> Result<(i64, i64), Resp> {
         let slot = match name.to_ascii_uppercase().as_str() {
             "STORAGE" if value <= i64::MAX / 1024 => &mut storage,
             "MESSAGE" => &mut messages,
-            _ => return Err(Resp::No(format!("[CANNOT] {name} can't be limited here."))),
+            _ => return Err(Resp::No(say!("[CANNOT] {} can't be limited here.", name))),
         };
         if value == 0 {
             return Err(Resp::No("[CANNOT] A limit can't be 0.".into()));

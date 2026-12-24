@@ -564,6 +564,68 @@ async fn mail_the_queue_gives_up_on_is_told_of() {
     assert_eq!(st["dsnBlobIds"].as_array().unwrap().len(), 1, "the server's own bounce: {st}");
 }
 
+/// Mail sent before reports were linked: named by its ENVID or by its
+/// message still here, once, and the reports already here are read then.
+#[tokio::test]
+async fn reports_about_older_mail_are_linked_once() {
+    use picacho_server::submission_reports::catch_up;
+    let s = server().await;
+    let (by_id, mid) = sent(&s, &[CY, ALICE], "", Value::Null).await;
+    let (by_envid, _) = sent(&s, &[DEE], "", json!({"ENVID": "old+1"})).await;
+    let (lost, lost_mid) = sent(&s, &[CY], "", Value::Null).await;
+    let (junk, junk_mid) = sent(&s, &[CY], "", Value::Null).await;
+    for (id, to) in [(&by_id, CY), (&by_envid, DEE), (&lost, CY), (&junk, CY)] {
+        taken(&s, id, to).await;
+    }
+    // As they were kept then.
+    let db = &s.state.db;
+    sqlx::query("DELETE FROM submission_refs").execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE submissions SET delivery = REPLACE(REPLACE(delivery, ',\"known\":true', ''), '\"known\":true,', '')").execute(&db.pool).await.unwrap();
+    for x in [&by_envid, &lost] {
+        sqlx::query("DELETE FROM messages WHERE id = (SELECT email_id FROM submissions WHERE id = $1)").bind(x[1..].parse::<i64>().unwrap()).execute(&db.pool).await.unwrap();
+    }
+    s.arrives(CY, BOB, &receipt("displayed", CY, &mid)).await;
+    s.arrives("", BOB, &bounce("failed", DEE, "old+1", "other@x")).await;
+    s.arrives(CY, BOB, &receipt("displayed", CY, &lost_mid)).await;
+    // Alice's copy was delivered here: a bounce from her changes nothing.
+    s.arrives(ALICE, BOB, &bounce("failed", ALICE, "", &mid)).await;
+    picacho_server::smtp::deliver_local_from(&s.state, s.id(BOB).await, CY, BOB, receipt("displayed", CY, &junk_mid).as_bytes(), true).await.unwrap();
+    assert_eq!(kept(&s).await, 0);
+
+    assert_eq!(catch_up(&s.state).await.unwrap(), 3);
+    let st = status(&s, &by_id).await;
+    assert_eq!((&st["deliveryStatus"][CY]["displayed"], &st["deliveryStatus"][ALICE]["delivered"]), (&json!("yes"), &json!("yes")), "{st}");
+    assert_eq!(st["mdnBlobIds"].as_array().unwrap().len(), 1, "{st}");
+    let st = status(&s, &by_envid).await;
+    assert_eq!(st["deliveryStatus"][DEE]["delivered"], "no", "{st}");
+    for x in [&lost, &junk] {
+        assert_eq!(status(&s, x).await["deliveryStatus"][CY]["displayed"], "unknown");
+    }
+    // What comes now finds it too; the pass doesn't run again.
+    s.arrives(CY, BOB, &receipt("displayed", CY, &junk_mid)).await;
+    assert_eq!(status(&s, &junk).await["deliveryStatus"][CY]["displayed"], "yes");
+    sqlx::query("DELETE FROM submission_refs").execute(&db.pool).await.unwrap();
+    assert_eq!(catch_up(&s.state).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn older_zero_access_mail_is_left_alone() {
+    let s = server().await;
+    let (_, mid) = sent(&s, &[CY], "", json!({"ENVID": "e9"})).await;
+    s.arrives(CY, BOB, &receipt("displayed", CY, &mid)).await;
+    for sql in ["DELETE FROM submission_refs", "DELETE FROM submission_reports"] {
+        sqlx::query(sql).execute(&s.state.db.pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, $2, 'open', 0)")
+        .bind(s.id(BOB).await)
+        .bind(picacho_server::za::b64(&[9u8; 32]))
+        .execute(&s.state.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(picacho_server::submission_reports::catch_up(&s.state).await.unwrap(), 0);
+    assert_eq!(kept(&s).await, 0);
+}
+
 fn public_key() -> String {
     use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SignedPublicKey, SubkeyParamsBuilder};
     use pgp::crypto::ecc_curve::ECCCurve;

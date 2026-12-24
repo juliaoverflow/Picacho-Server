@@ -4,7 +4,7 @@
 use super::{already_sent, day_bounds, gzip, mark_sent, org, report_mail, send_mail_report, today};
 use crate::state::State;
 use crate::util::now;
-use mail_auth::dmarc::{Alignment, DmarcRecord, FailureOptions, Policy, Psd};
+use mail_auth::dmarc::{Alignment, DmarcRecord, FailureOptions, Policy, Psd, Uri};
 use mail_auth::dns::NoCache;
 use mail_auth::{DkimOutput, DkimResult, DmarcOutput, DmarcResult, DnsError, Error, MessageAuthenticator, SpfOutput, SpfResult};
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,7 @@ const MAX_ROWS_PER_DAY: i64 = 50_000;
 /// As XML it's up to three times that; the Picacho app reads 16 MiB.
 const MAX_REPORT_DATA: usize = 4 * 1024 * 1024;
 /// The most addresses of a record sent to (§3.5 leaves the limit to us).
-const MAX_DESTINATIONS: usize = 5;
+pub(super) const MAX_DESTINATIONS: usize = 5;
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 /// For all of a record's addresses: a slow domain holds up the others.
 const DESTINATIONS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,6 +93,7 @@ pub struct Row {
 }
 
 /// A message as DMARC saw it.
+#[derive(Clone, Copy)]
 pub struct Seen<'a> {
     pub ip: IpAddr,
     pub dmarc: &'a DmarcOutput,
@@ -108,7 +109,7 @@ pub struct Seen<'a> {
 
 /// A domain name or selector from a message as DNS has it: lowercase
 /// A-labels. `None` for what can't be one.
-fn dns_name(s: &str) -> Option<String> {
+pub(super) fn dns_name(s: &str) -> Option<String> {
     let s = s.trim_end_matches('.');
     let s = if s.is_ascii() { s.to_ascii_lowercase() } else { url::Host::parse(s).ok()?.to_string() };
     crate::bimi::domain_ok(&s).then_some(s)
@@ -130,7 +131,7 @@ fn requested(r: &DmarcRecord, own: bool, effective: Policy) -> Policy {
     }
 }
 
-fn row(seen: &Seen<'_>, record: &DmarcRecord, policy_domain: &str) -> Option<Row> {
+pub(super) fn row(seen: &Seen<'_>, record: &DmarcRecord, policy_domain: &str) -> Option<Row> {
     let header_from = dns_name(seen.dmarc.domain())?;
     let dkim_aligned = seen.dmarc.dkim_result() == &DmarcResult::Pass;
     let spf_aligned = seen.dmarc.spf_result() == &DmarcResult::Pass;
@@ -261,6 +262,14 @@ fn organizational_domain<'a>(found: &Found<'a>, start: &'a str) -> &'a str {
     found.last().map_or(start, |(name, _)| name)
 }
 
+/// The DMARC Policy Domain of mail from `author` that `applied` was used for.
+pub(super) async fn find_policy_domain<'a>(auth: &MessageAuthenticator, author: &'a str, applied: &DmarcRecord) -> Option<&'a str> {
+    if let Ok(Some(_)) = record_at(auth, author).await {
+        return Some(author);
+    }
+    policy_domain(&walk(auth, author).await.ok()?, author, applied)
+}
+
 // --- counting
 
 /// Count a message for the day's report to its policy domain.
@@ -272,13 +281,7 @@ pub async fn record(state: &State, auth: &MessageAuthenticator, seen: Seen<'_>) 
     let author = seen.dmarc.domain();
     // The checks just asked for these, so they're mostly in the resolver's
     // cache; the sender is waiting, though.
-    let find = async {
-        if let Ok(Some(_)) = record_at(auth, author).await {
-            return Some(author);
-        }
-        policy_domain(&walk(auth, author).await.ok()?, author, rec)
-    };
-    let Ok(Some(domain)) = tokio::time::timeout(DNS_TIMEOUT, find).await else { return };
+    let Ok(Some(domain)) = tokio::time::timeout(DNS_TIMEOUT, find_policy_domain(auth, author, rec)).await else { return };
     let Some(domain) = dns_name(domain) else { return };
     let Some(row) = row(&seen, rec, &domain) else { return };
     if let Err(e) = count(state, &today(), &domain, &row, &Published::of(rec)).await {
@@ -413,7 +416,8 @@ pub fn to_xml(r: &Report) -> String {
 /// Where a report on `domain` (of the organization `org`) asked for at `to`
 /// goes: there, if that's the same organization or the other one agreed
 /// (§4), which may name another address on the same host. `None`: nowhere.
-async fn destination(auth: &MessageAuthenticator, domain: &str, org: Option<&str>, to: &str) -> Option<String> {
+/// `tag` reads `rua`, or `ruf` for failure reports (RFC 9991 §5).
+async fn destination(auth: &MessageAuthenticator, domain: &str, org: Option<&str>, to: &str, tag: Tag) -> Option<String> {
     let to = crate::util::normalize_address(to)?;
     let host = crate::util::domain_of(&to).to_string();
     if org.is_some() && walk(auth, &host).await.ok().map(|found| organizational_domain(&found, &host)) == org {
@@ -424,19 +428,21 @@ async fn destination(auth: &MessageAuthenticator, domain: &str, org: Option<&str
         return None;
     }
     let rec = tokio::time::timeout(DNS_TIMEOUT, auth.txt_lookup::<DmarcRecord>(format!("{name}."), None::<&NoCache>)).await.ok()?.ok()?;
-    let instead: Vec<String> = rec.rua().iter().filter_map(|u| crate::util::normalize_address(u.uri())).collect();
+    let instead: Vec<String> = tag(&rec).iter().filter_map(|u| crate::util::normalize_address(u.uri())).collect();
     if instead.iter().any(|a| crate::util::domain_of(a) != host) {
         return None;
     }
     Some(instead.into_iter().next().unwrap_or(to))
 }
 
-async fn destinations(auth: &MessageAuthenticator, domain: &str, record: &DmarcRecord) -> Vec<String> {
+type Tag = fn(&DmarcRecord) -> &[Uri];
+
+pub(super) async fn destinations(auth: &MessageAuthenticator, domain: &str, record: &DmarcRecord, tag: Tag) -> Vec<String> {
     let found = walk(auth, domain).await.ok();
     let org = found.as_ref().map(|f| organizational_domain(f, domain));
     let mut out: Vec<String> = vec![];
-    for uri in record.rua().iter().take(MAX_DESTINATIONS) {
-        if let Some(to) = destination(auth, domain, org, uri.uri()).await.filter(|to| !out.contains(to)) {
+    for uri in tag(record).iter().take(MAX_DESTINATIONS) {
+        if let Some(to) = destination(auth, domain, org, uri.uri(), tag).await.filter(|to| !out.contains(to)) {
             out.push(to);
         }
     }
@@ -477,7 +483,7 @@ pub async fn send(state: &State) {
             // Kept for the next run while DNS doesn't answer.
             let Ok(record) = record_at(auth, &domain).await else { continue };
             let to = match &record {
-                Some(r) => tokio::time::timeout(DESTINATIONS_TIMEOUT, destinations(auth, &domain, r)).await.unwrap_or_default(),
+                Some(r) => tokio::time::timeout(DESTINATIONS_TIMEOUT, destinations(auth, &domain, r, DmarcRecord::rua)).await.unwrap_or_default(),
                 None => vec![],
             };
             if !to.is_empty() {

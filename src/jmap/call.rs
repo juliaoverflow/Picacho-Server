@@ -65,8 +65,8 @@ fn request(method: &str, query: &HashMap<String, String>, mut body: Value) -> Re
 }
 
 /// `process`, with `logs` where the request names the debug capability.
-/// They say nothing the answer to this sign-in doesn't: errors inside the
-/// server stay in its own log.
+/// They say nothing the answer to this sign-in doesn't: an error inside the
+/// server is named by its reference in the server's own log.
 pub async fn run(state: &State, account: Account, level: Access, reach: Reach, req: &Value) -> Result<Value, (&'static str, String)> {
     let debug = req["using"].as_array().is_some_and(|u| u.iter().any(|x| x.as_str() == Some(DEBUG)));
     let started = std::time::Instant::now();

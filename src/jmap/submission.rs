@@ -278,8 +278,10 @@ const SUBMISSION_PROPS: [&str; 11] =
     ["id", "identityId", "emailId", "threadId", "envelope", "sendAt", "undoStatus", "deliveryStatus", "dsnBlobIds", "mdnBlobIds", "sentAt"];
 
 pub async fn submission_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
-    let all = ctx.state.db.submissions(ctx.account.id).await?;
+    // Reports first: the queue notes that it gave up before it sends the
+    // bounce, so none shows here beside a delivery still "queued".
     let reports = ctx.state.db.submission_reports(ctx.account.id).await?;
+    let all = ctx.state.db.submissions(ctx.account.id).await?;
     let show = |s: &Submission| submission_json(ctx, s, reports.get(&s.id).map(Vec::as_slice).unwrap_or_default());
     let props = props_arg(args, &SUBMISSION_PROPS[..10]);
     let ids = ids_arg(ctx, args)?;

@@ -449,7 +449,7 @@ impl Exchange {
     ///
     /// `stream` gives the channel bindings, where it is TLS this server
     /// terminates (and so -PLUS was offered).
-    pub async fn start(state: &State, mech: Mech, stream: &mut crate::net::Stream, client_first: &[u8], svc: crate::auth::Service, ip: IpAddr) -> Result<(Exchange, String), String> {
+    pub async fn start(state: &State, mech: Mech, stream: &mut crate::net::Stream, client_first: &[u8], svc: crate::auth::Service, ip: IpAddr) -> Result<(Exchange, String), &'static str> {
         let text = std::str::from_utf8(client_first).map_err(|_| "invalid SCRAM message")?;
         // gs2-header: "p=<binding type>," (-PLUS), "n," or "y," (RFC 5802
         // 6), then an optional "a=authzid".
@@ -461,20 +461,20 @@ impl Exchange {
         match (cb, mech.plus) {
             ("p=tls-exporter", true) => match stream.take_tls_exporter() {
                 Some(b) => cbind_input.extend_from_slice(&b),
-                None => return Err("tls-exporter needs TLS 1.3 and a connection that hasn't used it".into()),
+                None => return Err("tls-exporter needs TLS 1.3 and a connection that hasn't used it"),
             },
             ("p=tls-server-end-point", true) => match &end_point {
                 Some(b) => cbind_input.extend_from_slice(b),
-                None => return Err("channel binding isn't available on this connection".into()),
+                None => return Err("channel binding isn't available on this connection"),
             },
-            (c, true) if c.starts_with("p=") => return Err("unsupported channel binding type".into()),
-            (_, true) => return Err("-PLUS needs channel binding".into()),
-            (c, false) if c.starts_with("p=") => return Err("channel binding needs a -PLUS mechanism".into()),
+            (c, true) if c.starts_with("p=") => return Err("unsupported channel binding type"),
+            (_, true) => return Err("-PLUS needs channel binding"),
+            (c, false) if c.starts_with("p=") => return Err("channel binding needs a -PLUS mechanism"),
             // "y": the client could bind but thinks the server can't; here it
             // can, so -PLUS was stripped from the list on the way (5802 6).
-            ("y", false) if end_point.is_some() => return Err("channel binding downgrade detected".into()),
+            ("y", false) if end_point.is_some() => return Err("channel binding downgrade detected"),
             ("n" | "y", false) => {}
-            _ => return Err("invalid SCRAM message".into()),
+            _ => return Err("invalid SCRAM message"),
         }
         let mut user = None;
         let mut cnonce = None;
@@ -484,16 +484,16 @@ impl Exchange {
             } else if let Some(r) = f.strip_prefix("r=") {
                 cnonce = Some(r.to_string());
             } else if f.starts_with("m=") {
-                return Err("unsupported SCRAM extension".into());
+                return Err("unsupported SCRAM extension");
             }
         }
-        let (Some(user), Some(cnonce)) = (user, cnonce) else { return Err("invalid SCRAM message".into()) };
+        let (Some(user), Some(cnonce)) = (user, cnonce) else { return Err("invalid SCRAM message") };
         if cnonce.is_empty() || cnonce.contains(',') {
-            return Err("invalid SCRAM nonce".into());
+            return Err("invalid SCRAM nonce");
         }
         if let Some(a) = authz.strip_prefix("a=") {
             if !saslname(a).is_some_and(|a| a.eq_ignore_ascii_case(&user)) {
-                return Err("authorization identity not permitted".into());
+                return Err("authorization identity not permitted");
             }
         }
         let account = state.db.account_by_email(user.trim()).await.map_err(|_| "temporarily unavailable")?.filter(|a| a.active);

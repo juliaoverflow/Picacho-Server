@@ -198,9 +198,10 @@ pub async fn post(ctx: &Ctx, user: &str, path: &str, query: &str, h: &HeaderMap,
         }
     };
     // Files no event of the owner links to any more.
-    let still = linked(ctx).await?;
-    for id in freed_ids.into_iter().filter(|id| !still.contains(id)) {
-        drop_file(ctx, &id).await?;
+    if let Some(still) = linked(ctx).await? {
+        for id in freed_ids.into_iter().filter(|id| !still.contains(id)) {
+            drop_file(ctx, &id).await?;
+        }
     }
     let mut r = empty(if action == "attachment-remove" { StatusCode::NO_CONTENT } else { StatusCode::CREATED });
     r.headers_mut().insert(header::ETAG, HeaderValue::from_str(&written.etag)?);
@@ -236,13 +237,15 @@ async fn drop_file(ctx: &Ctx, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// MANAGED-IDs any of the owner's events link to.
-async fn linked(ctx: &Ctx) -> Result<std::collections::HashSet<String>> {
+/// MANAGED-IDs any of the owner's events link to; `None` when one of them
+/// can't be read (sealed to a key that isn't open in this request), so
+/// what it links to isn't known.
+async fn linked(ctx: &Ctx) -> Result<Option<std::collections::HashSet<String>>> {
     let st = &ctx.state;
     let mut out = std::collections::HashSet::new();
     for cal in st.db.dav_children(ctx.principal.id, "calendars").await?.into_iter().filter(|c| c.collection && c.is_calendar()) {
         for n in st.db.dav_children(ctx.principal.id, &cal.path).await?.into_iter().filter(|n| !n.collection) {
-            let Ok(data) = read_blob(st, &n).await else { continue };
+            let Ok(data) = read_blob(st, &n).await else { return Ok(None) };
             if !data.windows(10).any(|w| w.eq_ignore_ascii_case(b"MANAGED-ID")) {
                 continue;
             }
@@ -251,7 +254,7 @@ async fn linked(ctx: &Ctx) -> Result<std::collections::HashSet<String>> {
             }
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// After an event is deleted or replaced: drop files nothing links to.
@@ -260,7 +263,7 @@ pub async fn sweep(ctx: &Ctx) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let still = linked(ctx).await?;
+    let Some(still) = linked(ctx).await? else { return Ok(()) };
     for f in files.into_iter().filter(|f| !f.collection && !still.contains(f.name())) {
         remove_tree(ctx, &f.path).await?;
     }

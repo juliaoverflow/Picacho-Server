@@ -40,24 +40,27 @@ fn offers_are_answered_or_declined() {
         for v in values {
             h.append(header::SEC_WEBSOCKET_EXTENSIONS, HeaderValue::from_str(v).unwrap());
         }
-        agree_deflate(&h)
+        agree_deflate(&h).map(|d| d.map(|d| (d.answer, d.window)))
     };
     let plain = "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
-    let taken = Ok(Some(plain.to_string()));
-    let with_15 = Ok(Some(format!("{plain}; server_max_window_bits=15")));
+    let taken = Ok(Some((plain.to_string(), 15)));
+    let with = |bits: u8| Ok(Some((format!("{plain}; server_max_window_bits={bits}"), bits)));
     // The app's, and browsers'.
     assert_eq!(answer(&["permessage-deflate; client_no_context_takeover; server_no_context_takeover"]), taken);
     assert_eq!(answer(&["permessage-deflate; client_max_window_bits"]), taken);
     for v in ["Permessage-Deflate", "x-other; a=1, permessage-deflate", "permessage-deflate ; client_max_window_bits = \"9\"", ", permessage-deflate,"] {
         assert_eq!(answer(&[v]), taken, "{v}");
     }
-    assert_eq!(answer(&["permessage-deflate; server_max_window_bits=15"]), with_15);
-    assert_eq!(answer(&["permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=\"15\""]), with_15);
-    assert_eq!(answer(&["permessage-deflate; server_max_window_bits=10", "permessage-deflate"]), taken);
+    for bits in 9..=15 {
+        assert_eq!(answer(&[&format!("permessage-deflate; server_max_window_bits={bits}")]), with(bits));
+    }
+    assert_eq!(answer(&["permessage-deflate; server_max_window_bits=8, permessage-deflate; server_max_window_bits=\"10\""]), with(10));
+    assert_eq!(answer(&["permessage-deflate; server_max_window_bits=8", "permessage-deflate"]), taken);
     for v in [
         "",
         "x-webkit-deflate-frame",
-        "permessage-deflate; server_max_window_bits=14",
+        "permessage-deflate; server_max_window_bits=8",
+        "permessage-deflate; server_max_window_bits=09",
         "permessage-deflate; server_max_window_bits",
         "permessage-deflate; server_max_window_bits=16",
         "permessage-deflate; client_max_window_bits=7",
@@ -150,7 +153,7 @@ fn what_breaks_the_protocol_fails_the_connection() {
 
 #[test]
 fn the_size_limit_is_the_inflated_messages() {
-    let bomb = deflated(&vec![b' '; 64 << 20]).unwrap();
+    let bomb = deflated(&vec![b' '; 64 << 20], MAX_WINDOW).unwrap();
     assert!(bomb.len() < MOST);
     let mut d = Decoder::new(true, MOST);
     d.buf.extend_from_slice(&masked(0xc1, &bomb));
@@ -162,7 +165,7 @@ fn the_size_limit_is_the_inflated_messages() {
     // Exactly the limit is taken, one more isn't.
     for (n, ok) in [(1000, true), (1001, false)] {
         let t = "a".repeat(n);
-        assert_eq!(read(true, 1000, &masked(0xc1, &deflated(t.as_bytes()).unwrap()), 64).is_ok(), ok, "{n}");
+        assert_eq!(read(true, 1000, &masked(0xc1, &deflated(t.as_bytes(), MAX_WINDOW).unwrap()), 64).is_ok(), ok, "{n}");
         assert_eq!(read(false, 1000, &masked(0x81, t.as_bytes()), 64).is_ok(), ok, "{n}");
     }
 }
@@ -181,22 +184,127 @@ fn compressed_messages_come_back_as_they_were() {
     let mut texts: Vec<String> = (120..700).step_by(7).map(|n| "{\"id\":\"e1\"},".repeat(n)).collect();
     texts.extend((1..40).map(|n| noise(n * 997)));
     for t in texts {
-        let wire = text_frame(t.clone(), true);
+        let wire = text_frame(t.clone(), Some(MAX_WINDOW));
         assert!(wire.len() <= t.len() + 10);
         let head = if wire[1] == 126 { 4 } else if wire[1] == 127 { 10 } else { 2 };
         assert_eq!(read(true, MOST, &masked(wire[0], &wire[head..]), 4096), Ok(vec![Event::Text(t)]));
     }
     // Nothing gained: sent as it is. Not agreed: never compressed.
-    assert_eq!(text_frame("a".into(), true)[0], 0x81);
-    assert_eq!(text_frame("a".repeat(5000), false)[0], 0x81);
+    assert_eq!(text_frame("a".into(), Some(MAX_WINDOW))[0], 0x81);
+    assert_eq!(text_frame("a".repeat(5000), None)[0], 0x81);
+}
+
+/// Bits of a deflate stream, the lowest of each byte first.
+struct Bits<'a> {
+    z: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> usize {
+        self.at += 1;
+        (self.z[(self.at - 1) / 8] >> ((self.at - 1) % 8) & 1) as usize
+    }
+    fn number(&mut self, n: usize) -> usize {
+        (0..n).map(|i| self.bit() << i).sum()
+    }
+    /// `n` more bits of a Huffman code.
+    fn code(&mut self, n: usize, from: usize) -> usize {
+        (0..n).fold(from, |c, _| c << 1 | self.bit())
+    }
+}
+
+/// Inflates stored blocks and fixed codes (RFC 1951 §3.2.4 to §3.2.6), which
+/// are all that's sent, and tells how far back they reach: zlib's own
+/// inflate lets distances past its window through.
+fn reach(z: &[u8]) -> (Vec<u8>, usize) {
+    let mut b = Bits { z, at: 0 };
+    let (mut out, mut far) = (vec![], 0);
+    loop {
+        assert_eq!(b.bit(), 0, "no block is the last");
+        match b.number(2) {
+            0 => {
+                b.at = b.at.div_ceil(8) * 8;
+                // The flush that ends a message, whose length is left out.
+                if b.at == z.len() * 8 {
+                    return (out, far);
+                }
+                let n = b.number(16);
+                assert_eq!(b.number(16), n ^ 0xffff);
+                out.extend((0..n).map(|_| b.number(8) as u8));
+            }
+            1 => loop {
+                let symbol = match b.code(7, 0) {
+                    c @ 0..=0x17 => 256 + c,
+                    c => match b.code(1, c) {
+                        c @ 0x30..=0xbf => c - 0x30,
+                        c @ 0xc0..=0xc7 => 280 + c - 0xc0,
+                        c => 144 + b.code(1, c) - 0x190,
+                    },
+                };
+                let length = match symbol {
+                    0..=255 => {
+                        out.push(symbol as u8);
+                        continue;
+                    }
+                    256 => break,
+                    257..=264 => symbol - 254,
+                    285 => 258,
+                    s => {
+                        let extra = (s - 261) / 4;
+                        3 + ((4 + (s - 261) % 4) << extra) + b.number(extra)
+                    }
+                };
+                let distance = match b.code(5, 0) {
+                    d @ 0..=3 => d + 1,
+                    d => {
+                        let extra = d / 2 - 1;
+                        1 + ((2 + d % 2) << extra) + b.number(extra)
+                    }
+                };
+                far = far.max(distance);
+                for _ in 0..length {
+                    out.push(out[out.len() - distance]);
+                }
+            },
+            kind => panic!("block type {kind}"),
+        }
+    }
+}
+
+#[test]
+fn messages_keep_to_the_window_asked_for() {
+    // The same lines again and again, 24 to 40,000 bytes apart, and noise.
+    let mut text = String::new();
+    let mut seed = 3u32;
+    for gap in [24usize, 200, 300, 500, 900, 3000, 7000, 15000, 31000, 40000] {
+        for _ in 0..6 {
+            text.push_str("{\"id\":\"e1\",\"subject\":\"Dinner tonight?\"}");
+            for _ in 0..gap / 4 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                text.push_str(&format!("{:04x}", seed >> 16));
+            }
+        }
+    }
+    let mut sizes = vec![];
+    for bits in 9..=15u8 {
+        let z = deflated(text.as_bytes(), bits).unwrap();
+        let (out, far) = reach(&z);
+        assert!(out == text.as_bytes(), "{bits}");
+        assert!(far <= 1 << bits, "{bits}: {far}");
+        assert!(far > 1 << (bits - 2), "{bits}: {far}, so the window is used");
+        assert_eq!(read(true, MOST, &masked(0xc1, &z), 4096), Ok(vec![Event::Text(text.clone())]));
+        sizes.push(z.len());
+    }
+    assert!(sizes[0] > sizes[6], "{sizes:?}");
 }
 
 #[tokio::test]
 async fn a_read_given_up_loses_nothing() {
     let (client, server) = tokio::io::duplex(1 << 16);
     let (mut from, mut to) = tokio::io::split(client);
-    let mut s = Socket::new(server, true, MOST);
-    let wire = masked(0xc1, &deflated("hello ".repeat(100).as_bytes()).unwrap());
+    let mut s = Socket::new(server, Some(MAX_WINDOW), MOST);
+    let wire = masked(0xc1, &deflated("hello ".repeat(100).as_bytes(), MAX_WINDOW).unwrap());
     for b in &wire[..wire.len() - 1] {
         to.write_all(&[*b]).await.unwrap();
         tokio::select! {
@@ -229,14 +337,14 @@ async fn a_read_given_up_loses_nothing() {
 async fn clients_that_stall_are_let_go() {
     // Reads nothing: the write is given up.
     let (client, server) = tokio::io::duplex(1024);
-    let mut s = Socket::new(server, false, MOST);
+    let mut s = Socket::new(server, None, MOST);
     assert_eq!(s.send("x".repeat(100_000)).await.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     tokio::time::timeout(CLOSING * 2, s.close(Some(POLICY), "")).await.expect("closing waits no longer than CLOSING");
     drop(client);
 
     // Silent: pinged, not cut off. Stopped inside a message: cut off.
     let (mut client, server) = tokio::io::duplex(1024);
-    let mut s = Socket::new(server, false, MOST);
+    let mut s = Socket::new(server, None, MOST);
     for _ in 0..3 {
         assert_eq!(s.recv().await, Incoming::Quiet);
         s.ping().await.unwrap();
@@ -246,7 +354,7 @@ async fn clients_that_stall_are_let_go() {
 
     // Slow but going on: as long as it takes.
     let (mut client, server) = tokio::io::duplex(1024);
-    let mut s = Socket::new(server, false, MOST);
+    let mut s = Socket::new(server, None, MOST);
     let slow = tokio::spawn(async move {
         for b in masked(0x81, b"slowly") {
             tokio::time::sleep(READ_STALL / 2).await;

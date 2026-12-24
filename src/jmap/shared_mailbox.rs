@@ -8,7 +8,7 @@
 //! mailbox to change, or holding the name asked for) the answer is the
 //! plain refusal any missing right gets.
 use super::mail::{display_name, listed_mailboxes, mailbox_json, num_id, parent_name, remove_mailbox, set_error, state_str, subscribed, unsettable};
-use super::shared::is_inside;
+use super::shared::{is_inside, SharedView};
 use super::{account_id, Ctx, MethodError, MAX_OBJECTS};
 use crate::db::{Db, Mailbox};
 use crate::imap::utf7;
@@ -199,35 +199,53 @@ async fn update(ctx: &mut Ctx, id: &str, patch: &Value) -> Done<()> {
         Some(p) => format!("{p}/{name}"),
         None => name,
     };
-    let (moving, staying): (Vec<&Mailbox>, Vec<&Mailbox>) = all.iter().partition(|x| x.id == m.id || is_inside(x, m));
-    let renamed: Vec<(&str, String)> = moving.iter().map(|x| (x.name.as_str(), format!("{full}{}", &x.name[m.name.len()..]))).collect();
-    let taken: HashMap<String, i64> = staying.iter().map(|x| (folded(&x.name), x.id)).collect();
-    let clashes: Vec<i64> = renamed.iter().filter_map(|(_, new)| taken.get(&folded(new)).copied()).collect();
-    if full.eq_ignore_ascii_case("INBOX") {
-        return Ok(Err(refused()));
-    }
-    if !clashes.is_empty() {
-        return Ok(Err(if clashes.iter().all(|id| view.lists(*id)) { invalid("name", "a mailbox with that name exists") } else { refused() }));
-    }
-    if renamed.iter().any(|(_, new)| !fits(new)) {
-        return Ok(Err(invalid("name", "The mailbox's full name is too long")));
-    }
+    let renamed = match renamed(&view, &all, m, &full) {
+        Ok(r) => r,
+        Err(Blocked::Taken) => return Ok(Err(invalid("name", "a mailbox with that name exists"))),
+        Err(Blocked::Hidden) => return Ok(Err(refused())),
+        Err(Blocked::TooLong) => return Ok(Err(invalid("name", "The mailbox's full name is too long"))),
+    };
     let db = &ctx.state.db;
     db.rename_mailbox_keep_subscriptions(ctx.account.id, &m.name, &full, '/').await?;
     // The sign-in's own subscriptions are by name too.
     let subs = db.subscriptions(view.me).await?;
-    for (old, new) in renamed {
-        let old = format!("{}{old}", view.prefix);
+    for (x, new) in renamed {
+        let old = format!("{}{}", view.prefix, x.name);
         if subs.contains(&old) {
             db.unsubscribe(view.me, &old).await?;
             db.subscribe(view.me, &format!("{}{new}", view.prefix)).await?;
         }
-    }
-    for x in &moving {
         ctx.state.hub.notify(x.id);
     }
     ctx.state.event("info", "jmap", &format!("account {} renamed or moved mailbox {} of account {}", view.me, m.id, ctx.account.id));
     Ok(Ok(()))
+}
+
+/// Why mailboxes can't be renamed.
+pub(crate) enum Blocked {
+    /// Another mailbox has the name.
+    Taken,
+    /// As `Taken`, by one the sign-in doesn't see, or the name is INBOX.
+    Hidden,
+    TooLong,
+}
+
+/// `m` and everything inside it, each with its name once `m`'s is `full`.
+pub(crate) fn renamed<'a>(view: &SharedView, all: &'a [Mailbox], m: &Mailbox, full: &str) -> Result<Vec<(&'a Mailbox, String)>, Blocked> {
+    let (moving, staying): (Vec<&Mailbox>, Vec<&Mailbox>) = all.iter().partition(|x| x.id == m.id || is_inside(x, m));
+    let renamed: Vec<(&Mailbox, String)> = moving.iter().map(|x| (*x, format!("{full}{}", &x.name[m.name.len()..]))).collect();
+    let taken: HashMap<String, i64> = staying.iter().map(|x| (folded(&x.name), x.id)).collect();
+    let clashes: Vec<i64> = renamed.iter().filter_map(|(_, new)| taken.get(&folded(new)).copied()).collect();
+    if full.eq_ignore_ascii_case("INBOX") {
+        return Err(Blocked::Hidden);
+    }
+    if !clashes.is_empty() {
+        return Err(if clashes.iter().all(|id| view.lists(*id)) { Blocked::Taken } else { Blocked::Hidden });
+    }
+    if renamed.iter().any(|(_, new)| !fits(new)) {
+        return Err(Blocked::TooLong);
+    }
+    Ok(renamed)
 }
 
 async fn remove(ctx: &mut Ctx, id: &str, remove_emails: bool) -> Done<()> {
@@ -256,7 +274,7 @@ async fn remove(ctx: &mut Ctx, id: &str, remove_emails: bool) -> Done<()> {
 }
 
 /// What came of [`Db::create_child_mailbox`].
-enum Child {
+pub(crate) enum Child {
     /// Its id and full name.
     Made(i64, String),
     /// The mailbox that has the name.
@@ -269,7 +287,7 @@ impl Db {
     /// Make a mailbox in `parent` with a copy of its ACL, negative entries
     /// included (RFC 4314 §4), so whoever makes it has the rights they had
     /// there and no more. Both at once: it never exists without its ACL.
-    async fn create_child_mailbox(&self, parent: i64, leaf: &str) -> anyhow::Result<Child> {
+    pub(crate) async fn create_child_mailbox(&self, parent: i64, leaf: &str) -> anyhow::Result<Child> {
         use sqlx::Row;
         let mut tx = self.begin().await?;
         let Some(p) = sqlx::query("SELECT account_id, name FROM mailboxes WHERE id = $1").bind(parent).fetch_optional(&mut *tx.tx).await? else {

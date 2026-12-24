@@ -190,6 +190,10 @@ impl Tree {
         self.entries.get(&id).map(|e| e.dir)
     }
 
+    pub fn parent(&self, id: i64) -> Option<i64> {
+        self.entries.get(&id).map(|e| e.parent)
+    }
+
     fn has_children(&self, id: i64) -> bool {
         self.children.get(&id).is_some_and(|c| !c.is_empty())
     }

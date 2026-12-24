@@ -187,7 +187,12 @@ fn param(name: &str, value: &str) -> String {
 
 /// `name` with the ending of files of type `to`.
 fn renamed(name: &str, to: &str) -> String {
-    let ending = if to == "application/pdf" { "pdf" } else { "txt" };
+    let ending = match to {
+        "application/pdf" => "pdf",
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        _ => "txt",
+    };
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let stem: String = stem.chars().take(MAX_NAME - 4).collect();
     format!("{stem}.{ending}")

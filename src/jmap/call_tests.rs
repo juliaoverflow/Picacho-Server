@@ -32,3 +32,30 @@ fn logs_name_the_calls_that_failed() {
     let said: Vec<(&str, &str)> = l.iter().map(|x| (x["level"].as_str().unwrap(), x["message"].as_str().unwrap())).collect();
     assert_eq!(said, [("warning", "Email/get: invalidArguments: accountId is required"), ("error", "Email/set: serverFail"), ("debug", "3 method calls in 4 ms")]);
 }
+
+#[test]
+fn errors_inside_the_server_are_named_by_a_reference_only() {
+    use std::io::Write;
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let out = log.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || out.clone()).finish();
+    let fail = || tracing::subscriber::with_default(subscriber, || (MethodError::from(anyhow::anyhow!("no such table: secrets")), MethodError::from(anyhow::anyhow!("x"))));
+    let (e, other) = fail();
+    let kept = String::from_utf8(log.0.lock().clone()).unwrap();
+    let reference = e.1.strip_prefix("Internal error, reference ").unwrap().trim_end_matches('.').to_string();
+    assert!(e.0 == "serverFail" && reference.len() == 12 && e.1 != other.1, "{e:?} {other:?}");
+    assert!(kept.lines().any(|l| l.contains("no such table: secrets") && l.contains(&reference)), "{kept}");
+    let l = logs(&json!({"methodCalls": [["Email/set", {}, "1"]]}), &json!([["error", {"type": e.0, "description": e.1}, "1"]]), std::time::Duration::ZERO, "2026-01-01T00:00:00Z");
+    assert_eq!(l[0]["message"], format!("Email/set: serverFail: Internal error, reference {reference}."));
+    assert_eq!(l[0]["level"], "error");
+}

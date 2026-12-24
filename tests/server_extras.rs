@@ -258,6 +258,185 @@ async fn imap_acl_negative_identifiers_revoke_rights() {
     assert!(r.contains("* MYRIGHTS \"Shared/bob@example.test/Team\" lrs\r\n"), "{r}");
 }
 
+const BOBS: &str = "Shared/bob@example.test";
+
+/// Bob's folders as he sees them, and one's id and people.
+async fn folders(s: &Srv) -> Vec<String> {
+    let bob = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap();
+    s.state.db.list_mailboxes(bob.id).await.unwrap().into_iter().map(|m| m.name).collect()
+}
+
+async fn folder(s: &Srv, name: &str) -> (i64, Vec<(String, String)>) {
+    let bob = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap();
+    let id = s.state.db.mailbox(bob.id, name).await.unwrap().unwrap_or_else(|| panic!("no {name}")).id;
+    (id, s.state.db.acl(id).await.unwrap())
+}
+
+async fn refused(c: &mut Imap, cmd: &str, code: &str) {
+    let r = c.cmd(cmd).await;
+    assert!(r.contains(&format!(" NO {code}")), "{cmd}: {r}");
+}
+
+#[tokio::test]
+async fn imap_shared_folders_are_made_renamed_and_deleted() {
+    let s = server().await;
+    let mut bob = Imap::login(s.imap, "bob@example.test").await;
+    let mut amy = Imap::login(s.imap, "amy@example.test").await;
+    let bob_id = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id;
+    for c in ["CREATE Team", "SETACL Team amy@example.test lrswitekx", "SETACL Team anyone l", "SETACL Team -anyone p", "CREATE Plans", "SETACL Plans amy@example.test lrk", "SUBSCRIBE Team/New/Deep"] {
+        assert!(tagged_ok(&bob.cmd(c).await), "{c}");
+    }
+    let state = s.state.db.jmap_state(bob_id).await.unwrap();
+    // Every missing level is made, each with its parent's ACL, negative
+    // entries included (RFC 4314 §4).
+    let r = amy.cmd(&format!("CREATE {BOBS}/Team/New/Deep")).await;
+    let (deep, acl) = folder(&s, "Team/New/Deep").await;
+    assert!(r.contains(&format!("OK [MAILBOXID (m{deep})] Create completed.")), "{r}");
+    let (team, team_acl) = folder(&s, "Team").await;
+    assert!(team_acl.len() == 3 && acl == team_acl && folder(&s, "Team/New").await.1 == team_acl, "{acl:?}");
+    assert!(s.state.db.jmap_state(bob_id).await.unwrap() > state, "the owner's change log has it");
+    assert!(amy.cmd(&format!("MYRIGHTS {BOBS}/Team/New/Deep")).await.contains(" lrswikxte\r\n"));
+    refused(&mut amy, &format!("CREATE {BOBS}/Team/New"), "[ALREADYEXISTS]").await;
+    refused(&mut amy, &format!("CREATE {BOBS}/Team/new"), "[ALREADYEXISTS]").await;
+    refused(&mut amy, &format!("CREATE {BOBS}/Team/Drafts2 (USE (\\Drafts))"), "[USEATTR]").await;
+
+    // Renamed in place with `x`; moved with `k` on the new parent. Ids and
+    // ACLs stay, and the owner is subscribed to the new name too.
+    assert!(tagged_ok(&amy.cmd(&format!("RENAME {BOBS}/Team/New {BOBS}/Team/Old")).await));
+    assert_eq!(folder(&s, "Team/Old/Deep").await, (deep, team_acl.clone()));
+    let subs = s.state.db.subscriptions(bob_id).await.unwrap();
+    assert!(subs.contains(&"Team/New/Deep".to_string()) && subs.contains(&"Team/Old/Deep".to_string()), "{subs:?}");
+    refused(&mut amy, &format!("RENAME {BOBS}/Team/Old {BOBS}/Team/Old/Deep/In"), "Can't move").await;
+    assert!(tagged_ok(&amy.cmd(&format!("RENAME {BOBS}/Team/Old/Deep {BOBS}/Plans/2027/Deep")).await));
+    assert_eq!(folder(&s, "Plans/2027/Deep").await, (deep, team_acl));
+    assert_eq!(folder(&s, "Plans/2027").await.1, folder(&s, "Plans").await.1);
+
+    // Deleting gives the owner their space back.
+    assert!(tagged_ok(&amy.append(&format!("{BOBS}/Plans/2027/Deep"), &msg("gone", "x")).await));
+    assert!(s.state.db.get_account(bob_id).await.unwrap().unwrap().used_bytes > 0);
+    amy.cmd(&format!("SELECT {BOBS}/Plans/2027/Deep")).await;
+    assert!(tagged_ok(&amy.cmd(&format!("DELETE {BOBS}/Plans/2027/Deep")).await));
+    assert_eq!(s.state.db.get_account(bob_id).await.unwrap().unwrap().used_bytes, 0);
+    assert!(amy.cmd("FETCH 1 FLAGS").await.contains("BAD No mailbox selected."));
+    assert!(tagged_ok(&amy.cmd(&format!("DELETE {BOBS}/Team/Old")).await));
+    assert!(tagged_ok(&amy.cmd(&format!("RENAME {BOBS}/Team {BOBS}/Crew")).await), "a top-level folder, in place");
+    assert_eq!(folder(&s, "Crew").await.0, team);
+
+    // One's own account, by its shared name.
+    assert!(tagged_ok(&amy.cmd("CREATE Shared/amy@example.test/Mine/A").await));
+    assert!(tagged_ok(&amy.cmd("RENAME Shared/amy@example.test/Mine/A B").await));
+    assert!(tagged_ok(&amy.cmd("SELECT B").await) && tagged_ok(&amy.cmd("DELETE Shared/amy@example.test/B").await));
+    refused(&mut amy, "DELETE Shared/amy@example.test/INBOX", "INBOX can't").await;
+}
+
+#[tokio::test]
+async fn imap_shared_folders_refuse_what_rights_dont_allow() {
+    let _za = ZA_SERIAL.lock().await;
+    let s = server().await;
+    let mut bob = Imap::login(s.imap, "bob@example.test").await;
+    let mut amy = Imap::login(s.imap, "amy@example.test").await;
+    for c in [
+        "CREATE Team/Secret", "CREATE Team/Open", "CREATE Read", "CREATE Gone (USE (\\Trash))", "CREATE Full", "SETACL Team amy@example.test lrkx", "SETACL Team/Open amy@example.test lrkx", "SETACL Read amy@example.test lr",
+        "SETACL Gone amy@example.test lrswitekx", "SETACL INBOX amy@example.test lrswitekx", "SETACL Full amy@example.test lx",
+    ] {
+        assert!(tagged_ok(&bob.cmd(c).await), "{c}");
+    }
+    bob.append("Full", &msg("kept", "x")).await;
+    let before = folders(&s).await;
+
+    // The top level is the owner's, and a parent has to grant `k`.
+    let nowhere = ["Shared", "Shared/bob@example.test", "Shared/nobody@example.test/X", "Shared/bob@example.test/New", "Shared/bob@example.test/Read/New", "Shared/amy@example.test/Shared/X"];
+    for name in nowhere {
+        refused(&mut amy, &format!("CREATE {name}"), "[NOPERM] You may not create folders there.").await;
+    }
+    // A hidden folder isn't told of: in the way it's a missing right, to
+    // change it isn't there.
+    refused(&mut amy, &format!("CREATE {BOBS}/Team/Secret"), "[NOPERM] You may not create folders there.").await;
+    refused(&mut amy, &format!("CREATE {BOBS}/Team/Secret/In"), "[NOPERM] You may not create folders there.").await;
+    refused(&mut amy, &format!("RENAME {BOBS}/Team/Open {BOBS}/Team/secret"), "[NOPERM]").await;
+    for name in ["Team/Secret", "Nothing"] {
+        refused(&mut amy, &format!("DELETE {BOBS}/{name}"), "[NONEXISTENT] Mailbox doesn't exist.").await;
+        refused(&mut amy, &format!("RENAME {BOBS}/{name} {BOBS}/Team/X"), "[NONEXISTENT] Mailbox doesn't exist.").await;
+    }
+    // All inside goes along, so all of it has to grant `x`.
+    refused(&mut amy, &format!("RENAME {BOBS}/Team {BOBS}/Crew"), "[NOPERM]").await;
+    refused(&mut amy, &format!("DELETE {BOBS}/Team"), "[NOPERM]").await;
+    // No `x`; no `k` on the new parent, nor at the top; the owner's own folders.
+    for (from, to) in [("Read", "Team/Read"), ("Team/Open", "Read/Open"), ("Team/Open", "Open"), ("Gone", "Team/Gone"), ("INBOX", "Team/In")] {
+        refused(&mut amy, &format!("RENAME {BOBS}/{from} {BOBS}/{to}"), "[NOPERM] You may not rename that folder.").await;
+    }
+    for name in ["Read", "Gone", "INBOX", "Full"] {
+        refused(&mut amy, &format!("DELETE {BOBS}/{name}"), "[NOPERM] You may not delete that folder.").await;
+    }
+    // Between accounts, either way.
+    assert!(tagged_ok(&amy.cmd("CREATE Mine").await));
+    refused(&mut amy, &format!("RENAME Mine {BOBS}/Team/Mine"), "[CANNOT]").await;
+    refused(&mut amy, "RENAME Mine Shared/nobody@example.test/Mine", "[CANNOT]").await;
+    refused(&mut amy, &format!("RENAME {BOBS}/Team/Open Open"), "[CANNOT]").await;
+    assert!(tagged_ok(&amy.cmd("SELECT Mine").await));
+
+    // A zero-access owner's folders are theirs alone, as over JMAP.
+    zero_access_account(&s, "bob@example.test", 3).await;
+    refused(&mut amy, &format!("CREATE {BOBS}/Team/X"), "[NOPERM]").await;
+    refused(&mut amy, &format!("DELETE {BOBS}/Team/Open"), "[NONEXISTENT]").await;
+    assert_eq!(folders(&s).await, before);
+}
+
+#[tokio::test]
+async fn imap_create_copies_the_parents_acl_where_its_asked_to() {
+    let _za = ZA_SERIAL.lock().await;
+    let s = server().await;
+    let mut bob = Imap::login(s.imap, "bob@example.test").await;
+    for c in ["CREATE Team", "SETACL Team amy@example.test lrk", "SETACL Team -anyone w", "CREATE Team/Before"] {
+        assert!(tagged_ok(&bob.cmd(c).await), "{c}");
+    }
+    assert_eq!(folder(&s, "Team/Before").await.1, []);
+    settings(&s, |x| x.imap.create_inherits_acl = true).await;
+    let shared = folder(&s, "Team").await.1;
+    bob.append("INBOX", &msg("private", "x")).await;
+    for c in ["CREATE Team/A/B (USE (\\Archive))", "CREATE Alone/In", "RENAME Alone/In Team/C/In", "RENAME INBOX Team/Mail"] {
+        assert!(tagged_ok(&bob.cmd(c).await), "{c}");
+    }
+    for name in ["Team/A", "Team/A/B", "Team/C"] {
+        assert_eq!(folder(&s, name).await.1, shared, "{name}");
+    }
+    // RENAME leaves the ACL of what it moves alone, and the inbox's mail unshared.
+    for name in ["Alone", "Team/C/In", "Team/Mail", "Team/Before"] {
+        assert_eq!(folder(&s, name).await.1, [], "{name}");
+    }
+    zero_access_account(&s, "bob@example.test", 3).await;
+    assert!(tagged_ok(&bob.cmd("CREATE Team/Sealed").await));
+    assert_eq!(folder(&s, "Team/Sealed").await.1, []);
+}
+
+#[tokio::test]
+async fn imap_replies_are_all_in_the_language_asked_for() {
+    let s = server().await;
+    let mut c = Imap::login(s.imap, "bob@example.test").await;
+    c.append("INBOX", &msg("m1", "x")).await;
+    c.cmd("LANGUAGE de").await;
+    let r = c.cmd("SELECT INBOX").await;
+    for l in ["] Erlaubte Markierungen.\r\n", "* OK [UNSEEN 1] Erste ungelesene.\r\n", "] UIDs gültig\r\n", "OK [READ-WRITE] Auswahl abgeschlossen.\r\n"] {
+        assert!(r.contains(l), "{l}: {r}");
+    }
+    // Values and names stay as they are, inside a translated text of their own.
+    assert!(c.cmd("BOGUS").await.ends_with(" BAD Unbekannter Befehl BOGUS.\r\n"));
+    assert!(c.cmd("FETCH 1 (NOPE)").await.ends_with(" BAD Fehler im IMAP-Befehl FETCH: Unbekanntes Abrufattribut NOPE.\r\n"));
+    assert!(c.cmd("SEARCH SINCE").await.ends_with(" BAD Fehler in den Suchkriterien: Suchargument fehlt.\r\n"));
+    c.cmd("LANGUAGE fr").await;
+    assert!(c.cmd("NOTIFY SET (PERSONAL (Bogus))").await.contains(" NO [BADEVENT (MESSAGENEW "));
+    assert!(c.cmd("COPY 1 Nope").await.ends_with(" NO [TRYCREATE] La boîte aux lettres n'existe pas.\r\n"));
+    c.w.write_all(b"i1 IDLE\r\n").await.unwrap();
+    assert_eq!(c.line().await, "+ en attente de changements\r\n");
+    c.w.write_all(b"DONE\r\n").await.unwrap();
+    assert!(c.until("i1").await.ends_with("i1 OK Attente terminée.\r\n"));
+    // CONVERT's errors are in UTF-8 too (RFC 5259 §10, convert-err-descript).
+    c.cmd("LANGUAGE es").await;
+    let r = c.cmd("CONVERT 1 (\"image/png\") BINARY[1]").await;
+    assert!(r.contains("(ERROR \"Esta parte no se puede convertir a ese formato.\" BADPARAMETERS"), "{r}");
+    assert!(c.cmd("LOGOUT").await.contains("* BYE Cerrando la sesión\r\n"));
+}
+
 #[tokio::test]
 async fn imap_filters_annotations_urlauth_binary_and_referrals() {
     let s = server().await;
@@ -739,6 +918,206 @@ async fn etrn_and_odmr_hand_over_waiting_mail() {
     assert_eq!(s.state.db.held_count("odmr:ondemand.test").await.unwrap(), 0);
 }
 
+/// Collects a domain's on-demand mail as Bob: everything sent with the
+/// extensions given. One ATRN at a time per domain, across a process's tests.
+async fn collect(s: &Srv, domain: &str, extensions: &str) -> String {
+    let (r, mut w) = TcpStream::connect(s.odmr).await.unwrap().into_split();
+    let mut r = BufReader::new(r);
+    read(&mut r).await;
+    let t = base64::engine::general_purpose::STANDARD.encode(format!("\0bob@example.test\0{PW}"));
+    for c in ["EHLO c.test", &format!("AUTH PLAIN {t}"), &format!("ATRN {domain}")] {
+        w.write_all(format!("{c}\r\n").as_bytes()).await.unwrap();
+        let a = read(&mut r).await;
+        if a.starts_with("450") {
+            return a;
+        }
+        assert!(a.starts_with('2'), "{c}: {a}");
+    }
+    w.write_all(b"220 c.test ready\r\n").await.unwrap();
+    let (mut got, mut l, mut data) = (String::new(), String::new(), false);
+    while r.read_line(&mut l).await.unwrap_or(0) > 0 {
+        let line = std::mem::take(&mut l);
+        got.push_str(&line);
+        let answer = match line.split([' ', '\r']).next().unwrap() {
+            "." if data => {
+                data = false;
+                "250 OK".to_string()
+            }
+            _ if data => continue,
+            "EHLO" => format!("250-c.test\r\n{extensions}250 8BITMIME"),
+            "DATA" => {
+                data = true;
+                "354 go".into()
+            }
+            _ => "250 OK".into(),
+        };
+        w.write_all(format!("{answer}\r\n").as_bytes()).await.unwrap();
+        if line.starts_with("QUIT") {
+            break;
+        }
+    }
+    got
+}
+
+/// Mail from Bob to Ana's on-demand domain.
+async fn to_ana(s: &Srv, domain: &str, mail: &str, rcpt: &str) {
+    let mut m = Smtp::connect(s.submission).await;
+    m.cmd("EHLO c").await;
+    m.login("bob@example.test").await;
+    for c in [format!("MAIL FROM:<bob@example.test> {mail}"), format!("RCPT TO:<ana@{domain}> {rcpt}")] {
+        let r = m.cmd(&c).await;
+        assert!(r.starts_with("250"), "{c}: {r}");
+    }
+    assert!(m.data("From: bob@example.test\r\nSubject: waiting\r\n\r\nhi").await.starts_with("250"));
+}
+
+#[tokio::test]
+async fn on_demand_mail_keeps_its_dsn_and_deliverby() {
+    let s = server().await;
+    s.state.db.create_domain("asked.test", "odmr", "bob@example.test").await.unwrap();
+    let reports = || async { filed(&s, "bob@example.test", "INBOX").await.into_iter().map(|m| m.1).collect::<Vec<_>>() };
+    let (mail, rcpt) = ("RET=HDRS ENVID=q1 BY=7200;N", "NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;ann@old.test");
+    // A server that takes them does what they ask.
+    to_ana(&s, "asked.test", mail, rcpt).await;
+    let got = collect(&s, "asked.test", "250-DSN\r\n250-DELIVERBY\r\n").await;
+    let line = got.lines().find(|l| l.starts_with("MAIL")).unwrap();
+    let left: i64 = line.split(" BY=").nth(1).unwrap().split(';').next().unwrap().parse().unwrap();
+    assert!((7100..=7200).contains(&left) && line.contains(";N ") && line.contains(" RET=HDRS") && line.contains(" ENVID=q1"), "{line}");
+    assert!(got.contains("RCPT TO:<ana@asked.test> NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;ann@old.test\r\n"), "{got}");
+    assert!(reports().await.is_empty());
+    // For one that doesn't, relaying is what's reported.
+    to_ana(&s, "asked.test", mail, rcpt).await;
+    let got = collect(&s, "asked.test", "").await;
+    assert!(got.contains("MAIL FROM:<bob@example.test>\r\n") && got.contains("RCPT TO:<ana@asked.test>\r\n"), "{got}");
+    let r = reports().await;
+    assert_eq!(r.len(), 1);
+    for part in ["Action: relayed\r\n", "Original-Envelope-Id: q1\r\n", "Original-Recipient: rfc822;ann@old.test\r\n", "Deliver-By-Date: "] {
+        assert!(r[0].contains(part), "{part}: {}", r[0]);
+    }
+    // Nobody asked: no report, as before.
+    to_ana(&s, "asked.test", "", "").await;
+    collect(&s, "asked.test", "").await;
+    assert_eq!(reports().await.len(), 1);
+    // REQUIRETLS (RFC 8689) waits with it too.
+    let raw = b"From: bob@example.test\r\n\r\nhi\r\n";
+    picacho_server::relay::hold_for_peer(&s.state, "odmr:asked.test", "bob@example.test", &["ana@asked.test".to_string()], raw, &Default::default(), true).await.unwrap();
+    assert!(!collect(&s, "asked.test", "").await.contains("DATA"));
+    assert!(reports().await[1].contains("5.7.30 REQUIRETLS"));
+    assert_eq!(s.state.db.held_count("odmr:asked.test").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn held_mails_time_runs_on() {
+    let s = server().await;
+    s.state.db.create_domain("timed.test", "odmr", "bob@example.test").await.unwrap();
+    let reports = || async { filed(&s, "bob@example.test", "INBOX").await.into_iter().map(|m| m.1).collect::<Vec<_>>() };
+    let peer = "odmr:timed.test";
+    let held = || async { s.state.db.held_count(peer).await.unwrap() };
+    let expire = || async { picacho_server::held::expire(&s.state).await.unwrap() };
+    // N: reported late once, and still waiting.
+    to_ana(&s, "timed.test", "BY=-5;N ENVID=late", "").await;
+    to_ana(&s, "timed.test", "BY=-5;N", "NOTIFY=NEVER").await;
+    to_ana(&s, "timed.test", "BY=7200;R", "").await;
+    expire().await;
+    expire().await;
+    let r = reports().await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(r[0].contains("Action: delayed\r\n") && r[0].contains("Status: 4.4.7\r\n") && r[0].contains("Original-Envelope-Id: late\r\n"), "{}", r[0]);
+    assert_eq!(held().await, 3);
+    let got = collect(&s, "timed.test", "250-DELIVERBY\r\n").await;
+    assert_eq!((got.matches(" BY=-").count(), got.matches(";R").count()), (2, 1), "{got}");
+    assert_eq!(held().await, 0);
+
+    // R: returned, and not handed over any more.
+    to_ana(&s, "timed.test", "BY=1;R", "").await;
+    to_ana(&s, "timed.test", "BY=1;R", "NOTIFY=NEVER").await;
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert!(collect(&s, "timed.test", "").await.contains("QUIT"), "nothing to give");
+    assert_eq!(held().await, 0);
+    let r = reports().await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert!(r[1].contains("Action: failed\r\n") && r[1].contains("Status: 5.4.7\r\n"), "{}", r[1]);
+
+    // In a peer's hands when the time passes: not returned meanwhile.
+    to_ana(&s, "timed.test", "BY=1;R", "").await;
+    let q = picacho_server::held::take(&s.state, peer, 10).await.unwrap();
+    assert_eq!(q.len(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert!(picacho_server::held::take(&s.state, peer, 10).await.unwrap().is_empty());
+    assert_eq!((held().await, reports().await.len()), (1, 2));
+    // It never said it took it.
+    sqlx::query("UPDATE queue SET next_attempt = 5 WHERE id = $1").bind(q[0].id).execute(&s.state.db.pool).await.unwrap();
+    expire().await;
+    assert_eq!((held().await, reports().await.len()), (0, 3));
+}
+
+#[tokio::test]
+async fn relay_peers_are_given_dsn_and_name_refused_classes() {
+    let s = server().await;
+    let (_, token) = s.state.db.create_peer("home", &["home.test".to_string()]).await.unwrap();
+    // As a database from before has it.
+    sqlx::query("ALTER TABLE relay_peers DROP COLUMN no_soliciting").execute(&s.state.db.pool).await.unwrap();
+    picacho_server::dbx::migrate(&s.state.db, false).await.unwrap();
+    s.state.db.create_domain("home.test", "peer", "home").await.unwrap();
+    settings(&s, |st| st.relay.accept_downstream = true).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}/api/relay/v1", s.web);
+    let pull = async |query: &str| c.get(format!("{base}/pull{query}")).bearer_auth(&token).send().await.unwrap().json::<Value>().await.unwrap()["messages"].take();
+    let ack = async |body: Value| assert_eq!(c.post(format!("{base}/ack")).bearer_auth(&token).json(&body).send().await.unwrap().json::<Value>().await.unwrap()["acknowledged"], 1);
+    let reports = || async { filed(&s, "bob@example.test", "INBOX").await.into_iter().map(|m| m.1).collect::<Vec<_>>() };
+    let submit = async |mail: &str, rcpt: &str| {
+        let mut m = Smtp::connect(s.submission).await;
+        m.cmd("EHLO c").await;
+        m.login("bob@example.test").await;
+        for c in [format!("MAIL FROM:<bob@example.test> {mail}"), format!("RCPT TO:<ana@home.test> {rcpt}"), "RCPT TO:<amy@example.test> NOTIFY=FAILURE".into()] {
+            assert!(m.cmd(&c).await.starts_with("250"), "{c}");
+        }
+        assert!(m.data("From: bob@example.test\r\nSubject: hi\r\n\r\nhi").await.starts_with("250"));
+    };
+    submit("ENVID=q1 BY=7200;R", "NOTIFY=SUCCESS").await;
+    let m = pull("").await;
+    assert_eq!((&m[0]["dsn"]["envid"], &m[0]["dsn"]["rcpts"]), (&json!("q1"), &json!({"ana@home.test": {"notify": "SUCCESS"}})), "and nobody else's address: {m}");
+    assert!((m[0]["dsn"]["by"].as_i64().unwrap() - picacho_server::util::now() - 7200).abs() < 30);
+    // A peer that doesn't say it does what's asked is one without DSN.
+    ack(json!({"ids": [m[0]["id"]]})).await;
+    let r = reports().await;
+    assert!(r.len() == 1 && r[0].contains("Action: relayed\r\n") && r[0].contains("Final-Recipient: rfc822; ana@home.test\r\n") && !r[0].contains("amy@"), "{r:?}");
+    submit("", "NOTIFY=SUCCESS").await;
+    ack(json!({"ids": [pull("").await[0]["id"]], "dsn": true})).await;
+    assert_eq!(reports().await.len(), 1, "the peer reports it");
+    submit("BY=7200;RT", "").await;
+    ack(json!({"ids": [pull("").await[0]["id"]], "dsn": true})).await;
+    assert_eq!(reports().await.len(), 2, "traced");
+
+    // The classes it refuses (RFC 3865) are refused here for it.
+    let mut m = Smtp::connect(s.smtp).await;
+    m.cmd("EHLO far.test").await;
+    let ad = "From: x@far.test\r\nSolicitation: net.example:ADV\r\n\r\nbuy";
+    assert!(send(&mut m, "x@far.test", "ana@home.test", ad).await.starts_with("250"), "none yet");
+    assert_eq!(pull("?no_soliciting=org.example:X,net.example:ADV").await.as_array().unwrap().len(), 1);
+    let r = send(&mut m, "x@far.test", "ana@home.test", ad).await;
+    assert!(r.starts_with("550 5.7.1 ") && r.ends_with(" SOLICIT=net.example:ADV\r\n"), "{r}");
+    assert!(m.cmd("MAIL FROM:<x@far.test> SOLICIT=NET.example:adv").await.starts_with("250"));
+    let r = m.cmd("RCPT TO:<ana@home.test>").await;
+    assert!(r.starts_with("550 5.7.1 ") && r.ends_with(" SOLICIT=NET.example:adv\r\n"), "{r}");
+    assert!(m.cmd("RCPT TO:<bob@example.test>").await.starts_with("250"), "others here take it");
+    m.cmd("RSET").await;
+    // One answer for both: accepted, and the peer reports it.
+    assert!(m.cmd("MAIL FROM:<x@far.test>").await.starts_with("250"));
+    for to in ["ana@home.test", "bob@example.test"] {
+        assert!(m.cmd(&format!("RCPT TO:<{to}>")).await.starts_with("250"));
+    }
+    assert!(m.data(ad).await.starts_with("250"));
+    let r = picacho_server::cloudflare::ingest(&s.state, "x@far.test", "ana@home.test", ad.as_bytes()).await.unwrap();
+    assert!(matches!(r, picacho_server::cloudflare::Ingested::Rejected(why) if why.contains("SOLICIT=net.example:ADV")));
+    // Malformed lists and peers that name none refuse nothing.
+    for query in ["?no_soliciting=a,,b", ""] {
+        pull("?no_soliciting=net.example:ADV").await;
+        pull(query).await;
+        assert!(send(&mut m, "x@far.test", "ana@home.test", ad).await.starts_with("250"), "{query}");
+    }
+}
+
 // ------------------------------------------------------------ JMAP
 
 struct Jmap {
@@ -907,7 +1286,7 @@ async fn calendar_changes_are_pushed_over_webdav() {
     let ns = "https://bitfire.at/webdav-push";
     let r = dav("PROPFIND", bob, cal.clone(), &[("Depth", "0")], format!("<D:propfind xmlns:D=\"DAV:\" xmlns:P=\"{ns}\"><D:prop><P:transports/><P:topic/><P:supported-triggers/></D:prop></D:propfind>")).await;
     let props = r.text().await.unwrap();
-    assert!(props.contains("web-push") && props.contains("p256ecdsa") && props.contains("content-update") && !props.contains("404"), "{props}");
+    assert!(props.contains("web-push") && props.contains("p256ecdsa") && props.contains("content-update") && !props.contains(" 404 "), "{props}");
     let topic = props.split("topic>").nth(1).unwrap().split('<').next().unwrap().to_string();
     let r = dav("OPTIONS", bob, cal.clone(), &[], String::new()).await;
     assert!(r.headers()["dav"].to_str().unwrap().contains("webdav-push"));
@@ -1664,6 +2043,14 @@ async fn dav_sharing_acl_and_discovery() {
     assert_eq!(st, 403);
     let (st, b) = http(&s, amy, "REPORT", &format!("/dav/calendars/{bob}/default/"), "1", "application/xml", "<C:free-busy-query xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range start=\"20261124T000000Z\" end=\"20261125T000000Z\"/></C:free-busy-query>").await;
     assert!(st == 200 && b.contains("FREEBUSY:20261124T090000Z/20261124T100000Z"), "{b}");
+    // Nothing else passes by naming that report.
+    for name in ["calendar-query", "calendar-multiget"] {
+        let sly = format!("<C:{name} xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:D=\"DAV:\"><!-- free-busy-query --><D:prop><C:calendar-data/></D:prop><D:href>/dav/calendars/{bob}/default/e1.ics</D:href><C:filter><C:comp-filter name=\"VCALENDAR\"/></C:filter></C:{name}>");
+        let (st, b) = http(&s, amy, "REPORT", &format!("/dav/calendars/{bob}/default/"), "1", "application/xml", &sly).await;
+        assert!(st == 403 && !b.contains("VEVENT"), "{name}: {b}");
+    }
+    let (_, b) = http(&s, amy, "PROPFIND", &format!("/dav/calendars/{bob}/default/"), "1", "application/xml", "<D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><C:calendar-data/></D:prop></D:propfind>").await;
+    assert!(!b.contains("VEVENT"), "{b}");
     // Unshared.
     http(&s, bob, "ACL", &format!("/dav/calendars/{bob}/default/"), "", "application/xml", "<D:acl xmlns:D=\"DAV:\"/>").await;
     let (st, _) = http(&s, amy, "REPORT", &format!("/dav/calendars/{bob}/default/"), "1", "application/xml", "<C:free-busy-query xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range start=\"20261124T000000Z\" end=\"20261125T000000Z\"/></C:free-busy-query>").await;
@@ -2022,7 +2409,7 @@ async fn dav_bindings_keep_one_resource_id_across_listings_reports_and_sync() {
     // sync-collection: the new member, in the calendar it was bound into only.
     let (b, t) = sync(cal("work"), work_tok).await;
     let r = response_for(&b, &also).unwrap_or_else(|| panic!("{b}"));
-    assert!(!r.contains("404") && resource_id_in(r) == rid, "{b}");
+    assert!(!r.contains(" 404 ") && resource_id_in(r) == rid, "{b}");
     work_tok = t;
     let (b, t) = sync(cal("default"), default_tok).await;
     assert!(response_for(&b, &home_e1).is_none(), "nothing changed there: {b}");
@@ -2128,6 +2515,14 @@ async fn dav_jcal_jcard_timezones_rscale_and_availability() {
     assert!(b.contains("cny.ics"), "2027's Chinese New Year is 6 February: {b}");
     let (_, b) = http(&s, bob, "REPORT", &format!("/dav/calendars/{bob}/default/"), "1", "application/xml", &q("20270129T000000Z", "20270130T000000Z")).await;
     assert!(!b.contains("cny.ics"), "{b}");
+    // A daily rule in a month of its own calendar: Ramadan 1447.
+    let fast = cny.replace("UID:cny", "UID:fast").replace("DATE:20250129", "DATE:20260218").replace("RSCALE=CHINESE;FREQ=YEARLY", "RSCALE=ISLAMIC-UMALQURA;FREQ=DAILY;BYMONTH=9");
+    let (st, b) = http(&s, bob, "PUT", &format!("/dav/calendars/{bob}/default/fast.ics"), "", "text/calendar", &fast).await;
+    assert_eq!(st, 201, "{b}");
+    for (from, to, there) in [("20260301T000000Z", "20260302T000000Z", true), ("20260325T000000Z", "20260326T000000Z", false), ("20260901T000000Z", "20260930T000000Z", false), ("20270215T000000Z", "20270216T000000Z", true)] {
+        let (_, b) = http(&s, bob, "REPORT", &format!("/dav/calendars/{bob}/default/"), "1", "application/xml", &q(from, to)).await;
+        assert_eq!(b.contains("fast.ics"), there, "{from} {b}");
+    }
     let bad = cny.replace("CHINESE", "KLINGON").replace("UID:cny", "UID:k");
     let (st, b) = http(&s, bob, "PUT", &format!("/dav/calendars/{bob}/default/k.ics"), "", "text/calendar", &bad).await;
     assert!(st == 403 && b.contains("supported-rscale"), "{b}");
@@ -3364,7 +3759,7 @@ async fn jmap_collection_properties_are_kept_on_the_dav_collection() {
     let pp = "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop><C:default-alarm-vevent-date>BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=START:-PT15H\r\nDESCRIPTION:Event reminder\r\nEND:VALARM\r\n</C:default-alarm-vevent-date><C:schedule-calendar-transp><C:opaque/></C:schedule-calendar-transp><C:calendar-timezone-id>America/New_York</C:calendar-timezone-id></D:prop></D:set></D:propertyupdate>";
     let (st2, body) = http(&s, "bob@example.test", "PROPPATCH", &href, "0", "application/xml", pp).await;
     assert_eq!(st2, 207);
-    assert!(!body.contains("403") && !body.contains("424"), "{body}");
+    assert!(!body.contains(" 403 ") && !body.contains(" 424 "), "{body}");
     let ch = bob.one("Calendar/changes", json!({"sinceState": st})).await;
     assert_eq!(ch["updated"], json!([work]), "{ch}");
     let c = get(work.clone(), "Calendar").await;
@@ -3975,6 +4370,180 @@ async fn in_account(j: &Jmap, method: &str, acc: &str, mut args: Value) -> Value
     args["accountId"] = json!(acc);
     let r = j.call(json!([[method, args, "0"]])).await;
     r[0].clone()
+}
+
+/// Occurrences as events of their own (draft-ietf-jmap-calendars 5.11):
+/// listed, read, changed, left out and copied by ids that say which.
+#[tokio::test]
+async fn calendar_event_query_expands_recurrences() {
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, session) = Jmap::new(&s, bob).await;
+    let caps = &session["accounts"][&j.account]["accountCapabilities"]["urn:ietf:params:jmap:calendars"];
+    assert_eq!(caps["maxExpandedQueryDuration"], "P400D");
+    let r = j
+        .one("CalendarEvent/set", json!({"create": {
+            "team": {"@type": "Event", "uid": "team", "title": "Team", "start": "2026-10-12T09:00:00", "timeZone": "Europe/Berlin", "duration": "PT1H",
+                "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "count": 5}],
+                "recurrenceOverrides": {"2026-10-19T09:00:00": {"start": "2026-10-20T10:00:00", "title": "Team, moved"}, "2026-10-26T09:00:00": {"excluded": true}}},
+            "lunch": {"@type": "Event", "uid": "lunch", "title": "Lunch", "start": "2026-10-13T12:00:00", "timeZone": "Etc/UTC", "duration": "PT1H"},
+            "day": {"@type": "Event", "uid": "day", "title": "Holiday", "start": "2026-11-01T00:00:00", "duration": "P1D", "showWithoutTime": true, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "yearly"}]}}}))
+        .await;
+    let id = |k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let (team, lunch, day) = (id("team"), id("lunch"), id("day"));
+    let one = |at: &str| format!("{team}-{at}");
+    let range = json!({"after": "2026-10-01T00:00:00", "before": "2026-12-01T00:00:00"});
+    let query = |more: Value| {
+        let mut args = json!({"expandRecurrences": true, "filter": range});
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        args
+    };
+    let all = [one("20261012T090000"), lunch.clone(), one("20261019T090000"), format!("{day}-20261101T000000"), one("20261102T090000"), one("20261109T090000")];
+    let q = j.one("CalendarEvent/query", query(json!({"calculateTotal": true}))).await;
+    assert_eq!((q["ids"].clone(), q["total"].clone(), q["canCalculateChanges"].clone()), (json!(all), json!(6), json!(false)), "{q}");
+    // As before without it.
+    let q = j.one("CalendarEvent/query", json!({"filter": range})).await;
+    assert_eq!((q["ids"].as_array().unwrap().len(), q["canCalculateChanges"].clone()), (3, json!(true)), "{q}");
+
+    // Paging, anchors and sorting go by the occurrences.
+    let q = j.one("CalendarEvent/query", query(json!({"position": 1, "limit": 2}))).await;
+    assert_eq!(q["ids"], json!(all[1..3]), "{q}");
+    let q = j.one("CalendarEvent/query", query(json!({"anchor": all[4], "anchorOffset": -1, "limit": 2}))).await;
+    assert_eq!((q["ids"].clone(), q["position"].clone()), (json!(all[3..5]), json!(3)), "{q}");
+    let q = j.one("CalendarEvent/query", query(json!({"sort": [{"property": "uid"}, {"property": "recurrenceId", "isAscending": false}]}))).await;
+    assert_eq!(q["ids"], json!([all[3], all[1], all[5], all[4], all[2], all[0]]), "{q}");
+    // A filter is about each occurrence.
+    let q = j.one("CalendarEvent/query", query(json!({"filter": {"after": "2026-10-01T00:00:00", "before": "2026-12-01T00:00:00", "title": "moved"}}))).await;
+    assert_eq!(q["ids"], json!([all[2]]), "{q}");
+    let q = j.one("CalendarEvent/query", query(json!({"filter": {"after": "2026-10-19T00:00:00", "before": "2026-10-20T00:00:00"}}))).await;
+    assert_eq!(q["ids"], json!([]), "it moved to the next day: {q}");
+    // Times in the zone asked for: 09:00 in Berlin is 20:00 in Auckland.
+    for (before, n) in [("2026-10-12T20:00:00", 0), ("2026-10-12T20:00:01", 1)] {
+        let q = j.one("CalendarEvent/query", query(json!({"timeZone": "Pacific/Auckland", "filter": {"after": "2026-10-12T00:00:00", "before": before}}))).await;
+        assert_eq!(q["ids"].as_array().unwrap().len(), n, "{before} {q}");
+    }
+    // An all-day event is that day wherever one is.
+    let q = j.one("CalendarEvent/query", query(json!({"timeZone": "Pacific/Auckland", "filter": {"after": "2026-11-01T00:00:00", "before": "2026-11-01T01:00:00"}}))).await;
+    assert_eq!(q["ids"], json!([all[3]]), "{q}");
+
+    // What can't be asked.
+    let refused = async |args: Value| j.call(json!([["CalendarEvent/query", {"accountId": j.account, "expandRecurrences": true, "filter": args["filter"], "timeZone": args["timeZone"], "sort": args["sort"]}, "0"]])).await[0][1]["type"].clone();
+    for filter in [json!(null), json!({"after": "2026-10-01T00:00:00"}), json!({"after": "2026-10-01T00:00:00", "before": "soon"}), json!({"operator": "AND", "conditions": [range]})] {
+        assert_eq!(refused(json!({"filter": filter})).await, "invalidArguments", "{filter}");
+    }
+    assert_eq!(refused(json!({"filter": range, "timeZone": "Mars/Olympus"})).await, "invalidArguments");
+    assert_eq!(refused(json!({"filter": range, "sort": [{"property": "mood"}]})).await, "unsupportedSort");
+    assert_eq!(refused(json!({"filter": {"after": "2026-01-01T00:00:00", "before": "2027-02-05T00:00:00"}})).await, Value::Null, "400 days");
+    assert_eq!(refused(json!({"filter": {"after": "2026-01-01T00:00:00", "before": "2027-02-05T00:00:01"}})).await, "expandDurationTooLarge");
+    let r = j.call(json!([["CalendarEvent/queryChanges", {"accountId": j.account, "expandRecurrences": true, "filter": range, "sinceQueryState": q["queryState"]}, "0"]])).await;
+    assert_eq!(r[0][1]["type"], "cannotCalculateChanges", "{}", r[0]);
+
+    // Read: the override in place, and nothing that repeats.
+    let g = j.one("CalendarEvent/get", json!({"ids": [all[2], all[4], one("20261026T090000"), one("20261103T090000"), "v999999-20261103T090000", all[2]]})).await;
+    let moved = &g["list"][0];
+    assert_eq!((moved["title"].clone(), moved["start"].clone(), moved["recurrenceId"].clone(), moved["recurrenceIdTimeZone"].clone(), moved["baseEventId"].clone(), moved["id"].clone()),
+        (json!("Team, moved"), json!("2026-10-20T10:00:00"), json!("2026-10-19T09:00:00"), json!("Europe/Berlin"), json!(team), json!(all[2])), "{g}");
+    assert_eq!((g["list"][1]["title"].clone(), g["list"][1]["start"].clone(), g["list"].as_array().unwrap().len()), (json!("Team"), json!("2026-11-02T09:00:00"), 3), "{g}");
+    assert!(g["list"].as_array().unwrap().iter().all(|e| e.get("recurrenceRules").is_none() && e.get("recurrenceOverrides").is_none()), "{g}");
+    assert_eq!(g["notFound"], json!([one("20261026T090000"), one("20261103T090000"), "v999999-20261103T090000"]), "{g}");
+    let g = j.one("CalendarEvent/get", json!({"ids": [all[4]], "properties": ["title", "recurrenceRule", "recurrenceOverrides"]})).await;
+    assert_eq!(g["list"], json!([{"id": all[4], "title": "Team", "recurrenceRule": null, "recurrenceOverrides": null}]), "{g}");
+
+    // Changed: an override on the series, which CalDAV sees too.
+    let state = g["state"].clone();
+    let r = j.one("CalendarEvent/set", json!({"update": {&all[4]: {"title": "Offsite", "duration": "PT3H", "recurrenceId": "2026-11-02T09:00:00"}}})).await;
+    assert!(r["updated"].get(&all[4]).is_some(), "{r}");
+    let g = j.one("CalendarEvent/get", json!({"ids": [&team, all[4], all[5]]})).await;
+    assert_eq!(g["list"][0]["recurrenceOverrides"]["2026-11-02T09:00:00"], json!({"title": "Offsite", "duration": "PT3H"}), "{g}");
+    assert_eq!((g["list"][0]["title"].clone(), g["list"][1]["title"].clone(), g["list"][2]["title"].clone()), (json!("Team"), json!("Offsite"), json!("Team")), "{g}");
+    let (_, ics) = http(&s, bob, "GET", &format!("/dav/calendars/{bob}/default/team.ics"), "", "", "").await;
+    assert!(ics.contains("RECURRENCE-ID;TZID=Europe/Berlin:20261102T090000") && ics.contains("SUMMARY:Offsite"), "{ics}");
+    // Only the series is in /changes.
+    let c = j.one("CalendarEvent/changes", json!({"sinceState": state})).await;
+    // (An event changed within the second it was made counts as created.)
+    let told: Vec<&Value> = c["created"].as_array().into_iter().chain(c["updated"].as_array()).flatten().collect();
+    assert_eq!(told, [&json!(team)], "{c}");
+    // What one occurrence can't have for itself, and one there isn't.
+    let r = j.one("CalendarEvent/set", json!({"update": {
+        &all[5]: {"uid": "other", "calendarIds": {}, "recurrenceRules": [{"frequency": "daily"}]}, &all[0]: {"title/x": 1}, one("20261026T090000"): {"title": "Back"}}})).await;
+    let mut bad: Vec<&str> = r["notUpdated"][&all[5]]["properties"].as_array().unwrap_or_else(|| panic!("{r}")).iter().filter_map(|p| p.as_str()).collect();
+    bad.sort_unstable();
+    assert_eq!(bad, ["calendarIds", "recurrenceRules", "uid"], "{r}");
+    assert_eq!(r["notUpdated"][one("20261026T090000")]["type"], "notFound", "{r}");
+
+    // Copied: an event of its own.
+    let r = j.one("CalendarEvent/copy", json!({"fromAccountId": j.account, "create": {"c": {"id": all[4]}}})).await;
+    let copy = r["created"]["c"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let g = j.one("CalendarEvent/get", json!({"ids": [copy]})).await;
+    assert_eq!((g["list"][0]["title"].clone(), g["list"][0]["start"].clone(), g["list"][0].get("recurrenceRules")), (json!("Offsite"), json!("2026-11-02T09:00:00"), None), "{g}");
+
+    // Taken out: the others stay.
+    let r = j.one("CalendarEvent/set", json!({"destroy": [all[0], all[4], all[0]]})).await;
+    assert_eq!((r["destroyed"].clone(), r["notDestroyed"][&all[0]]["type"].clone()), (json!([all[0], all[4]]), json!("notFound")), "{r}");
+    let q = j.one("CalendarEvent/query", query(json!({"filter": {"after": "2026-10-01T00:00:00", "before": "2026-12-01T00:00:00", "uid": "team"}}))).await;
+    assert_eq!(q["ids"], json!([all[2], all[5]]), "{q}");
+    let (_, ics) = http(&s, bob, "GET", &format!("/dav/calendars/{bob}/default/team.ics"), "", "", "").await;
+    assert!(ics.contains("EXDATE;TZID=Europe/Berlin:20261102T090000") && !ics.contains("SUMMARY:Offsite"), "{ics}");
+
+    // More than can be listed isn't a short list.
+    let busy = EVENT.replace("UID:e1", "UID:secs").replace("DTSTART:20261124T090000Z", "DTSTART:20261124T090000Z\r\nRRULE:FREQ=SECONDLY");
+    assert_eq!(http(&s, bob, "PUT", &format!("/dav/calendars/{bob}/default/secs.ics"), "", "text/calendar", &busy).await.0, 201);
+    assert_eq!(refused(json!({"filter": range})).await, "cannotCalculateOccurrences");
+    assert_eq!(refused(json!({"filter": {"after": "2026-10-01T00:00:00", "before": "2026-12-01T00:00:00", "uid": "team"}})).await, Value::Null, "nothing to do with the question");
+}
+
+/// Occurrences in another's calendar: what the grant allows.
+#[tokio::test]
+async fn occurrences_in_a_shared_calendar() {
+    let s = server().await;
+    let (amy, _) = Jmap::new(&s, "amy@example.test").await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let pb = format!("P{}", s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id);
+    let read = json!({"mayReadFreeBusy": true, "mayReadItems": true});
+    let write = json!({"mayReadFreeBusy": true, "mayReadItems": true, "mayWriteAll": true, "mayWriteOwn": true, "mayUpdatePrivate": true, "mayRSVP": true});
+    let r = amy.one("Calendar/set", json!({"create": {"r": {"name": "Team", "shareWith": {&pb: read}}, "w": {"name": "Rota", "shareWith": {&pb: write}}, "p": {"name": "Private"}}})).await;
+    let cal = |k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let daily = |k: &str| json!({"@type": "Event", "uid": k, "title": k, "start": "2026-12-01T09:00:00", "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {cal(k): true}, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 3}]});
+    let made = amy.one("CalendarEvent/set", json!({"create": {"r": daily("r"), "w": daily("w"), "p": daily("p")}})).await;
+    let second = |k: &str| format!("{}-20261202T090000", made["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{made}")));
+    let acc = amy.account.clone();
+    let q = in_account(&bob, "CalendarEvent/query", &acc, json!({"expandRecurrences": true, "filter": {"after": "2026-12-02T00:00:00", "before": "2026-12-03T00:00:00"}, "sort": [{"property": "uid"}]})).await;
+    assert_eq!(q[1]["ids"], json!([second("r"), second("w")]), "{q}");
+    let g = in_account(&bob, "CalendarEvent/get", &acc, json!({"ids": [second("r"), second("p")]})).await;
+    assert_eq!((g[1]["list"][0]["title"].clone(), g[1]["notFound"].clone()), (json!("r"), json!([second("p")])), "{g}");
+    let r = in_account(&bob, "CalendarEvent/set", &acc, json!({"update": {second("r"): {"title": "x"}, second("w"): {"title": "Bob's"}, second("p"): {"title": "x"}}})).await;
+    assert_eq!((r[1]["notUpdated"][second("r")]["type"].clone(), r[1]["notUpdated"][second("p")]["type"].clone()), (json!("forbidden"), json!("notFound")), "{r}");
+    assert!(r[1]["updated"].get(second("w")).is_some(), "{r}");
+    let r = in_account(&bob, "CalendarEvent/set", &acc, json!({"destroy": [second("r"), second("w"), second("p")]})).await;
+    assert_eq!((r[1]["destroyed"].clone(), r[1]["notDestroyed"][second("r")]["type"].clone(), r[1]["notDestroyed"][second("p")]["type"].clone()), (json!([second("w")]), json!("forbidden"), json!("notFound")), "{r}");
+    let g = amy.one("CalendarEvent/get", json!({"ids": [second("r"), second("w"), second("p")]})).await;
+    assert_eq!((g["list"].as_array().unwrap().len(), g["list"][0]["title"].clone(), g["notFound"].clone()), (2, json!("r"), json!([second("w")])), "{g}");
+}
+
+/// JSContact's component order goes to CardDAV as JSCOMPS (RFC 9555 3.3.1)
+/// and back, and not past another app's edit it no longer fits.
+#[tokio::test]
+async fn contact_component_order_over_carddav() {
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let name = json!({"components": [{"kind": "surname", "value": "Nagy"}, {"kind": "separator", "value": " "}, {"kind": "given", "value": "Anna"}, {"kind": "generation", "value": "II"}], "defaultSeparator": ", ", "isOrdered": true});
+    let r = j.one("ContactCard/set", json!({"create": {"c": {"@type": "Card", "version": "1.0", "uid": "nagy", "name": name}}})).await;
+    let id = r["created"]["c"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let path = format!("/dav/addressbooks/{bob}/contacts/nagy.vcf");
+    let (st, vcf) = http(&s, bob, "GET", &path, "", "", "").await;
+    let line = "N;JSCOMPS=\"s,\\, ;0;s, ;1;6\":Nagy;Anna;;;II;;II";
+    assert!(st == 200 && vcf.replace("\r\n ", "").contains(line) && vcf.contains("FN;DERIVED=TRUE:Nagy Anna\\, II"), "{vcf}");
+    let read = async || j.one("ContactCard/get", json!({"ids": [&id]})).await["list"][0]["name"].clone();
+    let same = |got: &Value| ["components", "defaultSeparator", "isOrdered"].iter().all(|k| got[k] == name[k]);
+    assert!(same(&read().await), "{}", read().await);
+    // Put back as it was, then with a middle name the order knows nothing of.
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &vcf).await.0, 204);
+    assert!(same(&read().await), "{}", read().await);
+    let edited = vcf.replace("\r\n ", "").replace(":Nagy;Anna;;", ":Nagy;Anna;Mária;");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &edited).await.0, 204);
+    let got = read().await;
+    assert!(got.get("isOrdered").is_none() && got.get("defaultSeparator").is_none() && got["components"].as_array().unwrap().len() == 4, "{got}");
 }
 
 #[tokio::test]

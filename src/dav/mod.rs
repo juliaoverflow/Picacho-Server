@@ -34,8 +34,12 @@ pub mod itip;
 pub mod jcal;
 pub mod jscal;
 mod directory;
+pub(crate) mod file_share;
+mod link_folder;
+mod link_password;
 pub mod links;
 pub(crate) mod locks;
+pub(crate) mod manage;
 mod ocs;
 mod order;
 pub(crate) mod participant;
@@ -43,9 +47,11 @@ mod props;
 mod proxy;
 pub mod push;
 pub(crate) mod recurrence;
+pub(crate) mod replace;
 mod report;
 mod schedule;
 pub mod share;
+pub(crate) mod symlink;
 pub mod tzdist;
 pub mod tzrules;
 
@@ -735,8 +741,8 @@ pub enum Target {
     Principal(String),
     /// One of a principal's delegate groups (proxy.rs): the writing one or not.
     Proxy(String, bool),
-    /// A principal's invitations (invites.rs), or one of them.
-    Notifications(String, Option<i64>),
+    /// A principal's notifications (invites.rs), or one of them.
+    Notifications(String, Option<invites::NoteId>),
     /// A user's section root listing (e.g. /dav/calendars/) without a user.
     SectionRoot(String),
     /// (user, node path like "calendars/default/x.ics")
@@ -1041,8 +1047,7 @@ fn options(state: &State) -> Response {
     r
 }
 
-/// Whether `path` is in the files section, which none of the identity
-/// provider's scopes cover: its tokens aren't offered there.
+/// Whether `path` is in the files section, which has scopes of its own.
 fn in_files(path: &str) -> bool {
     match target(path) {
         Some(Target::SectionRoot(s)) => s == "files",
@@ -1052,6 +1057,10 @@ fn in_files(path: &str) -> bool {
 }
 
 async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request<Body>) -> Response {
+    crate::za_dav_shares::scoped(answer(state, peer, req)).await
+}
+
+async fn answer(state: State, peer: SocketAddr, req: Request<Body>) -> Response {
     crate::metrics::DAV_REQUESTS.inc();
     if !state.settings().dav.enabled {
         return empty(StatusCode::NOT_FOUND);
@@ -1067,13 +1076,16 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     let (principal, mut read_only, grant) = match authenticate(&state, &headers, peer, &cert).await {
         Ok(p) => p,
         Err(mut r) => {
-            if r.status() == StatusCode::UNAUTHORIZED && !in_files(&path) {
+            if r.status() == StatusCode::UNAUTHORIZED {
                 let bearer = header_str(&headers, "authorization").is_some_and(|v| v.starts_with("Bearer "));
-                crate::resource::offer(&state, &crate::jmap::base_url(&state, &headers), bearer.then_some("invalid_token"), &mut r);
+                crate::resource::offer(&state, &crate::jmap::base_url(&state, &headers), bearer.then_some("invalid_token"), in_files(&path), &mut r);
             }
             return r;
         }
     };
+    if grant.is_none() {
+        crate::za_dav_shares::signed_in_with_password();
+    }
     let base = crate::jmap::base_url(&state, &headers);
     let max = state.settings().dav.max_resource_bytes as usize;
     let body = match axum::body::to_bytes(req.into_body(), max).await {
@@ -1196,18 +1208,37 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
             empty(StatusCode::INTERNAL_SERVER_ERROR)
         });
     }
+    let mut managing = false;
     if let Target::Node(u, p) = &t {
         if u != &ctx.principal.username {
             let Ok(Some(owner)) = ctx.state.db.dav_principal(u).await else { return empty(StatusCode::NOT_FOUND) };
+            if let Err(e) = crate::za_dav_shares::enter(&ctx.state, &owner, &ctx.principal).await {
+                tracing::warn!("dav sharing: {e:#}");
+                return empty(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            managing = manage::request(&ctx.state, &owner, &ctx.principal, method.as_str(), p, invites::shares(&t, &headers)).await;
+            // Folders have rules of their own (src/dav/file_share.rs).
+            let files = file_share::in_files(p);
             let access = match share::access(&ctx.state, &owner, &ctx.principal, p).await {
                 Ok(Some(a)) => a,
+                // Nothing is there yet to have access to.
+                Ok(None) if managing && matches!(method.as_str(), "MKCALENDAR" | "MKCOL") => share::Access::ReadWrite,
                 Ok(None) => return empty(StatusCode::FORBIDDEN),
                 Err(e) => {
                     tracing::warn!("dav sharing: {e:#}");
                     return empty(StatusCode::INTERNAL_SERVER_ERROR);
                 }
             };
-            if method == Method::DELETE && p.split('/').count() == 2 {
+            if files {
+                match file_share::enter(&ctx, &owner, u, p, access, method.as_str(), &headers).await {
+                    Ok(None) => {}
+                    Ok(Some(r)) => return r,
+                    Err(e) => {
+                        tracing::warn!("dav sharing: {e:#}");
+                        return empty(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                }
+            } else if method == Method::DELETE && p.split('/').count() == 2 {
                 match invites::leave(&ctx.state, &ctx.principal, &owner, p).await {
                     Ok(Some(r)) => return r,
                     Ok(None) => {}
@@ -1217,11 +1248,19 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
                     }
                 }
             }
-            if !share::allowed(method.as_str(), p, access, &body) {
+            if !managing && !files && !share::allowed(method.as_str(), p, access, &body) {
                 return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
             }
-            if matches!(method.as_str(), "COPY" | "MOVE") {
+            if !files && matches!(method.as_str(), "COPY" | "MOVE") {
                 return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
+            }
+            match crate::za_dav_shares::refused(&ctx.state, &owner, p, method.as_str(), &query).await {
+                Ok(false) => {}
+                Ok(true) => return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges"),
+                Err(e) => {
+                    tracing::warn!("dav sharing: {e:#}");
+                    return empty(StatusCode::INTERNAL_SERVER_ERROR);
+                }
             }
             let me = std::mem::replace(&mut ctx.principal, owner);
             ctx.me = Some(me);
@@ -1274,6 +1313,14 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
         q.done(&ctx.state).await;
     }
     let done = r.as_ref().is_ok_and(|r| r.status().is_success());
+    if managing && done {
+        let did = match method.as_str() {
+            "DELETE" => "deleted",
+            "ACL" | "POST" => "changed who shares",
+            _ => "made",
+        };
+        manage::note(&ctx.state, &ctx.principal.username, &ctx.me().username, did);
+    }
     if let Some(p) = position.filter(|_| done) {
         if let Err(e) = p.place(&ctx).await {
             tracing::warn!("dav position: {e:#}");
@@ -1415,6 +1462,11 @@ pub mod store {
     /// with exactly `props`. Err(reason) when it's larger than a resource
     /// may be (`TOO_LARGE`), or doesn't fit the quota.
     pub async fn put_file(state: &State, p: &Principal, path: &str, ctype: &str, body: &[u8], props: &Map<String, Value>) -> Result<std::result::Result<Node, String>> {
+        put_kind(state, p, path, "", ctype, body, props).await
+    }
+
+    /// `put_file` for a node of `kind`: a file, or a symbolic link.
+    pub(crate) async fn put_kind(state: &State, p: &Principal, path: &str, kind: &str, ctype: &str, body: &[u8], props: &Map<String, Value>) -> Result<std::result::Result<Node, String>> {
         if body.len() as u64 > state.settings().dav.max_resource_bytes {
             return Ok(Err(TOO_LARGE.into()));
         }
@@ -1425,7 +1477,7 @@ pub mod store {
             return Ok(Err("overQuota".into()));
         }
         let key = write_blob(state, p.id, "files", path, body).await?;
-        state.db.dav_put(p.id, &NewNode { path, collection: false, kind: "", blob: &key, size: body.len() as i64, etag: &etag_of(body), ctype, props, uid: "", comp: "", dtstart: None, dtend: None }).await?;
+        state.db.dav_put(p.id, &NewNode { path, collection: false, kind, blob: &key, size: body.len() as i64, etag: &etag_of(body), ctype, props, uid: "", comp: "", dtstart: None, dtend: None }).await?;
         if let Some(old) = &existing {
             delete_blob(state, "files", &old.blob).await;
         }
@@ -1535,6 +1587,7 @@ pub async fn read_blob(state: &State, n: &Node) -> Result<Vec<u8>> {
     // Zero-access accounts' objects open only with their keys in memory.
     if crate::za::is_sealed_dav(&data) {
         let acc = state.db.dav_za_account(n.principal_id).await?.ok_or_else(|| anyhow::anyhow!("sealed object of an account that isn't zero-access"))?;
+        let data = crate::za_dav_shares::object(state, n, data).await?;
         return crate::za::open_dav(acc, &data);
     }
     Ok(data)
@@ -1548,11 +1601,14 @@ async fn write_blob(state: &State, pid: i64, section: &str, path: &str, data: &[
     let key = format!("dav-{}", uuid::Uuid::new_v4().simple());
     let account = state.db.dav_principal_by_id(pid).await?.and_then(|p| p.account_id);
     let mut sealed_to = None;
+    let mut extra = vec![];
     let sealed;
     let data = match crate::za::dav_key(state, account).await {
         Some((acc, k)) => {
-            let to = crate::za::dav_target(state, acc, &k, pid, &binding_paths(state, pid, path).await?).await?;
-            sealed = crate::za::seal_dav(&to, data)?;
+            let paths = binding_paths(state, pid, path).await?;
+            let to = crate::za::dav_target(state, acc, &k, pid, &paths).await?;
+            let also = crate::za_bindings::extra_targets(state, acc, &k, pid, &to, &paths).await?;
+            (sealed, extra) = crate::za::seal_dav_also(&to, &also, data)?;
             sealed_to = Some(to.key);
             &sealed[..]
         }
@@ -1561,6 +1617,7 @@ async fn write_blob(state: &State, pid: i64, section: &str, path: &str, data: &[
     state.dav.for_section(section).put_raw(&key, state.blobs.seal_bytes(data)).await?;
     if let Some(k) = sealed_to {
         crate::za::note_dav_key(state, &key, &k).await?;
+        crate::za_bindings::store(state, &key, &extra).await?;
     }
     Ok(key)
 }
@@ -1638,8 +1695,10 @@ pub async fn seal_existing(state: &State, p: &Principal, key: &crate::za::MailKe
         }
         let paths: Vec<String> = state.db.dav_bindings(p.id, node.resource_id).await?.into_iter().map(|b| b.path).collect();
         let to = crate::za::dav_target(state, p.account_id.unwrap_or(0), key, p.id, if paths.is_empty() { std::slice::from_ref(&node.path) } else { &paths }).await?;
-        let sealed = crate::za::seal_dav(&to, &data)?;
+        let also = crate::za_bindings::extra_targets(state, p.account_id.unwrap_or(0), key, p.id, &to, &paths).await?;
+        let (sealed, extra) = crate::za::seal_dav_also(&to, &also, &data)?;
         let new_key = write_sealed_blob(state, node.section(), &sealed).await?;
+        crate::za_bindings::store(state, &new_key, &extra).await?;
         let uid = if node.uid.starts_with("z:") || node.uid.is_empty() { node.uid.clone() } else { crate::za::hash_uid(p.account_id.unwrap_or(0), &node.uid) };
         {
             let _g = state.db.wl().await;
@@ -1667,6 +1726,9 @@ pub(crate) async fn delete_blob(state: &State, section: &str, key: &str) {
         let _g = state.db.wl().await;
         if let Err(e) = sqlx::query("DELETE FROM za_dav_keys WHERE blob = $1").bind(key).execute(&state.db.pool).await {
             tracing::debug!("dav blob key {key}: {e}");
+        }
+        if let Err(e) = crate::za_bindings::forget(state, key).await {
+            tracing::debug!("dav blob key {key}: {e:#}");
         }
     }
     let b = state.dav.for_section(section);
@@ -1742,7 +1804,7 @@ pub fn jmap_kinds(n: &Node) -> &'static [&'static str] {
         (false, _, "calendars") if n.comp.eq_ignore_ascii_case("VTODO") => &["CalendarEvent", "Task"],
         (false, _, "calendars") => &["CalendarEvent"],
         (false, _, "addressbooks") => &["ContactCard"],
-        (_, "", "files") => &["FileNode"],
+        (_, "" | symlink::KIND, "files") => &["FileNode"],
         _ => &[],
     }
 }
@@ -1948,7 +2010,17 @@ async fn get(ctx: &Ctx, t: &Target, h: &HeaderMap, head: bool) -> Result<Respons
             let len = text.len() as u64;
             (if head { vec![] } else { text.into_bytes() }, len, n.ctype.clone())
         }
-        None => (if head { vec![] } else { read_blob(&ctx.state, &n).await? }, n.size as u64, if n.ctype.is_empty() { "application/octet-stream".into() } else { n.ctype.clone() }),
+        None => {
+            let ctype = if n.ctype.is_empty() { "application/octet-stream".into() } else { n.ctype.clone() };
+            // An object a zero-access app sealed is kept with its sealed size.
+            if head && offered.is_empty() {
+                (vec![], n.size as u64, ctype)
+            } else {
+                let data = read_blob(&ctx.state, &n).await?;
+                let len = data.len() as u64;
+                (if head { vec![] } else { data }, len, ctype)
+            }
+        }
     };
     let mut r = Response::new(Body::from(data));
     let hd = r.headers_mut();
@@ -2077,7 +2149,7 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
         return Ok(empty(StatusCode::FORBIDDEN));
     }
     let existing = st.db.dav_node(pid, path).await?;
-    if existing.as_ref().is_some_and(|n| n.collection) {
+    if existing.as_ref().is_some_and(|n| n.collection || n.is_symlink()) {
         return Ok(empty(StatusCode::FORBIDDEN));
     }
     if let Some(r) = locks::check_write(ctx, user, path, h, false).await? {
@@ -2180,7 +2252,7 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
     if existing.is_some() && parent.is_calendar() {
         attach::sweep(ctx).await?;
     }
-    if ctx.me.is_some() {
+    if ctx.me.is_some() && parent.is_calendar() {
         share::announce_change(ctx, path, if existing.is_some() { "updated" } else { "created" }, &String::from_utf8_lossy(&body)).await;
     }
     // RFC 8144 3.2: the resource as stored, where the client asks for it.
@@ -2361,7 +2433,7 @@ pub(crate) async fn remove_binding(ctx: &Ctx, user: &str, path: &str, n: &Node, 
     } else {
         None
     };
-    let before = if last && ctx.me.is_some() && !n.collection { Some(String::from_utf8_lossy(&read_blob(st, n).await?).into_owned()) } else { None };
+    let before = if last && ctx.me.is_some() && !n.collection && n.section() == "calendars" { Some(String::from_utf8_lossy(&read_blob(st, n).await?).into_owned()) } else { None };
     // A calendar going takes the events it holds the last binding of with
     // it: their attendees are told, as for a DELETE of each (RFC 6638 3.2).
     let inside = if n.collection && n.section() == "calendars" && itip::on(st) && !path.starts_with(itip::INBOX) && !attach::touches(path) {
@@ -2369,6 +2441,7 @@ pub(crate) async fn remove_binding(ctx: &Ctx, user: &str, path: &str, n: &Node, 
     } else {
         vec![]
     };
+    let gone = if ctx.me.is_some() && n.is_calendar() { manage::going(st, ctx.principal.id, path).await? } else { vec![] };
     remove_tree(ctx, path).await?;
     // Zero-access: the bindings left may now share a folder key.
     let mut parents: Vec<&str> = others.iter().filter(|o| !o.collection).map(|o| o.parent.as_str()).collect();
@@ -2380,6 +2453,9 @@ pub(crate) async fn remove_binding(ctx: &Ctx, user: &str, path: &str, n: &Node, 
     }
     if let Some(text) = &before {
         share::announce_change(ctx, path, "destroyed", text).await;
+    }
+    if let Some(me) = &ctx.me {
+        manage::announce_gone(st, &ctx.principal, me, &gone).await;
     }
     let no_reply = header_str(h, "schedule-reply").is_some_and(|v| v.trim().eq_ignore_ascii_case("F"));
     for (at, old) in old.iter().map(|o| (path, o)).chain(inside.iter().map(|(p, o)| (p.as_str(), o))) {
@@ -2422,6 +2498,7 @@ async fn scheduling_objects_in(st: &State, pid: i64, path: &str) -> Result<Vec<(
 
 async fn remove_tree(ctx: &Ctx, path: &str) -> Result<()> {
     let st = &ctx.state;
+    let sharees = file_share::affected(st, &ctx.principal, path, None).await?;
     let nodes = st.db.dav_delete(ctx.principal.id, path).await?;
     links::forget_deleted(st, ctx.principal.id, &nodes).await;
     let mut freed = 0;
@@ -2432,6 +2509,7 @@ async fn remove_tree(ctx: &Ctx, path: &str) -> Result<()> {
     }
     st.db.dav_usage(ctx.principal.id, -freed).await?;
     record_change(st, ctx.principal.id, path, true).await;
+    file_share::tell(st, &ctx.principal, &sharees).await;
     locks::drop_locks(st, ctx.principal.id, path).await;
     Ok(())
 }
@@ -2585,6 +2663,7 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
     let nodes = if node.collection && depth_inf { st.db.dav_subtree(pid, src).await? } else { vec![node.clone()] };
     let types_before = if mv && !node.collection { resource_types(st, pid, node.resource_id).await } else { vec![] };
     let mut added = 0i64;
+    let sharees = if mv { file_share::affected(st, &ctx.principal, src, None).await? } else { vec![] };
     for n in &nodes {
         let new_path = format!("{dst}{}", &n.path[src.len()..]);
         let blob = if mv || n.blob.is_empty() {
@@ -2601,15 +2680,20 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
         // A move keeps the resource (and so its other bindings' object);
         // a copy is a new one with an object of its own.
         let resource = if mv { Some(n.resource_id) } else { None };
-        st.db
+        let new_id = st
+            .db
             .dav_put_as(pid, &NewNode { path: &new_path, collection: n.collection, kind: &n.kind, blob: &blob, size: n.size, etag: &n.etag, ctype: &n.ctype, props: &props, uid: &n.uid, comp: &n.comp, dtstart: n.dtstart, dtend: n.dtend }, resource)
             .await?;
+        if mv && n.collection && n.section() == "files" {
+            st.db.dav_move_grants(n.id, new_id).await?;
+        }
         note_change(st, pid, &new_path, false, false).await;
     }
     if mv {
         // Remove the source rows without deleting blobs now owned by the destination.
         let gone = st.db.dav_delete(pid, src).await?;
         note_change(st, pid, src, true, false).await;
+        file_share::tell(st, &ctx.principal, &sharees).await;
         // JMAP: moved collections and files are new ones (new ids), so the
         // old ones go; a moved calendar or contact object keeps its resource, and so its id, but may stop
         // being an event or task where it went.
@@ -2641,11 +2725,15 @@ pub async fn export_into<W: std::io::Write + std::io::Seek>(state: &State, accou
     // its own (any importer gets them all), and `.bindings.json` says which
     // are the same resource, so an import here binds them again.
     let mut bound: std::collections::HashMap<i64, Vec<String>> = Default::default();
+    let mut symlinks: Vec<String> = vec![];
     for r in rows {
         let n = node_from(&r)?;
         if n.collection {
             collections.insert(n.path.clone(), json!({"kind": n.kind, "props": n.props}));
             continue;
+        }
+        if n.is_symlink() {
+            symlinks.push(n.path.clone());
         }
         bound.entry(n.resource_id).or_default().push(n.path.clone());
         let data = read_blob(state, &n).await?;
@@ -2654,6 +2742,10 @@ pub async fn export_into<W: std::io::Write + std::io::Seek>(state: &State, accou
     }
     z.start_file("dav/.collections.json", opt)?;
     z.write_all(serde_json::to_vec(&collections)?.as_slice())?;
+    if !symlinks.is_empty() {
+        z.start_file(format!("dav/{}", symlink::MANIFEST), opt)?;
+        z.write_all(serde_json::to_vec(&json!({"version": 1, "paths": symlinks}))?.as_slice())?;
+    }
     let mut groups: Vec<Vec<String>> = bound.into_values().filter(|g| g.len() > 1).collect();
     if !groups.is_empty() {
         groups.sort();
@@ -2680,6 +2772,10 @@ pub async fn import_entry(state: &State, account_id: i64, name: &str, data: &[u8
     let rel = name.trim_start_matches("dav/");
     if rel == bind::MANIFEST {
         bind::import_manifest(state, &p, data).await?;
+        return Ok(false);
+    }
+    if rel == symlink::MANIFEST {
+        symlink::import_manifest(state, &p, data).await?;
         return Ok(false);
     }
     if rel == ".collections.json" {
@@ -2778,6 +2874,7 @@ pub async fn sweep_orphans(state: &State, grace: i64) -> Result<usize> {
     for k in noted.iter().filter(|k| !used.contains(*k)) {
         let _g = state.db.wl().await;
         let _ = sqlx::query("DELETE FROM za_dav_keys WHERE blob = $1").bind(k).execute(&state.db.pool).await;
+        let _ = crate::za_bindings::forget(state, k).await;
     }
     Ok(removed)
 }

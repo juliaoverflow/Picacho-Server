@@ -5,11 +5,14 @@
 //! attributes match the content, the signature checks out with the signer's
 //! certificate, the certificate is valid, allowed for email and names the
 //! From address, and it chains to a trusted authority: the system's
-//! certificate bundle and any files in `[smime] trust_anchors`.
+//! certificate bundle and any files in `[smime] trust_anchors`. With
+//! `security.smime_revocation` that chain is also checked for revocation
+//! (src/revocation.rs).
 //!
 //! The status of each message is kept as it was first found (at delivery,
 //! `smimeStatusAtDelivery`) and worked out again when asked (`smimeStatus`).
 use crate::db::Db;
+use crate::revocation::{self, Chain};
 use crate::state::State;
 use anyhow::Result;
 use rustls::pki_types::pem::PemObject;
@@ -25,10 +28,16 @@ pub struct Status {
     pub errors: Vec<String>,
 }
 
+impl Status {
+    fn failed(why: &str) -> Status {
+        Status { status: "signed/failed".into(), errors: vec![why.into()] }
+    }
+}
+
 // ------------------------------------------------------------------ BER
 
 #[derive(Debug, Clone, Copy)]
-struct Tlv<'a> {
+pub(crate) struct Tlv<'a> {
     tag: u8,
     content: &'a [u8],
     /// The whole element, tag and length included.
@@ -44,7 +53,7 @@ impl Tlv<'_> {
 }
 
 /// One BER element (definite or indefinite length) and what follows it.
-fn ber(data: &[u8]) -> Option<(Tlv<'_>, &[u8])> {
+pub(crate) fn ber(data: &[u8]) -> Option<(Tlv<'_>, &[u8])> {
     ber_depth(data, 0)
 }
 
@@ -96,7 +105,7 @@ fn ber_depth(data: &[u8], depth: usize) -> Option<(Tlv<'_>, &[u8])> {
     Some((Tlv { tag, content: &data[hdr..end], raw: &data[..end], indefinite: false }, &data[end..]))
 }
 
-fn children<'a>(t: &Tlv<'a>) -> Vec<Tlv<'a>> {
+pub(crate) fn children<'a>(t: &Tlv<'a>) -> Vec<Tlv<'a>> {
     let mut out = vec![];
     let mut rest: &'a [u8] = t.content;
     while !rest.is_empty() {
@@ -112,7 +121,7 @@ fn children<'a>(t: &Tlv<'a>) -> Vec<Tlv<'a>> {
 }
 
 /// UTCTime or GeneralizedTime (signingTime) as an ASN1Time.
-fn asn1_time(t: &Tlv<'_>) -> Option<ASN1Time> {
+pub(crate) fn asn1_time(t: &Tlv<'_>) -> Option<ASN1Time> {
     let s = std::str::from_utf8(t.content).ok()?.trim_end_matches('Z');
     let full = match t.tag {
         _ if !s.is_ascii() => return None,
@@ -300,7 +309,12 @@ fn emails(cert: &X509Certificate<'_>) -> Vec<String> {
 
 /// Build a chain from `leaf` to a trusted authority, using the message's
 /// certificates as intermediates. Errors say why not.
-fn chain(leaf: &X509Certificate<'_>, extra: &[X509Certificate<'_>], at: ASN1Time) -> Result<(), String> {
+fn chain(leaf: &X509Certificate<'_>, extra: &[X509Certificate<'_>], at: ASN1Time) -> Result<Chain, String> {
+    let found = |certs: Vec<CertificateDer<'static>>, anchor: &X509Certificate<'_>| {
+        let anchor = CertificateDer::from(anchor.as_raw());
+        Chain { certs, anchors: webpki::anchor_from_trusted_cert(&anchor).map(|a| a.to_owned()).into_iter().collect(), at: at.timestamp().max(0) as u64 }
+    };
+    let mut certs = vec![];
     let anchors: Vec<X509Certificate<'_>> = trusted().iter().filter_map(|d| parse_x509_certificate(d).ok().map(|x| x.1)).collect();
     let mut cur = leaf.clone();
     for _ in 0..8 {
@@ -308,12 +322,14 @@ fn chain(leaf: &X509Certificate<'_>, extra: &[X509Certificate<'_>], at: ASN1Time
             if !a.validity().is_valid_at(at) {
                 return Err("the issuing authority's certificate has expired".into());
             }
-            return Ok(());
+            certs.push(CertificateDer::from(cur.as_raw().to_vec()));
+            return Ok(found(certs, a));
         }
         // A trusted certificate itself.
-        if anchors.iter().any(|a| a.tbs_certificate.as_ref() == cur.tbs_certificate.as_ref()) {
-            return Ok(());
+        if let Some(a) = anchors.iter().find(|a| a.tbs_certificate.as_ref() == cur.tbs_certificate.as_ref()) {
+            return Ok(found(certs, a));
         }
+        certs.push(CertificateDer::from(cur.as_raw().to_vec()));
         let Some(next) = extra.iter().find(|c| c.subject() == cur.issuer() && c.tbs_certificate.as_ref() != cur.tbs_certificate.as_ref() && cur.verify_signature(Some(c.public_key())).is_ok()) else {
             return Err("the certificate isn't from a trusted authority".into());
         };
@@ -329,9 +345,10 @@ fn chain(leaf: &X509Certificate<'_>, extra: &[X509Certificate<'_>], at: ASN1Time
 }
 
 /// Verify a CMS SignedData over `content` (None: the content is inside,
-/// opaque signed-data). `from`: the From addresses.
-fn verify_cms(der: &[u8], content: Option<&[u8]>, from: &[String]) -> Status {
-    let fail = |e: &str| Status { status: "signed/failed".into(), errors: vec![e.to_string()] };
+/// opaque signed-data). `from`: the From addresses. Gives the signer's
+/// chain where it's verified.
+fn verify_cms(der: &[u8], content: Option<&[u8]>, from: &[String]) -> (Status, Option<Chain>) {
+    let fail = |e: &str| (Status::failed(e), None);
     let Some((ci, _)) = ber(der) else { return fail("the signature is malformed") };
     let parts = children(&ci);
     if parts.len() < 2 || !is_oid(&parts[0], "1.2.840.113549.1.7.2") {
@@ -369,14 +386,14 @@ fn verify_cms(der: &[u8], content: Option<&[u8]>, from: &[String]) -> Status {
     let mut errors = vec![];
     for si in &infos {
         match verify_signer(si, &certs, &data, from) {
-            Ok(()) => return Status { status: "signed/verified".into(), errors: vec![] },
+            Ok(chain) => return (Status { status: "signed/verified".into(), errors: vec![] }, Some(chain)),
             Err(e) => errors.push(e),
         }
     }
-    Status { status: "signed/failed".into(), errors }
+    (Status { status: "signed/failed".into(), errors }, None)
 }
 
-fn verify_signer(si: &Tlv<'_>, certs: &[X509Certificate<'_>], data: &[u8], from: &[String]) -> Result<(), String> {
+fn verify_signer(si: &Tlv<'_>, certs: &[X509Certificate<'_>], data: &[u8], from: &[String]) -> Result<Chain, String> {
     let f = children(si);
     if f.len() < 5 {
         return Err("a signer's information is malformed".into());
@@ -457,8 +474,9 @@ fn verify_signer(si: &Tlv<'_>, certs: &[X509Certificate<'_>], data: &[u8], from:
     chain(cert, certs, at)
 }
 
-/// The S/MIME status of a message (None: not S/MIME).
-pub fn check(raw: &[u8]) -> Option<Status> {
+/// The S/MIME status of a message (None: not S/MIME) before revocation, and
+/// a verified signer's chain.
+fn check(raw: &[u8]) -> Option<(Status, Option<Chain>)> {
     let root = crate::mime::parse(raw);
     let from: Vec<String> = root
         .header(raw, "from")
@@ -471,7 +489,7 @@ pub fn check(raw: &[u8]) -> Option<Status> {
             return None;
         }
         if root.children.len() != 2 {
-            return Some(Status { status: "signed/failed".into(), errors: vec!["the signed message is malformed".into()] });
+            return Some((Status::failed("the signed message is malformed"), None));
         }
         let content = &raw[root.children[0].start..root.children[0].end];
         let sig = crate::imap::fetch::binary_bytes(raw, &root, &[2]).and_then(|r| r.ok()).unwrap_or_default();
@@ -485,7 +503,7 @@ pub fn check(raw: &[u8]) -> Option<Status> {
             _ => body,
         };
         return match kind.as_str() {
-            "enveloped-data" | "authenveloped-data" => Some(Status { status: "encrypted".into(), errors: vec![] }),
+            "enveloped-data" | "authenveloped-data" => Some((Status { status: "encrypted".into(), errors: vec![] }, None)),
             "signed-data" | "" => {
                 // An opaque signature may hold an encrypted message too; it's
                 // reported as signed (what's inside isn't opened here).
@@ -495,6 +513,25 @@ pub fn check(raw: &[u8]) -> Option<Status> {
         };
     }
     None
+}
+
+/// The S/MIME status of a message (None: not S/MIME), and whether it's
+/// settled: not where a certificate had to be checked for revocation and
+/// couldn't be just now.
+pub async fn status(state: &State, raw: Vec<u8>) -> Option<(Status, bool)> {
+    let (status, chain) = tokio::task::spawn_blocking(move || check(&raw)).await.ok()??;
+    let (on, required) = {
+        let s = state.settings();
+        (s.security.smime_revocation, s.security.smime_revocation_required)
+    };
+    let Some(chain) = chain.filter(|_| on) else { return Some((status, true)) };
+    let found = revocation::check(chain).await;
+    Some(match found {
+        revocation::Status::Revoked => (Status::failed("the signer's certificate, or one it was issued with, was revoked"), true),
+        revocation::Status::Unlisted if required => (Status::failed("the signer's certificate doesn't say where to check for revocation"), true),
+        revocation::Status::Unknown if required => (Status::failed("the signer's certificate couldn't be checked for revocation"), false),
+        _ => (status, true),
+    })
 }
 
 impl Db {
@@ -528,8 +565,7 @@ pub async fn record_at_delivery(state: &State, blob: &str, raw: &[u8]) {
     if !looks_signed(raw) {
         return;
     }
-    let owned = raw.to_vec();
-    if let Ok(Some(s)) = tokio::task::spawn_blocking(move || check(&owned)).await {
+    if let Some((s, true)) = status(state, raw.to_vec()).await {
         let _ = state.db.set_smime_at_delivery(blob, &s).await;
     }
 }
@@ -547,7 +583,7 @@ mod tests {
         assert_eq!(children(&t)[0].content, &[5]);
         assert_eq!(rest, &[0x05, 0x00]);
         assert!(check(b"From: a@b\r\nContent-Type: text/plain\r\n\r\nhi\r\n").is_none());
-        let s = check(b"From: a@b\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pkcs7-signature\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n--x--\r\n").unwrap();
+        let (s, _) = check(b"From: a@b\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x\r\nContent-Type: application/pkcs7-signature\r\nContent-Transfer-Encoding: base64\r\n\r\nMIIB\r\n--x--\r\n").unwrap();
         assert_eq!(s.status, "signed/failed");
     }
 }
@@ -568,3 +604,7 @@ mod time_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "smime_tests.rs"]
+mod signed_tests;

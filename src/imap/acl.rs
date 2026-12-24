@@ -106,6 +106,23 @@ impl Db {
         Ok(())
     }
 
+    /// Make a mailbox with a copy of its parent's ACL, negative entries
+    /// included (RFC 4314 §4), if it has a parent.
+    pub async fn create_mailbox_shared_as_parent(&self, account_id: i64, name: &str, special: &str) -> Result<i64> {
+        let mut tx = self.begin().await?;
+        let id = Self::create_mailbox_tx(&mut tx, account_id, name, special).await?;
+        if let Some((parent, _)) = name.rsplit_once('/') {
+            sqlx::query("INSERT INTO acl (mailbox_id, identifier, rights) SELECT $1, a.identifier, a.rights FROM acl a JOIN mailboxes m ON m.id = a.mailbox_id WHERE m.account_id = $2 AND m.name = $3")
+                .bind(id)
+                .bind(account_id)
+                .bind(parent)
+                .execute(&mut *tx.tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
     /// Rights `email` has on a mailbox it doesn't own.
     pub async fn rights_for(&self, mailbox_id: i64, email: &str) -> Result<String> {
         let email = email.to_ascii_lowercase();

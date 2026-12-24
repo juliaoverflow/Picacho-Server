@@ -139,6 +139,10 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         // ---- the key each sealed DAV blob is sealed to (src/za.rs, `KeyRef`), so
         // reseal passes find what isn't sealed to its collection's key in SQL
         s("CREATE TABLE IF NOT EXISTS za_dav_keys (blob TEXT PRIMARY KEY, key_ref TEXT NOT NULL)"),
+        // ---- the content key of an object bound into collections with different
+        // keys, sealed to each of theirs (src/za_bindings.rs)
+        s("CREATE TABLE IF NOT EXISTS za_dav_extra_keys (blob TEXT NOT NULL, folder TEXT NOT NULL, version {int} NOT NULL,
+            ek TEXT NOT NULL, PRIMARY KEY (blob, folder))"),
         // ---- zero-access Web Push (src/jmap/za_events.rs); the code is kept as its SHA-256
         s("CREATE TABLE IF NOT EXISTS za_push_subscriptions (id {id}, account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
             device_client_id TEXT NOT NULL, url TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, expires_at {int} NOT NULL,
@@ -171,6 +175,12 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
             grantee_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, access TEXT NOT NULL, declined {int} NOT NULL DEFAULT 0,
             hidden {int} NOT NULL DEFAULT 0, comment TEXT NOT NULL DEFAULT '', created_at {int} NOT NULL, UNIQUE (node_id, grantee_id))"),
         s("CREATE INDEX IF NOT EXISTS dav_invites_grantee ON dav_invites (grantee_id)"),
+        // What people answered, for the owner to read and remove: the last
+        // answer of each to each collection.
+        s("CREATE TABLE IF NOT EXISTS dav_invite_replies (id {id}, owner_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
+            node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE, sharee_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
+            accepted {int} NOT NULL, comment TEXT NOT NULL DEFAULT '', created_at {int} NOT NULL, UNIQUE (node_id, sharee_id))"),
+        s("CREATE INDEX IF NOT EXISTS dav_invite_replies_owner ON dav_invite_replies (owner_id)"),
         // ---- what each person chose for a collection they see (JMAP
         // isSubscribed/isVisible): read a principal at a time, by the key.
         s("CREATE TABLE IF NOT EXISTS dav_user_props (principal_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
@@ -250,6 +260,8 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE queue ADD COLUMN {col}"))).execute(&db.pool).await;
     }
     sqlx::query("CREATE INDEX IF NOT EXISTS queue_peer ON queue (peer, status)").execute(&db.pool).await?;
+    // Relay peers: the classes of solicitations they refuse.
+    let _ = sqlx::query("ALTER TABLE relay_peers ADD COLUMN no_soliciting TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
     // Accounts: spam preferences (JSON), DAV link mode.
     let _ = sqlx::query("ALTER TABLE accounts ADD COLUMN prefs TEXT NOT NULL DEFAULT '{}'").execute(&db.pool).await;
     // Mailboxes: per-folder retention override (days, 0 = server default).
@@ -264,6 +276,8 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
     // a resource; the rows of one resource share its id (the id of the row
     // that first held it). Rows from before are each a resource of their own.
     let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE dav_nodes ADD COLUMN resource_id {int} NOT NULL DEFAULT 0"))).execute(&db.pool).await;
+    // Public file links: Argon2 of the password, empty for none.
+    let _ = sqlx::query("ALTER TABLE dav_links ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
     // Zero-access folder keys (src/za.rs): the record's public key, and
     // whether the app proved the service key when registering it (and under
     // which service key version). Only proven keys are sealed to; records
@@ -276,6 +290,8 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
     let _ = sqlx::query("ALTER TABLE za_push_subscriptions ADD COLUMN baseline TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
     // ...and what each follows: mail, calendars, contacts.
     let _ = sqlx::query("ALTER TABLE za_push_subscriptions ADD COLUMN types TEXT NOT NULL DEFAULT 'mail'").execute(&db.pool).await;
+    // Snoozed mail: the folder a script named, as JSON (src/sieve/snooze.rs).
+    let _ = sqlx::query("ALTER TABLE snoozes ADD COLUMN target TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
     sqlx::query("CREATE INDEX IF NOT EXISTS dav_nodes_resource ON dav_nodes (resource_id)").execute(&db.pool).await?;
     sqlx::query("UPDATE dav_nodes SET resource_id = id WHERE resource_id = 0").execute(&db.pool).await?;
     // Zero-access accounts' calendar objects don't say whether they're events,

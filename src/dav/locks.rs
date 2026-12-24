@@ -46,7 +46,7 @@ pub async fn all_locks(st: &State, principal: i64) -> Vec<Lock> {
         .unwrap_or_default()
 }
 
-fn covers(l: &Lock, path: &str) -> bool {
+pub(crate) fn covers(l: &Lock, path: &str) -> bool {
     l.path == path || (l.depth_infinite && path.starts_with(&format!("{}/", l.path)))
 }
 

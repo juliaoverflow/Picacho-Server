@@ -40,6 +40,7 @@ The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/confi
 | Access tokens from the identity provider (`src/resource.rs`) | RS/PS 256–512 (RSA-2048+), ES256, ES384, EdDSA | ES384, or RS/PS 384/512 with RSA-3072+ | The provider chooses. With `cnsa`, check that Pinal Accounts signs with one of these. |
 | VAPID for Web Push | ES256 (RFC 8292) | off | |
 | Checking others' signatures (certificate chains, S/MIME incl. legacy SHA-1, inbound DKIM/ARC, DNSSEC for DANE) | ~ | ~ | Refusing the other party's algorithms would refuse their mail or connection. |
+| Revocation of S/MIME signers and BIMI mark certificates (`src/revocation.rs`) | ~ | ~ | CRLs from the addresses in the certificates, once the chain reaches a trusted anchor. webpki checks each list's signature (RSA-2048+ or ECDSA P-256/P-384 with SHA-256 or better, Ed25519) with the issuer's key. BIMI: always; a revoked certificate fails, a list out of reach is a `temperror`. S/MIME: only with `security.smime_revocation`; a list out of reach fails the signature only with `security.smime_revocation_required`. |
 | ACME account key (instant-acme) | ES256 | ~ | Chosen by the library; the CA only uses it to sign requests. |
 
 ### Moving the ACME key to P-384 without breaking DANE
@@ -57,8 +58,9 @@ The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/confi
 | Storage encryption (`src/blob.rs`), zero-access content | AES-256-GCM | ✓ | Already secure against quantum attacks. |
 | TLS cipher suites | AES-256-GCM first, then AES-128-GCM and ChaCha20 (TLS 1.2 allowed) | TLS_AES_256_GCM_SHA384 only, TLS 1.3 only | |
 | DPoP nonces (`src/dpop.rs`) | HMAC-SHA-384 | ✓ | The key is made at first use and kept in the database. |
-| HMACs (sessions, URLAUTH, storage keys, SRS, webhooks), SCRAM-SHA-256 | SHA-256 | ✗ unchanged | Secure against quantum attacks at this strength. Moving them to SHA-384 would invalidate existing sessions, tokens and stored SCRAM keys. SCRAM-SHA-512 is offered once every account has keys. The -PLUS mechanisms bind to the connection with `tls-exporter` (TLS 1.3) or `tls-server-end-point`. |
-| Passwords | Argon2 | not covered | |
+| Cookies for public links with a password (`src/dav/link_password.rs`) | HMAC-SHA-384 | ✓ | The key is made at first use and kept in the database. A new link password ends the cookies. |
+| HMACs (sessions, URLAUTH, storage keys, SRS, webhooks, addresses hidden in DMARC failure reports), SCRAM-SHA-256 | SHA-256 | ✗ unchanged | Secure against quantum attacks at this strength. Moving them to SHA-384 would invalidate existing sessions, tokens and stored SCRAM keys. SCRAM-SHA-512 is offered once every account has keys. The -PLUS mechanisms bind to the connection with `tls-exporter` (TLS 1.3) or `tls-server-end-point`. |
+| Passwords, those of public file links too | Argon2 | not covered | |
 
 ## Open items
 

@@ -2,7 +2,8 @@
 //!
 //! Endpoints: `/.well-known/jmap` (session), `/jmap/api`, `/jmap/upload/{account}`,
 //! `/jmap/download/{account}/{blob}/{name}`, `/jmap/eventsource`,
-//! `/jmap/rest/{method}` (one call a request, call.rs).
+//! `/jmap/rest/{method}` (one call a request, call.rs),
+//! `/jmap/file/{account}/{node}` (filenode_write.rs).
 //! Authentication: HTTP Basic (account password or app token) or
 //! `Authorization: Bearer` with a token holding the `jmap` scope. GETs also
 //! accept a console session cookie (EventSource can't send headers); POSTs
@@ -18,13 +19,15 @@ mod dav;
 mod extra;
 pub(crate) mod filenode;
 mod filenode_plan;
+mod filenode_share;
+mod filenode_write;
 mod mail;
 mod mail_sharing;
 mod mailbox_query;
 mod masked;
 mod search;
-mod shared;
-mod shared_mailbox;
+pub(crate) mod shared;
+pub(crate) mod shared_mailbox;
 pub mod notify;
 mod participants;
 mod preferences;
@@ -114,7 +117,7 @@ pub fn routes(state: State) -> Router {
     // The Pinal Mail REST API sits on the same engine, with its ciphertext
     // routes for zero-access accounts and their opaque push (JMAP's push
     // refuses those accounts, as all of JMAP does).
-    jmap.merge(rest::routes(state.clone())).merge(za_rest::routes(state.clone())).merge(za_events::routes(state.clone())).merge(za_dav::routes(state))
+    jmap.merge(rest::routes(state.clone())).merge(za_rest::routes(state.clone())).merge(za_events::routes(state.clone())).merge(za_dav::routes(state.clone())).merge(filenode_write::routes(state))
 }
 
 fn problem(status: StatusCode, kind: &str, detail: &str) -> Response {
@@ -125,7 +128,7 @@ fn problem(status: StatusCode, kind: &str, detail: &str) -> Response {
 fn unauthorized(state: &State, headers: &HeaderMap) -> Response {
     let mut r = problem(StatusCode::UNAUTHORIZED, "about:blank", "Authentication required.");
     r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"Picacho Server\", charset=\"UTF-8\""));
-    crate::resource::offer(state, &base_url(state, headers), None, &mut r);
+    crate::resource::offer(state, &base_url(state, headers), None, false, &mut r);
     r
 }
 
@@ -295,7 +298,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
     }
     let files = if reach.files > crate::auth::Access::None {
-        filenode::capability(&state, &a).await.unwrap_or_else(|e| {
+        filenode::capability(&state, &base, &a).await.unwrap_or_else(|e| {
             tracing::warn!("jmap: files of {}: {e:#}", a.id);
             None
         })
@@ -397,6 +400,10 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
             continue;
         }
         session["accounts"][account_id(owner)] = shared::session_account(&a, owner, view, &kinds, max_upload as i64);
+        if kinds.files {
+            session["accounts"][account_id(owner)]["accountCapabilities"][FILENODE] = filenode::offered(&base, owner, false);
+            session["capabilities"][FILENODE] = json!({});
+        }
     }
     Json(session).into_response()
 }
@@ -436,8 +443,11 @@ impl MethodError {
 
 impl From<anyhow::Error> for MethodError {
     fn from(e: anyhow::Error) -> Self {
-        tracing::error!("jmap: {e:#}");
-        MethodError("serverFail", "Internal error.".into())
+        // The error's own text can hold paths, SQL or someone's mail, so the
+        // client gets only what finds it in the log.
+        let reference = hex::encode(crate::util::random_bytes::<6>());
+        tracing::error!("jmap: {e:#} (reference {reference})");
+        MethodError("serverFail", format!("Internal error, reference {reference}."))
     }
 }
 

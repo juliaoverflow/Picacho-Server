@@ -823,23 +823,6 @@ impl Session {
         self.bdat_too_big = false;
     }
 
-    /// RRVS (RFC 7293 3.2): whether the address here (an account or an
-    /// alias) was given to someone after `since`.
-    async fn reassigned_since(&self, addr: &str, since: i64) -> bool {
-        let Some(a) = crate::util::normalize_address(addr) else { return false };
-        let local = self.state.db.domain_by_name(crate::util::domain_of(&a)).await.ok().flatten().is_some_and(|d| d.mode == "local");
-        if !local {
-            return false;
-        }
-        if let Ok(Some(acc)) = self.state.db.account_by_email(&a).await {
-            return acc.created_at > since;
-        }
-        if let Ok(Some(al)) = self.state.db.alias_by_source(&a).await {
-            return al.created_at > since;
-        }
-        false
-    }
-
     /// ETRN (RFC 1985): start delivering the mail queued here for a domain
     /// (`@domain` takes its subdomains too) now.
     async fn etrn(&mut self, arg: &str) {
@@ -976,7 +959,7 @@ impl Session {
                         self.reply(501, "5.5.4 RRVS takes ;C or ;R");
                         return;
                     }
-                    if self.reassigned_since(&addr, since).await {
+                    if reassigned_since(&self.state, &addr, since).await {
                         self.reply(550, "5.7.17 Mailbox owner has changed");
                         return;
                     }
@@ -998,6 +981,11 @@ impl Session {
         let relay_ok = self.account.as_ref().is_some_and(|a| a.can_send_external);
         match delivery::resolve(&self.state, &addr, relay_ok).await {
             Ok(targets) => {
+                let refused = crate::relay::refused_by_peers(&self.state, &targets, &self.solicit).await;
+                if !refused.is_empty() {
+                    self.reply(550, &format!("5.7.1 {}", crate::solicit::refusal(&refused)));
+                    return;
+                }
                 // Refuse up front when a local mailbox is full, so the
                 // sender retries or bounces instead of losing the message.
                 for t in &targets {
@@ -1276,6 +1264,20 @@ impl Session {
                 return Err(DataError::Reject(550, format!("5.7.1 {}", crate::solicit::refusal(&refused))));
             }
         }
+        // One reply for all recipients: a relay peer's refusal is given here
+        // when they all refuse. Otherwise the peer reports it by mail.
+        let mut refused = vec![];
+        for (_, targets) in &self.rcpts {
+            let r = crate::relay::refused_by_peers(&self.state, targets, &solicit).await;
+            if r.is_empty() {
+                refused.clear();
+                break;
+            }
+            refused.extend(r.into_iter().filter(|k| !refused.contains(k)).collect::<Vec<_>>());
+        }
+        if !refused.is_empty() {
+            return Err(DataError::Reject(550, format!("5.7.1 {}", crate::solicit::refusal(&refused))));
+        }
         if !self.solicit.is_empty() {
             solicit = self.solicit.clone();
         }
@@ -1360,7 +1362,9 @@ impl Session {
         if !authed && settings.security.verify_inbound {
             if let Some(r) = self.state.resolver.as_ref() {
                 let seal = forwarded && !authed && settings.delivery.arc_seal;
-                match check_inbound(r, &self.state, &body, self.peer, &helo, &sender, &self.hostname, seal).await {
+                let elsewhere = !(remote.is_empty() && transports.is_empty() && peers.is_empty());
+                let report = crate::reports::failures::may_report(&self.state, &local, elsewhere).await;
+                match check_inbound(r, &self.state, &body, self.peer, &helo, &sender, &self.hostname, seal, report).await {
                     Verdict::Reject(msg) => {
                         self.state.event("info", "smtp", &format!("rejected mail from {sender} ({}): {msg}", self.peer));
                         return Err(DataError::Reject(550, format!("5.7.1 {msg}")));
@@ -1460,7 +1464,7 @@ impl Session {
                 .map_err(DataError::Internal)?;
         }
         for (p, rcpts) in peers {
-            crate::relay::hold_for_peer(&self.state, &p, &sender, &rcpts, &message).await.map_err(DataError::Internal)?;
+            crate::relay::hold_for_peer(&self.state, &p, &sender, &rcpts, &message, &self.dsn, self.requiretls).await.map_err(DataError::Internal)?;
         }
         // MTRK: what became of each recipient's copy, for MTQP.
         let tracked: Vec<(String, bool)> = self.rcpts.iter().map(|(r, t)| (r.clone(), t.iter().all(|x| matches!(x, Target::Local(_))))).collect();
@@ -1493,6 +1497,23 @@ impl Session {
     }
 }
 
+/// RRVS (RFC 7293 3.2): whether the address here (an account or an alias)
+/// was given to someone after `since`.
+pub(crate) async fn reassigned_since(state: &State, addr: &str, since: i64) -> bool {
+    let Some(a) = crate::util::normalize_address(addr) else { return false };
+    let local = state.db.domain_by_name(crate::util::domain_of(&a)).await.ok().flatten().is_some_and(|d| d.mode == "local");
+    if !local {
+        return false;
+    }
+    if let Ok(Some(acc)) = state.db.account_by_email(&a).await {
+        return acc.created_at > since;
+    }
+    if let Ok(Some(al)) = state.db.alias_by_source(&a).await {
+        return al.created_at > since;
+    }
+    false
+}
+
 enum DataError {
     Reject(u16, String),
     Internal(anyhow::Error),
@@ -1513,6 +1534,7 @@ async fn check_inbound(
     sender: &str,
     hostname: &str,
     seal: bool,
+    report_failures: bool,
 ) -> Verdict {
     use mail_auth::{AuthenticatedMessage, AuthenticationResults, DkimResult, DmarcResult, SpfResult};
     let empty = || Verdict::Accept { header: String::new(), quarantine: false, arc: String::new(), auth: Default::default() };
@@ -1595,6 +1617,9 @@ async fn check_inbound(
         }
         let seen = crate::reports::dmarc::Seen { ip, dmarc, dkim: &dkim, spf: &spf, envelope_from: crate::util::domain_of(sender), spf_domain: &mail_from_domain, applied };
         crate::reports::dmarc::record(state, auth, seen).await;
+        if report_failures {
+            crate::reports::failures::report(state, &seen, sender, body);
+        }
         if applied == Policy::Reject {
             return Verdict::Reject("Message rejected due to DMARC policy".into());
         }
@@ -1733,10 +1758,16 @@ pub async fn store_to(state: &State, account_id: i64, mb: &crate::db::Mailbox, m
 
 /// Deliver a message to one resolved target (relay link, reports).
 pub async fn deliver_target(state: &State, sender: &str, raw: &[u8], t: Target, junk: bool, arrival: &Arrival) -> anyhow::Result<()> {
+    deliver_target_with(state, sender, raw, t, junk, arrival, (&Default::default(), false)).await
+}
+
+/// `deliver_target` with the message's DSN parameters and REQUIRETLS, for
+/// where it goes on to another server.
+pub async fn deliver_target_with(state: &State, sender: &str, raw: &[u8], t: Target, junk: bool, arrival: &Arrival, (dsn, requiretls): (&crate::outbound::Dsn, bool)) -> anyhow::Result<()> {
     match t {
         Target::Local(acc) => deliver_vouched(state, acc, sender, "", raw, junk, arrival).await,
-        Target::Remote(r) => crate::queue::enqueue(state, sender, &[r], raw, "").await.map(|_| ()),
-        Target::Transport(r, tr) => crate::queue::enqueue(state, sender, &[r], raw, &format!("transport:{tr}")).await.map(|_| ()),
-        Target::Peer(r, p) => crate::relay::hold_for_peer(state, &p, sender, &[r], raw).await,
+        Target::Remote(r) => crate::queue::enqueue_ext(state, sender, &[r], raw, "", dsn, requiretls).await.map(|_| ()),
+        Target::Transport(r, tr) => crate::queue::enqueue_ext(state, sender, &[r], raw, &format!("transport:{tr}"), dsn, requiretls).await.map(|_| ()),
+        Target::Peer(r, p) => crate::relay::hold_for_peer(state, &p, sender, &[r], raw, dsn, requiretls).await,
     }
 }

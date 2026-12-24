@@ -190,6 +190,12 @@ async fn multiget(ctx: &Ctx, doc: &Element) -> Result<Response> {
             Some(Target::Node(u, p)) if u == ctx.principal.username => ctx.state.db.dav_node(ctx.principal.id, &p).await?,
             _ => None,
         };
+        // A sharee names anything of the owner's here: only what's shared
+        // with them is there (RFC 3744 3.1).
+        let found = match (found, &ctx.me) {
+            (Some(n), Some(me)) if super::share::access(&ctx.state, &ctx.principal, me, &n.path).await? < Some(super::share::Access::Read) => None,
+            (f, _) => f,
+        };
         match found {
             Some(n) if !n.collection => response(ctx, &Res::Node(n), &want, &mut w).await,
             _ => {

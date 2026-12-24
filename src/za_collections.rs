@@ -67,7 +67,7 @@ pub fn sealed_values(props: &Map<String, Value>) -> Option<&Map<String, Value>> 
 pub fn open_props(props: &mut Map<String, Value>) {
     let Some(s) = props.get(SEALED) else { return };
     let Some(account) = s.get("account").and_then(Value::as_i64) else { return };
-    if !za::is_unlocked(account) {
+    if !za::is_unlocked(account) && !crate::za_dav_shares::holds(account) {
         return;
     }
     let Some(values) = s.get("props").and_then(Value::as_object) else { return };
@@ -448,6 +448,20 @@ pub async fn shares_of(db: &Db, collection: i64) -> Result<Vec<Share>> {
 /// The collections shared with an account.
 pub async fn shared_with(db: &Db, sharee: i64) -> Result<Vec<Share>> {
     shares_where(db, "sharee_account", sharee).await
+}
+
+/// The owner's DAV principal for a share the server should honour: sharing
+/// is on, both accounts are still zero-access, the owner is active, and the
+/// collection is still the owner's. `None` otherwise.
+pub(crate) async fn usable_share(state: &State, share: &Share) -> Result<Option<i64>> {
+    if !state.settings().dav.sharing || !za::is_zero_access(state, share.owner).await || !za::is_zero_access(state, share.sharee).await {
+        return Ok(None);
+    }
+    if !state.db.get_account(share.owner).await?.is_some_and(|a| a.active) {
+        return Ok(None);
+    }
+    let Some(p) = state.db.dav_principal_for_account(share.owner).await?.filter(|p| p.active) else { return Ok(None) };
+    Ok(state.db.dav_node_by_id(p.id, share.collection).await?.filter(|n| n.collection).map(|_| p.id))
 }
 
 /// A collection's share with one account.

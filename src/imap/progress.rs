@@ -5,14 +5,15 @@
 //! often, so clients keep waiting rather than time out. Loops over
 //! messages (SEARCH, SORT, THREAD) report how far they are; single
 //! database steps (COPY, MOVE, EXPUNGE) report with NIL counts.
+use super::lang::say;
 use super::proto::Conn;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
 /// The untagged response; `None` counts are sent as NIL.
-pub fn line(tag: &str, done: Option<usize>, total: Option<usize>) -> String {
+pub fn line(language: &str, tag: &str, done: Option<usize>, total: Option<usize>) -> String {
     let n = |v: Option<usize>| v.map_or_else(|| "NIL".to_string(), |v| v.to_string());
-    format!("* OK [INPROGRESS (\"{tag}\" {} {})] Still working.\r\n", n(done), n(total))
+    format!("* OK {}\r\n", say!("[INPROGRESS (\"{}\" {} {})] Still working.", tag, n(done), n(total)).render(language))
 }
 
 /// Says when a loop should report again: first after `every`, then no
@@ -48,7 +49,7 @@ pub async fn during<F: Future>(conn: &mut Conn, tag: &str, every: Duration, fut:
         tokio::select! {
             r = &mut fut => return r,
             _ = tick.tick() => {
-                conn.push(&line(tag, None, None));
+                conn.push(&line(conn.language, tag, None, None));
                 // A client that stopped reading mustn't hold up the command.
                 let _ = tokio::time::timeout(every, conn.flush()).await;
             }
@@ -62,8 +63,8 @@ mod tests {
 
     #[test]
     fn formats_as_rfc_9585() {
-        assert_eq!(line("a7", Some(3), Some(10)), "* OK [INPROGRESS (\"a7\" 3 10)] Still working.\r\n");
-        assert_eq!(line("a7", None, None), "* OK [INPROGRESS (\"a7\" NIL NIL)] Still working.\r\n");
+        assert_eq!(line("en", "a7", Some(3), Some(10)), "* OK [INPROGRESS (\"a7\" 3 10)] Still working.\r\n");
+        assert_eq!(line("en", "a7", None, None), "* OK [INPROGRESS (\"a7\" NIL NIL)] Still working.\r\n");
     }
 
     #[test]

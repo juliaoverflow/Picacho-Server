@@ -43,6 +43,24 @@ pub async fn get(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
     Ok(json!({"accountId": account_id(&ctx.account), "state": base_state(ctx).await?, "list": list, "notFound": not_found}))
 }
 
+/// The draft has no /changes. There's one here, as RFC 8620 §5.2 would have
+/// it, for apps told by push that these changed. The state is the calendars'
+/// as well, so it may name the object where only those did.
+pub async fn changes(ctx: &Ctx, args: &Value) -> Result<Value, MethodError> {
+    let new = base_state(ctx).await?;
+    let since = args.get("sinceState").and_then(Value::as_str).ok_or_else(|| MethodError("invalidArguments", "sinceState is required.".into()))?;
+    if args.get("maxChanges").is_some_and(|m| !m.is_null() && m.as_u64().is_none_or(|n| n == 0)) {
+        return Err(MethodError("invalidArguments", "maxChanges must be above 0.".into()));
+    }
+    let known = |s: &str| s.parse::<i64>().ok();
+    let updated = match (known(since), known(&new)) {
+        (Some(a), Some(b)) if a == b => json!([]),
+        (Some(a), Some(b)) if (0..b).contains(&a) => json!([ID]),
+        _ => return Err(MethodError("cannotCalculateChanges", "Unknown state.".into())),
+    };
+    Ok(json!({"accountId": account_id(&ctx.account), "oldState": since, "newState": new, "hasMoreChanges": false, "created": [], "updated": updated, "destroyed": []}))
+}
+
 /// The new defaults `patch` asks for, checked (`Some(None)`: the server's
 /// choice), else the SetError.
 #[allow(clippy::type_complexity)]

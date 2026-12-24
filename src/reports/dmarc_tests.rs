@@ -155,7 +155,7 @@ async fn others_get_reports_only_if_they_agreed() {
         ("_dmarc.bank", "v=DMARC1; p=none; psd=y"),
     ])
     .await;
-    let to = async |domain: &str, org: &str, to: &str| destination(&auth, domain, Some(org), to).await;
+    let to = async |domain: &str, org: &str, to: &str| destination(&auth, domain, Some(org), to, DmarcRecord::rua).await;
     let here = async |a: &str| to("example.com", "example.com", a).await;
     assert_eq!(here("d@example.com").await.as_deref(), Some("d@example.com"));
     assert_eq!(here("d@reports.example.com").await.as_deref(), Some("d@reports.example.com"));
@@ -164,6 +164,9 @@ async fn others_get_reports_only_if_they_agreed() {
     for no in ["d@passed-on.test", "d@wrong.test", "victim@elsewhere.test", "d@notexample.com", "d@com", "nobody", "a b@example.com"] {
         assert_eq!(here(no).await, None, "{no}");
     }
+    // Failure reports go by the other record's ruf (RFC 9991 §5).
+    let auth2 = dns(&[("example.com._report._dmarc.moved.test", "v=DMARC1; rua=mailto:new@moved.test; ruf=mailto:fail@moved.test"), ("_dmarc.example.com", "v=DMARC1; p=none")]).await;
+    assert_eq!(destination(&auth2, "example.com", Some("example.com"), "d@moved.test", DmarcRecord::ruf).await.as_deref(), Some("fail@moved.test"));
     // Two organizations under one public suffix are strangers; a subdomain's
     // policy may name the organization's address.
     assert_eq!(to("a.bank", "a.bank", "d@b.bank").await, None);
@@ -174,7 +177,7 @@ async fn others_get_reports_only_if_they_agreed() {
     let many: Vec<String> = (0..20).map(|i| format!("mailto:d{}@example.com", i / 2)).collect();
     let auth = dns(&[("_dmarc.example.com", &format!("v=DMARC1; p=none; rua={}", many.join(",")))]).await;
     let rec = record_at(&auth, "example.com").await.unwrap().unwrap();
-    assert_eq!(destinations(&auth, "example.com", &rec).await, ["d0@example.com", "d1@example.com", "d2@example.com"]);
+    assert_eq!(destinations(&auth, "example.com", &rec, DmarcRecord::rua).await, ["d0@example.com", "d1@example.com", "d2@example.com"]);
 }
 
 /// A report with everything in it.

@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use picacho_server::{config::Config, server, state::AppState};
+use picacho_server::{config::Config, imap::apart, server, state::AppState};
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -51,8 +51,16 @@ fn init_logging(cfg: &Config) {
     }
 }
 
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    // Before anything is read or started: this only sees one picture.
+    if std::env::args_os().nth(1).is_some_and(|a| a == apart::COMMAND) {
+        return Ok(apart::main());
+    }
+    run().map(|()| std::process::ExitCode::SUCCESS)
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     // Post-quantum TLS for every connection, also in commands that don't
     // start the server (src/tls.rs).
     picacho_server::tls::install_default_provider();
@@ -141,6 +149,7 @@ fn redact_url(u: &str) -> String {
 
 async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
     init_logging(&cfg);
+    apart::set_program(apart::this_program()?);
     let anchors = picacho_server::smime::load_anchors(&cfg.smime.trust_anchors);
     tracing::debug!("{anchors} S/MIME trust anchors");
     let state = AppState::with_path(cfg, path).await?;
@@ -221,6 +230,9 @@ async fn serve(cfg: Config, path: PathBuf) -> anyhow::Result<()> {
                     };
                     let _ = st.db.set_meta(id, &meta, &msgid).await;
                 }
+            }
+            if let Err(e) = picacho_server::submission_reports::catch_up(&st).await {
+                tracing::warn!("reports about older mail weren't linked, trying again at the next start: {e:#}");
             }
         });
     }

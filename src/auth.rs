@@ -100,12 +100,17 @@ pub enum Service {
 
 /// Scopes: `imap`, `imap:read`, `smtp`, `jmap`, `jmap:read`, `sieve`,
 /// `dav`, `dav:read` (every DAV section), `caldav`, `caldav:read`,
-/// `carddav`, `carddav:read`, `account`, `account:read`, `admin`, and the
+/// `carddav`, `carddav:read`, `files`, `files:read`, `account`, `account:read`, `admin`, and the
 /// older `mail` (= imap + smtp). Tokens from the identity provider are
 /// translated by `resource::map_scopes` and marked external.
 pub fn access(scopes: &str, svc: Service) -> Access {
     let has = |x: &str| scopes.split([',', ' ']).any(|s| s == x);
     let external = has(crate::resource::EXTERNAL);
+    // A token for one endpoint (its audience) opens no other.
+    use crate::resource::endpoints::{limited, DAV, FILES, JMAP};
+    if limited(scopes) && !(svc == Service::Dav && (has(DAV) || has(FILES)) || svc == Service::Jmap && has(JMAP)) {
+        return Access::None;
+    }
     match svc {
         Service::Imap if has("imap") || has("mail") => Access::Write,
         Service::Imap if has("imap:read") => Access::Read,
@@ -124,14 +129,17 @@ pub fn access(scopes: &str, svc: Service) -> Access {
 /// Access to one DAV section (`files`, `calendars` or `addressbooks`).
 pub fn dav_access(scopes: &str, section: &str) -> Access {
     let has = |x: &str| scopes.split([',', ' ']).any(|s| s == x);
+    if section != "files" && has(crate::resource::endpoints::FILES) && !has(crate::resource::endpoints::DAV) {
+        return Access::None;
+    }
     let (w, r) = match section {
         "calendars" => ("caldav", "caldav:read"),
         "addressbooks" => ("carddav", "carddav:read"),
-        _ => ("", ""),
+        _ => ("files", "files:read"),
     };
-    if has("dav") || (!w.is_empty() && has(w)) {
+    if has("dav") || has(w) {
         Access::Write
-    } else if has("dav:read") || (!r.is_empty() && has(r)) {
+    } else if has("dav:read") || has(r) {
         Access::Read
     } else {
         Access::None
@@ -141,7 +149,7 @@ pub fn dav_access(scopes: &str, section: &str) -> Access {
 /// What a sign-in may do over JMAP besides reading and filing mail. Tokens
 /// made here with `jmap` may do all of it, as a password may. The identity
 /// provider's are held to their own scopes, as over SMTP, ManageSieve and
-/// DAV; it has none for files, so nobody consented to its tokens reading any.
+/// DAV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reach {
     pub calendars: Access,
@@ -161,10 +169,11 @@ impl Reach {
         if !scopes.split([',', ' ']).any(|s| s == crate::resource::EXTERNAL) {
             return Reach::ALL;
         }
+        let scopes = &crate::resource::endpoints::unmarked(scopes);
         Reach {
             calendars: dav_access(scopes, "calendars"),
             contacts: dav_access(scopes, "addressbooks"),
-            files: Access::None,
+            files: dav_access(scopes, "files"),
             send: access(scopes, Service::Smtp) == Access::Write,
             settings: access(scopes, Service::Sieve) == Access::Write,
         }

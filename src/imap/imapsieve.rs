@@ -6,11 +6,11 @@
 //!
 //! The script sees `environment "location" "MS"`, `"phase" "post"` and
 //! `imap.cause`, `imap.mailbox`, `imap.changedflags`, `imap.user`. Its
-//! `editheader`, `replace`, `enclose` and `convert` change what `fileinto`
-//! and `redirect` send on, not the message itself (RFC 6785 §3.1), and
-//! `duplicate` isn't offered. Its imap4flags actions change the message's
+//! `editheader`, `replace`, `enclose` and `convert` change what `fileinto`,
+//! `snooze` and `redirect` send on, not the message itself (RFC 6785 §3.1),
+//! and `duplicate` isn't offered. Its imap4flags actions change the message's
 //! flags in place, but for the server's (src/keywords.rs); `fileinto`
-//! copies the message, `snooze` files it to come back later, `redirect`
+//! copies the message, `snooze` files a copy to come back later, `redirect`
 //! sends a copy, and `discard` (or a `fileinto` or `snooze` without keep)
 //! removes it from the mailbox. `reject` and `vacation` don't apply to
 //! messages already stored, and are ignored.
@@ -75,6 +75,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
     let ids: Vec<(String, String)> = boxes.iter().map(|m| (format!("m{}", m.id), m.name.clone())).collect();
     let book = if script.uses("extlists") { crate::sieve::lists::address_book(state, owner).await? } else { None };
     let address = if script.uses("enclose") { state.db.get_account(owner).await?.map(|a| a.email).unwrap_or_default() } else { String::new() };
+    let message_as_part = state.settings().sieve.foreverypart_message;
     let real = state.db.mailbox_by_id(mb.id).await?.unwrap_or_else(|| mb.clone());
     let lo = *uids.iter().min().unwrap_or(&0);
     let hi = *uids.iter().max().unwrap_or(&0);
@@ -131,6 +132,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                 seen: None,
                 owner: address,
                 convert: Some(&convert),
+                message_as_part,
             };
             interp::run(&sc, &env)
         })
@@ -181,7 +183,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                     state.hub.notify(dst.id);
                 }
                 Action::Snooze(s) => {
-                    let details = crate::sieve::snooze::details(state, owner, &s).await?;
+                    let details = s.details();
                     let dst = state.db.snoozed_mailbox(owner).await?;
                     if dst.id == mb.id {
                         state.db.set_snooze(row.id, &details).await?;
@@ -193,10 +195,17 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                         keep = true;
                         continue;
                     }
+                    let copied = crate::keywords::kept(&before, &s.flags, &raw, edit.as_ref()).join(" ");
+                    // A delayed fileinto (draft-ietf-extra-email-snooze §5.1),
+                    // so it takes the changes too.
+                    if let Some(changed) = changed {
+                        crate::smtp::store_to(state, owner, &dst, &changed, &crate::server::Filing { flags: &copied, snooze: Some(&details), ..Default::default() }).await?;
+                        continue;
+                    }
                     let (pairs, added) = state.db.copy_messages(mb.id, &[row.uid], dst.id).await?;
                     state.db.add_usage(owner, added).await?;
                     for (_, uid) in pairs {
-                        state.db.set_flags(dst.id, &[FlagUpdate { uid, flags: crate::keywords::kept(&before, &s.flags, &raw, None).join(" ") }]).await?;
+                        state.db.set_flags(dst.id, &[FlagUpdate { uid, flags: copied.clone() }]).await?;
                         for copy in state.db.messages_by_uids(dst.id, uid, uid).await? {
                             state.db.set_snooze(copy.id, &details).await?;
                         }

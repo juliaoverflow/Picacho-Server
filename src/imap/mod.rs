@@ -17,13 +17,19 @@ pub mod context;
 pub mod convert;
 pub mod imapsieve;
 pub mod lang;
+mod lang_catalog;
 mod objectid;
 mod quota;
 pub mod fetch;
+mod folders;
 pub mod proto;
 pub mod search;
 pub mod seq;
 pub mod sort;
+pub mod apart;
+mod avif;
+mod picture;
+mod svg;
 pub mod transcode;
 pub mod utf7;
 pub mod notify;
@@ -36,6 +42,8 @@ use crate::snooze::{OnMove, Snooze};
 use crate::state::State;
 use base64::Engine;
 use fetch::Att;
+use folders::Place;
+use lang::{say, Text};
 use proto::{Arg, Conn, Parser, ReadError};
 use seq::{canonical_flag, has_flag, norm_flags, SeqSet, SYSTEM_FLAGS};
 use std::collections::{HashMap, HashSet};
@@ -60,7 +68,7 @@ pub fn normalize_mailbox(name: &str) -> String {
     name.to_string()
 }
 
-fn valid_mailbox_name(name: &str) -> bool {
+pub(crate) fn valid_mailbox_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && !name.starts_with(DELIM)
@@ -168,9 +176,9 @@ struct Selected {
 }
 
 enum Resp {
-    Ok(String),
-    No(String),
-    Bad(String),
+    Ok(Text),
+    No(Text),
+    Bad(Text),
 }
 
 #[derive(Clone, Copy)]
@@ -215,8 +223,6 @@ struct Session {
     za: Option<crate::za::SessionGuard>,
     /// COMPARATOR (RFC 5255 4.7); None until one is chosen.
     comparator: Option<search::Comparator>,
-    /// LANGUAGE (RFC 5255 3): the language of reply texts.
-    language: &'static str,
     /// RLIST/RLSUB or LIST (REMOTE): list mailboxes on other servers too.
     remote_list: bool,
     /// The SCRAM hashes offered (src/scram.rs).
@@ -250,19 +256,18 @@ pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
         notify_rx: None,
         za: None,
         comparator: None,
-        language: "en",
         remote_list: false,
         scram: Default::default(),
         login_at: std::time::Instant::now(),
     };
     s.scram = crate::scram::offered(&s.state).await;
     if s.state.limiter.is_banned(s.peer) && !crate::util::ip_in_list(s.peer, &s.state.settings().security.allowlist) {
-        s.conn.push("* BYE Too many failed logins. Try again later.\r\n");
+        s.conn.say("* BYE", "Too many failed logins. Try again later.");
         let _ = s.conn.flush().await;
         return;
     }
     let caps = s.capabilities();
-    s.conn.push(&format!("* OK [CAPABILITY {caps}] Picacho Server ready.\r\n"));
+    s.conn.say("* OK", say!("[CAPABILITY {}] Picacho Server ready.", caps));
     if let Err(e) = s.run().await {
         tracing::debug!("imap session {}: {e}", s.peer);
     }
@@ -351,7 +356,7 @@ impl Session {
                 return Ok(());
             }
             if self.revoked() {
-                self.conn.push("* BYE [UNAVAILABLE] This mailbox left Open mode; sign in again.\r\n");
+                self.conn.say("* BYE", "[UNAVAILABLE] This mailbox left Open mode; sign in again.");
                 return Ok(());
             }
             let timeout = if self.account.is_some() { limits.idle_timeout_secs } else { limits.auth_timeout_secs };
@@ -366,38 +371,38 @@ impl Session {
                     self.conn.read_command(limits.imap_max_line, MAX_LITERAL, big),
                 ) => r,
                 _ = shutdown.cancelled() => {
-                    self.conn.push("* BYE [UNAVAILABLE] Server shutting down, please reconnect shortly.\r\n");
+                    self.conn.say("* BYE", "[UNAVAILABLE] Server shutting down, please reconnect shortly.");
                     return Ok(());
                 }
                 _ = kicked => {
-                    self.conn.push("* BYE [UNAVAILABLE] This mailbox left Open mode; sign in again.\r\n");
+                    self.conn.say("* BYE", "[UNAVAILABLE] This mailbox left Open mode; sign in again.");
                     return Ok(());
                 }
             };
             let cmd = match read {
                 Err(_) => {
-                    self.conn.push("* BYE Disconnected for inactivity.\r\n");
+                    self.conn.say("* BYE", "Disconnected for inactivity.");
                     return Ok(());
                 }
                 Ok(Err(ReadError::Eof)) => return Ok(()),
                 Ok(Err(ReadError::Io(e))) => return Err(e.into()),
                 Ok(Err(ReadError::LineTooLong)) => {
-                    self.conn.push("* BAD Command line too long.\r\n");
+                    self.conn.say("* BAD", "Command line too long.");
                     continue;
                 }
                 Ok(Err(ReadError::LiteralTooBig(tag))) => {
                     if tag.is_empty() {
-                        self.conn.push("* BYE Literal too large.\r\n");
+                        self.conn.say("* BYE", "Literal too large.");
                         return Ok(());
                     }
-                    self.conn.push(&format!("{tag} NO [TOOBIG] Message too large.\r\n"));
+                    self.conn.say(&format!("{tag} NO"), "[TOOBIG] Message too large.");
                     continue;
                 }
                 Ok(Err(ReadError::Timeout)) => return Ok(()),
                 Ok(Ok(c)) => c,
             };
             let Some((tag, name, off)) = proto::split_command(&cmd) else {
-                self.conn.push("* BAD Error in IMAP command received by server.\r\n");
+                self.conn.say("* BAD", "Error in IMAP command received by server.");
                 continue;
             };
             let mut parser = Parser::new(&cmd[off..]);
@@ -424,11 +429,10 @@ impl Session {
                     Resp::No("[SERVERBUG] Internal error occurred. Refer to server log for more information.".into())
                 }
             };
-            let lang = self.language;
             match resp {
-                Resp::Ok(t) => self.conn.push(&format!("{tag} OK {}\r\n", lang::tr(lang, &t))),
-                Resp::No(t) => self.conn.push(&format!("{tag} NO {}\r\n", lang::tr(lang, &t))),
-                Resp::Bad(t) => self.conn.push(&format!("{tag} BAD {}\r\n", lang::tr(lang, &t))),
+                Resp::Ok(t) => self.conn.say(&format!("{tag} OK"), t),
+                Resp::No(t) => self.conn.say(&format!("{tag} NO"), t),
+                Resp::Bad(t) => self.conn.say(&format!("{tag} BAD"), t),
             }
             if self.pending_tls {
                 self.pending_tls = false;
@@ -438,7 +442,9 @@ impl Session {
                 self.pending_compress = false;
                 self.conn.flush().await?;
                 let old = std::mem::replace(&mut self.conn, Conn::new(Stream::Duplex(tokio::io::duplex(1).0)));
+                let language = old.language;
                 self.conn = Conn::new(old.reader.into_inner().compress());
+                self.conn.language = language;
                 self.compressed = true;
             }
         }
@@ -459,11 +465,11 @@ impl Session {
         }
         let args = match p.args() {
             Ok(a) => a,
-            Err(e) => return Ok(Resp::Bad(format!("Error in IMAP command {name}: {}", e.0))),
+            Err(e) => return Ok(Resp::Bad(say!("Error in IMAP command {}: {}", name, e.0))),
         };
         self.tag = tag.to_string();
         if name == "SNOOZE" && !self.state.settings().imap.snooze {
-            return Ok(Resp::Bad("Unknown command SNOOZE.".into()));
+            return Ok(Resp::Bad(say!("Unknown command {}.", name)));
         }
         if self.access == crate::auth::Access::Read {
             let sub = args.first().and_then(|a| a.as_atom()).map(|a| a.to_ascii_uppercase()).unwrap_or_default();
@@ -487,7 +493,7 @@ impl Session {
             }
             "NOOP" => Resp::Ok("NOOP completed.".into()),
             "LOGOUT" => {
-                self.conn.push("* BYE Logging out\r\n");
+                self.conn.say("* BYE", "Logging out");
                 self.logout = true;
                 return Ok(Resp::Ok("Logout completed.".into()));
             }
@@ -657,7 +663,7 @@ impl Session {
                     _ => Resp::Bad("Unknown UID command.".into()),
                 }
             }
-            _ => Resp::Bad(format!("Unknown command {name}.")),
+            _ => Resp::Bad(say!("Unknown command {}.", name)),
         };
         if self.notify.is_some() {
             self.notify_others().await?;
@@ -681,7 +687,7 @@ impl Session {
     async fn finish_login(&mut self, account: Account) -> anyhow::Result<Resp> {
         // LOGIN-REFERRALS (RFC 2221): an account served elsewhere.
         if let Some(url) = self.state.db.account_prefs(account.id).await?.get("imap_referral").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) {
-            return Ok(Resp::No(format!("[REFERRAL {url}] This account is on another server.")));
+            return Ok(Resp::No(say!("[REFERRAL {}] This account is on another server.", url)));
         }
         let max = self.state.settings().limits.max_imap_sessions_per_user;
         {
@@ -697,7 +703,7 @@ impl Session {
         let _ = self.state.db.touch_login(account.id).await;
         self.account = Some(account);
         let caps = self.capabilities();
-        Ok(Resp::Ok(format!("[CAPABILITY {caps}] Logged in")))
+        Ok(Resp::Ok(say!("[CAPABILITY {}] Logged in", caps)))
     }
 
     async fn check_login(&mut self, user: &str, pass: &str) -> anyhow::Result<Resp> {
@@ -713,7 +719,7 @@ impl Session {
                 Ok(Resp::No("[AUTHENTICATIONFAILED] Account passwords are turned off; use an app password or OAuth.".into()))
             }
             Err(crate::auth::AuthError::Banned) => {
-                self.conn.push("* BYE Too many failed logins.\r\n");
+                self.conn.say("* BYE", "Too many failed logins.");
                 self.logout = true;
                 Ok(Resp::No("[UNAVAILABLE] Try again later.".into()))
             }
@@ -809,7 +815,7 @@ impl Session {
                 let Ok(raw) = b64.decode(data.trim()) else { return Ok(Resp::Bad("Invalid base64.".into())) };
                 let (ex, first) = match crate::scram::Exchange::start(&self.state, mech, self.conn.stream(), &raw, crate::auth::Service::Imap, self.peer).await {
                     Ok(x) => x,
-                    Err(e) => return Ok(Resp::No(format!("[AUTHENTICATIONFAILED] {e}."))),
+                    Err(e) => return Ok(Resp::No(say!("[AUTHENTICATIONFAILED] {}.", Text::from(e)))),
                 };
                 let Some(fin) = self.continuation(&b64.encode(first)).await? else { return Ok(Resp::Bad("Authentication aborted.".into())) };
                 let Ok(fin) = b64.decode(fin.trim()) else { return Ok(Resp::Bad("Invalid base64.".into())) };
@@ -827,7 +833,7 @@ impl Session {
                     }
                     Err(crate::auth::AuthError::ZeroAccess) => Ok(Resp::No("[AUTHORIZATIONFAILED] Pinal Mail is zero-access: use an app password from accounts.pinal.tech/account#privacy (Open mode), or the Picacho app.".into())),
                     Err(crate::auth::AuthError::Banned) => {
-                        self.conn.push("* BYE Too many failed logins.\r\n");
+                        self.conn.say("* BYE", "Too many failed logins.");
                         self.logout = true;
                         Ok(Resp::No("[UNAVAILABLE] Try again later.".into()))
                     }
@@ -966,9 +972,11 @@ impl Session {
     async fn upgrade_tls(&mut self) -> anyhow::Result<()> {
         self.conn.flush().await?;
         let old = std::mem::replace(&mut self.conn, Conn::new(Stream::Duplex(tokio::io::duplex(1).0)));
+        let language = old.language;
         let stream = old.reader.into_inner();
         let tls = tokio::time::timeout(Duration::from_secs(30), stream.upgrade(&self.state.tls.mail_acceptor)).await??;
         self.conn = Conn::new(tls);
+        self.conn.language = language;
         Ok(())
     }
 
@@ -988,7 +996,7 @@ impl Session {
         for a in args {
             let Some(tag) = a.string() else { return Resp::Bad("Invalid language tag.".into()) };
             if let Some(l) = lang::pick(&tag) {
-                self.language = l;
+                self.conn.language = l;
                 self.conn.push(&format!("* LANGUAGE ({l})\r\n"));
                 return Resp::Ok("Language changed.".into());
             }
@@ -1088,7 +1096,7 @@ impl Session {
             return Ok(String::new());
         }
         if !uid {
-            return Err(Resp::No(format!("[MESSAGELIMIT {lim}] Too many messages in one command; ask for fewer.")));
+            return Err(Resp::No(say!("[MESSAGELIMIT {}] Too many messages in one command; ask for fewer.", lim)));
         }
         let cut = idx.len() - lim;
         idx.drain(..cut);
@@ -1124,7 +1132,7 @@ impl Session {
                     let Some(value) = found else {
                         let mut q = String::new();
                         crate::mime::imap_string(&mut q, name.as_bytes());
-                        return Err(Resp::No(format!("[UNDEFINED-FILTER {q}] No such filter.")));
+                        return Err(Resp::No(say!("[UNDEFINED-FILTER {}] No such filter.", q)));
                     };
                     let mut p = Parser::new(&value);
                     let mut inner = vec![];
@@ -1133,7 +1141,7 @@ impl Session {
                         if p.at_end() {
                             break;
                         }
-                        inner.push(p.arg().map_err(|e| Resp::Bad(format!("Filter {name} is invalid: {}", e.0)))?);
+                        inner.push(p.arg().map_err(|e| Resp::Bad(say!("Filter {} is invalid: {}", &name, e.0)))?);
                     }
                     let inner = Box::pin(self.expand_filters(&inner, depth + 1)).await?;
                     out.push(Arg::List(inner));
@@ -1205,7 +1213,7 @@ impl Session {
         if !self.condstore {
             self.condstore = true;
             if let Some(sel) = &self.sel {
-                self.conn.push(&format!("* OK [HIGHESTMODSEQ {}] Highest\r\n", sel.modseq));
+                self.conn.say("* OK", say!("[HIGHESTMODSEQ {}] Highest", sel.modseq));
             }
         }
     }
@@ -1214,7 +1222,7 @@ impl Session {
         let had = self.sel.take().is_some();
         self.saved.clear();
         if had && self.qresync {
-            self.conn.push("* OK [CLOSED] Previous mailbox closed.\r\n");
+            self.conn.say("* OK", "[CLOSED] Previous mailbox closed.");
         }
         let Some(name) = self.mailbox_arg(args.first()) else {
             return Ok(Resp::Bad("Invalid mailbox name.".into()));
@@ -1266,7 +1274,7 @@ impl Session {
         };
         let Some((mb, rights)) = found else {
             if let Some(url) = self.referral_for(&name).await? {
-                return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+                return Ok(Resp::No(say!("[REFERRAL {}] This mailbox is on another server.", url)));
             }
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
         };
@@ -1290,9 +1298,9 @@ impl Session {
         let flags = Self::flag_list(&keywords);
         self.conn.push(&format!("* FLAGS ({flags})\r\n"));
         if read_only {
-            self.conn.push("* OK [PERMANENTFLAGS ()] Read-only mailbox.\r\n");
+            self.conn.say("* OK", "[PERMANENTFLAGS ()] Read-only mailbox.");
         } else {
-            self.conn.push(&format!("* OK [PERMANENTFLAGS ({flags} \\*)] Flags permitted.\r\n"));
+            self.conn.say("* OK", say!("[PERMANENTFLAGS ({} \\*)] Flags permitted.", flags));
         }
         if self.rev2 {
             // RFC 9051 6.3.2: the selected mailbox's LIST line, no RECENT or UNSEEN.
@@ -1305,14 +1313,14 @@ impl Session {
         } else {
             self.conn.push(&format!("* {} EXISTS\r\n* {} RECENT\r\n", view.len(), recent.len()));
             if let Some(i) = first_unseen.filter(|_| !self.uidonly) {
-                self.conn.push(&format!("* OK [UNSEEN {}] First unseen.\r\n", i + 1));
+                self.conn.say("* OK", say!("[UNSEEN {}] First unseen.", i + 1));
             }
         }
-        self.conn.push(&format!("* OK [UIDVALIDITY {}] UIDs valid\r\n", mb.uidvalidity));
-        self.conn.push(&format!("* OK [UIDNEXT {}] Predicted next UID\r\n", mb.uidnext));
-        self.conn.push(&format!("* OK [HIGHESTMODSEQ {modseq}] Highest\r\n"));
+        self.conn.say("* OK", say!("[UIDVALIDITY {}] UIDs valid", mb.uidvalidity));
+        self.conn.say("* OK", say!("[UIDNEXT {}] Predicted next UID", mb.uidnext));
+        self.conn.say("* OK", say!("[HIGHESTMODSEQ {}] Highest", modseq));
         let code = self.mailbox_code(mb.id, mb.account_id);
-        self.conn.push(&format!("* OK [{code}] Ok\r\n"));
+        self.conn.say("* OK", say!("[{}] Ok", code));
         let (validity, uidnext) = (mb.uidvalidity, mb.uidnext);
         let mb_id = mb.id;
         self.sel = Some(Selected { mb, read_only, view, modseq, rx, recent, keywords, rights, contexts: vec![], batches: Default::default(), converted: Default::default() });
@@ -1369,9 +1377,6 @@ impl Session {
     }
 
     async fn create(&mut self, args: &[Arg]) -> anyhow::Result<Resp> {
-        if self.mailbox_arg(args.first()).is_some_and(|n| n == acl::SHARED || n.starts_with("Shared/")) {
-            return Ok(Resp::No("[NOPERM] You can't create folders in the shared namespace.".into()));
-        }
         let Some(name) = self.mailbox_arg(args.first()) else {
             return Ok(Resp::Bad("Invalid mailbox name.".into()));
         };
@@ -1396,6 +1401,11 @@ impl Session {
                 return Ok(Resp::Bad("Unknown CREATE parameter.".into()));
             }
         }
+        let name = match self.place(&name).await? {
+            Place::Own(n) => n,
+            Place::Theirs(t) => return self.create_theirs(&t, &special).await,
+            Place::Nowhere => return Ok(Resp::No("[NOPERM] You may not create folders there.".into())),
+        };
         let acc = self.account_id();
         if self.state.db.mailbox(acc, &name).await?.is_some() {
             return Ok(Resp::No("[ALREADYEXISTS] Mailbox already exists.".into()));
@@ -1404,35 +1414,50 @@ impl Session {
         for i in 1..parts.len() {
             let parent = parts[..i].join(&DELIM.to_string());
             if self.state.db.mailbox(acc, &parent).await?.is_none() {
-                self.state.db.create_mailbox(acc, &parent, "").await?;
+                self.create_own(&parent, "").await?;
             }
         }
-        let id = self.state.db.create_mailbox(acc, &name, &special).await?;
-        Ok(Resp::Ok(format!("[{}] Create completed.", self.mailbox_code(id, acc))))
+        let id = self.create_own(&name, &special).await?;
+        Ok(Resp::Ok(say!("[{}] Create completed.", self.mailbox_code(id, acc))))
     }
 
     async fn delete(&mut self, args: &[Arg]) -> anyhow::Result<Resp> {
         let Some(name) = self.mailbox_arg(args.first()) else {
             return Ok(Resp::Bad("Invalid mailbox name.".into()));
         };
-        if name == "INBOX" {
-            return Ok(Resp::No("INBOX can't be deleted.".into()));
-        }
-        let acc = self.account_id();
-        let Some(mb) = self.state.db.mailbox(acc, &name).await? else {
-            return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
+        let (name, shared) = match self.place(&name).await? {
+            Place::Own(n) => (n, None),
+            Place::Theirs(t) => (name, self.deletable(&t).await?),
+            Place::Nowhere => (name, None),
         };
-        let prefix = format!("{name}{DELIM}");
-        if self.state.db.list_mailboxes(acc).await?.iter().any(|m| m.name.starts_with(&prefix)) {
-            return Ok(Resp::No("[INUSE] Mailbox has children, delete them first.".into()));
-        }
+        let mb = match shared {
+            Some(Ok(mb)) => mb,
+            Some(Err(r)) => return Ok(r),
+            None => {
+                if name == "INBOX" {
+                    return Ok(Resp::No("INBOX can't be deleted.".into()));
+                }
+                let acc = self.account_id();
+                let Some(mb) = self.state.db.mailbox(acc, &name).await? else {
+                    return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
+                };
+                let prefix = format!("{name}{DELIM}");
+                if self.state.db.list_mailboxes(acc).await?.iter().any(|m| m.name.starts_with(&prefix)) {
+                    return Ok(Resp::No("[INUSE] Mailbox has children, delete them first.".into()));
+                }
+                mb
+            }
+        };
         if self.sel.as_ref().is_some_and(|s| s.mb.id == mb.id) {
             self.sel = None;
         }
         let (blobs, freed) = self.state.db.delete_mailbox(mb.id).await?;
-        self.state.db.add_usage(acc, -freed).await?;
+        self.state.db.add_usage(mb.account_id, -freed).await?;
         self.state.hub.notify(mb.id);
         self.state.blobs.delete_all(&blobs).await;
+        if mb.account_id != self.account_id() {
+            self.folder_event("deleted", mb.id, mb.account_id);
+        }
         Ok(Resp::Ok("Delete completed.".into()))
     }
 
@@ -1443,9 +1468,18 @@ impl Session {
         if !valid_mailbox_name(&to) {
             return Ok(Resp::No("Invalid mailbox name.".into()));
         }
+        let target = self.place(&to).await?;
+        let from = match self.place(&from).await? {
+            Place::Own(n) => n,
+            Place::Theirs(t) if t.sees() => return self.rename_theirs(&t, target).await,
+            Place::Theirs(_) | Place::Nowhere => from,
+        };
         let acc = self.account_id();
         let Some(src) = self.state.db.mailbox(acc, &from).await? else {
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
+        };
+        let Place::Own(to) = target else {
+            return Ok(Resp::No("[CANNOT] Folders can't move to another account.".into()));
         };
         if self.state.db.mailbox(acc, &to).await?.is_some() {
             return Ok(Resp::No("[ALREADYEXISTS] Target mailbox already exists.".into()));
@@ -1457,12 +1491,14 @@ impl Session {
         for i in 1..parts.len() {
             let parent = parts[..i].join(&DELIM.to_string());
             if self.state.db.mailbox(acc, &parent).await?.is_none() {
-                self.state.db.create_mailbox(acc, &parent, "").await?;
+                self.create_own(&parent, "").await?;
             }
         }
         let mut renamed = src.id;
         if from == "INBOX" {
-            // Moving INBOX moves its messages and leaves INBOX empty.
+            // Moving INBOX moves its messages and leaves INBOX empty. They
+            // aren't shared with whoever the new parent is (RFC 4314 §4:
+            // RENAME doesn't change who sees them).
             let dst = self.state.db.create_mailbox(acc, &to, "").await?;
             renamed = dst;
             let uids: Vec<i64> = self.state.db.view(src.id).await?.iter().map(|r| r.uid).collect();
@@ -1477,7 +1513,7 @@ impl Session {
             self.state.hub.notify(src.id);
         }
         if self.objectid_plus {
-            return Ok(Resp::Ok(format!("[{}] Rename completed.", self.mailbox_code(renamed, acc))));
+            return Ok(Resp::Ok(say!("[{}] Rename completed.", self.mailbox_code(renamed, acc))));
         }
         Ok(Resp::Ok("Rename completed.".into()))
     }
@@ -1798,9 +1834,9 @@ impl Session {
             }
         }
         if longest > 0 {
-            return Ok(Resp::Ok(format!("[METADATA LONGENTRIES {longest}] List completed.")));
+            return Ok(Resp::Ok(say!("[METADATA LONGENTRIES {}] List completed.", longest)));
         }
-        Ok(Resp::Ok(format!("{} completed.", if lsub { "Lsub" } else { "List" })))
+        Ok(Resp::Ok(if lsub { "Lsub completed." } else { "List completed." }.into()))
     }
 
     async fn status(&mut self, args: &[Arg]) -> anyhow::Result<Resp> {
@@ -1816,7 +1852,7 @@ impl Session {
         }
         let Some((mb, _)) = self.resolve_mb(&name).await? else {
             if let Some(url) = self.referral_for(&name).await? {
-                return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+                return Ok(Resp::No(say!("[REFERRAL {}] This mailbox is on another server.", url)));
             }
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
         };
@@ -1829,7 +1865,7 @@ impl Session {
         }
     }
 
-    async fn status_line(&mut self, mb: &Mailbox, items: &[String]) -> anyhow::Result<Result<String, String>> {
+    async fn status_line(&mut self, mb: &Mailbox, items: &[String]) -> anyhow::Result<Result<String, Text>> {
         let (count, unseen, size) = self.state.db.mailbox_counts(mb.id).await?;
         let mut out = vec![];
         for it in items {
@@ -1861,7 +1897,7 @@ impl Session {
                 "APPENDLIMIT" => self.state.settings().limits.max_message_bytes as i64,
                 "DELETED" => self.state.db.mailbox_deleted(mb.id).await?.0,
                 "DELETED-STORAGE" => (self.state.db.mailbox_deleted(mb.id).await?.1 + 1023) / 1024,
-                _ => return Ok(Err(format!("Unknown STATUS item {it}."))),
+                _ => return Ok(Err(say!("Unknown STATUS item {}.", it))),
             };
             out.push(format!("{it} {v}"));
         }
@@ -1921,7 +1957,7 @@ impl Session {
         };
         let Some((mb, rights)) = self.resolve_mb(&name).await? else {
             if let Some(url) = self.referral_for(&name).await? {
-                return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+                return Ok(Resp::No(say!("[REFERRAL {}] This mailbox is on another server.", url)));
             }
             return Ok(Resp::No("[TRYCREATE] Mailbox doesn't exist.".into()));
         };
@@ -1949,7 +1985,7 @@ impl Session {
                     match canonical_flag(s) {
                         Some(c) if !flags.iter().any(|x| x.eq_ignore_ascii_case(&c)) => flags.push(c),
                         Some(_) => {}
-                        None => return Ok(Resp::Bad(format!("Invalid flag {s}."))),
+                        None => return Ok(Resp::Bad(say!("Invalid flag {}.", s))),
                     }
                 }
                 i += 1;
@@ -1967,7 +2003,7 @@ impl Session {
                 let Some(list) = args.get(i + 1) else { return Ok(Resp::Bad("ANNOTATION needs a list.".into())) };
                 ann = match annotate::parse_store(list) {
                     Ok(a) => a,
-                    Err(e) if e.starts_with('[') => return Ok(Resp::No(e)),
+                    Err(e) if e.has_code() => return Ok(Resp::No(e)),
                     Err(e) => return Ok(Resp::Bad(e)),
                 };
                 i += 2;
@@ -2010,7 +2046,7 @@ impl Session {
                                     None => {
                                         let mut q = String::new();
                                         crate::mime::imap_string(&mut q, url.as_bytes());
-                                        return Ok(Resp::No(format!("[BADURL {q}] Unable to resolve URL.")));
+                                        return Ok(Resp::No(say!("[BADURL {}] Unable to resolve URL.", q)));
                                     }
                                 }
                             }
@@ -2035,7 +2071,7 @@ impl Session {
         // SAVELIMIT (RFC 9738): how many messages one MULTIAPPEND may add.
         let save = self.state.config.limits.imap_save_limit;
         if save > 0 && msgs.len() > save {
-            return Ok(Resp::No(format!("[MESSAGELIMIT {save}] Too many messages in one APPEND.")));
+            return Ok(Resp::No(say!("[MESSAGELIMIT {}] Too many messages in one APPEND.", save)));
         }
         let me = self.account_id();
         let mut uids = vec![];
@@ -2060,7 +2096,7 @@ impl Session {
         if let Some(me) = self.account.clone() {
             imapsieve::run(&self.state, &me, &mb, &uids, "APPEND", &[]).await;
         }
-        Ok(Resp::Ok(format!("[APPENDUID {} {}] Append completed.", mb.uidvalidity, seq::compress(&uids))))
+        Ok(Resp::Ok(say!("[APPENDUID {} {}] Append completed.", mb.uidvalidity, seq::compress(&uids))))
     }
 
     /// MULTISEARCH (RFC 7377): `ESEARCH [IN (<sources>)] [RETURN (...)] <criteria>`
@@ -2105,7 +2141,7 @@ impl Session {
                         "MAILBOXES" => names.contains(&mb.name),
                         "SUBTREE" => names.iter().any(|n| mb.name == *n || mb.name.starts_with(&format!("{n}/"))),
                         "SUBTREE-ONE" => names.iter().any(|n| mb.name == *n || mb.name.strip_prefix(&format!("{n}/")).is_some_and(|r| !r.contains('/'))),
-                        _ => return Ok(Resp::Bad(format!("Unknown source {kind}."))),
+                        _ => return Ok(Resp::Bad(say!("Unknown source {}.", kind))),
                     };
                     if hit && !targets.iter().any(|t| t.id == mb.id) {
                         targets.push(mb.clone());
@@ -2154,7 +2190,7 @@ impl Session {
             let mut ids: Vec<(i64, i64)> = vec![];
             for (n, row) in rows.iter().enumerate() {
                 if ticker.due() {
-                    self.conn.push(&progress::line(&self.tag, None, None));
+                    self.conn.push(&progress::line(self.conn.language, &self.tag, None, None));
                     let _ = tokio::time::timeout(self.progress_every(), self.conn.flush()).await;
                 }
                 if candidates.as_ref().is_some_and(|c| !c.contains(&row.uid)) {
@@ -2209,7 +2245,7 @@ impl Session {
             }
         }
         if wanted.update && !kept {
-            self.conn.push(&format!("* NO [NOUPDATE \"{}\"] Only the selected mailbox is kept current.\r\n", self.tag));
+            self.conn.say("* NO", say!("[NOUPDATE \"{}\"] Only the selected mailbox is kept current.", &self.tag));
         }
         Ok(Resp::Ok("ESEARCH completed.".into()))
     }
@@ -2233,14 +2269,14 @@ impl Session {
                         return Ok(Resp::Bad("Invalid GENURLAUTH arguments.".into()));
                     };
                     if !mech.eq_ignore_ascii_case(urlauth::MECH) {
-                        return Ok(Resp::No(format!("Unsupported mechanism {mech}; use INTERNAL.")));
+                        return Ok(Resp::No(say!("Unsupported mechanism {}; use INTERNAL.", mech)));
                     }
                     match urlauth::generate(&self.state, &me, &url).await? {
                         Ok(u) => {
                             out.push(' ');
                             crate::mime::imap_string(&mut out, u.as_bytes());
                         }
-                        Err(e) => return Ok(Resp::No(format!("[BADURL] {e}."))),
+                        Err(e) => return Ok(Resp::No(say!("[BADURL] {}.", Text::from(e)))),
                     }
                 }
                 out.push_str("\r\n");
@@ -2322,7 +2358,7 @@ impl Session {
         };
         let w = match notify::parse(args, &to_stored) {
             Ok(w) => w,
-            Err(e) if e.starts_with("[BADEVENT") => return Ok(Resp::No(e)),
+            Err(e) if e.has_code() => return Ok(Resp::No(e)),
             Err(e) => return Ok(Resp::Bad(e)),
         };
         let Some(w) = w else {
@@ -2430,7 +2466,7 @@ impl Session {
         let r = self.append(rest).await?;
         let Resp::Ok(text) = r else { return Ok(r) };
         self.expunge_uids(mb_id, acc, &[old_uid]).await?;
-        Ok(Resp::Ok(text.replace("Append completed.", "Replace completed.")))
+        Ok(Resp::Ok(text.reworded("Replace completed.")))
     }
 
     /// Resolve a relative IMAP URL (`/mailbox;uidvalidity=n/;uid=n/;section=x/;partial=o.l`)
@@ -2529,7 +2565,7 @@ impl Session {
         let modseq = match self.state.db.mailbox_modseq(sel.mb.id).await? {
             Some(m) => m,
             None => {
-                self.conn.push("* BYE Selected mailbox was deleted.\r\n");
+                self.conn.say("* BYE", "Selected mailbox was deleted.");
                 self.sel = None;
                 self.logout = true;
                 return Ok(());
@@ -2587,7 +2623,7 @@ impl Session {
                 let fl = Self::flag_list(&sel.keywords);
                 self.conn.push(&format!("* FLAGS ({fl})\r\n"));
                 if !sel.read_only {
-                    self.conn.push(&format!("* OK [PERMANENTFLAGS ({fl} \\*)] Flags permitted.\r\n"));
+                    self.conn.say("* OK", say!("[PERMANENTFLAGS ({} \\*)] Flags permitted.", fl));
                 }
             }
             sel.mb.uidnext = mb.uidnext;
@@ -2661,7 +2697,7 @@ impl Session {
         } else {
             set.msns(sel.view.len())
                 .map(|v| v.into_iter().map(|n| n - 1).collect())
-                .ok_or_else(|| Resp::Bad("Invalid messageset.".into()))
+                .ok_or_else(|| Resp::Bad("Invalid message set.".into()))
         }
     }
 
@@ -2717,7 +2753,7 @@ impl Session {
                     continue;
                 }
                 if !matches!(o.as_str(), "MIN" | "MAX" | "ALL" | "COUNT" | "SAVE" | "UPDATE" | "CONTEXT") {
-                    return Err(Resp::Bad(format!("Unsupported RETURN option {o}.")));
+                    return Err(Resp::Bad(say!("Unsupported RETURN option {}.", o)));
                 }
                 out.push(o);
                 k += 1;
@@ -2760,7 +2796,7 @@ impl Session {
             }
             args = &args[idx + 1..];
         }
-        search::KeyParser::new(args).parse_all().map_err(|e| Resp::Bad(format!("Error in search criteria: {e}.")))
+        search::KeyParser::new(args).parse_all().map_err(|e| Resp::Bad(say!("Error in search criteria: {}.", e)))
     }
 
     /// View indices matching `key`, with the message rows used.
@@ -2787,7 +2823,7 @@ impl Session {
         for (i, e) in sel.view.iter().enumerate() {
             if ticker.due() {
                 // `sel` borrows the session, so the connection is reached directly.
-                self.conn.push(&progress::line(&self.tag, Some(i), Some(total)));
+                self.conn.push(&progress::line(self.conn.language, &self.tag, Some(i), Some(total)));
                 let _ = tokio::time::timeout(self.progress_every(), self.conn.flush()).await;
             }
             if candidates.as_ref().is_some_and(|c| !c.contains(&e.uid)) {
@@ -2956,7 +2992,7 @@ impl Session {
         let mut ticker = progress::Ticker::new(self.progress_every());
         for (n, &i) in idx.iter().enumerate() {
             if ticker.due() {
-                self.conn.push(&progress::line(&self.tag, Some(n), Some(idx.len())));
+                self.conn.push(&progress::line(self.conn.language, &self.tag, Some(n), Some(idx.len())));
                 let _ = tokio::time::timeout(self.progress_every(), self.conn.flush()).await;
             }
             let e = &sel.view[i];
@@ -3002,7 +3038,7 @@ impl Session {
         let atoms: Vec<String> = crit.iter().filter_map(|a| a.string()).collect();
         let (crits, anns) = match sort::parse_criteria_ann(&atoms) {
             Ok(c) => c,
-            Err(e) => return Ok(Resp::Bad(format!("{e}."))),
+            Err(e) => return Ok(Resp::Bad(say!("{}.", e))),
         };
         let rest = match self.expand_filters(&args[1..], 0).await {
             Ok(a) => a,
@@ -3081,7 +3117,7 @@ impl Session {
         };
         let mut atts = match fetch::parse_atts(&args[1]) {
             Ok(a) => a,
-            Err(e) => return Ok(Resp::Bad(format!("Error in IMAP command FETCH: {e}."))),
+            Err(e) => return Ok(Resp::Bad(say!("Error in IMAP command FETCH: {}.", e))),
         };
         let (mut changed_since, mut vanished) = (None::<i64>, false);
         if let Some(m) = args.get(2) {
@@ -3314,7 +3350,7 @@ impl Session {
         if missing {
             return Ok(Resp::No("[EXPUNGEISSUED] Some of the requested messages no longer exist.".into()));
         }
-        Ok(Resp::Ok(format!("{limit_code}Fetch completed.")))
+        Ok(Resp::Ok(Text::from("Fetch completed.").coded(&limit_code)))
     }
 
 
@@ -3355,7 +3391,7 @@ impl Session {
             "+FLAGS.SILENT" => ('+', true),
             "-FLAGS" => ('-', false),
             "-FLAGS.SILENT" => ('-', true),
-            _ => return Ok(Resp::Bad(format!("Invalid STORE item {item}."))),
+            _ => return Ok(Resp::Bad(say!("Invalid STORE item {}.", item))),
         };
         let raw_flags: Vec<&Arg> = match &args[a + 1] {
             Arg::List(l) => l.iter().collect(),
@@ -3373,7 +3409,7 @@ impl Session {
                         flags.push(c)
                     }
                 }
-                None => return Ok(Resp::Bad(format!("Error in IMAP command STORE: Invalid flag {s}."))),
+                None => return Ok(Resp::Bad(say!("Error in IMAP command STORE: Invalid flag {}.", s))),
             }
         }
         let sel = self.sel.as_ref().unwrap();
@@ -3381,12 +3417,20 @@ impl Session {
             return Ok(Resp::No("[READ-ONLY] Mailbox is read-only.".into()));
         }
         // RFC 4314 §4: flags there's no right to are left alone; it fails
-        // only where that leaves nothing, or `FLAGS` would change them.
+        // only where that leaves nothing, or `FLAGS` would add them.
         let denied = Resp::No("[NOPERM] You may not change those flags here.".into());
+        // For `FLAGS`, the messages by the flags each keeps that way.
+        let mut keeping: std::collections::BTreeMap<Vec<String>, Vec<i64>> = Default::default();
         if mode == '=' {
-            let new = flags.join(" ");
-            if !idx.iter().filter(|&&i| !sel.view[i].expunged).all(|&i| acl::may_reflag(&sel.rights, &sel.view[i].flags, &new)) {
+            if !['s', 'w', 't'].iter().any(|r| sel.rights.contains(*r)) {
                 return Ok(denied);
+            }
+            for e in idx.iter().map(|&i| &sel.view[i]).filter(|e| !e.expunged) {
+                let fixed: Vec<String> = e.flags.split_whitespace().filter(|f| !f.eq_ignore_ascii_case("\\Recent") && !sel.rights.contains(acl::flag_right(f))).map(String::from).collect();
+                if flags.iter().any(|f| !sel.rights.contains(acl::flag_right(f)) && !fixed.iter().any(|x| x.eq_ignore_ascii_case(f))) {
+                    return Ok(denied);
+                }
+                keeping.entry(fixed).or_default().push(e.uid);
             }
         } else if !flags.is_empty() {
             flags.retain(|f| sel.rights.contains(acl::flag_right(f)));
@@ -3400,7 +3444,20 @@ impl Session {
         if !flags.is_empty() && mode != '-' {
             self.add_keywords(mb_id, &flags).await?;
         }
-        let res = self.state.db.modify_flags(mb_id, &uids, mode, &flags, unchanged_since).await?;
+        let res = if mode == '=' {
+            let mut all = crate::db::FlagResult::default();
+            for (fixed, uids) in &keeping {
+                let mut set = flags.clone();
+                set.extend(fixed.iter().filter(|f| !flags.iter().any(|x| x.eq_ignore_ascii_case(f))).cloned());
+                let r = self.state.db.modify_flags(mb_id, uids, mode, &set, unchanged_since).await?;
+                all.rows.extend(r.rows);
+                all.modified.extend(r.modified);
+            }
+            all.modified.sort_unstable();
+            all
+        } else {
+            self.state.db.modify_flags(mb_id, &uids, mode, &flags, unchanged_since).await?
+        };
         let result: HashMap<i64, (String, i64)> = res.rows.into_iter().map(|(u, f, m)| (u, (f, m))).collect();
         self.state.hub.notify(mb_id);
         self.sync_keywords().await?;
@@ -3442,16 +3499,16 @@ impl Session {
                 v.sort_unstable();
                 v
             };
-            return Ok(Resp::Ok(format!("[MODIFIED {}] Conditional STORE failed.", seq::compress(&ids))));
+            return Ok(Resp::Ok(say!("[MODIFIED {}] Conditional STORE failed.", seq::compress(&ids))));
         }
-        Ok(Resp::Ok(format!("{limit_code}Store completed.")))
+        Ok(Resp::Ok(Text::from("Store completed.").coded(&limit_code)))
     }
 
     /// STORE ... ANNOTATION (RFC 5257 4.4): set or remove annotation values.
     async fn store_annotation(&mut self, idx: &[usize], arg: &Arg, uid: bool, silent: bool, limit_code: &str) -> anyhow::Result<Resp> {
         let changes = match annotate::parse_store(arg) {
             Ok(c) => c,
-            Err(e) if e.starts_with('[') => return Ok(Resp::No(e)),
+            Err(e) if e.has_code() => return Ok(Resp::No(e)),
             Err(e) => return Ok(Resp::Bad(e)),
         };
         let me = self.account_id();
@@ -3511,7 +3568,7 @@ impl Session {
             }
             self.conn.push(&if uidonly { format!("* {u} UIDFETCH ({})\r\n", items.join(" ")) } else { format!("* {} FETCH ({})\r\n", i + 1, items.join(" ")) });
         }
-        Ok(Resp::Ok(format!("{limit_code}Store completed.")))
+        Ok(Resp::Ok(Text::from("Store completed.").coded(limit_code)))
     }
 
     async fn sync_keywords(&mut self) -> anyhow::Result<()> {
@@ -3527,7 +3584,7 @@ impl Session {
                 sel.keywords = kws;
                 let fl = Self::flag_list(&sel.keywords);
                 self.conn.push(&format!("* FLAGS ({fl})\r\n"));
-                self.conn.push(&format!("* OK [PERMANENTFLAGS ({fl} \\*)] Flags permitted.\r\n"));
+                self.conn.say("* OK", say!("[PERMANENTFLAGS ({} \\*)] Flags permitted.", fl));
             }
         }
         Ok(())
@@ -3549,7 +3606,7 @@ impl Session {
             return Ok(Resp::Bad("Invalid mailbox name.".into()));
         };
         if let Some(url) = self.referral_for(&name).await? {
-            return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+            return Ok(Resp::No(say!("[REFERRAL {}] This mailbox is on another server.", url)));
         }
         let Some((dst, dst_rights)) = self.resolve_mb(&name).await? else {
             return Ok(Resp::No("[TRYCREATE] Mailbox doesn't exist.".into()));
@@ -3597,7 +3654,7 @@ impl Session {
                 continue;
             }
             let Some(Arg::List(list)) = rest.get(1) else {
-                return Ok(Resp::Bad(format!("{item} needs a list of flags.")));
+                return Ok(Resp::Bad(say!("{} needs a list of flags.", item)));
             };
             for f in list {
                 match f.as_atom().filter(|s| !s.eq_ignore_ascii_case("\\Recent")).and_then(canonical_flag) {
@@ -3628,7 +3685,7 @@ impl Session {
         let (move_to, back_rights) = match back {
             Some(name) => {
                 if let Some(url) = self.referral_for(&name).await? {
-                    return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
+                    return Ok(Resp::No(say!("[REFERRAL {}] This mailbox is on another server.", url)));
                 }
                 let Some((mb, rights)) = self.resolve_mb(&name).await? else {
                     return Ok(Resp::No("[TRYCREATE] Mailbox doesn't exist.".into()));
@@ -3661,7 +3718,7 @@ impl Session {
             return Ok(Resp::No("[NOPERM] You may not snooze messages in that account.".into()));
         };
         let [add, remove] = changes;
-        let s = Snooze { until, move_to, keywords: crate::snooze::flag_changes(&add, &remove) };
+        let s = Snooze { until, move_to, target: None, keywords: crate::snooze::flag_changes(&add, &remove) };
         self.file_into(&idx, &limit_code, dst, Filing::Snooze(&s)).await
     }
 
@@ -3679,11 +3736,11 @@ impl Session {
         let uids: Vec<i64> = idx.iter().filter(|&&i| !sel.view[i].expunged).map(|&i| sel.view[i].uid).collect();
         if uids.is_empty() {
             let done = match how {
-                Filing::Copy => "copied",
-                Filing::Move => "moved",
-                Filing::Snooze(_) => "snoozed",
+                Filing::Copy => "No messages copied.",
+                Filing::Move => "No messages moved.",
+                Filing::Snooze(_) => "No messages snoozed.",
             };
-            return Ok(Resp::Ok(format!("No messages {done}.")));
+            return Ok(Resp::Ok(done.into()));
         }
         // Message limit: copies, and moves into another person's mailbox.
         if (!mv || src_owner != acc) && !crate::server::message_room(&self.state, acc, uids.len() as i64).await? {
@@ -3744,21 +3801,21 @@ impl Session {
             format!("[COPYUID {} {} {}] ", dst.uidvalidity, seq::compress(&src_uids), seq::compress(&dst_uids))
         };
         if mv {
-            self.conn.push(&format!("* OK {code}Moved UIDs.\r\n"));
+            self.conn.say("* OK", Text::from("Moved UIDs.").coded(&code));
             if !in_place {
                 let (_, blobs, freed) = self.state.db.expunge(src_id, &src_uids).await?;
                 self.state.db.add_usage(src_owner, -freed).await?;
                 self.state.blobs.delete_all(&blobs).await;
             }
             self.state.hub.notify(src_id);
-            let done = if matches!(how, Filing::Snooze(_)) { "Snooze" } else { "Move" };
-            return Ok(Resp::Ok(format!("{limit_code}{done} completed.")));
+            let done = if matches!(how, Filing::Snooze(_)) { "Snooze completed." } else { "Move completed." };
+            return Ok(Resp::Ok(Text::from(done).coded(limit_code)));
         }
         if !limit_code.is_empty() {
-            self.conn.push(&format!("* OK {code}Copied.\r\n"));
-            return Ok(Resp::Ok(format!("{limit_code}Copy completed.")));
+            self.conn.say("* OK", Text::from("Copied.").coded(&code));
+            return Ok(Resp::Ok(Text::from("Copy completed.").coded(limit_code)));
         }
-        Ok(Resp::Ok(format!("{code}Copy completed.")))
+        Ok(Resp::Ok(Text::from("Copy completed.").coded(&code)))
     }
 
     /// Resolve a mailbox name, including `Shared/<owner>/<folder>`.
@@ -3976,7 +4033,7 @@ impl Session {
             self.conn.push(&line);
         }
         if longest > 0 {
-            return Ok(Resp::Ok(format!("[METADATA LONGENTRIES {longest}] Getmetadata completed.")));
+            return Ok(Resp::Ok(say!("[METADATA LONGENTRIES {}] Getmetadata completed.", longest)));
         }
         Ok(Resp::Ok("Getmetadata completed.".into()))
     }
@@ -4005,7 +4062,7 @@ impl Session {
             let value = if pair[1].is_nil() { None } else { pair[1].bytes() };
             if let Some(v) = &value {
                 if v.len() > 64 * 1024 {
-                    return Ok(Resp::No(format!("[METADATA MAXSIZE {}] Value too large.", 64 * 1024)));
+                    return Ok(Resp::No(say!("[METADATA MAXSIZE {}] Value too large.", 64 * 1024i64)));
                 }
             }
             let o = if private { me } else { shared_owner };
@@ -4019,7 +4076,7 @@ impl Session {
     }
 
     async fn idle(&mut self) -> anyhow::Result<Resp> {
-        self.conn.push("+ idling\r\n");
+        self.conn.say("+", "idling");
         self.sync(true).await?;
         self.conn.flush().await?;
         let timeout = Duration::from_secs(self.state.config.limits.idle_timeout_secs);
@@ -4083,7 +4140,7 @@ impl Session {
                     self.conn.flush().await?;
                 }
                 Ev::Change | Ev::Poll if self.revoked() => {
-                    self.conn.push("* BYE [UNAVAILABLE] This mailbox left Open mode; sign in again.\r\n");
+                    self.conn.say("* BYE", "[UNAVAILABLE] This mailbox left Open mode; sign in again.");
                     self.logout = true;
                     return Ok(Resp::Ok("Idle ended.".into()));
                 }
@@ -4095,12 +4152,12 @@ impl Session {
                     }
                 }
                 Ev::Shutdown => {
-                    self.conn.push("* BYE [UNAVAILABLE] Server shutting down, please reconnect shortly.\r\n");
+                    self.conn.say("* BYE", "[UNAVAILABLE] Server shutting down, please reconnect shortly.");
                     self.logout = true;
                     return Ok(Resp::Ok("Idle ended.".into()));
                 }
                 Ev::Timeout => {
-                    self.conn.push("* BYE Idle timeout.\r\n");
+                    self.conn.say("* BYE", "Idle timeout.");
                     self.logout = true;
                     return Ok(Resp::Ok("Idle ended.".into()));
                 }

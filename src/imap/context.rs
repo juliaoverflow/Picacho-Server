@@ -3,6 +3,7 @@
 //! session's view of the mailbox catches up, only the messages that changed
 //! are looked at again, and what came or went is sent as ADDTO and
 //! REMOVEFROM.
+use super::lang::Text;
 use super::proto::Arg;
 use super::search::{self, Comparator, Key};
 use super::sort::{Crit, SortKey};
@@ -235,7 +236,8 @@ impl Session {
             None
         };
         if let Some(why) = refused {
-            self.conn.push(&format!("* NO [NOUPDATE \"{}\"] {why}\r\n", self.tag));
+            let code = format!("[NOUPDATE \"{}\"]", self.tag);
+            self.conn.say("* NO", Text::from(why).coded(&code));
             return false;
         }
         members.shrink_to_fit();

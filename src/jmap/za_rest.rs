@@ -19,6 +19,7 @@
 //! | `PATCH`, `DELETE /v1/mail/za/messages/{id}` | keywords, mailbox, removal |
 //! | `POST /v1/mail/za/messages/{id}/key` | reseal its content key |
 //! | `POST /v1/mail/za/send` | submit a message for delivery |
+//! | `GET /v1/mail/za/submissions/{id}` | what became of it, as this server saw it |
 //! | `GET /v1/mail/za/events` | opaque change notifications (Server-Sent Events, `za_events.rs`) |
 //! | `GET`, `POST /v1/mail/za/push`, `PATCH`, `DELETE …/push/{id}` | Web Push subscriptions for the same |
 //!
@@ -66,6 +67,7 @@ pub fn routes(state: State) -> Router {
         .route("/v1/mail/za/messages/{id}/blob", get(blob))
         .route("/v1/mail/za/messages/{id}/key", post(rekey))
         .route("/v1/mail/za/send", post(send))
+        .route("/v1/mail/za/submissions/{id}", get(submission))
         .layer(axum::extract::DefaultBodyLimit::max(max))
         .layer(middleware::from_fn(super::rest::cors))
         .with_state(state)
@@ -891,6 +893,25 @@ async fn send(AxState(state): AxState<State>, headers: HeaderMap, body: Bytes) -
         };
         let s = crate::submit::submit(&state, &a, o).await.map_err(internal)?;
         Ok((StatusCode::ACCEPTED, Json(json!({"submissionId": format!("s{}", s.id), "sendAt": super::mail::utc(s.send_at)}))).into_response())
+    }
+    .await)
+}
+
+/// What this server knows of a message it was given to send: delivered
+/// here, taken or refused by the next server, or still queued. Reports and
+/// read receipts aren't counted (src/submission_reports.rs): they're in the
+/// mailbox, sealed, for the app to read, so `displayed` isn't given.
+async fn submission(AxState(state): AxState<State>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    done(async {
+        let a = za_account(&state, &headers, &["mail.send", "mail.read"]).await?;
+        let s = match num(&id, 's') {
+            Some(n) => state.db.submission(n).await.map_err(internal)?.filter(|s| s.account_id == a.id),
+            None => None,
+        };
+        let Some(s) = s else { return Err(err(StatusCode::NOT_FOUND, "not_found", "No such submission.")) };
+        let stored: serde_json::Map<String, Value> = serde_json::from_str(&s.delivery).unwrap_or_default();
+        let delivery: serde_json::Map<String, Value> = stored.into_iter().map(|(rcpt, v)| (rcpt, json!({"delivered": v["delivered"], "smtpReply": v["smtpReply"]}))).collect();
+        Ok(Json(json!({"submissionId": format!("s{}", s.id), "sendAt": super::mail::utc(s.send_at), "undoStatus": s.undo_status, "deliveryStatus": delivery})).into_response())
     }
     .await)
 }

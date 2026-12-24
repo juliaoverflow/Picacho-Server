@@ -11,6 +11,10 @@
   const s = liveSettings();
   const auth = $derived(s.data?.auth);
   const redirectUri = ui.status?.auth?.redirect_uri ?? `${location.origin}/api/auth/oidc/callback`;
+  const endpointResources = $derived.by(() => {
+    const at = URL.canParse(auth?.oidc.resource.trim()) ? new URL(auth.oidc.resource.trim()).origin : location.origin;
+    return ['/dav/', '/dav/files/', '/.well-known/jmap', '/jmap/session'].map((p) => at + p);
+  });
   const metadataUrl = `${location.origin}/.well-known/oauth-protected-resource`;
   let lists = $state({ admin_groups: '', allowed_domains: '', required_groups: '', ldap_admin_groups: '', ldap_required_groups: '', token_groups_clients: '' });
   let testResult = $state(null);
@@ -271,6 +275,10 @@
             </ul>
           </div>
         </div>
+        <Toggle bind:checked={auth.oidc.endpoint_resources} label="Name each address in its own metadata" hint="For apps that refuse metadata for the whole server. Register the addresses below at the provider first, or their sign-in fails." />
+        {#if auth.oidc.endpoint_resources}
+          <div class="redirect"><span class="small muted">Resources to register</span>{#each endpointResources as r}<div class="row"><code>{r}</code><Copy value={r} /></div>{/each}</div>
+        {/if}
         <Toggle bind:checked={auth.oidc.dpop_nonce} label="Require this server's nonce in DPoP proofs" hint="Proofs made ahead of time stop working. Apps without nonce support can't connect." />
         <div class="redirect"><span class="small muted">Protected resource metadata (RFC 9728)</span><div class="row"><code>{metadataUrl}</code><Copy value={metadataUrl} /></div></div>
       {/if}

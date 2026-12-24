@@ -69,3 +69,28 @@ fn scripts_are_checked() {
     assert!(parse("snooze \"08:00\";").is_err());
     assert!(parse("require \"snooze\"; snooze :addflags \"\\\\Seen\" \"08:00\";").is_err());
 }
+
+#[test]
+fn the_target_is_found_among_the_folders_there_are() {
+    let mb = |id, name: &str, special_use: &str| Mailbox { id, account_id: 1, name: name.into(), uidvalidity: 1, uidnext: 1, modseq: 1, recent_uid: 0, special_use: special_use.into(), keywords: String::new() };
+    let boxes = [mb(1, "INBOX", ""), mb(2, "Old", "\\Archive"), mb(3, "Entw&APw-rfe", "")];
+    let found = |id: Option<&str>, special_use: Option<&str>, folder: Option<&str>| {
+        let t = Target { id: id.map(String::from), special_use: special_use.map(String::from), folder: folder.map(String::from), create: false };
+        t.find(&boxes).map(|m| m.id)
+    };
+    assert_eq!(found(None, None, Some("Entwürfe")), Some(3));
+    assert_eq!(found(None, None, Some("inbox")), Some(1));
+    assert_eq!(found(None, Some("\\archive"), Some("INBOX")), Some(2));
+    assert_eq!(found(None, Some("\\Junk"), Some("INBOX")), Some(1));
+    assert_eq!(found(Some("m3"), None, Some("INBOX")), Some(3));
+    assert_eq!(found(Some("m9"), None, Some("INBOX")), Some(1));
+    assert_eq!(found(None, None, Some("Work")), None);
+    assert_eq!(found(None, None, None), None);
+}
+
+#[test]
+fn what_is_kept_of_a_name_is_limited() {
+    let s = |n: usize| Snooze { target: Target { folder: Some("a".repeat(n)), ..Default::default() }, ..Default::default() }.details();
+    assert!(s(1024).target.is_some());
+    assert!(s(1025).target.is_none());
+}

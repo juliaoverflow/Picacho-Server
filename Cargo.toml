@@ -33,7 +33,18 @@ hickory-resolver = { version = "0.26", default-features = false, features = ["to
 webpki-roots = "1"
 quick-xml = "0.43"
 async-compression = { version = "0.4", features = ["tokio", "deflate"] }
-flate2 = "1"
+# On zlib-rs, for deflate windows under 32 KiB (src/websocket.rs).
+flate2 = { version = "1", features = ["zlib-rs"] }
+# Pictures for CONVERT (src/imap/picture.rs): only what mail carries.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff", "bmp"] }
+# SVG and AVIF, read in a process of their own (src/imap/apart.rs). No text,
+# so no fonts; AV1 without assembly, so no nasm.
+resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
+rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+mp4parse = "0.17"
+# Color profiles for AVIF (already built for image).
+moxcms = "0.8"
+libc = "0.2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls"] }
 icu_calendar = "2.4"
@@ -115,3 +126,8 @@ panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Its debug assertions track every borrow of a picture, 20 times slower.
+[profile.dev.package.rav1d]
+opt-level = 2
+debug-assertions = false

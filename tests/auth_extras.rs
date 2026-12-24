@@ -444,6 +444,10 @@ async fn an_old_passwords_keys_arent_kept() {
 
 /// A relay that answers RCPT with `rcpt`; every line it was sent.
 async fn relay(rcpt: &'static str) -> (SocketAddr, Arc<parking_lot::Mutex<Vec<String>>>) {
+    relay_offering("250 OK", rcpt).await
+}
+
+async fn relay_offering(ehlo: &'static str, rcpt: &'static str) -> (SocketAddr, Arc<parking_lot::Mutex<Vec<String>>>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let seen = Arc::new(parking_lot::Mutex::new(vec![]));
@@ -465,6 +469,7 @@ async fn relay(rcpt: &'static str) -> (SocketAddr, Arc<parking_lot::Mutex<Vec<St
                             "250 OK"
                         }
                         _ if data => continue,
+                        "EHLO" => ehlo,
                         "RCPT" => rcpt,
                         "DATA" => {
                             data = true;
@@ -589,6 +594,48 @@ async fn traced_mail_is_reported_when_relayed() {
             assert!(r.last().unwrap().contains("Action: relayed\r\n") && r.last().unwrap().contains("Status: 2."), "{:?}", r.last());
         }
     }
+}
+
+/// RFC 3865 §2.7: SMTP relays that offer NO-SOLICITING are told the classes.
+#[tokio::test]
+async fn relays_are_told_solicitation_classes() {
+    let s = server().await;
+    let addr = s.listen(Proto::Submission).await;
+    let submit = async |class: &str| {
+        let mut c = Client::ready(Proto::Submission, TcpStream::connect(addr).await.unwrap()).await;
+        assert!(c.plain(BOB, PW).await);
+        for l in [&format!("MAIL FROM:<{BOB}>"), "RCPT TO:<ana@far.test>"] {
+            assert!(c.cmd(l).await.starts_with("250"));
+        }
+        assert!(c.cmd("DATA").await.starts_with("354"));
+        assert!(c.cmd(&format!("From: {BOB}\r\n{class}Subject: gr\u{fc}\u{df}e\r\n\r\n..dot\r\n.")).await.starts_with("250"));
+    };
+    let class = "Solicitation: net.example:ADV, bad one,\r\n org.example:X\r\n";
+    let signed_in = |login: &str| login.starts_with("AUTH PLAIN ");
+    for (ehlo, class, mail) in [
+        ("250-r\r\n250-AUTH PLAIN\r\n250-8BITMIME\r\n250 No-Soliciting net.example:Z", class, format!("MAIL FROM:<{BOB}> BODY=8BITMIME SOLICIT=net.example:ADV,org.example:X")),
+        ("250-r\r\n250-AUTH PLAIN\r\n250 8BITMIME", class, format!("MAIL FROM:<{BOB}> BODY=8BITMIME")),
+        ("250-r\r\n250-AUTH PLAIN\r\n250-8BITMIME\r\n250 NO-SOLICITING", "", format!("MAIL FROM:<{BOB}> BODY=8BITMIME")),
+    ] {
+        let (far, seen) = relay_offering(ehlo, "250 OK").await;
+        deliver_through(&s, far).await;
+        let mut set = (*s.state.settings()).clone();
+        (set.delivery.transports[0].username, set.delivery.transports[0].password) = (Some("u".into()), Some("p".into()));
+        s.state.save_settings(set).await.unwrap();
+        submit(class).await;
+        until(&s, "delivery", || async { s.state.db.list_queue().await.unwrap().is_empty() }).await;
+        let seen = seen.lock().clone();
+        let at = |what: &str| seen.iter().position(|l| l == what).unwrap_or_else(|| panic!("{what}: {seen:?}"));
+        let login = seen.iter().position(|l| signed_in(l)).unwrap();
+        assert!(login < at(&mail) && at(&mail) < at("RCPT TO:<ana@far.test>") && at("..dot") < at("."), "{seen:?}");
+    }
+    // Refused there: the sender hears of it.
+    let (far, _) = relay_offering("250-r\r\n250-8BITMIME\r\n250 NO-SOLICITING net.example:ADV", "550 5.7.1 No ads SOLICIT=net.example:ADV").await;
+    deliver_through(&s, far).await;
+    submit(class).await;
+    until(&s, "the bounce", || async { !reports(&s).await.is_empty() }).await;
+    let r = reports(&s).await.remove(0);
+    assert!(r.contains("Action: failed\r\n") && r.contains("5.7.1"), "{r}");
 }
 
 #[tokio::test]

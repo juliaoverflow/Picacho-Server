@@ -1,4 +1,5 @@
 //! FETCH attribute parsing and body section extraction.
+use super::lang::{say, Text};
 use super::proto::Arg;
 use crate::mime::{self, Part};
 
@@ -72,7 +73,7 @@ impl Att {
     }
 }
 
-pub fn parse_atts(arg: &Arg) -> Result<Vec<Att>, String> {
+pub fn parse_atts(arg: &Arg) -> Result<Vec<Att>, Text> {
     match arg {
         Arg::Atom(a) => match a.to_ascii_uppercase().as_str() {
             "ALL" => Ok(vec![Att::Flags, Att::InternalDate, Att::Size, Att::Envelope]),
@@ -112,7 +113,7 @@ pub fn parse_atts(arg: &Arg) -> Result<Vec<Att>, String> {
     }
 }
 
-pub(super) fn parse_att(a: &str) -> Result<Att, String> {
+pub(super) fn parse_att(a: &str) -> Result<Att, Text> {
     let up = a.to_ascii_uppercase();
     Ok(match up.as_str() {
         "UID" => Att::Uid,
@@ -139,7 +140,7 @@ pub(super) fn parse_att(a: &str) -> Result<Att, String> {
             } else if let Some(r) = up.strip_prefix("BINARY[") {
                 (0, &a[a.len() - r.len()..])
             } else {
-                return Err(format!("Unknown fetch attribute {a}"));
+                return Err(say!("Unknown fetch attribute {}", a));
             };
             let close = rest.find(']').ok_or("Missing ]")?;
             let section = &rest[..close];
@@ -170,7 +171,7 @@ pub(super) fn parse_att(a: &str) -> Result<Att, String> {
             } else if let Some(r) = up.strip_prefix("BODY[") {
                 (false, &a[a.len() - r.len()..])
             } else {
-                return Err(format!("Unknown fetch attribute {a}"));
+                return Err(say!("Unknown fetch attribute {}", a));
             };
             let close = rest.rfind(']').ok_or("Missing ]")?;
             let section = &rest[..close];
@@ -182,7 +183,7 @@ pub(super) fn parse_att(a: &str) -> Result<Att, String> {
     })
 }
 
-fn parse_partial(after: &str) -> Result<Option<(usize, usize)>, String> {
+fn parse_partial(after: &str) -> Result<Option<(usize, usize)>, Text> {
     if after.is_empty() {
         return Ok(None);
     }
@@ -222,11 +223,11 @@ pub(crate) fn part_bytes(data: &[u8], part: &Part) -> Result<Vec<u8>, ()> {
     }
 }
 
-pub fn parse_section_spec(s: &str) -> Result<(Vec<usize>, Spec), String> {
+pub fn parse_section_spec(s: &str) -> Result<(Vec<usize>, Spec), Text> {
     parse_section(s)
 }
 
-fn parse_section(s: &str) -> Result<(Vec<usize>, Spec), String> {
+fn parse_section(s: &str) -> Result<(Vec<usize>, Spec), Text> {
     let mut path = vec![];
     let mut rest = s;
     loop {
@@ -266,12 +267,12 @@ fn parse_section(s: &str) -> Result<(Vec<usize>, Spec), String> {
     } else if let Some(list) = up.strip_prefix("HEADER.FIELDS") {
         Spec::HeaderFields(field_list(list)?)
     } else {
-        return Err(format!("Invalid section {rest}"));
+        return Err(say!("Invalid section {}", rest));
     };
     Ok((path, spec))
 }
 
-fn field_list(s: &str) -> Result<Vec<String>, String> {
+fn field_list(s: &str) -> Result<Vec<String>, Text> {
     let s = s.trim();
     let inner = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')).ok_or("Invalid header field list")?;
     let mut out = vec![];

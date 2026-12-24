@@ -11,9 +11,9 @@ pub enum Res {
     Principal(Principal),
     /// One of a principal's delegate groups (proxy.rs).
     Proxy(Principal, bool),
-    /// The signed-in principal's invitations (invites.rs), and one of them.
+    /// The signed-in principal's notifications (invites.rs), and one of them.
     Notifications,
-    Notification(invites::Invite),
+    Notification(invites::Note),
     SectionRoot(String),
     Node(Node),
 }
@@ -26,7 +26,7 @@ impl Res {
             Res::Principal(p) => href_principal(&p.username),
             Res::Proxy(p, writes) => proxy::href_group(&p.username, *writes),
             Res::Notifications => invites::href_notifications(user),
-            Res::Notification(i) => invites::href_notification(user, i.id),
+            Res::Notification(i) => invites::href_notification(user, i.id()),
             Res::SectionRoot(s) => format!("/dav/{s}/"),
             Res::Node(n) => href_node(user, &n.path, n.collection),
         }
@@ -262,6 +262,9 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         Res::Node(n) => Some(n),
         _ => None,
     };
+    if ctx.share == Some(share::Access::List) && !file_share::shown(ctx, node, ns, name).await {
+        return false;
+    }
     match (ns, name) {
         (DAV, "resourcetype") => {
             w.open(DAV, "resourcetype");
@@ -371,7 +374,11 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         // RFC 5842 3.2: where the resource is bound, and by what name.
         (DAV, "parent-set") => {
             let Some(n) = node.filter(|n| !directory::is_virtual(n)) else { return false };
-            let bindings = if n.collection { vec![n.clone()] } else { st.db.dav_bindings(ctx.principal.id, n.resource_id).await.unwrap_or_default() };
+            let mut bindings = if n.collection { vec![n.clone()] } else { st.db.dav_bindings(ctx.principal.id, n.resource_id).await.unwrap_or_default() };
+            if let Some(me) = ctx.me.as_ref().filter(|_| file_share::in_files(&n.path)) {
+                let seen = file_share::grants(st, ctx.principal.id, me.id).await.unwrap_or_default();
+                bindings.retain(|b| seen.at(&b.path).is_some());
+            }
             w.open(DAV, "parent-set");
             for b in &bindings {
                 w.open(DAV, "parent");
@@ -398,14 +405,14 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             _ => return false,
         },
         (DAV, "notificationtype") => {
-            let Res::Notification(_) = res else { return false };
+            let Res::Notification(i) = res else { return false };
             w.open(DAV, name);
-            w.empty(DAV, "share-invite-notification");
+            w.empty(DAV, i.kind());
             w.close(DAV, name);
         }
         (DAV, "invite") | (DAV, "share-access") | (DAV, "share-resource-uri") => match node.filter(|n| (n.is_calendar() || n.is_addressbook()) && !directory::is_virtual(n) && st.settings().dav.sharing) {
             Some(n) if name == "share-access" => return invites::write_share_access(ctx, n, w).await,
-            Some(n) if name == "invite" && ctx.me.is_none() => invites::write_invite(ctx, n, w).await,
+            Some(n) if name == "invite" && manage::runs(ctx, n).await => invites::write_invite(ctx, n, w).await,
             Some(_) if name == "share-resource-uri" => {
                 w.open(DAV, name);
                 w.text_el(DAV, "href", &res.href(&user));
@@ -468,6 +475,17 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 w.empty(pns, p);
                 w.close(DAV, "privilege");
             }
+            // A delegate who runs the owner's calendars (manage.rs).
+            let more: &[&str] = match (node, ctx.me.as_ref()) {
+                (Some(n), Some(_)) if n.is_calendar() && manage::runs(ctx, n).await => &["share", "read-acl", "write-acl"],
+                (Some(n), Some(me)) if n.kind == "calendar-home" && manage::manages(&ctx.state, ctx.principal.id, me.id).await => &["bind", "unbind"],
+                _ => &[],
+            };
+            for p in more {
+                w.open(DAV, "privilege");
+                w.empty(DAV, p);
+                w.close(DAV, "privilege");
+            }
             w.close(DAV, "current-user-privilege-set");
         }
         (DAV, "current-user-privilege-set") => {
@@ -495,16 +513,27 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             }
             w.close(DAV, "current-user-privilege-set");
         }
-        // Only the owner reads a collection's ACL; sharing shows there.
-        (DAV, "acl") if ctx.me.is_some() => return false,
-        (DAV, "acl") if node.is_some_and(|n| n.is_calendar() || n.is_addressbook()) => share::write_acl(ctx, node.unwrap(), w).await,
+        // Only those who may share a collection read its ACL.
+        (DAV, "acl") if ctx.me.is_some() && !matches!(node, Some(n) if manage::runs(ctx, n).await) => return false,
+        (DAV, "acl") if node.is_some_and(|n| n.is_calendar() || n.is_addressbook() || file_share::in_files(&n.path)) => share::write_acl(ctx, node.unwrap(), w).await,
         (DAV, "acl-restrictions") => {
             w.open(DAV, "acl-restrictions");
             w.empty(DAV, "grant-only");
             w.empty(DAV, "no-invert");
             w.close(DAV, "acl-restrictions");
         }
-        (DAV, "inherited-acl-set") => w.empty(DAV, "inherited-acl-set"),
+        (DAV, "inherited-acl-set") => {
+            let mut above: Vec<String> = match node {
+                Some(n) if ctx.me.is_none() => file_share::inherited(ctx, n).await.into_iter().map(|x| x.2).collect(),
+                _ => vec![],
+            };
+            above.dedup();
+            w.open(DAV, name);
+            for p in &above {
+                w.text_el(DAV, "href", &href_node(&user, p, true));
+            }
+            w.close(DAV, name);
+        }
         (DAV, "supported-privilege-set") => {
             // all > read (> read-free-busy), write (> write-content, write-properties, bind, unbind).
             let leaf = |w: &mut Writer, ns: &str, n: &str, d: &str| {
@@ -933,7 +962,7 @@ pub async fn response(ctx: &Ctx, res: &Res, want: &Want, w: &mut Writer) {
     let mut any = false;
     match want {
         Want::Names => {
-            for (ns, n) in LIVE.iter().map(|(a, b)| (a.to_string(), b.to_string())).chain(dead_names(res)) {
+            for (ns, n) in LIVE.iter().map(|(a, b)| (a.to_string(), b.to_string())).chain(dead_names(res).into_iter().filter(|_| ctx.share != Some(share::Access::List))) {
                 found.empty(&ns, &n);
                 any = true;
             }
@@ -1057,6 +1086,7 @@ async fn children(ctx: &Ctx, res: &Res, infinite: bool) -> Result<Vec<Res>> {
         Res::Principal(p) if p.id == ctx.me().id && proxy::on(st) => [false, true].map(|writes| Res::Proxy(p.clone(), writes)).into(),
         Res::SectionRoot(s) => st.db.dav_node(me.id, s).await?.map(Res::Node).into_iter().collect(),
         Res::Node(n) if directory::is_virtual(n) => directory::book(ctx).await?.map(|b| b.1).unwrap_or_default().into_iter().map(Res::Node).collect(),
+        Res::Node(n) if ctx.share == Some(share::Access::List) => file_share::listed(ctx, n).await?.into_iter().map(Res::Node).collect(),
         // A sharee listing an owner's home sees only what's shared with them.
         Res::Node(n) if n.is_home() && ctx.me.is_some() => {
             let ids = share::visible_in_home(st, me.id, ctx.me().id, n.section()).await;
@@ -1096,9 +1126,12 @@ pub async fn propfind(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Resu
     }
     // Depth: infinity is only allowed inside file storage (RFC 4918 9.1).
     let in_files = matches!(t, Target::Node(_, p) if p == "files" || p.starts_with("files/"));
-    if depth == "infinity" && !in_files {
+    if depth == "infinity" && (!in_files || ctx.share == Some(share::Access::List)) {
         return Ok(precondition(StatusCode::FORBIDDEN, DAV, "propfind-finite-depth"));
     }
+    // CALDAV:read-free-busy isn't DAV:read (RFC 4791 6.1.1): the events in
+    // the calendar, and that there are any, aren't for its holder.
+    let depth = if ctx.share == Some(share::Access::FreeBusy) { "0".to_string() } else { depth };
     let Some(res) = resolve(ctx, t).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
     let mut w = multistatus();
     // RFC 8144 4: depth-noroot leaves out the collection itself.
@@ -1109,6 +1142,9 @@ pub async fn propfind(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Resu
     if depth != "0" {
         for c in children(ctx, &res, depth == "infinity").await? {
             response(ctx, &c, &want, &mut w).await;
+        }
+        if matches!(&res, Res::SectionRoot(s) if s == "files") {
+            file_share::write_homes(ctx, &want, &mut w).await?;
         }
     }
     w.close(DAV, "multistatus");

@@ -85,12 +85,12 @@ impl Stored<'_> {
 
 /// The special uses IMAP CREATE accepts (RFC 6154): the only ones a folder
 /// made by `:specialuse ... :create` is given.
-const SPECIAL_USES: [&str; 8] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Memos", "\\Sent", "\\Trash"];
+pub(super) const SPECIAL_USES: [&str; 8] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Memos", "\\Sent", "\\Trash"];
 
 /// RFC 8579 §4: the owner's folder with `special_use`, else `folder`, by
 /// its stored name. With `create`, a missing `folder` is made with that
 /// special use.
-pub(super) async fn special_use_folder(state: &State, account_id: i64, folder: &str, special_use: Option<&str>, create: bool) -> anyhow::Result<String> {
+async fn special_use_folder(state: &State, account_id: i64, folder: &str, special_use: Option<&str>, create: bool) -> anyhow::Result<String> {
     let boxes = state.db.list_mailboxes(account_id).await?;
     let stored = stored_name(&boxes, folder);
     let folder = stored.as_str();
@@ -200,6 +200,7 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
     } else {
         None
     };
+    let message_as_part = state.settings().sieve.foreverypart_message;
     let owner = if script.uses("enclose") { state.db.get_account(account_id).await.ok().flatten().map(|a| a.email).unwrap_or_default() } else { String::new() };
     let raw_owned = raw.to_vec();
     let hdrs = headers(raw);
@@ -255,6 +256,7 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
             seen: Some(&seen),
             owner,
             convert: Some(&convert),
+            message_as_part,
         };
         interp::run(&script, &env)
     })
@@ -279,7 +281,7 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
             Action::Vacation(v) => plan.vacation = Some((v, edit)),
             // Junk with no folder named stays in Junk: it would come back
             // to INBOX.
-            Action::Snooze(s) if junk && s.folder.is_none() && s.special_use.is_none() => plan.stores.push(Store { edit, ..Store::kept(junk, s.flags) }),
+            Action::Snooze(s) if junk && s.target.is_none() => plan.stores.push(Store { edit, ..Store::kept(junk, s.flags) }),
             Action::Snooze(s) => plan.snoozes.push((s, edit)),
         }
     }
@@ -324,7 +326,7 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
         crate::smtp::store_in(state, account_id, &folder, &v.bytes, &store.flags.join(" "), &marks).await?;
     }
     for (s, edit) in &plan.snoozes {
-        let details = super::snooze::details(state, account_id, s).await?;
+        let details = s.details();
         let mb = state.db.snoozed_mailbox(account_id).await?;
         let v = stored.get(state, account_id, edit).await?;
         let marks = keywords::delivered(state, arrival, raw, edit.as_ref(), v.encrypted, plan.junk).await;

@@ -1067,7 +1067,7 @@
       "description": "Domain id or name"
      }
     ],
-    "description": "Looks up the domain's MX, SPF, DKIM, DMARC and BIMI records in public DNS. `dkim` is the RSA key's record, `dkim_ed25519` the Ed25519 key's. `bimi` (optional; `optional: true`) reports what is published at `default._bimi.<domain>` or its organizational domain (`found`, `found_at`, `location`, `authority`), whether DMARC is enforcing (`dmarc_enforced`), the mark certificate check (`certificate`: `ok`, `kind` verified|common, `holder`, `not_after`, or `error`), whether it matches the configured `bimi_logo`/`bimi_certificate` (`matches`), and `issues` to fix."
+    "description": "Looks up the domain's MX, SPF, DKIM, DMARC and BIMI records in public DNS. `dkim` is the RSA key's record, `dkim_ed25519` the Ed25519 key's. `bimi` (optional; `optional: true`) reports what is published at `default._bimi.<domain>` or its organizational domain (`found`, `found_at`, `location`, `authority`), whether DMARC is enforcing (`dmarc_enforced`), the mark certificate check (`certificate`: `ok`, `kind` verified|common, `holder`, `not_after`, or `error`), whether it matches the configured `bimi_logo`/`bimi_certificate` (`matches`), and `issues` to fix. `pacc` (null when there's no configuration to publish) has the records apps set themselves up from: `host`, where `ua-auto-config.<domain>` leads, and `record`, whether the TXT record at `_ua-auto-config.<domain>` has the current configuration's digest; each with `found`, `ok`, `optional`, `issues`, or `error` when the lookup failed."
    }
   },
   "/aliases": {

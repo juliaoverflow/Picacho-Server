@@ -226,6 +226,82 @@ async fn relay_link_carries_mail_both_ways() {
     assert!(got, "downstream never received the message");
     assert_eq!(up.state.db.held_count("home").await.unwrap(), 0, "upstream should forget acknowledged mail");
 
+    // A class refused there (RFC 3865) isn't delivered, though the upstream
+    // took it, and its sender is told.
+    let mut set = (*down.state.settings()).clone();
+    set.security.no_soliciting = vec!["com.example:ADV".into()];
+    down.state.save_settings(set).await.unwrap();
+    let r = c.send("ads@elsewhere.test", "bob@home.test", "From: ads@elsewhere.test\r\nTo: bob@home.test\r\nSubject: buy\r\nSolicitation: COM.example:adv\r\n\r\nnow").await;
+    assert!(r.starts_with("250"), "{r}");
+    let mut told = None;
+    for _ in 0..100 {
+        told = up.state.db.list_queue().await.unwrap().into_iter().find(|i| i.sender.is_empty() && i.recipients == ["ads@elsewhere.test"]);
+        if told.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let report = String::from_utf8(up.state.blobs.get(&told.expect("the sender wasn't told").blob).await.unwrap().to_vec()).unwrap();
+    assert!(report.contains("5.7.1") && report.contains("SOLICIT=COM.example:adv"), "{report}");
+    assert_eq!(folder_count(&down.state, "bob@home.test", "INBOX").await, 1);
+    assert_eq!(up.state.db.held_count("home").await.unwrap(), 0);
+
+    // The upstream has heard of the class since, and refuses it itself.
+    for _ in 0..100 {
+        if up.state.db.peer_by_name("home").await.unwrap().unwrap().no_soliciting == "com.example:ADV" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let r = c.send("ads@elsewhere.test", "bob@home.test", "From: ads@elsewhere.test\r\nSolicitation: com.example:ADV\r\n\r\nnow").await;
+    assert!(r.starts_with("550 5.7.1 "), "{r}");
+
+    // DSN parameters come along: delivery here is reported from here, and
+    // what wasn't asked about isn't.
+    assert!(c.cmd("MAIL FROM:<dan@elsewhere.test> RET=HDRS ENVID=q7").await.starts_with("250"));
+    assert!(c.cmd("RCPT TO:<bob@home.test> NOTIFY=SUCCESS ORCPT=rfc822;robert@home.test").await.starts_with("250"));
+    assert!(c.cmd("RCPT TO:<nobody@home.test> NOTIFY=NEVER").await.starts_with("250"));
+    assert!(c.cmd("RCPT TO:<nowhere@home.test>").await.starts_with("250"));
+    assert!(c.cmd("DATA").await.starts_with("354"));
+    c.w.write_all(b"From: dan@elsewhere.test\r\nSubject: asked\r\n\r\nhi\r\n.\r\n").await.unwrap();
+    assert!(c.reply().await.starts_with("250"));
+    let mut told = vec![];
+    for _ in 0..100 {
+        told = up.state.db.list_queue().await.unwrap().into_iter().filter(|i| i.recipients == ["dan@elsewhere.test"]).collect();
+        if told.len() == 2 && up.state.db.held_count("home").await.unwrap() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut reports = vec![];
+    for t in &told {
+        reports.push(String::from_utf8(up.state.blobs.get(&t.blob).await.unwrap().to_vec()).unwrap());
+    }
+    reports.sort_by_key(|r| r.contains("Action: failed"));
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    for part in ["Reporting-MTA: dns; mx.home.test\r\n", "Action: delivered\r\n", "Original-Envelope-Id: q7\r\n", "Original-Recipient: rfc822;robert@home.test\r\n"] {
+        assert!(reports[0].contains(part), "{part}: {}", reports[0]);
+    }
+    assert!(reports[1].contains("Final-Recipient: rfc822; nowhere@home.test\r\n") && !reports[1].contains("nobody@"), "{}", reports[1]);
+
+    // RRVS (RFC 7293): Bob's mailbox is newer than what the sender knew.
+    assert!(c.cmd("MAIL FROM:<eve@elsewhere.test>").await.starts_with("250"));
+    assert!(c.cmd("RCPT TO:<bob@home.test> RRVS=2001-01-01T00:00:00Z").await.starts_with("250"));
+    assert!(c.cmd("DATA").await.starts_with("354"));
+    c.w.write_all(b"From: eve@elsewhere.test\r\n\r\nhi\r\n.\r\n").await.unwrap();
+    assert!(c.reply().await.starts_with("250"));
+    let mut told = None;
+    for _ in 0..100 {
+        told = up.state.db.list_queue().await.unwrap().into_iter().find(|i| i.recipients == ["eve@elsewhere.test"]);
+        if told.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let report = String::from_utf8(up.state.blobs.get(&told.expect("not refused").blob).await.unwrap().to_vec()).unwrap();
+    assert!(report.contains("Status: 5.7.17\r\n"), "{report}");
+    assert_eq!(folder_count(&down.state, "bob@home.test", "INBOX").await, 2);
+
     // Outbound: downstream mail to the internet goes out through the upstream.
     picacho_server::queue::enqueue(&down.state, "bob@home.test", &["carol@far.example".to_string()], b"From: bob@home.test\r\nSubject: out\r\n\r\nbye\r\n", "")
         .await

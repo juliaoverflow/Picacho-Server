@@ -130,6 +130,11 @@ fn shared_calendars_and_address_books() {
     let ro = view(&[]).with_dav(7, [(10, Access::Read)].into_iter().collect());
     assert!(ro.read_only());
     assert!(!view(&[]).has_dav());
+    // A delegate who runs them has the account even with none in it.
+    let mut runs = view(&[]).with_dav(7, HashMap::new()).managing(true);
+    assert!(runs.has_dav() && !runs.read_only() && runs.dav_access(13).is_none());
+    runs.add_calendar(13);
+    assert_eq!(runs.dav_access(13), Some(Access::ReadWrite));
 }
 
 #[test]
@@ -147,13 +152,13 @@ fn session_entries_offer_only_what_is_shared() {
     use crate::dav::share::Access;
     let owner = ann();
     let dav = view(&[]).with_dav(7, [(10, Access::Read)].into_iter().collect());
-    let e = session_account(&owner, &owner, &dav, &DavKinds { calendars: true, tasks: false, books: false }, 1000);
+    let e = session_account(&owner, &owner, &dav, &DavKinds { calendars: true, tasks: false, books: false, files: false }, 1000);
     let caps = e["accountCapabilities"].as_object().unwrap();
     assert!(caps.contains_key(super::super::CALENDARS) && !caps.contains_key(super::super::MAIL) && !caps.contains_key(super::super::CONTACTS));
     assert_eq!(e["accountCapabilities"][super::super::CALENDARS]["mayCreateCalendar"], false);
     assert_eq!((e["isPersonal"].clone(), e["isReadOnly"].clone()), (json!(false), json!(true)));
     let both = view(&[(1, "lrte")]).with_dav(7, [(10, Access::Read)].into_iter().collect());
-    let e = session_account(&owner, &owner, &both, &DavKinds { calendars: false, tasks: true, books: true }, 1000);
+    let e = session_account(&owner, &owner, &both, &DavKinds { calendars: false, tasks: true, books: true, files: false }, 1000);
     let caps = e["accountCapabilities"].as_object().unwrap();
     assert!(caps.contains_key(super::super::MAIL) && caps.contains_key(super::super::TASKS) && caps.contains_key(super::super::CONTACTS));
     assert_eq!(e["isReadOnly"], false);

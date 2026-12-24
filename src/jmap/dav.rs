@@ -18,6 +18,8 @@ use crate::dav::{ical, store, Node, Principal};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+mod occurrences;
+
 type R = Result<Vec<(String, Value)>, MethodError>;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -131,6 +133,12 @@ async fn sharee(ctx: &Ctx) -> Result<Option<Principal>, MethodError> {
         Some(id) => Ok(ctx.state.db.dav_principal_by_id(id).await?),
         None => Ok(None),
     }
+}
+
+/// Whether the sign-in is a delegate who runs the calendars here
+/// (src/dav/manage.rs): task lists are calendars, address books aren't.
+fn manages(ctx: &Ctx, kind: Kind) -> bool {
+    kind.home() == "calendars" && ctx.view.as_ref().is_some_and(|v| v.manages_calendars())
 }
 
 /// The error for writing where the grant only lets one read.
@@ -617,7 +625,7 @@ const SHAREE_KEYS: &[&str] = &["color", "order"];
 /// calendar: its grants are the calendar's). In another's: under the
 /// sign-in's own color and sortOrder, rights as granted, never the
 /// default, not part of the sign-in's availability, and without the
-/// owner's sharing.
+/// owner's sharing, unless the sign-in runs the owner's calendars.
 async fn shown_json(ctx: &Ctx, kind: Kind, c: &Node, default: bool, user: &Map<String, Value>) -> Map<String, Value> {
     let Some(v) = &ctx.view else {
         let mut o = collection_json(kind, c, default, user);
@@ -632,34 +640,44 @@ async fn shown_json(ctx: &Ctx, kind: Kind, c: &Node, default: bool, user: &Map<S
     }
     let mut o = collection_json(kind, &seen, false, user);
     let a = v.dav_access(c.id).unwrap_or(Access::Read);
-    o.insert("myRights".into(), sharee_rights(kind, a));
+    let runs = manages(ctx, kind);
+    o.insert("myRights".into(), sharee_rights(kind, a, runs));
     if kind == Kind::Calendar {
         o.insert("includeInAvailability".into(), json!("none"));
     }
-    o.insert("shareWith".into(), Value::Null);
+    o.insert("shareWith".into(), if runs { crate::dav::share::share_with_json(&ctx.state, c).await } else { Value::Null });
     o
 }
 
-/// `myRights` of a collection shared at `a`.
-fn sharee_rights(kind: Kind, a: Access) -> Value {
+/// `myRights` of a collection shared at `a`; `runs`: and it's the
+/// sign-in's to share and destroy.
+fn sharee_rights(kind: Kind, a: Access, runs: bool) -> Value {
     let (r, w) = (a >= Access::Read, a == Access::ReadWrite);
-    match kind {
+    let mut rights = match kind {
         Kind::TaskList => json!({"mayReadItems": r, "mayRead": r, "mayWrite": w, "mayWriteAll": w, "mayWriteOwn": w, "mayUpdatePrivate": w, "mayAdmin": false, "mayDelete": false, "mayShare": false}),
         Kind::Calendar => a.jmap_rights(true),
         _ => a.jmap_rights(false),
+    };
+    if runs {
+        rights["mayDelete"] = json!(true);
+        // JMAP for Tasks has mayAdmin for sharing, as the owner's own lists say.
+        rights[if kind == Kind::TaskList { "mayAdmin" } else { "mayShare" }] = json!(true);
     }
+    rights
 }
 
 /// Calendar/set (TaskList/set, AddressBook/set) update in another's
 /// account: the sign-in's own color, sortOrder, isSubscribed and
-/// isVisible, kept for it alone; the rest is the owner's (`forbidden`).
-async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &Map<String, Value>, mine: &mut HashMap<i64, Map<String, Value>>) -> Result<Result<(), Value>, MethodError> {
+/// isVisible, kept for it alone; the rest is the owner's (`forbidden`),
+/// but for shareWith where the sign-in runs the owner's calendars. What
+/// `updated` says of it.
+async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &Map<String, Value>, mine: &mut HashMap<i64, Map<String, Value>>) -> Result<Result<Value, Value>, MethodError> {
     let top = |k: &str| k.split('/').next().unwrap_or("").replace("~1", "/").replace("~0", "~");
     let writable = writable_props(kind);
     if let Some(e) = unsettable_props(kind, patch, &shown_json(ctx, kind, c, false, mine.get(&c.id).unwrap_or(&Map::new())).await) {
         return Ok(Err(e));
     }
-    let mut owners: Vec<String> = patch.keys().map(|k| top(k)).filter(|k| k == "shareWith" || (writable.contains(&k.as_str()) && !SHAREE_PROPS.contains(&k.as_str()))).collect();
+    let mut owners: Vec<String> = patch.keys().map(|k| top(k)).filter(|k| (k == "shareWith" && !manages(ctx, kind)) || (writable.contains(&k.as_str()) && !SHAREE_PROPS.contains(&k.as_str()))).collect();
     owners.sort();
     owners.dedup();
     if !owners.is_empty() {
@@ -702,6 +720,16 @@ async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &M
             return Ok(Err(invalid_props(bad, why)));
         }
     }
+    let mut answer = Value::Null;
+    if patch.keys().any(|k| top(k) == "shareWith") {
+        let Some(me) = sharee(ctx).await? else { return Ok(Err(set_error("forbidden", "Only the owner may change shareWith"))) };
+        match crate::dav::share::patch_share_with(&ctx.state, &me, p, c, patch).await? {
+            Ok(asked) => answer = updated_share(ctx, c, asked).await,
+            Err((ty, e)) => return Ok(Err(set_error(ty, e))),
+        }
+        crate::dav::jmap_collection_updated(&ctx.state, p.id, c).await;
+        crate::dav::manage::note(&ctx.state, &p.username, &me.username, "changed who shares");
+    }
     if user != before {
         ctx.state.db.dav_set_user_props(viewer(ctx, p), c.id, &user).await?;
         mine.insert(c.id, user);
@@ -712,7 +740,17 @@ async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &M
             }
         }
     }
-    Ok(Ok(()))
+    Ok(Ok(answer))
+}
+
+/// What `updated` says after a change to shareWith: null, or where people
+/// were asked first, who it's shared with so far (RFC 8620 5.3: it isn't
+/// what the client set).
+async fn updated_share(ctx: &Ctx, c: &Node, asked: bool) -> Value {
+    if !asked {
+        return Value::Null;
+    }
+    json!({"shareWith": crate::dav::share::share_with_json(&ctx.state, c).await})
 }
 
 /// A collection as JMAP shows it to the person whose own choices are `user`.
@@ -782,6 +820,7 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         "ParticipantIdentity/changes" => one(super::participants::changes(ctx, args).await?),
         "ParticipantIdentity/set" => one(super::participants::set(ctx, args).await?),
         "CalendarPreferences/get" => one(super::preferences::get(ctx, args).await?),
+        "CalendarPreferences/changes" => one(super::preferences::changes(ctx, args).await?),
         "CalendarPreferences/set" => one(super::preferences::set(ctx, args).await?),
         "ShareNotification/get" | "CalendarEventNotification/get" | "TaskNotification/get" => one(super::notify::get(ctx, name, args).await?),
         "ShareNotification/set" | "CalendarEventNotification/set" | "TaskNotification/set" => one(super::notify::set(ctx, name, args).await?),
@@ -858,7 +897,12 @@ async fn get(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodErr
         if wanted.len() > super::MAX_OBJECTS {
             return Err(MethodError("requestTooLarge", "Too many ids.".into()));
         }
+        let single = if kind == Kind::Event { occurrences::fetch(ctx, &objs, &wanted, props.as_deref()).await } else { HashMap::new() };
         for id in wanted {
+            if let Some(o) = single.get(&id) {
+                list.push(filter(o.clone()));
+                continue;
+            }
             if let Some(text) = dir_cards.get(&id) {
                 match dir_card_json(id[DIR_CARD.len()..].parse().unwrap_or(0), text) {
                     Some(o) => list.push(filter(o)),
@@ -1073,7 +1117,7 @@ fn matches(o: &Map<String, Value>, f: &Value, ctx: &Ctx) -> Result<bool, MethodE
     Ok(true)
 }
 
-/// The UTC range a time filter asks about.
+/// The UTC range a time filter (a task's) asks about.
 fn time_range(f: &Value) -> (Option<crate::time::Utc>, Option<crate::time::Utc>) {
     let parse = |k: &str| {
         let s = f.get(k)?.as_str()?;
@@ -1087,18 +1131,20 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
     let p = principal(ctx).await?;
     let filter = args.get("filter").cloned().unwrap_or(Value::Null);
     let (after, before) = time_range(&filter);
+    let window = if kind == Kind::Event { occurrences::window(args, &filter)? } else { None };
     let mut hits: Vec<(String, String, i64)> = vec![];
     for (c, n) in objects(ctx, &p, kind).await? {
-        if kind == Kind::Event && (after.is_some() || before.is_some()) {
-            let rs = after.unwrap_or(crate::time::Utc::MIN);
-            let re = before.unwrap_or(crate::time::Utc::MAX);
+        if let Some(window) = &window {
             // Prefilter on stored bounds, then check occurrences.
-            if n.dtstart.is_some_and(|s| s >= re.timestamp()) || n.dtend.is_some_and(|e| e <= rs.timestamp()) {
+            if occurrences::is_outside(&n, window) {
                 continue;
             }
             let Ok(text) = store::read(&ctx.state, &n).await else { continue };
             let Ok(cal) = ical::parse(&text) else { continue };
-            let hit = cal.comps.iter().filter(|x| x.name == "VEVENT" || x.name == "VTODO").any(|x| ical::in_range(&cal, x, rs, re));
+            let hit = cal.comps.iter().filter(|x| x.name == "VEVENT" || x.name == "VTODO").any(|x| {
+                let (rs, re) = window.of(x);
+                ical::in_range(&cal, x, rs, re)
+            });
             if !hit {
                 continue;
             }
@@ -1122,7 +1168,8 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
                 _ => o.get("due").and_then(|s| s.as_str()).map(String::from).unwrap_or_else(|| "~".into()),
             }
         } else if kind == Kind::Event {
-            o.get("start").and_then(|s| s.as_str()).unwrap_or("").to_string()
+            let by = args.get("sort").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|s| s.get("property")).and_then(|v| v.as_str());
+            o.get(by.filter(|b| matches!(*b, "uid" | "recurrenceId")).unwrap_or("start")).and_then(|s| s.as_str()).unwrap_or("").to_string()
         } else {
             o.get("name").and_then(|x| x["full"].as_str()).unwrap_or("").to_lowercase()
         };
@@ -1141,6 +1188,7 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
     let sort = args.get("sort").and_then(|v| v.as_array()).and_then(|a| a.first()).cloned();
     let asc = sort.as_ref().and_then(|s| s.get("isAscending")).and_then(|v| v.as_bool()).unwrap_or(true);
     match sort.as_ref().and_then(|s| s.get("property")).and_then(|v| v.as_str()) {
+        Some("recurrenceId") if kind == Kind::Event => hits.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0))),
         None | Some("start" | "name" | "uid" | "due" | "title" | "priority") => hits.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0))),
         Some("updated" | "created") => hits.sort_by_key(|h| h.2),
         Some(other) => return Err(MethodError("unsupportedSort", format!("Can't sort by {other}"))),
@@ -1152,7 +1200,8 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
 }
 
 async fn query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodError> {
-    let ids = run_query(ctx, kind, args).await?;
+    let expanded = occurrences::wanted(kind, args);
+    let ids = if expanded { occurrences::run_query(ctx, args).await? } else { run_query(ctx, kind, args).await? };
     let total = ids.len();
     let mut position = args.get("position").and_then(|v| v.as_i64()).unwrap_or(0);
     if position < 0 {
@@ -1166,7 +1215,7 @@ async fn query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodE
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10_000).min(10_000) as usize;
     let page: Vec<String> = ids.into_iter().skip(position as usize).take(limit).collect();
     let qs = if kind == Kind::Card { contacts_state(ctx).await? } else { base_state(ctx).await? };
-    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": qs, "canCalculateChanges": true, "position": position, "ids": page});
+    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": qs, "canCalculateChanges": !expanded, "position": position, "ids": page});
     if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
         out["total"] = json!(total);
     }
@@ -1179,6 +1228,10 @@ async fn query_changes(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value,
     // As for shared mail: what left the sign-in's sight isn't logged.
     if ctx.view.is_some() {
         return Err(MethodError("cannotCalculateChanges", "Run the query again in a shared account.".into()));
+    }
+    // Which occurrences a changed series had before isn't kept.
+    if occurrences::wanted(kind, args) {
+        return Err(MethodError("cannotCalculateChanges", "Run the query again to expand recurrences.".into()));
     }
     let since_s = args.get("sinceQueryState").and_then(|v| v.as_str()).ok_or_else(|| MethodError::invalid("sinceQueryState is required"))?;
     let (since, dir_since) = split_state(since_s).ok_or_else(|| MethodError("cannotCalculateChanges", "Unknown state.".into()))?;
@@ -1464,7 +1517,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 continue;
             };
             if kind.collection() {
-                if shared {
+                if shared && !manages(ctx, kind) {
                     not_created.insert(cid.clone(), set_error("forbidden", "Collections can't be made in another's account"));
                     continue;
                 }
@@ -1487,7 +1540,10 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 // Unknown properties are refused, and server-set ones unless
                 // they say what the new collection will be (pointers inside
                 // shareWith are refused below).
-                let preview = collection_json(kind, &new_collection(kind, p.id, &props), false, &user);
+                let mut preview = collection_json(kind, &new_collection(kind, p.id, &props), false, &user);
+                if shared {
+                    preview.insert("myRights".into(), sharee_rights(kind, Access::ReadWrite, true));
+                }
                 let rest: Map<String, Value> = o.iter().filter(|(k, _)| !k.starts_with("shareWith/") && k.as_str() != "id").map(|(k, v)| (k.clone(), v.clone())).collect();
                 if let Some(e) = o.contains_key("id").then(|| invalid_props(vec!["id".into()], vec!["id is set by the server".into()])).or_else(|| unsettable_props(kind, &rest, &preview)) {
                     not_created.insert(cid.clone(), e);
@@ -1508,19 +1564,26 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 let path = format!("{}/{}", kind.home(), uuid::Uuid::new_v4().simple());
                 store::make_collection(&ctx.state, &p, &path, if kind.home() == "calendars" { "calendar" } else { "addressbook" }, &props).await?;
                 let n = ctx.state.db.dav_node(p.id, &path).await?.ok_or_else(|| anyhow::anyhow!("collection vanished"))?;
+                let me = sharee(ctx).await?;
                 if let Some(share) = o.get("shareWith").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
                     // Checked above, but a grantee may have gone meanwhile: the
                     // create fails whole rather than making it unshared.
-                    if let Err(e) = crate::dav::share::set_share_with(&ctx.state, &p, &n, share).await? {
+                    if let Err((ty, e)) = crate::dav::share::set_share_with(&ctx.state, me.as_ref().unwrap_or(&p), &p, &n, share).await? {
                         for (g, _) in ctx.state.db.dav_grants(n.id).await? {
                             ctx.state.db.dav_set_grant(n.id, g, None).await?;
                         }
                         store::delete(&ctx.state, &p, &n.path).await?;
-                        not_created.insert(cid.clone(), set_error("invalidProperties", e));
+                        not_created.insert(cid.clone(), set_error(ty, e));
                         continue;
                     }
                 }
-                ctx.state.db.dav_set_user_props(p.id, n.id, &user).await?;
+                if let Some(v) = ctx.view.as_mut() {
+                    std::sync::Arc::make_mut(v).add_calendar(n.id);
+                }
+                if let Some(me) = &me {
+                    crate::dav::manage::note(&ctx.state, &p.username, &me.username, "made");
+                }
+                ctx.state.db.dav_set_user_props(viewer(ctx, &p), n.id, &user).await?;
                 mine.insert(n.id, user.clone());
                 crate::dav::jmap_change(&ctx.state, p.id, &n, "c").await;
                 let id = format!("{}{}", kind.prefix(), n.id);
@@ -1528,7 +1591,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 // RFC 8620 5.3: the id and what the server set or defaulted
                 // (shareWith as granted: rights that give nothing aren't kept).
                 let default = default_in(kind, &collections(ctx, &p, kind).await?, chosen.as_deref());
-                let mut full = collection_json(kind, &n, default == Some(n.id), &user);
+                let mut full = if shared { shown_json(ctx, kind, &n, false, &user).await } else { collection_json(kind, &n, default == Some(n.id), &user) };
                 full.retain(|k, _| !o.contains_key(k) || k == "id");
                 if o.contains_key("shareWith") {
                     full.insert("shareWith".into(), crate::dav::share::share_with_json(&ctx.state, &n).await);
@@ -1608,6 +1671,13 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 not_updated.insert(id, set_error("invalidPatch", "not an object"));
                 continue;
             };
+            if let Some(one) = occurrences::parse_id(&id).filter(|_| kind == Kind::Event) {
+                match occurrences::change(ctx, &p, &one, Some(patch), schedule).await? {
+                    Ok(()) => updated.insert(id, Value::Null),
+                    Err(e) => not_updated.insert(id, e),
+                };
+                continue;
+            }
             let Some(n) = num_id(&id, kind.prefix()) else {
                 not_updated.insert(id, set_error("notFound", "No such object"));
                 continue;
@@ -1619,8 +1689,8 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 };
                 if shared {
                     match sharee_update(ctx, &p, kind, c, patch, &mut mine).await? {
-                        Ok(()) => {
-                            updated.insert(id, Value::Null);
+                        Ok(answer) => {
+                            updated.insert(id, answer);
                         }
                         Err(e) => {
                             not_updated.insert(id, e);
@@ -1666,10 +1736,13 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 }
                 // RFC 9670 / JMAP Calendars: shareWith maps to the collection's ACL,
                 // set whole or one person at a time (`shareWith/<id>`, RFC 8620 5.3).
-                if let Err((ty, e)) = crate::dav::share::patch_share_with(&ctx.state, &p, c, patch).await? {
-                    not_updated.insert(id, set_error(ty, e));
-                    continue;
-                }
+                let asked = match crate::dav::share::patch_share_with(&ctx.state, &p, &p, c, patch).await? {
+                    Ok(asked) => asked,
+                    Err((ty, e)) => {
+                        not_updated.insert(id, set_error(ty, e));
+                        continue;
+                    }
+                };
                 if props != c.props {
                     ctx.state.db.dav_set_props(c.id, &props).await?;
                     // CalDAV/CardDAV clients see the collection changed (ctag, sync-token).
@@ -1685,7 +1758,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                     mine.insert(c.id, user);
                 }
                 crate::dav::jmap_collection_updated(&ctx.state, p.id, c).await;
-                updated.insert(id, Value::Null);
+                updated.insert(id, updated_share(ctx, c, asked).await);
                 continue;
             }
             let objs = objects(ctx, &p, kind).await?;
@@ -1769,6 +1842,15 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 not_destroyed.insert(id, set_error("forbidden", "The directory is read-only"));
                 continue;
             }
+            if let Some(one) = occurrences::parse_id(&id).filter(|_| kind == Kind::Event) {
+                match occurrences::change(ctx, &p, &one, None, schedule).await? {
+                    Ok(()) => destroyed.push(id),
+                    Err(e) => {
+                        not_destroyed.insert(id, e);
+                    }
+                }
+                continue;
+            }
             let n = num_id(&id, kind.prefix()).unwrap_or(-1);
             let (holders, node) = if kind.collection() {
                 (vec![], colls.iter().find(|c| c.id == n).cloned())
@@ -1782,9 +1864,9 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 not_destroyed.insert(id, set_error("notFound", "No such object"));
                 continue;
             };
-            // A shared collection stays its owner's; what's in it goes where
-            // the grant allows writing.
-            if (kind.collection() && shared) || !holders.iter().all(|h| may_write(ctx, *h)) {
+            // A shared collection stays its owner's, or their delegate's to
+            // run; what's in it goes where the grant allows writing.
+            if (kind.collection() && shared && !manages(ctx, kind)) || !holders.iter().all(|h| may_write(ctx, *h)) {
                 not_destroyed.insert(id, if kind.collection() { set_error("forbidden", "Only the owner may remove it") } else { read_only_here() });
                 continue;
             }
@@ -1803,7 +1885,13 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                     gone &= store::delete(&ctx.state, &p, &b.path).await?;
                 }
             }
+            let me = if kind.collection() { sharee(ctx).await? } else { None };
+            let going = if me.is_some() { crate::dav::manage::going(&ctx.state, p.id, &node.path).await? } else { vec![] };
             if gone && store::delete(&ctx.state, &p, &node.path).await? {
+                if let Some(me) = &me {
+                    crate::dav::manage::announce_gone(&ctx.state, &p, me, &going).await;
+                    crate::dav::manage::note(&ctx.state, &p.username, &me.username, "deleted");
+                }
                 if let Some(t) = &old_text {
                     announce(ctx, &p, &node.path, "destroyed", t).await?;
                 }
@@ -1818,11 +1906,11 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
             }
         }
     }
-    if kind.collection() && !shared {
+    if kind.collection() && (!shared || manages(ctx, kind)) {
         let colls = collections(ctx, &p, kind).await?;
         // onSuccessSetIsDefault (JMAP Calendars, RFC 9610): once everything
         // above went through, the named collection becomes the default.
-        if let Some(want) = args.get("onSuccessSetIsDefault").and_then(|v| v.as_str()) {
+        if let Some(want) = args.get("onSuccessSetIsDefault").and_then(|v| v.as_str()).filter(|_| !shared) {
             let all_ok = not_created.is_empty() && not_updated.is_empty() && not_destroyed.is_empty();
             if let Some(c) = num_id(&ctx.id(want), kind.prefix()).and_then(|n| colls.iter().find(|c| c.id == n)).filter(|_| all_ok) {
                 set_default(ctx, &p, kind, c).await?;
@@ -1875,6 +1963,7 @@ async fn copy(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodEr
         } else {
             match num_id(&src, kind.prefix()).and_then(|x| objs.iter().find(|(_, o)| o.resource_id == x)) {
                 Some((c, n)) => object_json(from_ctx.as_ref().unwrap_or(ctx), kind, c, n).await,
+                None if kind == Kind::Event => occurrences::fetch(from_ctx.as_ref().unwrap_or(ctx), &objs, std::slice::from_ref(&src), None).await.remove(&src).map(occurrences::as_an_event),
                 None => None,
             }
         };

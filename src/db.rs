@@ -261,6 +261,7 @@ impl ApiToken {
 }
 
 /// Result of a STORE.
+#[derive(Default)]
 pub struct FlagResult {
     /// (uid, flags, modseq) for every message that exists.
     pub rows: Vec<(i64, String, i64)>,
@@ -1771,7 +1772,7 @@ impl Db {
         .bind(serde_json::to_string(rcpts)?)
         .bind(blob)
         .bind(size)
-        .bind(now())
+        .bind(if peer.is_empty() { now() } else { crate::held::deadline(&crate::outbound::Dsn::from_json(dsn)) })
         .bind(route)
         .bind(now())
         .bind(dsn)

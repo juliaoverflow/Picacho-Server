@@ -324,6 +324,16 @@ async fn jmap_calls_by_url_and_says_what_it_logged() {
     assert_eq!(r["logs"][0]["level"], "warning");
     assert!(r["logs"][0]["message"].as_str().unwrap().starts_with("Mailbox/get: accountNotFound"), "{r}");
     assert!(jmap(&s, BOB, bad, &[]).await.get("logs").is_none());
+
+    // An error inside the server: a reference to its log, not its text.
+    sqlx::query("DROP TABLE vacation").execute(&s.state.db.pool).await.unwrap();
+    let broken = json!([["VacationResponse/get", {"accountId": me, "ids": null}, "0"]]);
+    let r = jmap(&s, BOB, broken, &["urn:ietf:params:jmap:debug", "urn:ietf:params:jmap:vacationresponse"]).await;
+    let e = &r["methodResponses"][0][1];
+    let said = e["description"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert!(e["type"] == "serverFail" && said.starts_with("Internal error, reference "), "{r}");
+    assert_eq!((&r["logs"][0]["level"], r["logs"][0]["message"].as_str()), (&json!("error"), Some(format!("VacationResponse/get: serverFail: {said}").as_str())));
+    assert!(!r.to_string().contains("no such table"), "{r}");
 }
 
 #[tokio::test]
@@ -455,6 +465,186 @@ async fn invitations_are_declined_ignored_and_withdrawn() {
     assert_eq!(s.dav(BOB, "PROPFIND", "/dav/principals/bob@example.test/notifications/", &[("depth", "0")], "").await.0, 404);
 }
 
+/// The answers among Amy's notifications, by href.
+async fn answers(s: &Srv) -> Vec<String> {
+    let out = s.props(AMY, "/dav/principals/amy@example.test/notifications/", "1", "<d:notificationtype/>").await;
+    out.split("<D:response>").filter(|r| r.contains("<D:share-reply-notification/>")).map(|r| r.split("href>").nth(1).unwrap().split('<').next().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn owners_hear_what_was_answered() {
+    let s = server().await;
+    // A database from before there were answers gets its table on start.
+    sqlx::query("DROP TABLE dav_invite_replies").execute(&s.state.db.pool).await.unwrap();
+    picacho_server::dbx::migrate(&s.state.db, false).await.unwrap();
+    s.props(AMY, CAL, "0", "<d:invite/>").await;
+    s.props(BOB, "/dav/calendars/bob@example.test/", "0", "<d:resourcetype/>").await;
+    let answer = |what: &'static str, comment: String| {
+        let s = &s;
+        async move {
+            assert_eq!(s.dav(AMY, "POST", CAL, &[SHARING], &share_body("mailto:bob@example.test", "read")).await.0, 204);
+            let at = invitations(s).await;
+            let body = reply(what).replace("</d:invite-reply>", &format!("<d:comment>{comment}</d:comment></d:invite-reply>"));
+            assert!(matches!(s.dav(BOB, "POST", &at[0], &[SHARING], &body).await.0, 201 | 204));
+        }
+    };
+    answer("invite-declined", "Not &lt;now&gt;".into()).await;
+    let first = answers(&s).await;
+    assert_eq!(first.len(), 1);
+    let (st, h, text) = s.dav(AMY, "GET", &first[0], &[], "").await;
+    assert!(st == 200 && h["content-type"].to_str().unwrap().starts_with("application/davnotification+xml") && h.contains_key("etag"));
+    for part in ["<D:share-reply-notification>", "<D:href>mailto:bob@example.test</D:href>", "<D:invite-declined/>", CAL, "Not &lt;now&gt;"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    // Hers alone, and there's nothing to answer.
+    let as_bob = first[0].replace(AMY, BOB);
+    for (user, path) in [(BOB, &first[0]), (BOB, &as_bob)] {
+        assert_eq!(s.dav(user, "GET", path, &[], "").await.0, 404);
+        assert_eq!(s.dav(user, "DELETE", path, &[], "").await.0, 404);
+    }
+    assert_eq!(s.dav(AMY, "POST", &first[0], &[SHARING], &reply("invite-accepted")).await.0, 405);
+
+    // A new answer takes the last one's place; a long comment is cut.
+    answer("invite-accepted", "x".repeat(5000)).await;
+    let second = answers(&s).await;
+    assert!(second.len() == 1 && second != first, "{second:?}");
+    let text = s.dav(AMY, "GET", &second[0], &[], "").await.2;
+    assert!(text.contains("<D:invite-accepted/>") && text.contains(&"x".repeat(1000)) && !text.contains(&"x".repeat(1001)), "{text}");
+    // Read-only calendar apps see it and can't remove it; contacts apps don't.
+    let token = |scopes: &'static str| {
+        let s = &s;
+        async move {
+            let (token, hash, prefix) = picacho_server::auth::generate_token();
+            s.state.db.create_token(s.id(AMY).await, "app", &hash, &prefix, scopes, None).await.unwrap();
+            token
+        }
+    };
+    for (scopes, get, delete) in [("caldav:read", 200, 403), ("carddav", 404, 404)] {
+        let t = token(scopes).await;
+        let ask = |m: reqwest::Method| s.http.request(m, format!("{}{}", s.base, second[0])).bearer_auth(&t).send();
+        assert_eq!((ask(reqwest::Method::GET).await.unwrap().status().as_u16(), ask(reqwest::Method::DELETE).await.unwrap().status().as_u16()), (get, delete), "{scopes}");
+    }
+    assert_eq!(s.dav(AMY, "DELETE", &second[0], &[], "").await.0, 204);
+    assert!(answers(&s).await.is_empty());
+
+    // Removed unanswered: she isn't told (§4.7.2).
+    assert_eq!(s.dav(BOB, "DELETE", CAL, &[], "").await.0, 204);
+    assert_eq!(s.dav(AMY, "POST", CAL, &[SHARING], &share_body("mailto:bob@example.test", "read")).await.0, 204);
+    assert_eq!(s.dav(BOB, "DELETE", &invitations(&s).await[0], &[], "").await.0, 204);
+    assert!(answers(&s).await.is_empty());
+}
+
+fn acl(who: &str, privileges: &str) -> String {
+    format!("<d:acl xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:ace><d:principal><d:href>/dav/principals/{who}/</d:href></d:principal><d:grant>{privileges}</d:grant></d:ace></d:acl>")
+}
+
+const READ: &str = "<d:privilege><d:read/></d:privilege>";
+
+/// `dav.ask_before_sharing`: what's shared by ACL or JMAP waits for a yes.
+#[tokio::test]
+async fn people_can_be_asked_before_sharing() {
+    let s = server().await;
+    s.props(AMY, CAL, "0", "<d:invite/>").await;
+    s.props(BOB, "/dav/calendars/bob@example.test/", "0", "<d:resourcetype/>").await;
+    let mut st = (*s.state.settings()).clone();
+    assert!(!st.dav.ask_before_sharing, "off unless turned on");
+    st.dav.ask_before_sharing = true;
+    s.state.save_settings(st).await.unwrap();
+    let (amy, pb, pr) = (format!("a{}", s.id(AMY).await), format!("P{}", s.id(BOB).await), format!("P{}", s.id("root@example.test").await));
+    let bob_reads = || async { s.dav(BOB, "PROPFIND", CAL, &[("depth", "0")], "").await.0 == 207 };
+
+    // The ACL method: 202, and not in the ACL yet.
+    assert_eq!(s.dav(AMY, "ACL", CAL, &[], &acl(BOB, READ)).await.0, 202);
+    let seen = s.props(AMY, CAL, "0", "<d:acl/><d:invite/>").await;
+    assert!(seen.contains("invite-noresponse") && !seen.contains("<D:ace><D:principal><D:href>"), "{seen}");
+    assert!(!bob_reads().await);
+    let at = invitations(&s).await;
+    assert_eq!(at.len(), 1);
+    // Sent again it's the same one, and what Bob removed stays removed.
+    assert_eq!(s.dav(AMY, "ACL", CAL, &[], &acl(BOB, READ)).await.0, 202);
+    assert_eq!(invitations(&s).await, at);
+    assert_eq!(s.dav(BOB, "DELETE", &at[0], &[], "").await.0, 204);
+    assert_eq!(s.dav(AMY, "ACL", CAL, &[], &acl(BOB, READ)).await.0, 202);
+    assert!(invitations(&s).await.is_empty());
+    // Free/busy alone isn't an invitation, and takes one back.
+    assert_eq!(s.dav(AMY, "ACL", CAL, &[], &acl(BOB, "<d:privilege><c:read-free-busy/></d:privilege>")).await.0, 200);
+    let seen = s.props(AMY, CAL, "0", "<d:acl/><d:invite/>").await;
+    assert!(seen.contains("read-free-busy") && !seen.contains("<D:sharee>"), "{seen}");
+    assert_eq!(s.dav(AMY, "ACL", CAL, &[], "<d:acl xmlns:d=\"DAV:\"/>").await.0, 200);
+
+    // JMAP says who it's shared with so far.
+    let cals = ["urn:ietf:params:jmap:calendars"];
+    let id = jmap(&s, AMY, json!([["Calendar/get", {"accountId": amy, "ids": null}, "0"]]), &cals).await["methodResponses"][0][1]["list"][0]["id"].as_str().unwrap().to_string();
+    let set = |patch: Value| {
+        let (s, id, amy) = (&s, &id, &amy);
+        async move { jmap(s, AMY, json!([["Calendar/set", {"accountId": amy, "update": {id: patch}}, "0"]]), &cals).await["methodResponses"][0][1].take() }
+    };
+    let read = json!({"mayReadItems": true});
+    let r = set(json!({"shareWith": {&pb: read}})).await;
+    assert_eq!(r["updated"][&id], json!({"shareWith": null}), "{r}");
+    assert!(!bob_reads().await && invitations(&s).await.len() == 1);
+    // Someone else is asked too: a list without Bob, who isn't shown, keeps his.
+    let r = set(json!({"shareWith": {&pr: read}})).await;
+    assert_eq!(r["updated"][&id], json!({"shareWith": null}), "{r}");
+    assert_eq!(invitations(&s).await.len(), 1);
+    // Taken back by name, or with everyone's.
+    let r = set(json!({format!("shareWith/{pb}"): null})).await;
+    assert_eq!(r["updated"][&id], Value::Null, "{r}");
+    assert!(invitations(&s).await.is_empty() && s.props(AMY, CAL, "0", "<d:invite/>").await.contains("root@example.test"));
+    set(json!({"shareWith": {&pb: read}})).await;
+    set(json!({"shareWith": null})).await;
+    assert!(invitations(&s).await.is_empty() && !s.props(AMY, CAL, "0", "<d:invite/>").await.contains("<D:sharee>"));
+
+    // Accepted, it's his, and changing it asks nothing more.
+    set(json!({"shareWith": {&pb: read}})).await;
+    assert_eq!(s.dav(BOB, "POST", &invitations(&s).await[0], &[SHARING], &reply("invite-accepted")).await.0, 201);
+    assert!(bob_reads().await && answers(&s).await.len() == 1);
+    let r = set(json!({format!("shareWith/{pb}/mayWriteAll"): true})).await;
+    assert_eq!(r["updated"][&id], Value::Null, "{r}");
+    assert!(invitations(&s).await.is_empty() && s.props(BOB, CAL, "0", "<d:share-access/>").await.contains("read-write"));
+
+    // Made shared: the answer says it isn't yet. Address books alike.
+    for (kind, read) in [("Calendar", "mayReadItems"), ("AddressBook", "mayRead")] {
+        let r = jmap(&s, AMY, json!([[format!("{kind}/set"), {"accountId": amy, "create": {"n": {"name": "New", "shareWith": {&pb: {read: true}}}}}, "0"]]), &["urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts"]).await;
+        let made = &r["methodResponses"][0][1]["created"]["n"];
+        assert!(made["id"].is_string() && made["shareWith"].is_null() && made.get("shareWith").is_some(), "{r}");
+    }
+    assert_eq!(invitations(&s).await.len(), 2);
+}
+
+/// What someone accepted is an account of theirs over JMAP, as its grant
+/// says, and gone when they leave.
+#[tokio::test]
+async fn accepted_calendars_are_reached_over_jmap() {
+    let s = server().await;
+    let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:e@x\r\nDTSTAMP:20261101T120000Z\r\nDTSTART:20261124T090000Z\r\nDTEND:20261124T100000Z\r\nSUMMARY:Plan\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    assert_eq!(s.dav(AMY, "PUT", &format!("{CAL}e.ics"), &[("content-type", "text/calendar")], event).await.0, 201);
+    assert_eq!(s.dav(AMY, "MKCALENDAR", "/dav/calendars/amy@example.test/private/", &[], "").await.0, 201);
+    let amy = format!("a{}", s.id(AMY).await);
+    let calls = json!([["Calendar/get", {"accountId": amy, "ids": null}, "0"], ["CalendarEvent/query", {"accountId": amy}, "1"], ["CalendarEvent/get", {"accountId": amy, "ids": null}, "2"]]);
+    let cals = ["urn:ietf:params:jmap:calendars"];
+    s.props(BOB, "/dav/calendars/bob@example.test/", "0", "<d:resourcetype/>").await;
+    assert_eq!(s.dav(AMY, "POST", CAL, &[SHARING], &share_body("mailto:bob@example.test", "read")).await.0, 204);
+    assert!(session(&s, BOB).await["accounts"].get(&amy).is_none(), "not before he accepts");
+    assert_eq!(s.dav(BOB, "POST", &invitations(&s).await[0], &[SHARING], &reply("invite-accepted")).await.0, 201);
+
+    let account = session(&s, BOB).await["accounts"][&amy].take();
+    assert!(account["isPersonal"] == false && account["isReadOnly"] == true && account["accountCapabilities"].get(cals[0]).is_some(), "{account}");
+    let r = jmap(&s, BOB, calls.clone(), &cals).await["methodResponses"].take();
+    let (list, events) = (r[0][1]["list"].as_array().unwrap(), r[2][1]["list"].as_array().unwrap());
+    assert!(list.len() == 1 && list[0]["myRights"]["mayReadItems"] == true && list[0]["myRights"]["mayWriteAll"] == false, "{r}");
+    assert!(events.len() == 1 && events[0]["title"] == "Plan" && r[1][1]["ids"] == json!([events[0]["id"]]), "{r}");
+    let id = events[0]["id"].as_str().unwrap();
+    let rename = json!([["CalendarEvent/set", {"accountId": amy, "update": {id: {"title": "Changed"}}}, "0"]]);
+    assert_eq!(jmap(&s, BOB, rename.clone(), &cals).await["methodResponses"][0][1]["notUpdated"][id]["type"], "forbidden");
+    assert_eq!(s.dav(AMY, "POST", CAL, &[SHARING], &share_body("mailto:bob@example.test", "read-write")).await.0, 204);
+    assert!(jmap(&s, BOB, rename, &cals).await["methodResponses"][0][1]["updated"].get(id).is_some());
+    assert!(s.dav(AMY, "GET", &format!("{CAL}e.ics"), &[], "").await.2.contains("SUMMARY:Changed"));
+
+    assert_eq!(s.dav(BOB, "DELETE", CAL, &[], "").await.0, 204);
+    assert_eq!(jmap(&s, BOB, calls, &cals).await["methodResponses"][0][1]["type"], "accountNotFound");
+}
+
 #[tokio::test]
 async fn calendars_keep_one_order() {
     let s = server().await;
@@ -550,7 +740,7 @@ enclose :subject \"Look out\" \"This had a program in it.\";
 redirect :copy \"d@elsewhere.test\";
 keep;").await;
     s.deliver(BOB, WITH_EXE).await;
-    let clean = s.folder(BOB, "Clean/GR&ANw-SSE").await.remove(0);
+    let clean = s.folder(BOB, "Clean/GR&APwA3w-E").await.remove(0);
     assert!(clean.contains("Subject: tool\r\n") && clean.contains("R3LDvMOfZQ==") && clean.contains("UmVtb3ZlZC4=") && !clean.contains("a.exe"), "{clean}");
     let inbox = s.folder(BOB, "INBOX").await.remove(0);
     assert!(inbox.starts_with(&format!("From: <{BOB}>\r\n")) && inbox.contains("Subject: Look out\r\n") && inbox.contains(&clean), "{inbox}");
@@ -582,4 +772,51 @@ async fn imapsieve_changes_bodies_of_copies_only() {
     assert_eq!(flags(&s, BOB, "Copies").await, ["Mine $hasnoattachment"]);
     assert_eq!(s.folder(BOB, "INBOX").await, [WITH_EXE]);
     assert_eq!(flags(&s, BOB, "INBOX").await, ["$hasattachment $istrusted"]);
+}
+
+/// draft-ietf-extra-email-snooze §5.1: snooze is a delayed fileinto.
+#[tokio::test]
+async fn imapsieve_snoozes_the_message_as_changed() {
+    let s = server().await;
+    let mut c = Imap::login(&s, BOB).await;
+    let script = "require [\"imapsieve\", \"replace\", \"snooze\", \"imap4flags\"]; setflag \"Mine\"; replace \"short\"; snooze \"08:00:00\"; keep;";
+    s.state.db.sieve_put(s.id(BOB).await, "cut", script).await.unwrap();
+    c.ok("SETMETADATA INBOX (/shared/imapsieve/script \"cut\")").await;
+    let append = format!("APPEND INBOX ($hasattachment) {{{}+}}\r\n{WITH_EXE}", WITH_EXE.len());
+    c.ok(&append).await;
+    let snoozed = s.folder(BOB, "Snoozed").await;
+    assert!(snoozed.len() == 1 && snoozed[0].contains("Subject: tool\r\n") && snoozed[0].ends_with("\r\n\r\nshort\r\n"), "{snoozed:?}");
+    assert_eq!(flags(&s, BOB, "Snoozed").await, ["Mine $hasnoattachment"]);
+    // RFC 6785 §3.1: what's kept is the message as it came.
+    assert_eq!(s.folder(BOB, "INBOX").await, [WITH_EXE]);
+    sqlx::query("UPDATE snoozes SET until = 0").execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 1);
+    assert_eq!(s.folder(BOB, "INBOX").await, [WITH_EXE.to_string(), snoozed[0].clone()]);
+    // Where the copy can't be stored, the message stays.
+    s.state.db.sieve_put(s.id(BOB).await, "cut", &script.replace(" keep;", "")).await.unwrap();
+    s.state.db.set_account_pref(s.id(BOB).await, "quota_messages", json!(3)).await.unwrap();
+    c.ok(&append).await;
+    assert_eq!((s.folder(BOB, "INBOX").await.len(), s.folder(BOB, "Snoozed").await.len()), (3, 0));
+}
+
+#[tokio::test]
+async fn foreverypart_visits_the_message_only_where_its_set_to() {
+    let s = server().await;
+    let script = "require [\"imapsieve\", \"foreverypart\", \"mime\", \"fileinto\", \"mailbox\", \"copy\"]; foreverypart { if header :mime :type \"Content-Type\" \"multipart\" { fileinto :copy :create \"Whole\"; } }";
+    s.script(BOB, script).await;
+    let mut c = Imap::login(&s, BOB).await;
+    c.ok("CREATE Other").await;
+    c.ok("SETMETADATA Other (/shared/imapsieve/script \"main\")").await;
+    let append = format!("APPEND Other {{{}+}}\r\n{WITH_EXE}", WITH_EXE.len());
+    s.deliver(BOB, WITH_EXE).await;
+    c.ok(&append).await;
+    assert!(s.folder(BOB, "Whole").await.is_empty());
+    let mut set = (*s.state.settings()).clone();
+    assert!(!set.sieve.foreverypart_message);
+    set.sieve.foreverypart_message = true;
+    s.state.save_settings(set).await.unwrap();
+    s.deliver(BOB, WITH_EXE).await;
+    assert_eq!(s.folder(BOB, "Whole").await.len(), 1);
+    c.ok(&append).await;
+    assert_eq!(s.folder(BOB, "Whole").await.len(), 2);
 }

@@ -1096,6 +1096,7 @@ async fn domain_dns(AxState(state): AxState<State>, headers: HeaderMap, Path(key
     let dkim_ok = |found: &Option<String>, public: &str| found.as_ref().is_some_and(|t| t.replace(' ', "").contains(&format!("p={public}")));
     let dmarc = txt(format!("_dmarc.{}", d.name)).await.into_iter().find(|t| t.starts_with("v=DMARC1"));
     let bimi = crate::bimi::health(r, &d.name, dmarc.as_deref(), &d.bimi_logo, &d.bimi_certificate).await;
+    let pacc = super::pacc::check(&state, r, &d.name).await;
     Ok(Json(json!({
         "available": true,
         "mx": {"found": mx, "ok": mx.iter().any(|m| m.eq_ignore_ascii_case(&host))},
@@ -1104,6 +1105,7 @@ async fn domain_dns(AxState(state): AxState<State>, headers: HeaderMap, Path(key
         "dkim_ed25519": {"found": ed25519, "ok": dkim_ok(&ed25519, &d.dkim_ed25519_public)},
         "dmarc": {"found": dmarc, "ok": dmarc.is_some()},
         "bimi": bimi,
+        "pacc": pacc,
     })))
 }
 

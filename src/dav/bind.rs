@@ -464,7 +464,9 @@ async fn rebind(ctx: &Ctx, user: &str, coll: &Node, member: &str, src: &str, ove
     // JMAP: a rebound object keeps its id, but may stop (or start) being an
     // event or task in the collection it went to.
     let types_before = if node.collection { vec![] } else { super::resource_types(st, pid, node.resource_id).await };
+    let sharees = if node.collection { file_share::affected(st, &ctx.principal, src, Some(member)).await? } else { vec![] };
     st.db.dav_rebind(pid, src, member).await?;
+    file_share::tell(st, &ctx.principal, &sharees).await;
     if !node.collection {
         super::jmap_rebound(st, pid, node.resource_id, &types_before, true).await;
     }

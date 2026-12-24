@@ -112,7 +112,8 @@ impl Caller {
     pub(super) fn grants(&self, scope: &str) -> bool {
         let has = |x: &str| self.scopes.split([',', ' ']).any(|s| s == x);
         if self.external {
-            return has(scope);
+            // This API isn't one of the endpoints with tokens of their own.
+            return has(scope) && !crate::resource::endpoints::limited(&self.scopes);
         }
         match scope {
             "mail.read" | "mail.metadata" => has("jmap") || has("jmap:read"),

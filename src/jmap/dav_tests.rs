@@ -203,14 +203,19 @@ fn the_default_collection_is_chosen_or_built_in_not_first_by_name() {
 
 #[test]
 fn rights_in_shared_accounts_follow_the_grant() {
-    let r = sharee_rights(Kind::Calendar, Access::Read);
+    let r = sharee_rights(Kind::Calendar, Access::Read, false);
     assert_eq!((r["mayReadItems"].clone(), r["mayWriteAll"].clone(), r["mayShare"].clone(), r["mayDelete"].clone()), (json!(true), json!(false), json!(false), json!(false)));
-    assert_eq!(sharee_rights(Kind::Calendar, Access::ReadWrite)["mayWriteAll"], true);
-    let l = sharee_rights(Kind::TaskList, Access::ReadWrite);
+    assert_eq!(sharee_rights(Kind::Calendar, Access::ReadWrite, false)["mayWriteAll"], true);
+    let l = sharee_rights(Kind::TaskList, Access::ReadWrite, false);
     assert_eq!((l["mayWrite"].clone(), l["mayAdmin"].clone(), l["mayDelete"].clone()), (json!(true), json!(false), json!(false)));
-    assert_eq!(sharee_rights(Kind::TaskList, Access::Read)["mayWrite"], false);
-    let b = sharee_rights(Kind::Book, Access::Read);
+    assert_eq!(sharee_rights(Kind::TaskList, Access::Read, false)["mayWrite"], false);
+    let b = sharee_rights(Kind::Book, Access::Read, false);
     assert_eq!((b["mayRead"].clone(), b["mayWrite"].clone()), (json!(true), json!(false)));
+    // A delegate who runs the owner's calendars shares and destroys them.
+    let c = sharee_rights(Kind::Calendar, Access::ReadWrite, true);
+    assert_eq!((c["mayShare"].clone(), c["mayDelete"].clone()), (json!(true), json!(true)));
+    let l = sharee_rights(Kind::TaskList, Access::ReadWrite, true);
+    assert_eq!((l["mayAdmin"].clone(), l["mayDelete"].clone(), l["mayShare"].clone()), (json!(true), json!(true), json!(false)));
     // Someone it's shared with sets only their own view of it.
     assert_eq!(SHAREE_PROPS, &["color", "sortOrder", "isSubscribed", "isVisible"]);
     for p in SHAREE_PROPS {

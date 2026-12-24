@@ -14,6 +14,7 @@
 //! Peers authenticate with a `pmrl_` token created on the upstream.
 use crate::db::{Db, QueueItem};
 use crate::outbound::{Dsn, RcptOutcome};
+use crate::queue::Notice;
 use crate::settings::Transport;
 use crate::state::State;
 use crate::util::{now, sha256_hex};
@@ -41,6 +42,9 @@ pub struct Peer {
     pub active: bool,
     pub created_at: i64,
     pub last_seen: Option<i64>,
+    /// The classes of solicitations it refuses (RFC 3865), as it last said.
+    #[serde(skip)]
+    pub no_soliciting: String,
 }
 
 fn peer_from(r: &sqlx::any::AnyRow) -> Result<Peer> {
@@ -53,10 +57,11 @@ fn peer_from(r: &sqlx::any::AnyRow) -> Result<Peer> {
         active: r.try_get::<i64, _>("active")? != 0,
         created_at: r.try_get("created_at")?,
         last_seen: r.try_get("last_seen")?,
+        no_soliciting: r.try_get("no_soliciting")?,
     })
 }
 
-const PEER_COLS: &str = "id, name, prefix, domains, active, created_at, last_seen";
+const PEER_COLS: &str = "id, name, prefix, domains, active, created_at, last_seen, no_soliciting";
 
 impl Db {
     pub async fn list_peers(&self) -> Result<Vec<Peer>> {
@@ -116,6 +121,12 @@ impl Db {
     async fn touch_peer(&self, id: i64) {
         let _g = self.wl().await;
         let _ = sqlx::query("UPDATE relay_peers SET last_seen = $1 WHERE id = $2").bind(now()).bind(id).execute(&self.pool).await;
+    }
+
+    async fn set_peer_solicit(&self, id: i64, classes: &str) -> Result<()> {
+        let _g = self.wl().await;
+        sqlx::query("UPDATE relay_peers SET no_soliciting = $1 WHERE id = $2").bind(classes).bind(id).execute(&self.pool).await?;
+        Ok(())
     }
 
     pub(crate) async fn held_for_peer(&self, peer: &str, limit: i64) -> Result<Vec<QueueItem>> {
@@ -240,12 +251,13 @@ async fn send(AxState(state): AxState<State>, headers: HeaderMap, Json(m): Json<
     // Recipients on this server are delivered here; others go out.
     let mut remote = vec![];
     let arrival = crate::keywords::Arrival::default();
+    let dsn = Dsn::from_peer(m.dsn);
     for r in rcpts {
         match crate::smtp::delivery::resolve(&state, &r, true).await {
             Ok(targets) => {
                 let arrival = crate::keywords::Arrival { masked: crate::keywords::masked(&state, &r).await, ..arrival.clone() };
                 for t in targets {
-                    if let Err(e) = crate::smtp::deliver_target(&state, &m.from, &raw, t, false, &arrival).await {
+                    if let Err(e) = crate::smtp::deliver_target_with(&state, &m.from, &raw, t, false, &arrival, (&dsn, m.requiretls)).await {
                         tracing::warn!("relay peer {}: {e:#}", p.name);
                         return err(StatusCode::SERVICE_UNAVAILABLE, "Temporary failure, try again.");
                     }
@@ -257,8 +269,6 @@ async fn send(AxState(state): AxState<State>, headers: HeaderMap, Json(m): Json<
     }
     let mut id = 0;
     if !remote.is_empty() {
-        // Who signed in there isn't known here.
-        let dsn = Dsn { own_sender: false, ..m.dsn.unwrap_or_default() };
         match crate::queue::enqueue_ext(&state, &m.from, &remote, &raw, "", &dsn, m.requiretls).await {
             Ok(i) => id = i,
             Err(e) => {
@@ -277,6 +287,9 @@ struct PullQuery {
     wait: Option<u64>,
     #[serde(default)]
     max: Option<i64>,
+    /// The classes of solicitations the peer refuses, comma separated.
+    #[serde(default)]
+    no_soliciting: String,
 }
 
 async fn pull(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Query<PullQuery>) -> Response {
@@ -285,11 +298,17 @@ async fn pull(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Quer
         Err(r) => return r,
     };
     let max = q.max.unwrap_or(20).clamp(1, 100);
+    let refused = crate::solicit::parse(&q.no_soliciting).unwrap_or_default().join(",");
+    if refused != p.no_soliciting {
+        if let Err(e) = state.db.set_peer_solicit(p.id, &refused).await {
+            tracing::warn!("relay peer {}: {e:#}", p.name);
+        }
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(55));
     loop {
         let waker = state.peer_wake.entry(p.name.clone()).or_default().clone();
         let notified = waker.notified();
-        let items = match state.db.held_for_peer(&p.name, max).await {
+        let items = match crate::held::take(&state, &p.name, max).await {
             Ok(i) => i,
             Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error."),
         };
@@ -324,6 +343,10 @@ async fn pull(AxState(state): AxState<State>, headers: HeaderMap, Query(q): Quer
 #[derive(Deserialize)]
 struct AckBody {
     ids: Vec<i64>,
+    /// The peer does what the messages' DSN and DELIVERBY parameters ask.
+    /// Peers from before don't say so, and don't.
+    #[serde(default)]
+    dsn: bool,
 }
 
 async fn ack(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<AckBody>) -> Response {
@@ -337,6 +360,12 @@ async fn ack(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<A
         if q.peer != p.name {
             continue;
         }
+        let (dsn, sent) = (Dsn::from_json(&q.dsn), RcptOutcome::Sent { relayed: !b.dsn, tracked: None, by: b.dsn });
+        let outcomes: Vec<_> = q.recipients.iter().map(|r| (r.clone(), sent.clone())).collect();
+        crate::held::passed_on(&state, &q, &dsn, &outcomes).await;
+        for (r, o) in &outcomes {
+            crate::mtrk::update(&state, &dsn, r, o).await;
+        }
         if let Ok(Some(blob)) = state.db.delete_queue(*id).await {
             let _ = state.blobs.delete(&blob).await;
         }
@@ -345,10 +374,32 @@ async fn ack(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<A
     Json(json!({"acknowledged": done})).into_response()
 }
 
+/// Which of the solicitation classes `given` a recipient doesn't take, where
+/// every copy would go to a relay peer that refuses it.
+pub async fn refused_by_peers(state: &State, targets: &[crate::smtp::delivery::Target], given: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    if given.is_empty() {
+        return out;
+    }
+    for t in targets {
+        let crate::smtp::delivery::Target::Peer(_, name) = t else { return vec![] };
+        let classes = state.db.peer_by_name(name).await.ok().flatten().map(|p| p.no_soliciting).unwrap_or_default();
+        let refused = crate::solicit::matched(&crate::solicit::parse(&classes).unwrap_or_default(), given);
+        if refused.is_empty() {
+            return vec![];
+        }
+        out.extend(refused.into_iter().filter(|r| !out.contains(r)).collect::<Vec<_>>());
+    }
+    out
+}
+
 /// Hold a message for a peer and wake its long-poll.
-pub async fn hold_for_peer(state: &State, peer: &str, sender: &str, rcpts: &[String], raw: &[u8]) -> Result<()> {
+pub async fn hold_for_peer(state: &State, peer: &str, sender: &str, rcpts: &[String], raw: &[u8], dsn: &Dsn, requiretls: bool) -> Result<()> {
+    let mut dsn = dsn.clone();
+    // The peer doesn't learn who else the message went to.
+    dsn.rcpts.retain(|r, _| rcpts.contains(r));
     let key = state.blobs.put_message(raw).await?;
-    state.db.enqueue_ext(sender, rcpts, &key, raw.len() as i64, "", "", false, peer).await?;
+    state.db.enqueue_ext(sender, rcpts, &key, raw.len() as i64, "", &dsn.to_json(), requiretls, peer).await?;
     if let Some(w) = state.peer_wake.get(peer) {
         w.notify_waiters();
     }
@@ -445,8 +496,10 @@ pub fn spawn_puller(state: State) {
                 let url = up.url.trim_end_matches('/').to_string();
                 let token = up.token.clone().unwrap_or_default();
                 let http = client(up.insecure, Duration::from_secs(90));
+                // Refused there, while the sender's server is still on the line.
+                let refused: String = url::form_urlencoded::byte_serialize(state.settings().security.no_soliciting.join(",").as_bytes()).collect();
                 let res = tokio::select! {
-                    r = http.get(format!("{url}/api/relay/v1/pull?wait=50&max=20")).bearer_auth(&token).send() => r,
+                    r = http.get(format!("{url}/api/relay/v1/pull?wait=50&max=20&no_soliciting={refused}")).bearer_auth(&token).send() => r,
                     _ = state.shutdown.cancelled() => return,
                 };
                 let batch: Vec<WireMessage> = match res {
@@ -477,13 +530,13 @@ pub fn spawn_puller(state: State) {
                         acked.push(m.id);
                         continue;
                     };
-                    match ingest(&state, &m.from, &m.to, &raw).await {
+                    match ingest(&state, &m, &raw).await {
                         Ok(()) => acked.push(m.id),
                         Err(e) => tracing::warn!("relay ingest of upstream message {} failed, will retry: {e:#}", m.id),
                     }
                 }
                 if !acked.is_empty() {
-                    let r = http.post(format!("{url}/api/relay/v1/ack")).bearer_auth(&token).json(&json!({"ids": acked})).send().await;
+                    let r = http.post(format!("{url}/api/relay/v1/ack")).bearer_auth(&token).json(&json!({"ids": acked, "dsn": true})).send().await;
                     if let Err(e) = r {
                         tracing::warn!("relay ack: {e}");
                     }
@@ -495,32 +548,62 @@ pub fn spawn_puller(state: State) {
 
 /// Deliver a message pulled from the upstream: content filter, Sieve and
 /// local delivery; unknown recipients bounce back through the relay.
-async fn ingest(state: &State, sender: &str, rcpts: &[String], raw: &[u8]) -> Result<()> {
+async fn ingest(state: &State, m: &WireMessage, raw: &[u8]) -> Result<()> {
+    let (sender, rcpts) = (m.from.as_str(), &m.to);
+    let dsn = Dsn::from_peer(m.dsn.clone());
+    let failed = |r: &str, status: &str, diag: &str| Notice { rcpt: r.into(), action: "failed", status: status.into(), diag: diag.into() };
     let raw = crate::util::normalize_crlf(raw);
-    let mut unknown = vec![];
+    let refused = crate::solicit::matched(&state.settings().security.no_soliciting, &crate::solicit::of_message(&raw));
+    if !refused.is_empty() {
+        // The upstream has accepted it, so the sender is told by mail.
+        let diag = format!("550 5.7.1 {}", crate::solicit::refusal(&refused));
+        report(state, sender, &raw, &dsn, rcpts.iter().map(|r| failed(r, "5.7.1", &diag)).collect()).await?;
+        state.event("info", "relay", &format!("refused mail from <{sender}>: {diag}"));
+        return Ok(());
+    }
+    let mut notes = vec![];
     let verdict = crate::filter::scan(state, &crate::filter::Context::relayed(sender, rcpts), &raw).await;
     let raw = crate::filter::apply_headers(&verdict, raw);
     let arrival = crate::keywords::Arrival::default();
     for r in rcpts {
+        // RFC 7293 §3.2.
+        let since = dsn.rcpt(r).rrvs.split(';').next().and_then(crate::time::parse_rfc3339).map(|t| t.timestamp());
+        if let Some(since) = since {
+            if crate::smtp::reassigned_since(state, r, since).await {
+                notes.push(failed(r, "5.7.17", "550 5.7.17 Mailbox owner has changed"));
+                continue;
+            }
+        }
         match crate::smtp::delivery::resolve(state, r, false).await {
             Ok(targets) => {
                 let arrival = crate::keywords::Arrival { masked: crate::keywords::masked(state, r).await, ..arrival.clone() };
+                if dsn.rcpt(r).wants("SUCCESS") && targets.iter().any(|t| matches!(t, crate::smtp::delivery::Target::Local(_))) {
+                    notes.push(Notice { rcpt: r.clone(), action: "delivered", status: "2.0.0".into(), diag: String::new() });
+                }
                 for t in targets {
-                    crate::smtp::deliver_target(state, sender, &raw, t, verdict.junk, &arrival).await?;
+                    crate::smtp::deliver_target_with(state, sender, &raw, t, verdict.junk, &arrival, (&dsn, m.requiretls)).await?;
                 }
             }
             Err(crate::smtp::delivery::RcptError::Temporary) => anyhow::bail!("temporary lookup failure"),
-            Err(_) => unknown.push(r.clone()),
+            Err(_) => notes.push(failed(r, "5.1.1", "550 5.1.1 user unknown")),
         }
     }
-    if !unknown.is_empty() && !sender.is_empty() {
-        let notes: Vec<crate::queue::Notice> = unknown
-            .iter()
-            .map(|r| crate::queue::Notice { rcpt: r.clone(), action: "failed", status: "5.1.1".into(), diag: "550 5.1.1 user unknown".into() })
-            .collect();
-        let dsn = crate::queue::build_dsn(state, sender, &raw, &Dsn::default(), &notes);
-        crate::queue::send_report(state, sender, &dsn).await?;
-    }
+    report(state, sender, &raw, &dsn, notes).await?;
     state.event("info", "relay", &format!("received <{sender}> for {} recipient(s) via upstream", rcpts.len()));
+    Ok(())
+}
+
+/// Tells the sender what it asked to hear of.
+async fn report(state: &State, sender: &str, raw: &[u8], dsn: &Dsn, mut notes: Vec<Notice>) -> Result<()> {
+    notes.retain(|n| n.action != "failed" || dsn.rcpt(&n.rcpt).wants("FAILURE"));
+    if sender.is_empty() || notes.is_empty() {
+        return Ok(());
+    }
+    // Failures apart: a report has one subject.
+    let (failed, delivered): (Vec<_>, Vec<_>) = notes.into_iter().partition(|n| n.action == "failed");
+    for notes in [failed, delivered].iter().filter(|n| !n.is_empty()) {
+        let mail = crate::queue::build_dsn(state, sender, raw, dsn, notes);
+        crate::queue::send_bounce(state, sender, dsn, &mail).await?;
+    }
     Ok(())
 }

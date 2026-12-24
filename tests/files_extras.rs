@@ -329,7 +329,15 @@ async fn properties_are_kept_and_checked() {
     };
     let long = "n".repeat(256);
     for (bad, kind) in [
-        (json!({"@type": "SymLink", "name": "n", "target": ["x"]}), "invalidProperties"),
+        (json!({"@type": "SymLink", "name": "n"}), "invalidProperties"),
+        (json!({"@type": "SymLink", "name": "n", "target": null}), "invalidProperties"),
+        (json!({"@type": "SymLink", "name": "n", "target": "x"}), "invalidProperties"),
+        (json!({"@type": "SymLink", "name": "n", "target": []}), "invalidProperties"),
+        (json!({"@type": "SymLink", "name": "n", "target": ["a/b"]}), "invalidProperties"),
+        (json!({"@type": "SymLink", "name": "n", "target": ["a", ""]}), "invalidProperties"),
+        (json!({"@type": "SymLink", "name": "n", "target": ["x"], "blobId": blob}), "invalidProperties"),
+        (json!({"@type": "Pipe", "name": "n"}), "invalidProperties"),
+        (file(json!({"target": ["x"]})), "invalidProperties"),
         (json!({"name": "n", "blobId": blob}), "invalidProperties"),
         (json!({"@type": "Directory", "name": "n", "blobId": blob}), "invalidProperties"),
         (json!({"@type": "File", "name": "n"}), "invalidProperties"),
@@ -577,6 +585,173 @@ async fn long_paths_are_stored_or_refused() {
     let v = bob.call("FileNode/set", json!({"create": {"fits": {"@type": "Directory", "name": &name()[..14], "parentId": last}, "not": {"@type": "Directory", "name": name(), "parentId": last}}})).await;
     assert!(v["created"]["fits"]["id"].is_string(), "{v}");
     assert_eq!(v["notCreated"]["not"]["type"], "invalidProperties", "{v}");
+}
+
+/// Links are kept as they are, whatever they point to, and never followed.
+#[tokio::test]
+async fn symbolic_links_are_kept_and_not_followed() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let ids = bob.make(&["d/", "real.txt"]).await;
+    let v = bob.call("FileNode/set", json!({"create": {
+        "l": {"@type": "SymLink", "name": "latest", "target": ["d", "report.pdf"], "blobId": null},
+        "up": {"@type": "SymLink", "name": "up", "parentId": ids[0], "target": ["..", "..", "..", "etc", "passwd"]},
+        "abs": {"@type": "SymLink", "name": "loop", "parentId": ids[0], "target": ["", "d", "loop"]},
+    }})).await;
+    assert_eq!(v["notCreated"], Value::Null, "{v}");
+    let l = v["created"]["l"]["id"].as_str().unwrap().to_string();
+    let t = bob.tree().await;
+    assert_eq!((&t["latest"]["@type"], &t["latest"]["target"]), (&json!("SymLink"), &json!(["d", "report.pdf"])));
+    assert!(["blobId", "size", "mediaType", "role", "myRights"].iter().all(|k| t["latest"].get(*k).is_none()));
+    assert!(t["real.txt"].get("target").is_none() && t["d"].get("target").is_none());
+
+    // Over WebDAV: a small file naming its target, that a PUT can't turn into one.
+    assert_eq!(bob.dav("GET", "latest", &[], "").await, (200, "d/report.pdf".into()));
+    assert_eq!(bob.dav("GET", "d/loop", &[], "").await, (200, "/d/loop".into()));
+    let (status, body) = bob.dav("PROPFIND", "latest", &[("depth", "0")], "").await;
+    assert!(status == 207 && body.contains("inode/symlink") && !body.contains("collection"), "{body}");
+    assert_eq!(bob.dav("PUT", "latest", &[], "content").await.0, 403);
+    // Nothing is beneath one, wherever it points.
+    assert_eq!(bob.dav("GET", "d/up/x", &[], "").await.0, 404);
+    assert_eq!(bob.dav("PUT", "latest/x", &[], "x").await.0, 409);
+
+    let set = |patch: Value| bob.call("FileNode/set", json!({"update": {&l: patch}}));
+    assert_eq!(set(json!({"target": ["real.txt"], "modified": "2020-01-01T00:00:00Z"})).await["notUpdated"], Value::Null);
+    assert_eq!(set(json!({"name": "newest"})).await["notUpdated"], Value::Null);
+    for (bad, kind) in [(json!({"target": null}), "invalidProperties"), (json!({"target": ["."]}), "invalidProperties"), (json!({"mediaType": "text/plain"}), "invalidProperties"), (json!({"@type": "File"}), "invalidProperties")] {
+        let v = set(bad.clone()).await;
+        assert_eq!(v["notUpdated"][&l]["type"], kind, "{bad}: {v}");
+    }
+    let t = bob.tree().await;
+    assert_eq!((&t["newest"]["id"], &t["newest"]["target"], &t["newest"]["modified"]), (&json!(l), &json!(["real.txt"]), &json!("2020-01-01T00:00:00Z")));
+    let q = |filter: Value| bob.call("FileNode/query", json!({ "filter": filter }));
+    assert_eq!(list(&q(json!({"nodeType": "SymLink"})).await["ids"]).len(), 3);
+    assert_eq!(q(json!({"body": "real"})).await["ids"], json!([]));
+    assert_eq!(list(&q(json!({"minSize": 0})).await["ids"]), [ids[1].clone()]);
+
+    // Moved and copied as links, by both; counted, and given back.
+    assert_eq!(bob.dav("MOVE", "newest", &[("destination", &format!("/dav/files/{BOB}/d/moved"))], "").await.0, 201);
+    assert_eq!(bob.dav("COPY", "d", &[("destination", &format!("/dav/files/{BOB}/e"))], "").await.0, 201);
+    let v = bob.call("FileNode/copy", json!({"fromAccountId": bob.account, "create": {"c": {"id": ids[0], "name": "f"}}})).await;
+    assert!(v["created"]["c"]["id"].is_string(), "{v}");
+    let t = bob.tree().await;
+    for dir in ["d", "e", "f"] {
+        assert_eq!((&t[&format!("{dir}/moved")]["target"], &t[&format!("{dir}/loop")]["target"]), (&json!(["real.txt"]), &json!(["", "d", "loop"])), "{dir}");
+    }
+    let used: i64 = sqlx::query_scalar("SELECT CAST(SUM(size) AS BIGINT) FROM dav_nodes WHERE path LIKE 'files/%'").fetch_one(&s.state.db.pool).await.unwrap();
+    assert_eq!(s.state.db.dav_principal(BOB).await.unwrap().unwrap().used_bytes, used);
+
+    // An export holds them, and an import makes links again.
+    let acc = |email: &'static str| {
+        let s = &s;
+        async move { s.state.db.account_by_email(email).await.unwrap().unwrap().id }
+    };
+    let amy = Client::new(&s, AMY).await;
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    picacho_server::dav::export_into(&s.state, acc(BOB).await, &mut z, Default::default()).await.unwrap();
+    let mut z = zip::ZipArchive::new(z.finish().unwrap()).unwrap();
+    for i in 0..z.len() {
+        let (name, data) = {
+            let mut f = z.by_index(i).unwrap();
+            let mut data = vec![];
+            std::io::Read::read_to_end(&mut f, &mut data).unwrap();
+            (f.name().unwrap().to_string(), data)
+        };
+        if name.starts_with("dav/files/") || name.ends_with(".json") {
+            picacho_server::dav::import_entry(&s.state, acc(AMY).await, &name, &data).await.unwrap();
+        }
+    }
+    let theirs = amy.tree().await;
+    assert_eq!((&theirs["d/loop"]["@type"], &theirs["d/loop"]["target"]), (&json!("SymLink"), &json!(["", "d", "loop"])));
+    assert_eq!(theirs["real.txt"]["@type"], "File");
+}
+
+/// §5: PUT at the write URL.
+#[tokio::test]
+async fn files_are_written_directly() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let ids = bob.make(&["a.txt", "d/"]).await;
+    let template = bob.session().await["accounts"][&bob.account]["accountCapabilities"][FILENODE]["webWriteUrlTemplate"].as_str().unwrap().to_string();
+    let send = |method: &'static str, user: &'static str, id: String, headers: Vec<(&'static str, String)>, body: &'static [u8]| {
+        let mut r = bob.http.request(method.parse().unwrap(), template.replace("{id}", &id)).basic_auth(user, Some(PW)).body(body);
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        async move {
+            let r = r.send().await.unwrap();
+            let (status, etag) = (r.status().as_u16(), r.headers().get("etag").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default());
+            (status, etag, r.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    let put = |headers: Vec<(&'static str, String)>, body: &'static [u8]| send("PUT", BOB, ids[0].clone(), headers, body);
+    let blob = |t: &std::collections::BTreeMap<String, Value>| t["a.txt"]["blobId"].as_str().unwrap().to_string();
+    bob.call("FileNode/set", json!({"update": {&ids[0]: {"modified": "2020-01-01T00:00:00Z", "executable": true}}})).await;
+    let first = blob(&bob.tree().await);
+    let state = bob.state().await;
+
+    let digest = "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:".to_string();
+    let (status, etag, v) = put(vec![("if-match", format!("\"{first}\"")), ("content-type", "text/x-notes; charset=utf-8".into()), ("repr-digest", digest.clone()), ("want-repr-digest", "sha-256=1, md5=3".into())], b"hello").await;
+    assert_eq!(status, 200, "{v}");
+    let t = bob.tree().await;
+    let now = blob(&t);
+    assert_eq!(etag, format!("\"{now}\""));
+    assert_eq!(v, json!({"blobId": now, "size": 5, "mediaType": "text/x-notes", "digest:sha-256": "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="}));
+    assert_eq!((&t["a.txt"]["id"], &t["a.txt"]["size"], &t["a.txt"]["executable"]), (&json!(ids[0]), &json!(5), &json!(true)));
+    assert_ne!(t["a.txt"]["modified"], "2020-01-01T00:00:00Z");
+    assert_eq!(bob.dav("GET", "a.txt", &[], "").await, (200, "hello".into()));
+    assert_eq!(bob.call("FileNode/changes", json!({ "sinceState": state })).await["updated"], json!([ids[0]]));
+    assert_eq!(s.state.db.dav_principal(BOB).await.unwrap().unwrap().used_bytes, 5);
+
+    // The same tag again: the content is another. Unchanged content keeps it.
+    assert_eq!(put(vec![("if-match", format!("\"{first}\""))], b"lost").await.0, 412);
+    assert_eq!(put(vec![("if-none-match", "*".into())], b"lost").await.0, 412);
+    let again = put(vec![("if-match", etag.clone())], b"hello").await;
+    assert_eq!((again.0, &again.1, &again.2["mediaType"]), (200, &etag, &json!("application/octet-stream")));
+    // Written over WebDAV meanwhile.
+    assert_eq!(bob.dav("PUT", "a.txt", &[], "theirs").await.0, 204);
+    assert_eq!(put(vec![("if-match", etag.clone())], b"lost").await.0, 412);
+
+    for (headers, status) in [
+        (vec![("content-type", "nonsense".to_string())], 400),
+        (vec![("content-digest", digest.clone())], 400),
+        (vec![("content-digest", "md5=:AAAA:".to_string())], 400),
+        (vec![("content-range", "bytes 0-3/9".to_string())], 400),
+        (vec![("content-encoding", "gzip".to_string())], 415),
+    ] {
+        assert_eq!(put(headers.clone(), b"lost").await.0, status, "{headers:?}");
+    }
+    let link = bob.call("FileNode/set", json!({"create": {"l": {"@type": "SymLink", "name": "l", "target": ["a.txt"]}}})).await["created"]["l"]["id"].as_str().unwrap().to_string();
+    for (method, id, status) in [("PUT", ids[1].clone(), 400), ("PUT", link, 400), ("PUT", "f999999".into(), 404), ("PUT", "x".into(), 404), ("PATCH", ids[0].clone(), 415), ("PATCH", "f999999".into(), 404), ("POST", ids[0].clone(), 405)] {
+        assert_eq!(send(method, BOB, id.clone(), vec![("content-type", "text/x-diff".into())], b"lost").await.0, status, "{method} {id}");
+    }
+    // Someone else, no one, and a cookie-bearing browser.
+    assert_eq!(send("PUT", AMY, ids[0].clone(), vec![], b"lost").await.0, 404);
+    let url = template.replace("{id}", &ids[0]);
+    assert_eq!(bob.http.put(&url).body("lost").send().await.unwrap().status(), 401);
+    assert_eq!(bob.http.put(&url).header("cookie", "pm_session=x").body("lost").send().await.unwrap().status(), 401);
+    let acc = s.state.db.dav_principal(BOB).await.unwrap().unwrap().account_id.unwrap();
+    let (secret, hash, prefix) = picacho_server::auth::generate_token();
+    s.state.db.create_token(acc, "ro", &hash, &prefix, "jmap:read", None).await.unwrap();
+    assert_eq!(bob.http.put(&url).bearer_auth(&secret).body("lost").send().await.unwrap().status(), 403);
+    // Locked, over quota, too large.
+    let lock = "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    assert_eq!(bob.dav("LOCK", "a.txt", &[("timeout", "Second-60")], lock).await.0, 200);
+    assert_eq!(put(vec![], b"lost").await.0, 423);
+    sqlx::query("DELETE FROM dav_locks").execute(&s.state.db.pool).await.unwrap();
+    let mut p = s.state.db.dav_principal(BOB).await.unwrap().unwrap();
+    p.quota_bytes = p.used_bytes + 1;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+    assert_eq!(put(vec![], b"two more").await.0, 507);
+    assert_eq!(bob.dav("GET", "a.txt", &[], "").await, (200, "theirs".into()), "nothing refused was written");
+    assert_eq!(put(vec![], b"one mor").await.0, 200);
+
+    // Of many at once with one tag, one wins.
+    let tag = format!("\"{}\"", blob(&bob.tree().await));
+    let bodies: [&'static [u8]; 6] = [b"1", b"2", b"3", b"4", b"5", b"6"];
+    let all = futures::future::join_all(bodies.map(|b| put(vec![("if-match", tag.clone())], b))).await;
+    assert_eq!(all.iter().filter(|r| r.0 == 200).count(), 1, "{all:?}");
+    assert!(all.iter().all(|r| r.0 == 200 || r.0 == 412));
 }
 
 /// A CardDAV request on Bob's contacts; the status and body.

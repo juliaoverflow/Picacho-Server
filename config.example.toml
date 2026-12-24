@@ -95,6 +95,13 @@
 # Where web-console settings live: "database" (default) or "file".
 # kind = "file"
 # path = "/etc/picacho/live.toml"   # default <data_dir>/live.toml
+# Live settings go in that file, not here. A few that are off by default:
+#   [auth.oidc]
+#   endpoint_resources = true       # /dav/, /dav/files/, /.well-known/jmap and /jmap/session are resources of their own (RFC 9728 §3.3); the provider must know them
+#   [reports]
+#   send_dmarc_failures = true      # DMARC failure reports (RFC 9991)
+#   [sieve]
+#   foreverypart_message = true     # Sieve foreverypart starts with the message itself, as in Dovecot
 
 [web]
 # listen = ["0.0.0.0:8080"]
@@ -139,7 +146,9 @@
 [smime]
 # S/MIME signature checks for JMAP (smimeStatus, RFC 9219). Signers are
 # trusted when they chain to the system's certificate bundle or to one of
-# these PEM or DER files.
+# these PEM or DER files. Checking them for revocation is a live setting, off
+# by default (console: Security, `security.smime_revocation` and
+# `security.smime_revocation_required`).
 # trust_anchors = ["/etc/picacho/smime-ca.pem"]
 
 [zero_access]
@@ -149,6 +158,9 @@
 # Open-mode sessions signed in with a Pinal app password.
 # accounts_url = "https://accounts.pinal.tech"
 # secret_file = "/etc/picacho/za-internal.secret"   # = ZA_INTERNAL_SECRET at Pinal Accounts
+# Whether calendars and address books these accounts share with each other
+# also show over CalDAV and CardDAV is a live setting (Calendars & contacts →
+# Settings, dav.zero_access_sharing; off by default).
 
 [crypto]
 # TLS always offers post-quantum key exchange first (X25519MLKEM768, then

@@ -1,5 +1,6 @@
 //! SORT (RFC 5256, RFC 5957 DISPLAY) and THREAD (ORDEREDSUBJECT, REFERENCES,
 //! REFS).
+use super::lang::{say, Text};
 use super::search::Comparator;
 use crate::mime::{EmailAddr, Meta};
 use std::collections::HashMap;
@@ -48,7 +49,7 @@ pub enum Crit {
 pub type Criteria = (Vec<(Crit, bool)>, Vec<(String, String)>);
 
 /// Sort criteria, and the (entry, attribute) of each ANNOTATION criterion.
-pub fn parse_criteria_ann(atoms: &[String]) -> Result<Criteria, String> {
+pub fn parse_criteria_ann(atoms: &[String]) -> Result<Criteria, Text> {
     let mut out = vec![];
     let mut anns = vec![];
     let mut reverse = false;
@@ -59,7 +60,7 @@ pub fn parse_criteria_ann(atoms: &[String]) -> Result<Criteria, String> {
         let c = match a.to_ascii_uppercase().as_str() {
             "REVERSE" => {
                 if reverse {
-                    return Err("REVERSE REVERSE".into());
+                    return Err("REVERSE can't be repeated".into());
                 }
                 reverse = true;
                 continue;
@@ -85,18 +86,18 @@ pub fn parse_criteria_ann(atoms: &[String]) -> Result<Criteria, String> {
     Ok((out, anns))
 }
 
-fn parse_criteria_ann_one(a: &str) -> Result<(Crit, ()), String> {
+fn parse_criteria_ann_one(a: &str) -> Result<(Crit, ()), Text> {
     parse_criteria(std::slice::from_ref(&a.to_string())).map(|v| (v[0].0, ()))
 }
 
-pub fn parse_criteria(atoms: &[String]) -> Result<Vec<(Crit, bool)>, String> {
+pub fn parse_criteria(atoms: &[String]) -> Result<Vec<(Crit, bool)>, Text> {
     let mut out = vec![];
     let mut reverse = false;
     for a in atoms {
         let c = match a.to_ascii_uppercase().as_str() {
             "REVERSE" => {
                 if reverse {
-                    return Err("REVERSE REVERSE".into());
+                    return Err("REVERSE can't be repeated".into());
                 }
                 reverse = true;
                 continue;
@@ -110,7 +111,7 @@ pub fn parse_criteria(atoms: &[String]) -> Result<Vec<(Crit, bool)>, String> {
             "TO" => Crit::To,
             "DISPLAYFROM" => Crit::DisplayFrom,
             "DISPLAYTO" => Crit::DisplayTo,
-            other => return Err(format!("Unknown sort criterion {other}")),
+            other => return Err(say!("Unknown sort criterion {}", other)),
         };
         out.push((c, reverse));
         reverse = false;

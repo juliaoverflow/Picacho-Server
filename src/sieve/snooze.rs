@@ -2,23 +2,74 @@
 //! snoozed mailbox until the next of the script's times. src/snooze.rs
 //! brings it back.
 use super::parse::{Arg, Command};
+use crate::db::Mailbox;
 use crate::state::State;
 use crate::time::{Tz, Utc};
 use jiff::civil::Time;
 use jiff::ToSpan;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snooze {
     pub until: i64,
-    /// Where it comes back to; INBOX without one.
-    pub folder: Option<String>,
-    pub special_use: Option<String>,
-    pub create: bool,
+    pub target: Target,
     /// Flags while it waits.
     pub flags: Vec<String>,
     /// Flags added and removed when it comes back.
     pub add: Vec<String>,
     pub remove: Vec<String>,
+}
+
+/// Where a message comes back to, as the script has it: looked for when it
+/// does, not when the mail arrives (§5.1.1). INBOX without any.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Target {
+    /// `:mailboxid`, which wins over the others.
+    pub id: Option<String>,
+    pub special_use: Option<String>,
+    pub folder: Option<String>,
+    pub create: bool,
+}
+
+impl Target {
+    pub fn is_none(&self) -> bool {
+        *self == Target::default()
+    }
+
+    /// The one of `boxes`, the account's, that it is now.
+    pub fn find<'a>(&self, boxes: &'a [Mailbox]) -> Option<&'a Mailbox> {
+        let with_use = |u: &String| boxes.iter().find(|m| m.special_use.split_whitespace().any(|x| x.eq_ignore_ascii_case(u)));
+        let named = |f: &String| {
+            let stored = crate::imap::utf7::stored_name(boxes, f);
+            boxes.iter().find(|m| m.name == stored || (m.name == "INBOX" && f.eq_ignore_ascii_case("INBOX")))
+        };
+        self.id
+            .as_ref()
+            .and_then(|id| boxes.iter().find(|m| format!("m{}", m.id) == *id))
+            .or_else(|| self.special_use.as_ref().and_then(with_use))
+            .or_else(|| self.folder.as_ref().and_then(named))
+    }
+
+    /// The same, with `:create` making the folder that isn't there: with the
+    /// special use, if one is named (RFC 8579 §4.1). A folder that can't be
+    /// made is no reason to keep the mail waiting.
+    pub(crate) async fn find_or_make(&self, state: &State, account_id: i64) -> anyhow::Result<Option<Mailbox>> {
+        let boxes = state.db.list_mailboxes(account_id).await?;
+        if let Some(m) = self.find(&boxes) {
+            return Ok(Some(m.clone()));
+        }
+        let Some(name) = self.folder.as_ref().filter(|_| self.create).map(|f| crate::imap::utf7::encode(f)) else { return Ok(None) };
+        let special_use = self.special_use.as_ref().and_then(|u| super::deliver::SPECIAL_USES.iter().find(|s| s.eq_ignore_ascii_case(u)));
+        if crate::imap::valid_mailbox_name(&name) {
+            match state.db.create_mailbox(account_id, &name, special_use.unwrap_or(&"")).await {
+                Ok(id) => return state.db.mailbox_by_id(id).await,
+                Err(e) => tracing::warn!("sieve: account {account_id}: a folder for snoozed mail: {e:#}"),
+            }
+        }
+        state.event("warn", "sieve", &format!("account {account_id}: snooze: can't make the folder; mail comes back to INBOX"));
+        Ok(None)
+    }
 }
 
 pub const TAGS_WITH_VALUE: &[&str] = &["mailbox", "weekdays", "tzid", "addflags", "removeflags", "specialuse", "mailboxid"];
@@ -103,20 +154,15 @@ pub fn check(c: &Command, need: impl Fn(&str) -> Result<(), super::parse::Error>
     next(0, tzid.as_deref(), weekdays.as_deref(), if fixed(&times) { &times } else { &plain }).map(|_| ()).map_err(bad)
 }
 
-/// Where and when a message comes back, with the script's folder made or
-/// looked up now. One that isn't there means INBOX (§5.1.1).
-pub async fn details(state: &State, account_id: i64, s: &Snooze) -> anyhow::Result<crate::snooze::Snooze> {
-    let mut move_to = None;
-    if s.folder.is_some() || s.special_use.is_some() {
-        let folder = s.folder.as_deref().unwrap_or("INBOX");
-        let name = super::deliver::special_use_folder(state, account_id, folder, s.special_use.as_deref(), s.create).await?;
-        move_to = match state.db.mailbox(account_id, &name).await? {
-            Some(m) => Some(m.id),
-            None if s.create => Some(state.db.create_mailbox(account_id, &name, "").await?),
-            None => None,
-        };
+/// Longer than any folder's name: not worth keeping until then.
+const MAX_NAME: usize = 1024;
+
+impl Snooze {
+    pub fn details(&self) -> crate::snooze::Snooze {
+        let mut target = self.target.clone();
+        target.folder = target.folder.filter(|f| f.len() <= MAX_NAME);
+        crate::snooze::Snooze { until: self.until, move_to: None, target: Some(target).filter(|t| !t.is_none()), keywords: crate::snooze::flag_changes(&self.add, &self.remove) }
     }
-    Ok(crate::snooze::Snooze { until: s.until, move_to, keywords: crate::snooze::flag_changes(&s.add, &s.remove) })
 }
 
 #[cfg(test)]

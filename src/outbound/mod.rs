@@ -14,6 +14,7 @@
 //! (RFC 3461) and REQUIRETLS.
 pub mod dane;
 pub mod mtasts;
+pub mod solicited;
 pub mod tlsrpt;
 
 use crate::state::State;
@@ -158,7 +159,7 @@ impl Dsn {
 }
 
 /// The most digits of a BY= time (RFC 2852 4).
-const BY_DIGITS: usize = 9;
+pub(crate) const BY_DIGITS: usize = 9;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RcptOutcome {

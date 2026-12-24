@@ -12,13 +12,16 @@
 //! set) is kept in the node's properties under `filenode`. `changed` is
 //! WebDAV's getlastmodified.
 //!
-//! Files belong to one person: WebDAV shares no folders, so `mayShare` is
-//! false and `shareWith` null (§3.1.2 lets a server refuse to change it).
-//! Symbolic links and direct HTTP writes aren't offered.
+//! Folders are shared where `dav.file_sharing` is on (filenode_share.rs):
+//! others reach them in the owner's account. Symbolic links are kept as
+//! they are and never followed (src/dav/symlink.rs). Files can be written
+//! with a PUT as well (filenode_write.rs).
+use super::filenode_share::{self as sharing, Sight};
 use super::filenode_plan::{self as plan, made_id, OnExists, Op, Parent, Plan, Refusal, Row, Rules, Step, Tree};
-use super::mail::{ids_arg, num_id, readable_blob, set_error, state_str};
+use super::mail::{ids_arg, num_id, readable_blob, set_error};
 use super::{account_id, Ctx, MethodError, MAX_OBJECTS};
-use crate::dav::{store, NewNode, Node, Principal};
+use crate::dav::file_share::{self, Grants};
+use crate::dav::{store, symlink, NewNode, Node, Principal};
 use crate::state::State;
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
@@ -33,7 +36,7 @@ const SORTS: [&str; 10] = ["id", "name", "tree", "nodeType", "mediaType", "size"
 const ROLES: [&str; 7] = ["temp", "trash", "documents", "downloads", "music", "pictures", "videos"];
 /// The node property holding what only JMAP knows of a file.
 const KEPT: &str = "filenode";
-const DEFAULT_TYPE: &str = "application/octet-stream";
+pub(super) const DEFAULT_TYPE: &str = "application/octet-stream";
 /// The most results one query returns.
 const MAX_RESULTS: usize = 10_000;
 /// What a `body` or `text` condition reads: files up to a size, and at
@@ -45,8 +48,12 @@ const SEARCHED_FILES: usize = 5000;
 /// One FileNode/set or /copy at a time per person (by principal id).
 static WRITING: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
 
+pub(super) async fn turn(p: &Principal) -> tokio::sync::MutexGuard<'static, ()> {
+    WRITING[p.id.rem_euclid(WRITING.len() as i64) as usize].lock().await
+}
+
 /// The account's capability, where it has files.
-pub async fn capability(state: &State, a: &crate::db::Account) -> anyhow::Result<Option<Value>> {
+pub async fn capability(state: &State, base: &str, a: &crate::db::Account) -> anyhow::Result<Option<Value>> {
     let s = state.settings().dav.clone();
     if !s.enabled {
         return Ok(None);
@@ -56,20 +63,24 @@ pub async fn capability(state: &State, a: &crate::db::Account) -> anyhow::Result
         // Made on first use, unless a DAV account has the name.
         None => s.mail_accounts && state.db.dav_principal(&a.email).await?.is_none(),
     };
-    Ok(on.then(|| {
-        json!({
-            "maxFileNodeDepth": plan::MAX_DEPTH,
-            "maxSizeFileNodeName": plan::MAX_NAME,
-            "forbiddenNameChars": FORBIDDEN_CHARS,
-            "supportedNodeTypes": ["Directory", "File"],
-            "fileNodeQuerySortOptions": SORTS,
-            "mayCreateTopLevelFileNode": true,
-            "webTrashUrl": null,
-            "caseInsensitiveNames": false,
-            "webUrlTemplate": null,
-            "webWriteUrlTemplate": null,
-        })
-    }))
+    Ok(on.then(|| offered(base, a, true)))
+}
+
+/// The capability of an account with files, the sign-in's `own` or one
+/// that shares folders with it.
+pub(super) fn offered(base: &str, a: &crate::db::Account, own: bool) -> Value {
+    json!({
+        "maxFileNodeDepth": plan::MAX_DEPTH,
+        "maxSizeFileNodeName": plan::MAX_NAME,
+        "forbiddenNameChars": FORBIDDEN_CHARS,
+        "supportedNodeTypes": ["Directory", "File", "SymLink"],
+        "fileNodeQuerySortOptions": SORTS,
+        "mayCreateTopLevelFileNode": own,
+        "webTrashUrl": null,
+        "caseInsensitiveNames": false,
+        "webUrlTemplate": null,
+        "webWriteUrlTemplate": super::filenode_write::url(base, a),
+    })
 }
 
 /// The storage calendars, contacts and files share, as a Quota (RFC 9425).
@@ -92,14 +103,15 @@ pub(crate) fn drop_role(props: &mut Map<String, Value>) {
 
 pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     let p = store::principal(&ctx.state, &ctx.account).await?.ok_or_else(|| MethodError("accountNotSupportedByMethod", "Files aren't on for this account.".into()))?;
+    let sight = Sight::of(ctx, &p).await?;
     let one = |v: Value| Ok(vec![(name.to_string(), v)]);
     match name {
-        "FileNode/get" => one(get(ctx, &p, args).await?),
-        "FileNode/changes" => one(changes(ctx, args).await?),
-        "FileNode/query" => one(query(ctx, &p, args).await?),
-        "FileNode/queryChanges" => one(query_changes(ctx, &p, args).await?),
-        "FileNode/set" => one(set(ctx, &p, args).await?),
-        "FileNode/copy" => copy(ctx, &p, args).await,
+        "FileNode/get" => one(get(ctx, &p, &sight, args).await?),
+        "FileNode/changes" => one(changes(ctx, &p, &sight, args).await?),
+        "FileNode/query" => one(query(ctx, &p, &sight, args).await?),
+        "FileNode/queryChanges" => one(query_changes(ctx, &p, &sight, args).await?),
+        "FileNode/set" => one(set(ctx, &p, &sight, args).await?),
+        "FileNode/copy" => copy(ctx, &p, &sight, args).await,
         _ => Err(MethodError("unknownMethod", format!("Unknown method {name}"))),
     }
 }
@@ -108,15 +120,63 @@ fn fid(id: i64) -> String {
     format!("f{id}")
 }
 
+/// The state of the account's files; in a shared account, with what only
+/// the sign-in is told of (shared.rs).
+async fn state_str(ctx: &Ctx) -> Result<String, MethodError> {
+    match &ctx.view {
+        Some(v) => Ok(super::shared::dav_state(&ctx.state, &ctx.account, v).await?),
+        None => super::mail::state_str(ctx).await,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Type {
+    File,
+    Directory,
+    SymLink,
+}
+
+impl Type {
+    fn of(n: &Node) -> Type {
+        match n.collection {
+            true => Type::Directory,
+            false if n.is_symlink() => Type::SymLink,
+            false => Type::File,
+        }
+    }
+
+    fn named(s: &str) -> Option<Type> {
+        [Type::File, Type::Directory, Type::SymLink].into_iter().find(|t| t.name() == s)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Type::File => "File",
+            Type::Directory => "Directory",
+            Type::SymLink => "SymLink",
+        }
+    }
+
+    /// The properties only nodes of this type have.
+    fn properties(self) -> &'static [&'static str] {
+        match self {
+            Type::File => &FILE,
+            Type::Directory => &DIRECTORY,
+            Type::SymLink => &["target"],
+        }
+    }
+}
+
 // ---- what a node shows
 
-/// A node's own times, in milliseconds, and flags.
+/// A node's own times, in milliseconds, flags, and a link's target.
 struct Kept {
     created: i64,
     modified: i64,
     accessed: i64,
     executable: bool,
     role: Option<String>,
+    target: Option<Vec<String>>,
 }
 
 fn kept(n: &Node) -> Kept {
@@ -129,6 +189,7 @@ fn kept(n: &Node) -> Kept {
         accessed: time("accessed").unwrap_or(n.created_at * 1000),
         executable: !n.collection && k.is_some_and(|k| k["executable"] == true),
         role: k.filter(|_| n.collection).and_then(|k| k["role"].as_str()).map(String::from),
+        target: k.filter(|_| n.is_symlink()).and_then(|k| k["target"].as_array()).map(|t| t.iter().filter_map(|e| e.as_str().map(String::from)).collect()),
     }
 }
 
@@ -141,9 +202,23 @@ fn keep(props: &Map<String, Value>, k: &Kept, etag: &str) -> Map<String, Value> 
     if let Some(r) = &k.role {
         o["role"] = json!(r);
     }
+    if let Some(t) = &k.target {
+        o["target"] = json!(t);
+    }
     let mut props = props.clone();
     props.insert(KEPT.into(), o);
     props
+}
+
+/// The properties of a file whose content (now `etag`) was written at `now`.
+pub(super) fn props_written(n: &Node, now: i64, etag: &str) -> Map<String, Value> {
+    keep(&n.props, &Kept { modified: now, ..kept(n) }, etag)
+}
+
+/// Note a link's target in the properties of a node being made one.
+pub(crate) fn set_target(props: &mut Map<String, Value>, target: &[String]) {
+    let k = props.entry(KEPT).or_insert_with(|| json!({}));
+    k["target"] = json!(target);
 }
 
 fn utc_ms(t: i64) -> String {
@@ -162,7 +237,7 @@ fn parse_ms(s: &str) -> Option<i64> {
 }
 
 /// `type/subtype` as RFC 6838 §4.2 writes one.
-fn valid_media_type(t: &str) -> bool {
+pub(super) fn valid_media_type(t: &str) -> bool {
     let name = |s: &str| s.len() <= 127 && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
     t.split_once('/').is_some_and(|(a, b)| name(a) && name(b))
 }
@@ -179,21 +254,26 @@ fn media_type(n: &Node) -> &str {
 
 /// A file's content as a blob: it names what's in the file, so other
 /// content is another blob, and the file's bindings share it.
-fn blob_id(n: &Node) -> String {
-    format!("F{}-{}", n.resource_id, n.etag.trim_matches('"'))
+pub(super) fn blob_id(n: &Node) -> String {
+    blob_id_of(n.resource_id, &n.etag)
 }
 
-/// The file a blob id names, while it still has that content.
-async fn blob_node(state: &State, a: &crate::db::Account, blob: &str) -> anyhow::Result<Option<Node>> {
+pub(super) fn blob_id_of(resource: i64, etag: &str) -> String {
+    format!("F{resource}-{}", etag.trim_matches('"'))
+}
+
+/// The file a blob id names, while it still has that content; for a sharee
+/// (`shared`), one it's in reach of.
+async fn blob_node(state: &State, a: &crate::db::Account, shared: Option<&Grants>, blob: &str) -> anyhow::Result<Option<Node>> {
     let Some((resource, etag)) = blob.strip_prefix('F').and_then(|b| b.split_once('-')) else { return Ok(None) };
     let Ok(resource) = resource.parse::<i64>() else { return Ok(None) };
     let Some(p) = store::principal(state, a).await? else { return Ok(None) };
-    Ok(state.db.dav_bindings(p.id, resource).await?.into_iter().find(|n| !n.collection && n.section() == "files" && n.etag.trim_matches('"') == etag))
+    Ok(state.db.dav_bindings(p.id, resource).await?.into_iter().find(|n| Type::of(n) == Type::File && n.section() == "files" && shared.is_none_or(|g| g.at(&n.path).is_some()) && n.etag.trim_matches('"') == etag))
 }
 
 /// The content of an `F` blob of the account's.
-pub async fn blob_bytes(state: &State, a: &crate::db::Account, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    match blob_node(state, a, blob).await? {
+pub async fn blob_bytes(state: &State, a: &crate::db::Account, shared: Option<&Grants>, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    match blob_node(state, a, shared, blob).await? {
         Some(n) => Ok(Some(crate::dav::read_blob(state, &n).await?)),
         None => Ok(None),
     }
@@ -207,10 +287,12 @@ fn known_property(k: &str) -> bool {
     COMMON.contains(&k) || FILE.contains(&k) || DIRECTORY.contains(&k) || k == "target"
 }
 
-fn node_json(n: &Node, parent: Option<i64>, subscribed: bool, read_only: bool) -> Map<String, Value> {
+/// `share_with`: the directory's own, where the owner reads it.
+fn node_json(n: &Node, parent: Option<i64>, subscribed: bool, sight: &Sight, share_with: Option<&Value>) -> Map<String, Value> {
     let k = kept(n);
+    let t = Type::of(n);
     let mut o = Map::new();
-    o.insert("@type".into(), json!(if n.collection { "Directory" } else { "File" }));
+    o.insert("@type".into(), json!(t.name()));
     o.insert("id".into(), json!(fid(n.id)));
     o.insert("parentId".into(), json!(parent.map(fid)));
     o.insert("name".into(), json!(n.name()));
@@ -218,34 +300,45 @@ fn node_json(n: &Node, parent: Option<i64>, subscribed: bool, read_only: bool) -
     o.insert("modified".into(), json!(utc_ms(k.modified)));
     o.insert("accessed".into(), json!(utc_ms(k.accessed)));
     o.insert("changed".into(), json!(utc_ms(n.updated_at * 1000)));
-    if n.collection {
-        o.insert("isSubscribed".into(), json!(subscribed));
-        let w = !read_only;
-        o.insert("myRights".into(), json!({"mayRead": true, "mayAddChildren": w, "mayRename": w, "mayDelete": w, "mayModifyContent": w, "mayShare": false}));
-        o.insert("shareWith".into(), Value::Null);
-        o.insert("role".into(), json!(k.role));
-    } else {
-        o.insert("blobId".into(), json!(blob_id(n)));
-        o.insert("size".into(), json!(n.size));
-        o.insert("mediaType".into(), json!(media_type(n)));
-        o.insert("executable".into(), json!(k.executable));
+    match t {
+        Type::Directory => {
+            o.insert("isSubscribed".into(), json!(subscribed));
+            o.insert("myRights".into(), sight.rights(&n.path));
+            o.insert("shareWith".into(), share_with.cloned().unwrap_or(Value::Null));
+            o.insert("role".into(), json!(k.role));
+        }
+        Type::File => {
+            o.insert("blobId".into(), json!(blob_id(n)));
+            o.insert("size".into(), json!(n.size));
+            o.insert("mediaType".into(), json!(media_type(n)));
+            o.insert("executable".into(), json!(k.executable));
+        }
+        Type::SymLink => {
+            o.insert("target".into(), json!(k.target.unwrap_or_default()));
+        }
+    }
+    // §6: seen only as the way to a shared directory.
+    if !sight.reads(&n.path) {
+        for hidden in ["created", "modified", "accessed", "changed", "role"] {
+            o.insert(hidden.into(), Value::Null);
+        }
     }
     o
 }
 
 /// Directories someone chose not to see (`isSubscribed` false).
-async fn unsubscribed(ctx: &Ctx, p: &Principal) -> Result<HashSet<i64>, MethodError> {
-    Ok(ctx.state.db.dav_user_props(p.id).await?.into_iter().filter(|(_, m)| m.get("subscribed") == Some(&json!(false))).map(|(id, _)| id).collect())
+async fn unsubscribed(ctx: &Ctx, sight: &Sight) -> Result<HashSet<i64>, MethodError> {
+    Ok(ctx.state.db.dav_user_props(sight.me).await?.into_iter().filter(|(_, m)| m.get("subscribed") == Some(&json!(false))).map(|(id, _)| id).collect())
 }
 
-/// Every node, the WebDAV root left out.
-async fn all_nodes(ctx: &Ctx, p: &Principal) -> Result<Vec<Node>, MethodError> {
-    Ok(ctx.state.db.dav_subtree(p.id, "files").await?.into_iter().filter(|n| !n.is_home()).collect())
+/// Every node in sight, the WebDAV root left out.
+async fn all_nodes(ctx: &Ctx, p: &Principal, sight: &Sight) -> Result<Vec<Node>, MethodError> {
+    Ok(ctx.state.db.dav_subtree(p.id, "files").await?.into_iter().filter(|n| !n.is_home() && sight.access(&n.path).is_some()).collect())
 }
 
 // ---- get and changes
 
-async fn get(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, MethodError> {
+async fn get(ctx: &mut Ctx, p: &Principal, sight: &Sight, args: &Value) -> Result<Value, MethodError> {
     let props: Option<Vec<&str>> = match args.get("properties") {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) => {
@@ -263,7 +356,7 @@ async fn get(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
     let mut seen: HashSet<i64> = HashSet::new();
     match ids_arg(ctx, args)? {
         None => {
-            nodes = all_nodes(ctx, p).await?;
+            nodes = all_nodes(ctx, p, sight).await?;
             if nodes.len() > MAX_OBJECTS {
                 return Err(MethodError("requestTooLarge", "Too many files: ask for some of them.".into()));
             }
@@ -271,7 +364,7 @@ async fn get(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
         }
         Some(ids) => {
             for id in ids {
-                match find(ctx, p, &id).await? {
+                match find(ctx, p, sight, &id).await? {
                     Some(n) if seen.insert(n.id) => nodes.push(n),
                     Some(_) => {}
                     None if not_found.contains(&id) => {}
@@ -295,11 +388,12 @@ async fn get(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
         }
         i += 1;
     }
-    let hidden = unsubscribed(ctx, p).await?;
+    let hidden = unsubscribed(ctx, sight).await?;
+    let shares = sharing::share_with(ctx, p, sight, None).await?;
     let list: Vec<Value> = nodes
         .iter()
         .map(|n| {
-            let mut o = node_json(n, at.get(&n.parent).copied().flatten(), !hidden.contains(&n.id), ctx.read_only);
+            let mut o = node_json(n, at.get(&n.parent).copied().flatten(), !hidden.contains(&n.id), sight, shares.get(&n.id));
             if let Some(want) = &props {
                 o.retain(|k, _| k == "id" || k == "@type" || want.contains(&k.as_str()));
             }
@@ -309,9 +403,9 @@ async fn get(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
     Ok(json!({"accountId": account_id(&ctx.account), "state": state, "list": list, "notFound": not_found}))
 }
 
-async fn find(ctx: &Ctx, p: &Principal, id: &str) -> Result<Option<Node>, MethodError> {
+pub(super) async fn find(ctx: &Ctx, p: &Principal, sight: &Sight, id: &str) -> Result<Option<Node>, MethodError> {
     let Some(n) = num_id(id, 'f') else { return Ok(None) };
-    Ok(ctx.state.db.dav_node_by_id(p.id, n).await?.filter(|n| n.section() == "files" && !n.is_home()))
+    Ok(ctx.state.db.dav_node_by_id(p.id, n).await?.filter(|n| n.section() == "files" && !n.is_home() && sight.access(&n.path).is_some()))
 }
 
 impl crate::db::Db {
@@ -346,7 +440,31 @@ impl crate::db::Db {
 type Changed = (Vec<i64>, Vec<i64>, Vec<i64>);
 
 /// The changes since `since`, the state they reach, and whether there are more.
-async fn changed(ctx: &Ctx, since: &str, max: i64) -> Result<(Changed, String, bool), MethodError> {
+async fn changed(ctx: &Ctx, p: &Principal, sight: &Sight, since: &str, max: i64) -> Result<(Changed, String, bool), MethodError> {
+    let gone = || MethodError("cannotCalculateChanges", "State too old or unknown; fetch everything again.".into());
+    let Some(view) = &ctx.view else { return logged(ctx, since, max).await };
+    let (theirs, own) = since.split_once('.').and_then(|(a, b)| Some((a, b.parse::<i64>().ok()?))).ok_or_else(gone)?;
+    let ((created, updated, destroyed), state, more) = logged(ctx, theirs, max).await?;
+    let (mine, upto) = ctx.state.db.shared_changes_since(view.me, ctx.account.id, "FileNode", own, 50_000).await?.ok_or_else(gone)?;
+    if mine.contains(&file_share::ALL) {
+        return Err(gone());
+    }
+    // What came into sight or went out of it another way than by being made
+    // or destroyed is told as a change to all (file_share.rs `affected`).
+    let seen: HashSet<i64> = all_nodes(ctx, p, sight).await?.into_iter().map(|n| n.id).collect();
+    let (created, mut updated): (Vec<i64>, Vec<i64>) = (created.into_iter().filter(|i| seen.contains(i)).collect(), updated.into_iter().filter(|i| seen.contains(i)).collect());
+    if !more {
+        for i in mine {
+            if seen.contains(&i) && !created.contains(&i) && !updated.contains(&i) {
+                updated.push(i);
+            }
+        }
+    }
+    Ok(((created, updated, destroyed), format!("{state}.{}", if more { own } else { upto }), more))
+}
+
+/// `changed`, from the account's own change log.
+async fn logged(ctx: &Ctx, since: &str, max: i64) -> Result<(Changed, String, bool), MethodError> {
     let gone = || MethodError("cannotCalculateChanges", "State too old or unknown; fetch everything again.".into());
     let from: i64 = since.parse().map_err(|_| gone())?;
     let (rows, state, more) = ctx.state.db.changes_since(ctx.account.id, "FileNode", from, max).await?.ok_or_else(gone)?;
@@ -375,13 +493,13 @@ async fn changed(ctx: &Ctx, since: &str, max: i64) -> Result<(Changed, String, b
     Ok((out, state.to_string(), more))
 }
 
-async fn changes(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
+async fn changes(ctx: &mut Ctx, p: &Principal, sight: &Sight, args: &Value) -> Result<Value, MethodError> {
     let since = args.get("sinceState").and_then(Value::as_str).ok_or_else(|| MethodError::invalid("sinceState is required"))?;
     let max = match args.get("maxChanges") {
         None | Some(Value::Null) => 5000,
         Some(m) => m.as_i64().filter(|m| *m > 0).ok_or_else(|| MethodError::invalid("maxChanges must be more than 0"))?.min(50_000),
     };
-    let ((created, updated, destroyed), state, more) = changed(ctx, since, max).await?;
+    let ((created, updated, destroyed), state, more) = changed(ctx, p, sight, since, max).await?;
     let ids = |v: Vec<i64>| v.into_iter().map(fid).collect::<Vec<_>>();
     Ok(json!({"accountId": account_id(&ctx.account), "oldState": since, "newState": state, "hasMoreChanges": more,
         "created": ids(created), "updated": ids(updated), "destroyed": ids(destroyed)}))
@@ -529,20 +647,24 @@ fn time_of(n: &Node, t: Time) -> i64 {
     }
 }
 
-/// `found`: per word looked for, the nodes whose content has it.
-fn matches(n: &Node, f: &Filter, found: &[HashSet<i64>]) -> bool {
-    let file = !n.collection;
+/// `found`: per word looked for, the nodes whose content has it. `unread`:
+/// the nodes in sight only as the way to a shared one, which no condition
+/// on what's null for them matches (§3.6.1).
+fn matches(n: &Node, f: &Filter, found: &[HashSet<i64>], unread: &HashSet<i64>) -> bool {
+    let t = Type::of(n);
+    let file = t == Type::File;
     match f {
-        Filter::And(v) => v.iter().all(|f| matches(n, f, found)),
-        Filter::Or(v) => v.iter().any(|f| matches(n, f, found)),
-        Filter::Not(v) => !v.iter().any(|f| matches(n, f, found)),
+        Filter::Role(_) | Filter::AnyRole(_) | Filter::Before(..) | Filter::After(..) if unread.contains(&n.id) => false,
+        Filter::And(v) => v.iter().all(|f| matches(n, f, found, unread)),
+        Filter::Or(v) => v.iter().any(|f| matches(n, f, found, unread)),
+        Filter::Not(v) => !v.iter().any(|f| matches(n, f, found, unread)),
         Filter::TopLevel(b) => (n.parent == "files") == *b,
         Filter::Parent(p) => n.parent == *p,
         Filter::Below(p) => p.as_ref().is_some_and(|p| n.path.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('/'))),
         Filter::Above(p) => p.as_ref().is_some_and(|p| p.strip_prefix(n.path.as_str()).is_some_and(|r| r.starts_with('/'))),
-        Filter::Type(t) => t == if file { "File" } else { "Directory" },
+        Filter::Type(want) => want == t.name(),
         Filter::Role(r) => kept(n).role.as_ref() == Some(r),
-        Filter::AnyRole(b) => !file && kept(n).role.is_some() == *b,
+        Filter::AnyRole(b) => n.collection && kept(n).role.is_some() == *b,
         Filter::Blob(b) => file && blob_id(n) == *b,
         Filter::Executable(b) => file && kept(n).executable == *b,
         Filter::Before(t, x) => time_of(n, *t) < *x,
@@ -567,7 +689,7 @@ async fn search_content(ctx: &Ctx, nodes: &[Node], words: &[String]) -> Result<V
     }
     let readable = |n: &&Node| {
         let t = media_type(n);
-        !n.collection && n.size <= SEARCHED_FILE && (t.starts_with("text/") || matches!(t, "application/json" | "application/xml") || t.ends_with("+json") || t.ends_with("+xml"))
+        Type::of(n) == Type::File && n.size <= SEARCHED_FILE && (t.starts_with("text/") || matches!(t, "application/json" | "application/xml") || t.ends_with("+json") || t.ends_with("+xml"))
     };
     let files: Vec<&Node> = nodes.iter().filter(readable).collect();
     if files.len() > SEARCHED_FILES || files.iter().map(|n| n.size).sum::<i64>() > SEARCHED_BYTES {
@@ -654,16 +776,22 @@ enum Key {
     Number(i64),
 }
 
-fn sort_nodes(nodes: &mut Vec<Node>, all: &[Node], sort: &[Comparator]) {
+fn sort_nodes(nodes: &mut Vec<Node>, all: &[Node], unread: &HashSet<i64>, sort: &[Comparator]) {
     let ranks: Vec<HashMap<i64, usize>> = sort.iter().map(|c| if c.by == "tree" { tree_ranks(all, c) } else { HashMap::new() }).collect();
     let key = |n: &Node, c: &Comparator, ranks: &HashMap<i64, usize>| -> Option<Key> {
         Some(match c.by.as_str() {
             "id" => Key::Text(fid(n.id)),
             "name" => Key::Text(collate(n.name(), c.unicode)),
             "tree" => Key::Number(ranks.get(&n.id).map_or(i64::MAX, |r| *r as i64)),
-            "nodeType" => Key::Number(i64::from(!n.collection)),
-            "mediaType" if !n.collection => Key::Text(media_type(n).to_ascii_lowercase()),
-            "size" if !n.collection => Key::Number(n.size),
+            "nodeType" => Key::Number(match Type::of(n) {
+                Type::Directory => 0,
+                Type::SymLink => 1,
+                Type::File => 2,
+            }),
+            // Null for these (§3.6.2).
+            _ if unread.contains(&n.id) => return None,
+            "mediaType" if Type::of(n) == Type::File => Key::Text(media_type(n).to_ascii_lowercase()),
+            "size" if Type::of(n) == Type::File => Key::Number(n.size),
             "created" => Key::Number(time_of(n, Time::Created)),
             "modified" => Key::Number(time_of(n, Time::Modified)),
             "accessed" => Key::Number(time_of(n, Time::Accessed)),
@@ -688,13 +816,14 @@ fn sort_nodes(nodes: &mut Vec<Node>, all: &[Node], sort: &[Comparator]) {
 
 /// The ids matching a query in order, and whether its changes can be told
 /// from the change log alone.
-async fn run_query(ctx: &Ctx, p: &Principal, args: &Value) -> Result<(Vec<String>, bool), MethodError> {
+async fn run_query(ctx: &Ctx, p: &Principal, sight: &Sight, args: &Value) -> Result<(Vec<String>, bool), MethodError> {
     let sort = comparators(args)?;
     let depth = match args.get("depth") {
         None | Some(Value::Null) => None,
         Some(d) => Some(d.as_u64().ok_or_else(|| MethodError::invalid("depth must be an UnsignedInt or null"))?),
     };
-    let nodes = all_nodes(ctx, p).await?;
+    let nodes = all_nodes(ctx, p, sight).await?;
+    let unread: HashSet<i64> = nodes.iter().filter(|n| !sight.reads(&n.path)).map(|n| n.id).collect();
     let mut c = Compiled { filter: Filter::And(vec![]), words: vec![], by_place: depth.is_some() || sort.iter().any(|s| s.by == "tree") };
     if let Some(f) = args.get("filter").filter(|f| !f.is_null()) {
         let at: HashMap<String, &Node> = nodes.iter().map(|n| (fid(n.id), n)).collect();
@@ -702,12 +831,12 @@ async fn run_query(ctx: &Ctx, p: &Principal, args: &Value) -> Result<(Vec<String
     }
     let found = search_content(ctx, &nodes, &c.words).await?;
     // Top-level nodes (`files/a`) are at depth 0.
-    let mut hits: Vec<Node> = nodes.iter().filter(|n| depth.is_none_or(|d| n.path.matches('/').count() as u64 <= d.saturating_add(1)) && matches(n, &c.filter, &found)).cloned().collect();
-    sort_nodes(&mut hits, &nodes, &sort);
+    let mut hits: Vec<Node> = nodes.iter().filter(|n| depth.is_none_or(|d| n.path.matches('/').count() as u64 <= d.saturating_add(1)) && matches(n, &c.filter, &found, &unread)).cloned().collect();
+    sort_nodes(&mut hits, &nodes, &unread, &sort);
     Ok((hits.iter().map(|n| fid(n.id)).collect(), !c.by_place))
 }
 
-async fn query(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, MethodError> {
+async fn query(ctx: &mut Ctx, p: &Principal, sight: &Sight, args: &Value) -> Result<Value, MethodError> {
     let int = |k: &str| match args.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_i64().map(Some).ok_or_else(|| MethodError::invalid(format!("{k} must be an Int"))),
@@ -718,7 +847,7 @@ async fn query(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Meth
     }
     // Read first: what changes meanwhile is in the changes since it.
     let state = state_str(ctx).await?;
-    let (ids, followed) = run_query(ctx, p, args).await?;
+    let (ids, followed) = run_query(ctx, p, sight, args).await?;
     let start = match args.get("anchor").and_then(Value::as_str) {
         Some(a) => {
             let a = ctx.id(a);
@@ -742,11 +871,11 @@ async fn query(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Meth
 
 /// As the server's other /queryChanges: whatever changed is removed and,
 /// where it still matches, added where it is now (RFC 8620 5.6).
-async fn query_changes(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, MethodError> {
+async fn query_changes(ctx: &mut Ctx, p: &Principal, sight: &Sight, args: &Value) -> Result<Value, MethodError> {
     let since = args.get("sinceQueryState").and_then(Value::as_str).ok_or_else(|| MethodError::invalid("sinceQueryState is required"))?;
     let state = state_str(ctx).await?;
-    let ((created, updated, destroyed), _, more) = changed(ctx, since, 50_000).await?;
-    let (ids, followed) = run_query(ctx, p, args).await?;
+    let ((created, updated, destroyed), _, more) = changed(ctx, p, sight, since, 50_000).await?;
+    let (ids, followed) = run_query(ctx, p, sight, args).await?;
     if more || !followed {
         return Err(MethodError("cannotCalculateChanges", "Run the query again.".into()));
     }
@@ -779,12 +908,17 @@ struct Want {
     executable: Option<bool>,
     subscribed: Option<bool>,
     role: Option<Option<String>>,
+    target: Option<Vec<String>>,
+    /// Who a directory is shared with, where that changes.
+    share: Option<sharing::Grantees>,
+    /// The node this one is a copy of.
+    copy_of: Option<i64>,
 }
 
 impl Want {
     /// Something everyone sees, but for the name and parent.
     fn writes(&self) -> bool {
-        self.blob.is_some() || self.media.is_some() || self.created.is_some() || self.modified.is_some() || self.accessed.is_some() || self.executable.is_some() || self.role.is_some()
+        self.target.is_some() || self.share.is_some() || self.blob.is_some() || self.media.is_some() || self.created.is_some() || self.modified.is_some() || self.accessed.is_some() || self.executable.is_some() || self.role.is_some()
     }
 }
 
@@ -830,9 +964,10 @@ async fn blob_size(ctx: &Ctx, blob: &str, sizes: &mut Sizes) -> Result<Option<i6
         return Ok(*s);
     }
     let size = if let Some(id) = num_id(blob, 'u') {
-        ctx.state.db.upload(ctx.account.id, id).await?.map(|u| u.1)
+        // In a shared account, uploads are still the sign-in's own.
+        ctx.state.db.upload(ctx.view.as_ref().map_or(ctx.account.id, |v| v.me), id).await?.map(|u| u.1)
     } else if blob.starts_with('F') {
-        blob_node(&ctx.state, &ctx.account, blob).await?.map(|n| n.size)
+        blob_node(&ctx.state, &ctx.account, ctx.view.as_ref().map(|v| &v.files), blob).await?.map(|n| n.size)
     } else {
         readable_blob(ctx, blob).await?.map(|b| b.len() as i64)
     };
@@ -862,14 +997,15 @@ impl Request<'_> {
         }
     }
 
-    /// Check what's given for a node (`dir`: a directory). `current`: the
-    /// node as it is, where the client may repeat what it can't set.
-    async fn want(&mut self, ctx: &Ctx, o: &Map<String, Value>, dir: bool, current: Option<&Map<String, Value>>) -> Result<Result<Want, Value>, MethodError> {
+    /// Check what's given for a node of type `t`. `current`: the node as it
+    /// is, where the client may repeat what it can't set.
+    async fn want(&mut self, ctx: &Ctx, o: &Map<String, Value>, t: Type, current: Option<&Map<String, Value>>) -> Result<Result<Want, Value>, MethodError> {
         let mut w = Want::default();
         let mut size = None;
         for (k, v) in o {
-            if k.starts_with("shareWith/") {
-                return Ok(Err(set_error("forbidden", "Files aren't shared with other people here")));
+            // `share` checks these.
+            if k.starts_with("shareWith/") && t == Type::Directory {
+                continue;
             }
             if k.contains('/') {
                 return Ok(Err(set_error("invalidPatch", "Nothing can be patched inside a property")));
@@ -878,11 +1014,11 @@ impl Request<'_> {
                 return Ok(Err(invalid(&k.chars().take(64).collect::<String>(), "There's no such property")));
             }
             // §3.1: another type's property is no property of this one.
-            if k == "target" || (if dir { &FILE } else { &DIRECTORY }).contains(&k.as_str()) {
+            if !COMMON.contains(&k.as_str()) && !t.properties().contains(&k.as_str()) {
                 if v.is_null() {
                     continue;
                 }
-                return Ok(Err(invalid(k, if dir { "A Directory doesn't have this" } else { "A File doesn't have this" })));
+                return Ok(Err(invalid(k, format!("A {} doesn't have this", t.name()))));
             }
             let time = || if v.is_null() { Ok(self.now) } else { v.as_str().and_then(parse_ms).ok_or_else(|| invalid(k, format!("{k} must be a UTCDate"))) };
             let yes = |default: bool| if v.is_null() { Ok(default) } else { v.as_bool().ok_or_else(|| invalid(k, format!("{k} must be a Boolean"))) };
@@ -921,10 +1057,16 @@ impl Request<'_> {
                             _ => return Err(invalid(k, "There's no such role")),
                         })
                     }
-                    "shareWith" => {
-                        if !v.is_null() && !v.as_object().is_some_and(Map::is_empty) {
-                            return Err(set_error("forbidden", "Files aren't shared with other people here"));
+                    "shareWith" => {}
+                    "target" => {
+                        let target: Option<Vec<String>> = v.as_array().and_then(|t| t.iter().map(|e| e.as_str().map(String::from)).collect());
+                        let target = target.ok_or_else(|| invalid(k, "target must be a String[]"))?;
+                        if let Some(why) = symlink::refused(&target) {
+                            return Err(invalid(k, why));
                         }
+                        // What it takes up: its path, as WebDAV shows it.
+                        w.size = Some(symlink::content(&target).len() as i64);
+                        w.target = Some(target);
                     }
                     // The server's own: only as they are.
                     _ => {
@@ -954,6 +1096,32 @@ impl Request<'_> {
     }
 }
 
+/// Take the `shareWith` part of what's given for directory `node` (None: a
+/// new one) into `w`: Some(SetError) when it can't be done.
+async fn share(ctx: &Ctx, p: &Principal, sight: &Sight, node: Option<i64>, o: &Map<String, Value>, w: &mut Want) -> Result<Option<Value>, MethodError> {
+    let patch: Map<String, Value> = o.iter().filter(|(k, _)| *k == "shareWith" || k.starts_with("shareWith/")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let nobody = patch.iter().all(|(k, v)| k == "shareWith" && (v.is_null() || v.as_object().is_some_and(Map::is_empty)));
+    if patch.is_empty() || (nobody && (node.is_none() || !sight.is_owner() || !file_share::on(&ctx.state))) {
+        return Ok(None);
+    }
+    if !sight.is_owner() {
+        return Ok(Some(set_error("forbidden", "Only the owner shares a directory")));
+    }
+    if !file_share::on(&ctx.state) {
+        return Ok(Some(set_error("forbidden", "Files aren't shared with other people here")));
+    }
+    let node = match node {
+        Some(id) => ctx.state.db.dav_node_by_id(p.id, id).await?,
+        None => None,
+    };
+    match sharing::changes(ctx, p, node.as_ref(), &patch).await? {
+        Ok(g) if g.is_empty() => {}
+        Ok(g) => w.share = Some(g),
+        Err(e) => return Ok(Some(e)),
+    }
+    Ok(None)
+}
+
 /// `onExists`, `onDestroyRemoveChildren` and `compareCaseInsensitively`.
 fn arguments(args: &Value) -> Result<(OnExists, bool, bool), MethodError> {
     let yes = |k: &str| match args.get(k) {
@@ -971,11 +1139,13 @@ fn arguments(args: &Value) -> Result<(OnExists, bool, bool), MethodError> {
 
 /// The state is `expected`, as far as files go: the account's state moves
 /// with its mail too.
-async fn in_state(ctx: &Ctx, expected: Option<&Value>) -> Result<(), MethodError> {
+async fn in_state(ctx: &Ctx, p: &Principal, sight: &Sight, expected: Option<&Value>) -> Result<(), MethodError> {
     let Some(s) = expected.filter(|s| !s.is_null()) else { return Ok(()) };
     let mismatch = || MethodError("stateMismatch", "The files have changed.".into());
-    let ((c, u, d), ..) = changed(ctx, s.as_str().ok_or_else(|| MethodError::invalid("A state is a String"))?, 1).await.map_err(|_| mismatch())?;
-    if c.is_empty() && u.is_empty() && d.is_empty() {
+    // Of a sharee's, the first may be out of its sight.
+    let max = if sight.is_owner() { 1 } else { 50_000 };
+    let ((c, u, d), _, more) = changed(ctx, p, sight, s.as_str().ok_or_else(|| MethodError::invalid("A state is a String"))?, max).await.map_err(|_| mismatch())?;
+    if c.is_empty() && u.is_empty() && d.is_empty() && !more {
         return Ok(());
     }
     Err(mismatch())
@@ -985,6 +1155,9 @@ async fn in_state(ctx: &Ctx, expected: Option<&Value>) -> Result<(), MethodError
 struct Doing<'a> {
     ctx: &'a Ctx,
     p: &'a Principal,
+    sight: &'a Sight,
+    /// Whose files are copied, where it isn't `p`.
+    source: Option<&'a Principal>,
     ops: &'a [Op],
     wants: &'a [Want],
     /// The tree as it is after the steps done.
@@ -1065,7 +1238,7 @@ impl Doing<'_> {
             let dir = was.rsplit_once('/').map_or("files", |x| x.0);
             let back = st.db.dav_node(self.p.id, dir).await?.is_some_and(|d| d.collection) && st.db.dav_node(self.p.id, &was).await?.is_none();
             if back {
-                st.db.dav_rebind(self.p.id, &n.path, &was).await?;
+                rebind(st, self.p, &n, &was).await?;
             }
             crate::dav::note_change(st, self.p.id, if back { &was } else { &n.path }, false, false).await;
         }
@@ -1082,7 +1255,7 @@ impl Doing<'_> {
 
     async fn set_aside(&mut self, id: i64, name: &str) -> Result<Result<(), Value>, MethodError> {
         let Some(n) = self.node(id).await? else { return Ok(Err(moved_on())) };
-        self.ctx.state.db.dav_rebind(self.p.id, &n.path, &format!("files/{name}")).await?;
+        rebind(&self.ctx.state, self.p, &n, &format!("files/{name}")).await?;
         crate::dav::note_change(&self.ctx.state, self.p.id, &n.path, true, false).await;
         self.aside.insert(id, n.path);
         Ok(Ok(()))
@@ -1101,7 +1274,7 @@ impl Doing<'_> {
     }
 
     async fn create(&mut self, op: usize, parent: i64, name: &str) -> Result<Result<(), Value>, MethodError> {
-        let Op::Create { dir, copy_of, .. } = &self.ops[op] else { return Ok(Err(moved_on())) };
+        let Op::Create { dir, .. } = &self.ops[op] else { return Ok(Err(moved_on())) };
         let path = match self.spot(parent, name).await? {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
@@ -1114,9 +1287,15 @@ impl Doing<'_> {
             accessed: w.accessed.unwrap_or(now),
             executable: w.executable.unwrap_or(false),
             role: w.role.clone().flatten(),
+            target: w.target.clone(),
         };
-        let made = if let Some(from) = copy_of {
-            match self.copy(*from, &path, w).await? {
+        let made = if let Some(from) = w.copy_of {
+            match self.copy(from, &path, w).await? {
+                Ok(n) => n,
+                Err(e) => return Ok(Err(e)),
+            }
+        } else if let Some(t) = &w.target {
+            match self.link(&path, t, &k, &Map::new()).await? {
                 Ok(n) => n,
                 Err(e) => return Ok(Err(e)),
             }
@@ -1136,16 +1315,30 @@ impl Doing<'_> {
         if w.subscribed == Some(false) {
             self.subscribe(&made, false).await?;
         }
+        if let Some(g) = &w.share {
+            sharing::apply(self.ctx, self.p, &made, g).await?;
+        }
         self.made.insert(made_id(op), made.id);
         Ok(Ok(()))
+    }
+
+    /// Store link `path` to `target`, with the properties `props` and `k`.
+    async fn link(&self, path: &str, target: &[String], k: &Kept, props: &Map<String, Value>) -> Result<Result<Node, Value>, MethodError> {
+        let props = keep(props, k, &crate::dav::etag_of(symlink::content(target).as_bytes()));
+        Ok(symlink::put(&self.ctx.state, self.p, path, target, &props).await?.map_err(|_| set_error("overQuota", "Not enough storage")))
     }
 
     /// Copy node `from` and what's beneath it to `path` (§3.5): new nodes
     /// with the originals' times, without their roles. All or nothing.
     async fn copy(&self, from: i64, path: &str, w: &Want) -> Result<Result<Node, Value>, MethodError> {
         let st = &self.ctx.state;
-        let Some(top) = self.node(from).await? else { return Ok(Err(moved_on())) };
-        for n in st.db.dav_subtree(self.p.id, &top.path).await? {
+        let owner = self.source.unwrap_or(self.p).id;
+        let top = match self.source {
+            None => self.node(from).await?,
+            Some(s) => st.db.dav_node_by_id(s.id, from).await?,
+        };
+        let Some(top) = top else { return Ok(Err(moved_on())) };
+        for n in st.db.dav_subtree(owner, &top.path).await? {
             let mut k = kept(&n);
             let mut media = media_type(&n).to_string();
             k.role = None;
@@ -1156,12 +1349,20 @@ impl Doing<'_> {
                 k.executable = w.executable.unwrap_or(k.executable);
                 k.role = w.role.clone().flatten();
                 media = w.media.clone().unwrap_or(media);
+                k.target = w.target.clone().or(k.target);
             }
             let to = format!("{path}{}", &n.path[top.path.len()..]);
             // WebDAV's own properties of the file go along.
             let props = keep(&n.props, &k, &n.etag);
             if n.collection {
                 store::make_collection(st, self.p, &to, "", &props).await?;
+                continue;
+            }
+            if n.is_symlink() {
+                if let Err(e) = self.link(&to, &k.target.clone().unwrap_or_default(), &k, &n.props).await? {
+                    store::delete(st, self.p, path).await?;
+                    return Ok(Err(e));
+                }
                 continue;
             }
             let content = if n.id == top.id && w.blob.is_some() { self.content(w).await? } else { Ok(crate::dav::read_blob(st, &n).await?) };
@@ -1178,14 +1379,17 @@ impl Doing<'_> {
     }
 
     async fn subscribe(&self, n: &Node, on: bool) -> Result<(), MethodError> {
-        let mut mine = self.ctx.state.db.dav_user_props(self.p.id).await?.remove(&n.id).unwrap_or_default();
+        let mut mine = self.ctx.state.db.dav_user_props(self.sight.me).await?.remove(&n.id).unwrap_or_default();
         if on {
             mine.remove("subscribed");
         } else {
             mine.insert("subscribed".into(), json!(false));
         }
-        self.ctx.state.db.dav_set_user_props(self.p.id, n.id, &mine).await?;
-        crate::dav::jmap_collection_updated(&self.ctx.state, self.p.id, n).await;
+        self.ctx.state.db.dav_set_user_props(self.sight.me, n.id, &mine).await?;
+        match &self.ctx.view {
+            Some(v) => self.ctx.state.db.log_shared_change(v.me, self.ctx.account.id, "FileNode", n.id).await?,
+            None => crate::dav::jmap_collection_updated(&self.ctx.state, self.p.id, n).await,
+        }
         Ok(())
     }
 
@@ -1210,7 +1414,7 @@ impl Doing<'_> {
             if let Err(e) = self.spot(parent, name).await? {
                 return Ok(Err(e));
             }
-            st.db.dav_rebind(self.p.id, &n.path, &to).await?;
+            rebind(st, self.p, &n, &to).await?;
             // Its old place was announced when it was moved aside.
             if self.aside.remove(&id).is_none() {
                 crate::dav::note_change(st, self.p.id, &n.path, true, false).await;
@@ -1226,12 +1430,21 @@ impl Doing<'_> {
                 accessed: w.accessed.unwrap_or(was.accessed),
                 executable: w.executable.unwrap_or(was.executable),
                 role: w.role.clone().unwrap_or(was.role),
+                target: w.target.clone().or(was.target),
             };
-            if let Some(c) = content {
+            if let Some(t) = &w.target {
+                if let Err(e) = self.link(&to, t, &k, &n.props).await? {
+                    if moves {
+                        rebind(st, self.p, &Node { path: to, ..n.clone() }, &n.path).await?;
+                        crate::dav::note_change(st, self.p.id, &n.path, false, false).await;
+                    }
+                    return Ok(Err(e));
+                }
+            } else if let Some(c) = content {
                 let media = w.media.clone().unwrap_or_else(|| n.ctype.clone());
                 if let Err(e) = self.write(&to, &media, &c, &keep(&n.props, &k, &crate::dav::etag_of(&c))).await? {
                     if moves {
-                        st.db.dav_rebind(self.p.id, &to, &n.path).await?;
+                        rebind(st, self.p, &Node { path: to, ..n.clone() }, &n.path).await?;
                         crate::dav::note_change(st, self.p.id, &n.path, false, false).await;
                     }
                     return Ok(Err(e));
@@ -1248,17 +1461,30 @@ impl Doing<'_> {
                 crate::dav::record_change(st, self.p.id, &to, false).await;
             }
         }
+        let n = Node { path: to, ..n };
         if let Some(on) = w.subscribed {
-            self.subscribe(&Node { path: to, ..n }, on).await?;
+            self.subscribe(&n, on).await?;
+        }
+        if let Some(g) = &w.share {
+            sharing::apply(self.ctx, self.p, &n, g).await?;
         }
         Ok(Ok(()))
     }
 }
 
+/// Move `n` with everything beneath it to `to`; those whose rights that
+/// changes hear of it.
+async fn rebind(st: &State, p: &Principal, n: &Node, to: &str) -> anyhow::Result<()> {
+    let sharees = file_share::affected(st, p, &n.path, Some(to)).await?;
+    st.db.dav_rebind(p.id, &n.path, to).await?;
+    file_share::tell(st, p, &sharees).await;
+    Ok(())
+}
+
 /// Plan and do `ops`: what was done, and why the rest wasn't.
-async fn perform<'a>(ctx: &'a Ctx, p: &'a Principal, ops: &'a [Op], wants: &'a [Want], tree: Tree, rules: &Rules) -> Result<(Doing<'a>, HashMap<usize, Value>), MethodError> {
+async fn perform<'a>(ctx: &'a Ctx, (p, sight, source): (&'a Principal, &'a Sight, Option<&'a Principal>), ops: &'a [Op], wants: &'a [Want], tree: Tree, rules: &Rules) -> Result<(Doing<'a>, HashMap<usize, Value>), MethodError> {
     let made = plan::plan(&tree, ops, rules);
-    let mut d = Doing { ctx, p, ops, wants, tree, made: HashMap::new(), failed: HashMap::new(), destroyed: vec![], aside: HashMap::new() };
+    let mut d = Doing { ctx, p, sight, source, ops, wants, tree, made: HashMap::new(), failed: HashMap::new(), destroyed: vec![], aside: HashMap::new() };
     d.run(&made).await?;
     let mut refused: HashMap<usize, Value> = made.refused.iter().map(|(i, r)| (*i, refusal_json(r, &d))).collect();
     refused.extend(d.failed.drain());
@@ -1277,16 +1503,17 @@ fn refusal_json(r: &Refusal, d: &Doing) -> Value {
 }
 
 /// The node as FileNode/get shows it now.
-async fn shown(ctx: &Ctx, p: &Principal, id: i64) -> Result<Map<String, Value>, MethodError> {
-    let v = get_one(ctx, p, id).await?;
+async fn shown(ctx: &Ctx, p: &Principal, sight: &Sight, id: i64) -> Result<Map<String, Value>, MethodError> {
+    let v = get_one(ctx, p, sight, id).await?;
     Ok(v.unwrap_or_default())
 }
 
-async fn get_one(ctx: &Ctx, p: &Principal, id: i64) -> Result<Option<Map<String, Value>>, MethodError> {
-    let Some(n) = find(ctx, p, &fid(id)).await? else { return Ok(None) };
+async fn get_one(ctx: &Ctx, p: &Principal, sight: &Sight, id: i64) -> Result<Option<Map<String, Value>>, MethodError> {
+    let Some(n) = find(ctx, p, sight, &fid(id)).await? else { return Ok(None) };
     let parent = if n.parent == "files" { None } else { ctx.state.db.dav_node(p.id, &n.parent).await?.map(|x| x.id) };
-    let hidden = n.collection && unsubscribed(ctx, p).await?.contains(&n.id);
-    Ok(Some(node_json(&n, parent, !hidden, ctx.read_only)))
+    let hidden = n.collection && unsubscribed(ctx, sight).await?.contains(&n.id);
+    let shares = if n.collection { sharing::share_with(ctx, p, sight, Some(n.id)).await? } else { HashMap::new() };
+    Ok(Some(node_json(&n, parent, !hidden, sight, shares.get(&n.id))))
 }
 
 async fn rules_for(ctx: &Ctx, p: &Principal, on_exists: OnExists, remove_children: bool, any_case: bool) -> Result<(Tree, Rules), MethodError> {
@@ -1297,7 +1524,7 @@ async fn rules_for(ctx: &Ctx, p: &Principal, on_exists: OnExists, remove_childre
     Ok((Tree::new(rows, any_case, now.used_bytes), Rules { on_exists, remove_children, quota: now.quota_bytes, locks }))
 }
 
-async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, MethodError> {
+async fn set(ctx: &mut Ctx, p: &Principal, sight: &Sight, args: &Value) -> Result<Value, MethodError> {
     let (on_exists, remove_children, any_case) = arguments(args)?;
     let none = Map::new();
     let part = |k: &str| match args.get(k) {
@@ -1313,8 +1540,8 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
     if create.len() + update.len() + destroy.len() > MAX_OBJECTS {
         return Err(MethodError("requestTooLarge", "Too many changes.".into()));
     }
-    let _turn = WRITING[p.id.rem_euclid(WRITING.len() as i64) as usize].lock().await;
-    in_state(ctx, args.get("ifInState")).await?;
+    let _turn = turn(p).await;
+    in_state(ctx, p, sight, args.get("ifInState")).await?;
     let old_state = state_str(ctx).await?;
     let (tree, rules) = rules_for(ctx, p, on_exists, remove_children, any_case).await?;
 
@@ -1325,25 +1552,26 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
     for (cid, o) in create {
         let checked = match o.as_object() {
             None => Err(set_error("invalidProperties", "A FileNode is an object")),
-            Some(o) => match o.get("@type").and_then(Value::as_str) {
-                Some(t @ ("File" | "Directory")) => {
-                    let dir = t == "Directory";
-                    match req.want(ctx, o, dir, None).await? {
-                        Ok(w) if w.name.is_none() => Err(invalid("name", "A name is needed")),
-                        Ok(w) if !dir && w.blob.is_none() => Err(invalid("blobId", "A File needs a blobId")),
-                        Ok(w) => Ok((dir, w)),
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => Err(invalid("@type", "@type must be \"File\" or \"Directory\"")),
+            Some(o) => match o.get("@type").and_then(Value::as_str).and_then(Type::named) {
+                Some(t) => match req.want(ctx, o, t, None).await? {
+                    Ok(w) if w.name.is_none() => Err(invalid("name", "A name is needed")),
+                    Ok(w) if t == Type::File && w.blob.is_none() => Err(invalid("blobId", "A File needs a blobId")),
+                    Ok(w) if t == Type::SymLink && w.target.is_none() => Err(invalid("target", "A SymLink needs a target")),
+                    Ok(mut w) => match refused_to_sharee(sight, &tree, &w, Some(w.parent.unwrap_or(Parent::Top))) {
+                        Some(e) => Err(e),
+                        None => share(ctx, p, sight, None, o, &mut w).await?.map_or(Ok((t, w)), Err),
+                    },
+                    Err(e) => Err(e),
+                },
+                _ => Err(invalid("@type", "@type must be \"File\", \"Directory\" or \"SymLink\"")),
             },
         };
         match checked {
-            Ok((dir, w)) => {
+            Ok((t, w)) => {
                 ops.push(Op::Create {
                     parent: w.parent.unwrap_or(Parent::Top),
                     name: w.name.clone().unwrap_or_default(),
-                    dir,
+                    dir: t == Type::Directory,
                     role: w.role.clone().flatten(),
                     size: w.size.unwrap_or(0),
                     copy_of: None,
@@ -1372,7 +1600,7 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
         }
         let node = num_id(&id, 'f').filter(|n| tree.is_dir(*n).is_some());
         let Some((node, before)) = (match node {
-            Some(n) => get_one(ctx, p, n).await?.map(|b| (n, b)),
+            Some(n) => get_one(ctx, p, sight, n).await?.map(|b| (n, b)),
             None => None,
         }) else {
             not_updated.insert(id, set_error("notFound", "No such node"));
@@ -1381,7 +1609,32 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
         if updates.iter().any(|u| u.1 == node) {
             continue;
         }
-        match req.want(ctx, o, before["@type"] == "Directory", Some(&before)).await? {
+        let t = before["@type"].as_str().and_then(Type::named).unwrap_or(Type::File);
+        let checked = match req.want(ctx, o, t, Some(&before)).await? {
+            Ok(mut w) => {
+                // Repeating where it is isn't moving it.
+                let there = |p: &Parent| if let Parent::Node(x) = p { *x } else { plan::TOP };
+                if w.parent.as_ref().is_some_and(|p| !matches!(p, Parent::Made(_)) && Some(there(p)) == tree.parent(node)) {
+                    w.parent = None;
+                }
+                // Repeated by someone who can't change it.
+                if w.role.as_ref().is_some_and(|r| json!(r) == before["role"]) {
+                    w.role = None;
+                }
+                let changes = w.writes() || w.name.is_some() || w.parent.is_some();
+                let may = tree.path(node).is_some_and(|path| sight.writes(&path));
+                match refused_to_sharee(sight, &tree, &w, w.parent) {
+                    _ if changes && !may => Err(set_error("forbidden", "You may only read this")),
+                    Some(e) => Err(e),
+                    None => match t {
+                        Type::Directory => share(ctx, p, sight, Some(node), o, &mut w).await?.map_or(Ok(w), Err),
+                        _ => Ok(w),
+                    },
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match checked {
             Ok(w) => {
                 updates.push((id, node, ops.len(), before));
                 ops.push(Op::Update { id: node, parent: w.parent, name: w.name.clone(), role: w.role.clone(), size: w.size, writes: w.writes() });
@@ -1396,6 +1649,10 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
     for id in &destroy {
         match num_id(id, 'f').filter(|n| tree.is_dir(*n).is_some()) {
             Some(_) if destroys.iter().any(|d| d.0 == *id) => {}
+            Some(n) if tree.path(n).is_none_or(|path| !sight.writes(&path)) => {
+                let seen = tree.path(n).is_some_and(|path| sight.access(&path).is_some());
+                not_destroyed.insert(id.clone(), if seen { set_error("forbidden", "You may only read this") } else { set_error("notFound", "No such node") });
+            }
             Some(n) => {
                 destroys.push((id.clone(), ops.len()));
                 ops.push(Op::Destroy { id: n });
@@ -1406,8 +1663,10 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
             }
         }
     }
-    let (done, mut refused) = perform(ctx, p, &ops, &wants, tree, &rules).await?;
+    let (done, mut refused) = perform(ctx, (p, sight, None), &ops, &wants, tree, &rules).await?;
     let (made, destroyed) = (done.made, done.destroyed);
+    // A shared directory renamed here is shared under its new name.
+    let sight = &Sight::of(ctx, p).await?;
 
     let (mut created, mut updated) = (Map::new(), Map::new());
     for (i, (cid, given)) in create.iter().enumerate() {
@@ -1419,7 +1678,7 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
         } else if let Some(id) = made.get(&made_id(i)) {
             ctx.created.insert(cid.clone(), fid(*id));
             // What the server set or chose (§4.2), its name if it isn't the one given.
-            let mut o = shown(ctx, p, *id).await?;
+            let mut o = shown(ctx, p, sight, *id).await?;
             o.retain(|k, v| k == "id" || (given.get(k) != Some(&*v) && !(k == "parentId" && given.get(k).is_some())));
             o.insert("id".into(), json!(fid(*id)));
             created.insert(cid.clone(), Value::Object(o));
@@ -1431,7 +1690,7 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
             continue;
         }
         let given = update.iter().find(|(k, _)| ctx.id(k) == id).map(|x| x.1);
-        let mut o = shown(ctx, p, node).await?;
+        let mut o = shown(ctx, p, sight, node).await?;
         // What changed other than as the client said.
         o.retain(|k, v| before.get(k) != Some(&*v) && given.and_then(|g| g.get(k)) != Some(&*v) && k != "parentId");
         updated.insert(id, if o.is_empty() { Value::Null } else { Value::Object(o) });
@@ -1448,53 +1707,93 @@ async fn set(ctx: &mut Ctx, p: &Principal, args: &Value) -> Result<Value, Method
         "notCreated": or_null(not_created), "notUpdated": or_null(not_updated), "notDestroyed": or_null(not_destroyed)}))
 }
 
-/// FileNode/copy, within the account (§3.5 allows it): nobody else's files
-/// are reachable to copy from.
-async fn copy(ctx: &mut Ctx, p: &Principal, args: &Value) -> R {
+/// Why someone the files are shared with can't do this, if they can't:
+/// what's put in `parent` needs its rights, and roles are the owner's.
+fn refused_to_sharee(sight: &Sight, tree: &Tree, w: &Want, parent: Option<Parent>) -> Option<Value> {
+    if !sight.is_owner() && w.role.is_some() {
+        return Some(set_error("forbidden", "Only the owner gives directories roles"));
+    }
+    sight.no_adding(tree, parent?)
+}
+
+/// FileNode/copy, within the account (§3.5 allows it) or between two: the
+/// sign-in's own, and those that share folders with it.
+async fn copy(ctx: &mut Ctx, p: &Principal, sight: &Sight, args: &Value) -> R {
     let me = account_id(&ctx.account);
-    if args.get("fromAccountId").and_then(Value::as_str) != Some(&me) {
-        return Err(MethodError("fromAccountNotFound", "No such account to copy from.".into()));
+    let (from_account, view) = super::copy::from_account(ctx, args).await?;
+    // Another account's files: whose, and what's in sight there.
+    let mut other = None;
+    if from_account.id != ctx.account.id {
+        let none = || MethodError("fromAccountNotSupportedByMethod", "No files are shared with you there.".into());
+        if view.as_ref().is_some_and(|v| !v.has_files()) {
+            return Err(none());
+        }
+        let theirs = super::shared::ctx_in(ctx, from_account, view);
+        let q = store::principal(&ctx.state, &theirs.account).await?.ok_or_else(none)?;
+        let seen = Sight::of(&theirs, &q).await?;
+        other = Some((theirs, q, seen));
     }
     let (on_exists, remove_children, any_case) = arguments(args)?;
     let create = args.get("create").and_then(Value::as_object).ok_or_else(|| MethodError::invalid("create is required"))?;
     if create.len() > MAX_OBJECTS {
         return Err(MethodError("requestTooLarge", "Too many copies.".into()));
     }
-    let turn = WRITING[p.id.rem_euclid(WRITING.len() as i64) as usize].lock().await;
-    in_state(ctx, args.get("ifFromInState")).await?;
-    in_state(ctx, args.get("ifInState")).await?;
+    let turn = turn(p).await;
+    let (from_ctx, from_p, from_sight): (&Ctx, &Principal, &Sight) = other.as_ref().map_or((ctx, p, sight), |(c, q, s)| (c, q, s));
+    in_state(from_ctx, from_p, from_sight, args.get("ifFromInState")).await?;
+    in_state(ctx, p, sight, args.get("ifInState")).await?;
     let old_state = state_str(ctx).await?;
     let (tree, rules) = rules_for(ctx, p, on_exists, remove_children, any_case).await?;
+    let from_tree = match &other {
+        Some((_, q, _)) => Tree::new(ctx.state.db.file_tree_rows(q.id).await?, false, 0),
+        None => tree.clone(),
+    };
     let mut not_created = Map::new();
     let mut req = Request { made: create.keys().enumerate().map(|(i, c)| (c.as_str(), i)).collect(), now: crate::util::now() * 1000, sizes: HashMap::new() };
     let (mut ops, mut wants, mut from): (Vec<Op>, Vec<Want>, Vec<String>) = (vec![], vec![], vec![]);
     for (cid, o) in create {
         let src = o.get("id").and_then(Value::as_str).map(|s| ctx.id(s)).unwrap_or_default();
-        let node = num_id(&src, 'f').and_then(|n| tree.is_dir(n).map(|d| (n, d)));
+        // What a node is, where it's in sight.
+        let node = match num_id(&src, 'f') {
+            Some(n) => get_one(from_ctx, from_p, from_sight, n).await?.map(|b| (n, b)),
+            None => None,
+        };
         let checked = match (node, o.as_object()) {
-            (Some((n, dir)), Some(o)) => {
-                let before = shown(ctx, p, n).await?;
+            (Some((n, _)), _) if !from_tree.path(n).is_some_and(|path| from_sight.reads(&path)) => Err(set_error("forbidden", "You may not read this")),
+            (Some((n, before)), Some(o)) => {
                 let mut o = o.clone();
                 o.remove("id");
-                req.want(ctx, &o, dir, Some(&before)).await?.map(|w| (n, dir, before, w))
+                let t = before["@type"].as_str().and_then(Type::named).unwrap_or(Type::File);
+                match req.want(ctx, &o, t, Some(&before)).await? {
+                    Ok(mut w) => {
+                        // Its parent in another account is no parent here.
+                        let there = || before["parentId"].as_str().filter(|_| other.is_none()).and_then(|s| num_id(s, 'f')).map_or(Parent::Top, Parent::Node);
+                        let parent = w.parent.unwrap_or_else(there);
+                        w.parent = Some(parent);
+                        w.copy_of = Some(n);
+                        match refused_to_sharee(sight, &tree, &w, Some(parent)) {
+                            Some(e) => Err(e),
+                            None if t == Type::Directory => share(ctx, p, sight, None, &o, &mut w).await?.map_or(Ok((n, true, before, w)), Err),
+                            None => Ok((n, false, before, w)),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             }
             _ => Err(set_error("notFound", "No such node")),
         };
         from.push(src);
         match checked {
             Ok((n, dir, before, w)) => {
-                let all = tree.subtree(n);
+                let all = from_tree.subtree(n);
                 ops.push(Op::Create {
-                    parent: match w.parent {
-                        Some(p) => p,
-                        None => before["parentId"].as_str().and_then(|s| num_id(s, 'f')).map_or(Parent::Top, Parent::Node),
-                    },
+                    parent: w.parent.unwrap_or(Parent::Top),
                     name: w.name.clone().unwrap_or_else(|| before["name"].as_str().unwrap_or("").to_string()),
                     dir,
                     role: w.role.clone().flatten(),
-                    size: w.size.unwrap_or_else(|| tree.size_of(&all)),
-                    copy_of: Some(n),
-                    reach: tree.reach(n),
+                    size: w.size.unwrap_or_else(|| from_tree.size_of(&all)),
+                    copy_of: other.is_none().then_some(n),
+                    reach: from_tree.reach(n),
                 });
                 wants.push(w);
             }
@@ -1505,7 +1804,7 @@ async fn copy(ctx: &mut Ctx, p: &Principal, args: &Value) -> R {
             }
         }
     }
-    let (done, mut refused) = perform(ctx, p, &ops, &wants, tree, &rules).await?;
+    let (done, mut refused) = perform(ctx, (p, sight, other.as_ref().map(|o| &o.1)), &ops, &wants, tree, &rules).await?;
     let (made, destroyed) = (done.made, done.destroyed);
     let mut created = Map::new();
     let mut originals: Vec<&String> = vec![];
@@ -1525,12 +1824,16 @@ async fn copy(ctx: &mut Ctx, p: &Principal, args: &Value) -> R {
     let destroyed: Vec<String> = destroyed.into_iter().map(fid).collect();
     let mut out = vec![(
         "FileNode/copy".to_string(),
-        json!({"fromAccountId": me, "accountId": me, "oldState": old_state, "newState": state_str(ctx).await?,
+        json!({"fromAccountId": args["fromAccountId"], "accountId": me, "oldState": old_state, "newState": state_str(ctx).await?,
             "created": created, "notCreated": not_created, "destroyed": if destroyed.is_empty() { Value::Null } else { json!(destroyed) }}),
     )];
     if args.get("onSuccessDestroyOriginal").and_then(Value::as_bool).unwrap_or(false) && !originals.is_empty() {
-        let then = json!({"accountId": me, "destroy": originals, "onDestroyRemoveChildren": true, "ifInState": args.get("destroyFromIfInState")});
-        out.push(("FileNode/set".to_string(), set(ctx, p, &then).await?));
+        let then = json!({"accountId": args["fromAccountId"], "destroy": originals, "onDestroyRemoveChildren": true, "ifInState": args.get("destroyFromIfInState")});
+        let destroyed = match &mut other {
+            Some((c, q, s)) => set(c, q, s, &then).await?,
+            None => set(ctx, p, sight, &then).await?,
+        };
+        out.push(("FileNode/set".to_string(), destroyed));
     }
     Ok(out)
 }

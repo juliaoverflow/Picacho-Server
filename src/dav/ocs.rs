@@ -8,7 +8,7 @@
 //!   `apps/files_sharing/api/v1/shares` (POST makes a public link, GET
 //!   lists them) and `…/shares/<id>` (GET, PUT, DELETE), and
 //!   `cloud/capabilities`. Only public read-only links (shareType 3,
-//!   permissions 1) to files, without passwords; see src/dav/links.rs.
+//!   permissions 1), with a password if one is given; see src/dav/links.rs.
 //!   Answers are XML unless `format=json` or `Accept: application/json`;
 //!   v1 answers HTTP 200 with the OCS status code 100 for success, v2 the
 //!   HTTP status itself (200 for success). Every OCS request must carry
@@ -18,6 +18,7 @@
 //! Sign-in is the same as for DAV (passwords, app passwords, DAV
 //! passwords, tokens); making, changing or removing links needs write
 //! access to files (`dav` scope, not `dav:read`).
+use super::link_password;
 use super::links::{self, Filter, Listed, Refused};
 use super::Principal;
 use crate::state::State;
@@ -215,7 +216,16 @@ async fn open(state: &State, peer: SocketAddr, req: Request<Body>) -> Result<Ask
         return Err(Box::new(form.fail(StatusCode::UNAUTHORIZED, "CSRF check failed: send the header OCS-APIRequest: true")));
     }
     let cert = crate::external::PeerCert(req.extensions().get::<crate::external::ClientCert>().cloned());
-    let (principal, read_only, grant) = super::authenticate(state, &headers, peer, &cert).await.map_err(Box::new)?;
+    let (principal, read_only, grant) = match super::authenticate(state, &headers, peer, &cert).await {
+        Ok(p) => p,
+        Err(mut r) => {
+            if r.status() == StatusCode::UNAUTHORIZED {
+                let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("Bearer "));
+                crate::resource::offer(state, &crate::jmap::base_url(state, &headers), bearer.then_some("invalid_token"), true, &mut r);
+            }
+            return Err(Box::new(r));
+        }
+    };
     let files = grant.as_deref().map(|s| crate::auth::dav_access(s, "files")).unwrap_or(crate::auth::Access::Write);
     if files == crate::auth::Access::None {
         return Err(Box::new(form.fail(StatusCode::FORBIDDEN, "This sign-in can't reach files")));
@@ -247,13 +257,13 @@ impl Asked {
     }
 
     /// Refusals common to making and changing a link: what only read-only
-    /// links without passwords can't have.
+    /// links can't have.
     fn refuse_options(&self) -> Option<Response> {
         if !read_only_permissions(self.get("permissions")) || truthy(self.params.get("publicUpload")) {
             return Some(self.form.fail(StatusCode::BAD_REQUEST, "Only read-only links can be made here"));
         }
-        if self.get("password").is_some_and(|p| !p.is_empty()) {
-            return Some(self.form.fail(StatusCode::BAD_REQUEST, "Links with passwords aren't supported here"));
+        if self.get("password").is_some_and(|p| p.len() > link_password::MAX_PASSWORD) {
+            return Some(self.form.fail(StatusCode::BAD_REQUEST, "The password is too long"));
         }
         None
     }
@@ -276,9 +286,12 @@ fn share_json(a: &Asked, l: &Listed, token: Option<&str>) -> Value {
     let display = if p.display_name.is_empty() { p.username.clone() } else { p.display_name.clone() };
     let name = l.path.rsplit('/').next().unwrap_or("");
     let mimetype = match super::base_type(&l.ctype) {
+        _ if l.folder => "httpd/unix-directory".to_string(),
         "" => mime_guess::from_path(name).first_raw().unwrap_or("application/octet-stream").to_string(),
         t => t.to_string(),
     };
+    // Nextcloud's clients read either as "has a password"; not even its hash is told.
+    let password = (!l.link.password_hash.is_empty()).then_some("***redacted***");
     json!({
         "id": l.link.id.to_string(),
         "share_type": 3,
@@ -296,15 +309,16 @@ fn share_json(a: &Asked, l: &Listed, token: Option<&str>) -> Value {
         "note": "",
         "label": l.link.label,
         "path": links::api_path(&l.path),
-        "item_type": "file",
+        "item_type": if l.folder { "folder" } else { "file" },
         "mimetype": mimetype,
         "has_preview": false,
         "storage_id": format!("home::{}", p.username),
         "item_source": l.link.resource_id,
         "file_source": l.link.resource_id,
         "file_target": format!("/{name}"),
-        "share_with": null,
-        "share_with_displayname": null,
+        "share_with": password,
+        "share_with_displayname": password.map(|_| "(Shared link)"),
+        "password": password,
         "send_password_by_talk": false,
         "url": token.map(|t| format!("{}/s/{t}", a.base)),
         "mail_send": 0,
@@ -344,8 +358,6 @@ async fn list(state: &State, a: &Asked) -> anyhow::Result<Response> {
             let Some(n) = state.db.dav_node(pid, &path).await? else { return Ok(a.form.fail(StatusCode::NOT_FOUND, WRONG_PATH)) };
             if n.collection && truthy(a.params.get("subfiles")) {
                 state.db.dav_links(pid, Filter::Parent(&n.path)).await?
-            } else if n.collection {
-                Vec::new()
             } else {
                 state.db.dav_links(pid, Filter::Resource(n.resource_id)).await?
             }
@@ -368,9 +380,10 @@ async fn make(state: &State, a: &Asked) -> anyhow::Result<Response> {
         Ok(e) => e,
         Err(r) => return Ok(*r),
     };
-    match links::create(state, &a.principal, &node, expires_at, a.get("label").unwrap_or("")).await? {
+    let asked = links::Asked { expires_at, label: a.get("label").unwrap_or("").to_string(), password_hash: link_password::hash(a.get("password").unwrap_or("")).await? };
+    match links::create(state, &a.principal, &node, &asked).await? {
         Ok((link, token)) => {
-            let l = Listed { link, path: node.path.clone(), ctype: node.ctype.clone() };
+            let l = Listed { link, path: node.path.clone(), ctype: node.ctype.clone(), folder: node.collection };
             Ok(a.form.ok(share_json(a, &l, Some(&token))))
         }
         Err(Refused(code, m)) => Ok(a.form.fail(code, m)),
@@ -417,7 +430,11 @@ async fn change(state: &State, a: &Asked, mut l: Listed) -> anyhow::Result<Respo
     if let Some(label) = a.get("label") {
         l.link.label = links::clean_label(label);
     }
-    if !state.db.dav_link_update(a.principal.id, l.link.id, l.link.expires_at, &l.link.label).await? {
+    // An empty one takes the password off.
+    if let Some(p) = a.get("password") {
+        l.link.password_hash = link_password::hash(p).await?;
+    }
+    if !state.db.dav_link_update(a.principal.id, &l.link).await? {
         return Ok(a.form.fail(StatusCode::NOT_FOUND, WRONG_ID));
     }
     Ok(a.form.ok(share_json(a, &l, None)))

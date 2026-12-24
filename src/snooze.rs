@@ -10,11 +10,12 @@
 //!
 //! Sieve's `snooze` (§5) puts arriving mail there: src/sieve/.
 use crate::db::{Db, Mailbox, WriteTx};
+use crate::sieve::snooze::Target;
 use crate::state::State;
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::time::Duration;
 
 pub const ROLE: &str = "\\Snoozed";
@@ -25,6 +26,8 @@ const BATCH: i64 = 200;
 pub struct Snooze {
     pub until: i64,
     pub move_to: Option<i64>,
+    /// What a script named instead, looked for on waking.
+    pub target: Option<Target>,
     /// Keywords set (true) and cleared (false) on waking.
     pub keywords: Map<String, Value>,
 }
@@ -66,13 +69,14 @@ pub fn flag_changes(add: &[String], remove: &[String]) -> Map<String, Value> {
 
 pub(crate) async fn set_tx(tx: &mut WriteTx<'_>, message: i64, s: &Snooze) -> Result<()> {
     sqlx::query(
-        "INSERT INTO snoozes (message_id, until, move_to, keywords, woken) VALUES ($1, $2, $3, $4, 0)
-         ON CONFLICT (message_id) DO UPDATE SET until = excluded.until, move_to = excluded.move_to, keywords = excluded.keywords, woken = 0",
+        "INSERT INTO snoozes (message_id, until, move_to, keywords, target, woken) VALUES ($1, $2, $3, $4, $5, 0)
+         ON CONFLICT (message_id) DO UPDATE SET until = excluded.until, move_to = excluded.move_to, keywords = excluded.keywords, target = excluded.target, woken = 0",
     )
     .bind(message)
     .bind(s.until)
     .bind(s.move_to.unwrap_or(0))
     .bind(Value::Object(s.keywords.clone()).to_string())
+    .bind(s.target.as_ref().map(serde_json::to_string).transpose()?.unwrap_or_default())
     .execute(&mut *tx.tx)
     .await?;
     Ok(())
@@ -85,7 +89,8 @@ pub(crate) async fn clear_tx(tx: &mut WriteTx<'_>, message: i64) -> Result<()> {
 
 fn snooze_from(r: &sqlx::any::AnyRow) -> Snooze {
     let to: i64 = r.get("move_to");
-    Snooze { until: r.get("until"), move_to: (to > 0).then_some(to), keywords: serde_json::from_str(&r.get::<String, _>("keywords")).unwrap_or_default() }
+    let target = serde_json::from_str(&r.get::<String, _>("target")).ok();
+    Snooze { until: r.get("until"), move_to: (to > 0).then_some(to), target, keywords: serde_json::from_str(&r.get::<String, _>("keywords")).unwrap_or_default() }
 }
 
 impl Db {
@@ -120,14 +125,20 @@ impl Db {
         self.mailbox_by_special(account, ROLE).await?.ok_or_else(|| anyhow::anyhow!("no snoozed mailbox for account {account}"))
     }
 
-    /// Moves a snoozed message to `dst` and keeps the record of it. False if
+    /// Moves a snoozed message to `dst` and keeps the record of it, with
+    /// where it went if a script had named that. False if
     /// it was moved or snoozed again since `until` was read.
     async fn wake(&self, message: i64, until: i64, dst: i64) -> Result<bool> {
         let mut tx = self.begin().await?;
         if Self::move_message_tx(&mut tx, message, dst).await?.is_none() {
             return Ok(false);
         }
-        let r = sqlx::query("UPDATE snoozes SET woken = 1 WHERE message_id = $1 AND woken = 0 AND until = $2").bind(message).bind(until).execute(&mut *tx.tx).await?;
+        let r = sqlx::query("UPDATE snoozes SET woken = 1, move_to = CASE WHEN target = '' THEN move_to ELSE $3 END, target = '' WHERE message_id = $1 AND woken = 0 AND until = $2")
+            .bind(message)
+            .bind(until)
+            .bind(dst)
+            .execute(&mut *tx.tx)
+            .await?;
         if r.rows_affected() == 0 {
             return Ok(false);
         }
@@ -139,18 +150,31 @@ impl Db {
     /// woken by it.
     pub async fn snoozes(&self, messages: &[i64]) -> Result<HashMap<i64, Snooze>> {
         let mut out = HashMap::new();
+        let mut boxes: HashMap<i64, Vec<Mailbox>> = HashMap::new();
         for chunk in messages.chunks(500) {
             let marks = (1..=chunk.len()).map(|i| format!("${i}")).collect::<Vec<_>>().join(",");
             // Moved out of the snoozed mailbox by hand, it isn't any more.
             let sql = format!(
-                "SELECT s.message_id, s.until, s.move_to, s.keywords FROM snoozes s JOIN messages m ON m.id = s.message_id JOIN mailboxes b ON b.id = m.mailbox_id
+                "SELECT s.message_id, s.until, s.move_to, s.keywords, s.target, b.account_id FROM snoozes s JOIN messages m ON m.id = s.message_id JOIN mailboxes b ON b.id = m.mailbox_id
                  WHERE s.message_id IN ({marks}) AND (s.woken = 1 OR b.special_use = '{ROLE}')"
             );
             let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql));
             for m in chunk {
                 q = q.bind(*m);
             }
-            out.extend(q.fetch_all(&self.pool).await?.iter().map(|r| (r.get::<i64, _>("message_id"), snooze_from(r))));
+            for r in q.fetch_all(&self.pool).await? {
+                let mut s = snooze_from(&r);
+                if let Some(t) = &s.target {
+                    let account: i64 = r.get("account_id");
+                    let boxes = match boxes.entry(account) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => e.insert(self.list_mailboxes(account).await?),
+                    };
+                    // Its own mailbox isn't a place to come back to.
+                    s.move_to = t.find(boxes).filter(|m| m.special_use != ROLE).map(|m| m.id);
+                }
+                out.insert(r.get("message_id"), s);
+            }
         }
         Ok(out)
     }
@@ -160,7 +184,7 @@ impl Db {
 /// between does it again rather than half.
 pub async fn wake_due(state: &State) -> Result<usize> {
     let rows = sqlx::query(
-        "SELECT s.message_id, s.until, s.move_to, s.keywords, m.mailbox_id, m.uid, b.account_id FROM snoozes s
+        "SELECT s.message_id, s.until, s.move_to, s.keywords, s.target, m.mailbox_id, m.uid, b.account_id FROM snoozes s
          JOIN messages m ON m.id = s.message_id JOIN mailboxes b ON b.id = m.mailbox_id
          WHERE s.woken = 0 AND s.until <= $1 AND b.special_use = $2 ORDER BY s.until LIMIT $3",
     )
@@ -173,11 +197,12 @@ pub async fn wake_due(state: &State) -> Result<usize> {
     for r in &rows {
         let (id, from, uid, account): (i64, i64, i64, i64) = (r.get("message_id"), r.get("mailbox_id"), r.get("uid"), r.get("account_id"));
         let s = snooze_from(r);
-        let target = match s.move_to {
-            Some(m) => state.db.mailbox_by_id(m).await?.filter(|m| m.account_id == account && m.id != from),
-            None => None,
+        let target = match (&s.target, s.move_to) {
+            (Some(t), _) => t.find_or_make(state, account).await?,
+            (None, Some(m)) => state.db.mailbox_by_id(m).await?.filter(|m| m.account_id == account),
+            (None, None) => None,
         };
-        let target = match target {
+        let target = match target.filter(|m| m.id != from) {
             Some(m) => m,
             None => match state.db.mailbox(account, "INBOX").await? {
                 Some(m) => m,

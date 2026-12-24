@@ -81,8 +81,13 @@ struct Srv {
 }
 
 async fn start(idp: &Idp) -> Srv {
+    start_with(idp, |_| {}).await
+}
+
+async fn start_with(idp: &Idp, tweak: impl FnOnce(&mut Config)) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config { hostname: Some("mx.sonoran.exchange".into()), ..Default::default() };
+    tweak(&mut cfg);
     cfg.storage.data_dir = dir.path().to_path_buf();
     let state = AppState::new(cfg).await.unwrap();
     let mut s = (*state.settings()).clone();
@@ -421,7 +426,7 @@ async fn provisioning_and_protocol_access() {
         .unwrap()
         .contains("oauth-protected-resource"));
 
-    // Files: no scope of the provider's covers them, as a bearer token or as a password.
+    // Files: their own scopes, as a bearer token or as a password.
     let files = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:filenode"], "methodCalls": [["FileNode/query", {"accountId": aid}, "0"]]});
     let whole = idp.token("user-sam", "mail.read mail.labels mail.compose mail.send mail.settings calendar.write contacts.write");
     let url = format!("{}/jmap/api", s.base);
@@ -432,6 +437,26 @@ async fn provisioning_and_protocol_access() {
     let session: Value = http.get(format!("{}/.well-known/jmap", s.base)).bearer_auth(&whole).send().await.unwrap().json().await.unwrap();
     assert!(session["capabilities"]["urn:ietf:params:jmap:mail"].is_object(), "{session}");
     assert!(session["capabilities"].get("urn:ietf:params:jmap:filenode").is_none(), "{session}");
+
+    let sam = "/dav/files/sam@sonoran.exchange/";
+    for (scopes, dav, read, write) in [("mail.read files.read", 207, true, false), ("mail.read mail.labels mail.compose files.read", 207, true, false), ("mail.read mail.labels mail.compose files.write", 207, true, true), ("mail.read files", 403, false, false)] {
+        let t = idp.token("user-sam", scopes);
+        let calls = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:filenode"], "methodCalls": [["FileNode/query", {"accountId": aid}, "0"], ["FileNode/set", {"accountId": aid}, "1"]]});
+        let r: Value = http.post(&url).bearer_auth(&t).json(&calls).send().await.unwrap().json().await.unwrap();
+        for (i, may) in [(0, read), (1, write)] {
+            assert_eq!(r["methodResponses"][i][0] != "error", may, "{scopes}: {r}");
+        }
+        let r = http.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), format!("{}{sam}", s.base)).bearer_auth(&t).header("Depth", "1").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), dav, "{scopes}");
+        let r = http.put(format!("{}{sam}a.txt", s.base)).bearer_auth(&t).body("hi").send().await.unwrap();
+        assert_eq!(r.status().is_success(), write, "{scopes}: {}", r.status());
+        // They're for files alone.
+        let r = http.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), format!("{}/dav/calendars/sam@sonoran.exchange/", s.base)).bearer_auth(&t).header("Depth", "0").send().await.unwrap();
+        assert_eq!(r.status(), 403, "{scopes}");
+    }
+    // Apps ask for all the metadata lists, which the provider may not know.
+    let m: Value = http.get(format!("{}/.well-known/oauth-protected-resource", s.base)).send().await.unwrap().json().await.unwrap();
+    assert!(!m["scopes_supported"].to_string().contains("files"), "{m}");
 
     // Calendars and contacts over JMAP: each by its own scope, as over DAV.
     let person = s.state.db.account_by_email("sam@sonoran.exchange").await.unwrap().unwrap();
@@ -1260,7 +1285,7 @@ async fn sign_in_hints() {
         ("GET", "/jmap/eventsource"),
         ("GET", "/jmap/ws"),
     ];
-    // No scope of the provider's covers files.
+    // Files have scopes of their own, which are named.
     let files = [
         ("PROPFIND", "/dav/files/"),
         ("GET", "/dav/files/sam@sonoran.exchange/a.txt"),
@@ -1290,10 +1315,12 @@ async fn sign_in_hints() {
         assert!(c[c.len() - 1].starts_with("DPoP algs="), "{path}: {c:?}");
     }
     for (m, path) in files {
-        for r in [ask(m, path), ask(m, path).bearer_auth(idp.token("nobody", "calendar.read"))] {
+        for (r, error) in [(ask(m, path), ""), (ask(m, path).bearer_auth(idp.token("nobody", "calendar.read")), ", error=\"invalid_token\"")] {
             let r = r.send().await.unwrap();
             assert_eq!(r.status(), 401, "{path}");
-            assert_eq!(challenges(&r), [basic], "{path}");
+            let c = challenges(&r);
+            assert_eq!(c[..2], [basic.to_string(), format!("Bearer {metadata}{error}, scope=\"files.read files.write\"")], "{path}");
+            assert!(c.len() == 3 && c[2].starts_with("DPoP algs="), "{path}: {c:?}");
         }
     }
     // Where a browser wasn't asked for a password, it still isn't.
@@ -1330,11 +1357,125 @@ async fn sign_in_hints() {
     // The provider's tokens aren't accepted: Basic alone.
     set.auth.oidc.access_tokens = false;
     s.state.save_settings(set).await.unwrap();
-    for (m, path) in taken {
+    for (m, path) in taken.into_iter().chain(files) {
         assert_eq!(challenges(&ask(m, path).send().await.unwrap()), [basic], "{path}");
     }
     assert_eq!(get("").await.unwrap().status(), 404);
     assert_eq!(get("/dav").await.unwrap().status(), 404);
+}
+
+/// The 401 to a request without credentials, and the metadata it points to.
+async fn metadata_for(http: &reqwest::Client, method: &str, url: &str) -> (String, Value) {
+    let r = http.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url).send().await.unwrap();
+    assert_eq!(r.status(), 401, "{url}");
+    let bearer = challenges(&r).into_iter().find(|c| c.starts_with("Bearer ")).unwrap();
+    let at = bearer.split("resource_metadata=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let m = http.get(&at).send().await.unwrap().json().await.unwrap();
+    (at, m)
+}
+
+/// RFC 9728 §3.3 read strictly: the metadata names the address asked, and a
+/// token for that address works there and nowhere else.
+#[tokio::test]
+async fn endpoints_as_resources_of_their_own() {
+    use picacho_server::auth::{login_service, Service};
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    let http = reqwest::Client::new();
+    let r = http.post(format!("{}/api/v1/accounts", s.base)).bearer_auth(&s.admin).json(&json!({"email": "sam@sonoran.exchange", "display_name": "Sam", "oidc_subject": "user-sam"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let now = picacho_server::time::Utc::now().timestamp();
+    let everything = "mail.read mail.labels mail.compose mail.send mail.settings calendar.write contacts.write files.write";
+    let token = |aud: Value| idp.sign(json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"}), json!({"iss": idp.issuer, "aud": aud, "sub": "user-sam", "scope": everything, "iat": now, "exp": now + 600}));
+    let ask = |method: &str, path: &str, token: &str| http.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), format!("{}{path}", s.base)).header("depth", "0").bearer_auth(token).send();
+    let endpoints = [("PROPFIND", "/dav/"), ("PROPFIND", "/dav"), ("PROPFIND", "/dav/files/"), ("GET", "/.well-known/jmap"), ("GET", "/jmap/session")];
+
+    let mut set = (*s.state.settings()).clone();
+    set.auth.oidc.resource = s.base.clone();
+    s.state.save_settings(set.clone()).await.unwrap();
+    // Off, as before: one resource, and no other audience.
+    for (method, path) in endpoints {
+        let url = format!("{}{path}", s.base);
+        assert_eq!(metadata_for(&http, method, &url).await.1["resource"], s.base.as_str(), "{path}");
+        assert_eq!(ask(method, path, &token(json!(url))).await.unwrap().status(), 401, "{path}");
+    }
+    s.state.limiter.success("127.0.0.1".parse().unwrap());
+
+    set.auth.oidc.endpoint_resources = true;
+    set.validate().unwrap();
+    s.state.save_settings(set.clone()).await.unwrap();
+    for (method, path) in endpoints {
+        let url = format!("{}{path}", s.base);
+        let (at, m) = metadata_for(&http, method, &url).await;
+        assert_eq!(at, format!("{}/.well-known/oauth-protected-resource{path}", s.base));
+        assert_eq!(m["resource"], url.as_str());
+        assert_eq!(m["authorization_servers"], json!([idp.issuer]));
+        assert!(ask(method, path, &token(json!(url))).await.unwrap().status().is_success(), "{path}");
+    }
+    let scopes = async |path: &str| http.get(format!("{}/.well-known/oauth-protected-resource{path}", s.base)).send().await.unwrap().json::<Value>().await.unwrap()["scopes_supported"].clone();
+    assert_eq!(scopes("/dav/").await, json!(["contacts.read", "contacts.write", "calendar.read", "calendar.write"]));
+    assert_eq!(scopes("/dav/files/").await, json!(["files.read", "files.write"]));
+
+    // Each opens its own endpoint, whatever its scopes.
+    let (dav, files, jmap) = (token(json!(format!("{}/dav/", s.base))), token(json!([format!("{}/dav/files/", s.base)])), token(json!(format!("{}/jmap/session", s.base))));
+    let calendars = "/dav/calendars/sam@sonoran.exchange/";
+    let status = async |method: &str, path: &str, token: &str| ask(method, path, token).await.unwrap().status().as_u16();
+    assert_eq!(status("PROPFIND", calendars, &dav).await, 207);
+    assert_ne!(status("PROPFIND", calendars, &files).await, 207);
+    assert_eq!(status("PROPFIND", "/dav/files/sam@sonoran.exchange/", &files).await, 207);
+    let echo = json!({"using": ["urn:ietf:params:jmap:core"], "methodCalls": [["Core/echo", {}, "0"]]});
+    assert_eq!(http.post(format!("{}/jmap/api", s.base)).bearer_auth(&jmap).json(&echo).send().await.unwrap().status(), 200);
+    assert_eq!(status("PROPFIND", "/dav/", &jmap).await, 403);
+    for t in [&dav, &files] {
+        assert_eq!(status("GET", "/jmap/session", t).await, 403);
+    }
+    for t in [&dav, &files, &jmap] {
+        assert_eq!(status("GET", "/v1/mail/labels", t).await, 403);
+        assert_eq!(status("GET", "/api/v1/me/vacation", t).await, 403);
+        for svc in [Service::Imap, Service::Smtp, Service::Sieve] {
+            assert!(login_service(&s.state, "sam@sonoran.exchange", t, "127.0.0.1".parse().unwrap(), svc).await.is_err(), "{svc:?}");
+        }
+    }
+    s.state.limiter.success("127.0.0.1".parse().unwrap());
+    // One for the whole server too is held to nothing.
+    let both = token(json!([s.base, format!("{}/dav/", s.base)]));
+    assert_eq!((status("GET", "/v1/mail/labels", &both).await, status("GET", "/jmap/session", &both).await), (200, 200));
+
+    // Below an endpoint, the whole server's as before.
+    assert_eq!(metadata_for(&http, "PROPFIND", &format!("{}{calendars}", s.base)).await.1["resource"], s.base.as_str());
+    let get = |path: &str| http.get(format!("{}/.well-known/oauth-protected-resource{path}", s.base));
+    for path in ["/dav/calendars", "/jmap", "/jmap/api", "/dav//"] {
+        assert_eq!(get(path).send().await.unwrap().status(), 404, "{path}");
+    }
+    // A Host header makes nothing a resource here.
+    assert_eq!(get("/dav/").header("host", "evil.example").send().await.unwrap().status(), 404);
+    let theirs = token(json!("http://evil.example/dav/"));
+    let r = http.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), format!("{}/dav/", s.base)).header("host", "evil.example").bearer_auth(&theirs).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(challenges(&r).iter().any(|c| c.contains("resource_metadata=\"http://evil.example/.well-known/oauth-protected-resource\"")), "{:?}", challenges(&r));
+
+    // Off again: a token that was just taken isn't any more.
+    set.auth.oidc.endpoint_resources = false;
+    s.state.save_settings(set.clone()).await.unwrap();
+    assert_eq!(status("PROPFIND", "/dav/", &dav).await, 401);
+    assert_eq!(get("/dav/").send().await.unwrap().status(), 404);
+
+    set.auth.oidc.endpoint_resources = true;
+    set.auth.oidc.resource = "urn:example:mail".into();
+    assert!(set.validate().is_err());
+
+    // Nor where apps reach this server somewhere else than the resource says.
+    let s = start_with(&idp, |c| c.web.public_url = Some("https://other.example".into())).await;
+    let mut set = (*s.state.settings()).clone();
+    set.auth.oidc.endpoint_resources = true;
+    s.state.save_settings(set).await.unwrap();
+    assert_eq!(http.get(format!("{}/.well-known/oauth-protected-resource/dav/", s.base)).send().await.unwrap().status(), 404);
+    s.state.db.create_account("sam@sonoran.exchange", s.state.db.domain_by_name("sonoran.exchange").await.unwrap().unwrap().id, "!", "Sam", "user", 0).await.unwrap();
+    let id = s.state.db.account_by_email("sam@sonoran.exchange").await.unwrap().unwrap().id;
+    s.state.db.set_oidc_sub(id, &format!("{}|user-sam", idp.issuer)).await.unwrap();
+    let to = |aud: String| http.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), format!("{}/dav/", s.base)).header("depth", "0").bearer_auth(token(json!(aud))).send();
+    assert_eq!(to(format!("{RESOURCE}/dav/")).await.unwrap().status(), 401);
+    assert_eq!(to(RESOURCE.into()).await.unwrap().status(), 207);
 }
 
 #[tokio::test]

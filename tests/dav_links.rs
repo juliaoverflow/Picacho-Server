@@ -24,6 +24,18 @@ async fn server(public_links: bool) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
+    // `PICACHO_TEST_POSTGRES=postgres://user@host:port` runs these tests on
+    // PostgreSQL instead of SQLite, each in a database of its own.
+    if let Ok(admin) = std::env::var("PICACHO_TEST_POSTGRES") {
+        use sqlx::Connection;
+        let admin = admin.trim_end_matches('/');
+        let name = format!("picacho_test_{}", uuid::Uuid::new_v4().simple());
+        let mut conn = sqlx::PgConnection::connect(&format!("{admin}/postgres")).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut conn).await.unwrap();
+        cfg.storage.database.kind = picacho_server::config::DatabaseKind::Postgres;
+        cfg.storage.database.url = Some(format!("{admin}/{name}"));
+        cfg.storage.database.max_connections = 4;
+    }
     let state = AppState::new(cfg).await.unwrap();
     let mut s = (*state.settings()).clone();
     s.server.setup_complete = true;
@@ -285,14 +297,14 @@ async fn links_refuse_what_they_cant_be() {
     assert_eq!(wrong.status, 401);
     assert_eq!(send(&s, Auth::None, "GET", &format!("{SHARES}?format=json"), &[("ocs-apirequest", "true")], vec![]).await.status, 401);
 
-    // Only read-only links without passwords, to files that are there.
+    // Only read-only links, to files that are there.
     let with = |k: &'static str, v: &str| {
         let mut f = base();
         f.retain(|(x, _)| *x != k);
         f.push((k, v.to_string()));
         f
     };
-    assert_eq!(fail_message(&make(with("password", "s3cret")).await, 400).await, "Links with passwords aren't supported here");
+    assert_eq!(fail_message(&make(with("password", &"p".repeat(1025))).await, 400).await, "The password is too long");
     assert_eq!(fail_message(&make(with("permissions", "15")).await, 400).await, "Only read-only links can be made here");
     assert_eq!(fail_message(&make(with("publicUpload", "true")).await, 400).await, "Only read-only links can be made here");
     assert_eq!(fail_message(&make(with("shareType", "0")).await, 400).await, "Only public links (shareType 3) can be made here");
@@ -427,4 +439,199 @@ async fn link_settings_are_checked() {
     assert!(v.validate().is_err());
     v.dav.link_default_days = 10;
     assert!(v.validate().is_ok());
+}
+
+#[tokio::test]
+async fn passwords_keep_links_shut() {
+    let s = server(true).await;
+    assert_eq!(dav(&s, BOB, "MKCOL", &format!("/dav/files/{BOB}/Mail"), &[], b"").await.status, 201);
+    assert_eq!(dav(&s, BOB, "PUT", &format!("/dav/files/{BOB}/Mail/secret plans.zip"), &[], b"plans").await.status, 201);
+    let made = ocs(&s, Auth::Basic(BOB), "POST", SHARES, &[("path", "/Mail/secret plans.zip"), ("shareType", "3"), ("password", "open sesame")]).await;
+    assert_eq!(made.status, 200, "{}", made.text());
+    let d = made.json()["ocs"]["data"].clone();
+    let (url, id) = (d["url"].as_str().unwrap().to_string(), d["id"].as_str().unwrap().to_string());
+    // Told it has one, never which, nor its hash.
+    assert!(d["password"].is_string() && d["share_with"].is_string());
+    let hash: String = sqlx::query_scalar("SELECT password_hash FROM dav_links").fetch_one(&s.state.db.pool).await.unwrap();
+    assert!(hash.starts_with("$argon2"));
+    assert!(!made.text().contains("sesame") && !made.text().contains("argon2"));
+    let get = |headers: Vec<(&'static str, String)>| {
+        let (s, url) = (&s, &url);
+        async move {
+            let h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            send(s, Auth::None, "GET", url, &h, vec![]).await
+        }
+    };
+    let basic = |p: &str| {
+        use base64::Engine;
+        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("anyone:{p}")))
+    };
+
+    // An app is asked with Basic, a browser with a page; neither learns the name.
+    let a = get(vec![]).await;
+    assert_eq!((a.status, a.header("www-authenticate").starts_with("Basic ")), (401, true));
+    assert!(!a.text().contains("plans"));
+    let b = get(vec![("accept", "text/html,*/*".into())]).await;
+    assert_eq!((b.status, b.header("content-type")), (403, "text/html; charset=utf-8"));
+    assert!(b.text().contains("type=\"password\"") && !b.text().contains("plans") && !b.headers.contains_key("www-authenticate"));
+    assert!(b.header("content-security-policy").contains("form-action 'self'"));
+    assert_eq!(send(&s, Auth::None, "HEAD", &url, &[], vec![]).await.status, 401);
+    assert_eq!(send(&s, Auth::None, "GET", &format!("{url}/download"), &[("range", "bytes=0-1")], vec![]).await.status, 401);
+    // The owner's own password isn't the link's.
+    assert_eq!(get(vec![("authorization", basic(PW))]).await.status, 401);
+    let g = get(vec![("authorization", basic("open sesame"))]).await;
+    assert_eq!((g.status, g.body.as_slice()), (200, b"plans".as_slice()));
+
+    // The form: back to the same address with a cookie of that link's.
+    let browser = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let form = |p: &str| browser.post(&url).header("accept", "text/html").header("content-type", "application/x-www-form-urlencoded").body(format!("password={}", p.replace(' ', "+"))).send();
+    let wrong = form("open").await.unwrap();
+    assert_eq!(wrong.status(), 403);
+    assert!(!wrong.headers().contains_key("set-cookie") && wrong.text().await.unwrap().contains("Wrong password."));
+    let right = form("open sesame").await.unwrap();
+    assert_eq!(right.status(), 303);
+    let to = right.headers()["location"].to_str().unwrap().to_string();
+    assert!(url.ends_with(&to) && to.starts_with("/s/"), "{to}");
+    let cookie = right.headers()["set-cookie"].to_str().unwrap().to_string();
+    assert!(cookie.contains(&format!("Path={to};")) && cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"), "{cookie}");
+    let cookie = cookie.split(';').next().unwrap().to_string();
+    assert_eq!(get(vec![("cookie", cookie.clone())]).await.body, b"plans");
+
+    // Another password ends it; none opens the link; POST is only for passwords.
+    let put = |p: &'static str| {
+        let (s, id) = (&s, &id);
+        async move { assert_eq!(ocs(s, Auth::Basic(BOB), "PUT", &format!("{SHARES}/{id}"), &[("password", p)]).await.status, 200) }
+    };
+    put("changed").await;
+    assert_eq!(get(vec![("cookie", cookie.clone())]).await.status, 401);
+    assert_eq!(get(vec![("authorization", basic("open sesame"))]).await.status, 401);
+    assert_eq!(get(vec![("authorization", basic("changed"))]).await.status, 200);
+    // Changing something else leaves it.
+    assert_eq!(ocs(&s, Auth::Basic(BOB), "PUT", &format!("{SHARES}/{id}"), &[("label", "x")]).await.status, 200);
+    assert_eq!(get(vec![]).await.status, 401);
+    put("").await;
+    assert_eq!(get(vec![]).await.status, 200);
+    assert_eq!(send(&s, Auth::None, "POST", &url, &[("content-type", "application/x-www-form-urlencoded")], b"password=x".to_vec()).await.status, 405);
+
+    // Guesses are counted as failed sign-ins are, right ones between them or not.
+    put("last").await;
+    set(&s, |v| {
+        v.security.max_auth_failures = 4;
+        v.security.allowlist.clear();
+    })
+    .await;
+    s.state.limiter.success("127.0.0.1".parse().unwrap());
+    for _ in 0..3 {
+        assert_eq!(get(vec![("authorization", basic("guess"))]).await.status, 401);
+        assert_eq!(get(vec![("authorization", basic("last"))]).await.status, 200);
+    }
+    assert_eq!(get(vec![("authorization", basic("guess"))]).await.status, 401);
+    assert_eq!(get(vec![("authorization", basic("last"))]).await.status, 429);
+}
+
+#[tokio::test]
+async fn folder_links_show_the_folder_and_nothing_else() {
+    let s = server(true).await;
+    let root = format!("/dav/files/{BOB}");
+    for f in ["Trip", "Trip/Day 1", "Trip/Day 1/deep", "Trips"] {
+        assert_eq!(dav(&s, BOB, "MKCOL", &format!("{root}/{}", f.replace(' ', "%20")), &[], b"").await.status, 201, "{f}");
+    }
+    for (f, data) in [("private.txt", "private"), ("Trips/other.txt", "other"), ("Trip/%3Cb%3E%26.txt", "odd"), ("Trip/Day%201/a.txt", "aaaa"), ("Trip/Day%201/deep/b.txt", "bb")] {
+        assert_eq!(dav(&s, BOB, "PUT", &format!("{root}/{f}"), &[("content-type", "text/plain")], data.as_bytes()).await.status, 201, "{f}");
+    }
+    let make = || ocs(&s, Auth::Basic(BOB), "POST", SHARES, &[("path", "/Trip"), ("shareType", "3")]);
+    // Off unless turned on.
+    assert_eq!(fail_message(&make().await, 400).await, "Only files can be shared by link here, not folders");
+    set(&s, |v| v.dav.public_folder_links = true).await;
+    let a = make().await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    let d = a.json()["ocs"]["data"].clone();
+    assert_eq!((&d["item_type"], &d["mimetype"], &d["path"]), (&Value::from("folder"), &Value::from("httpd/unix-directory"), &Value::from("/Trip")));
+    let url = d["url"].as_str().unwrap().to_string();
+    let get = |more: &str| {
+        let (s, u) = (&s, format!("{url}{more}"));
+        async move { send(s, Auth::None, "GET", &u, &[], vec![]).await }
+    };
+    assert_eq!(fail_message(&ocs(&s, Auth::Basic(BOB), "POST", SHARES, &[("path", "/"), ("shareType", "3")]).await, 404).await, "Wrong path, file/folder doesn't exist");
+    // Listed by its path.
+    let l = ocs(&s, Auth::Basic(BOB), "GET", &format!("{SHARES}?path=/Trip"), &[]).await.json();
+    assert_eq!(l["ocs"]["data"].as_array().unwrap().len(), 1);
+
+    let page = get("").await;
+    let text = page.text();
+    assert_eq!((page.status, page.header("content-type")), (200, "text/html; charset=utf-8"));
+    assert!(page.header("content-security-policy").starts_with("default-src 'none'"));
+    assert_eq!((page.header("cache-control"), page.header("x-robots-tag")), ("no-store", "noindex, nofollow"));
+    assert!(text.contains("Day 1/") && text.contains("&lt;b&gt;&amp;.txt") && !text.contains("<b>&"), "{text}");
+    assert!(!text.contains("private") && !text.contains("other") && !text.contains("deep") && !text.contains(">Up<"), "{text}");
+    let sub = get("?path=/Day+1").await.text();
+    assert!(sub.contains("a.txt") && sub.contains("deep/") && sub.contains(">Up<"), "{sub}");
+    let f = get("/download?path=/Day+1&files=a.txt").await;
+    assert_eq!((f.status, f.body.as_slice()), (200, b"aaaa".as_slice()));
+    assert!(f.header("content-disposition").starts_with("attachment; filename=\"a.txt\""));
+    assert_eq!(get("/download?files=%3Cb%3E%26.txt").await.body, b"odd");
+
+    // No way out.
+    for out in [
+        "?path=/..", "?path=..", "?path=/../Trips", "?path=/Day+1/../..", "?path=/nope", "?path=s", "/download?path=/..", "/download?path=/../Trips&files=other.txt",
+        "/download?files=../private.txt", "/download?files=..", "/download?files=Day+1/a.txt", "/download?path=%2F%2e%2e%2f&files=private.txt", "?path=/Day+1/a.txt",
+    ] {
+        let r = get(out).await;
+        assert_eq!(r.status, 404, "{out}: {}", r.text());
+    }
+
+    // Zips: all of it, or a folder in it.
+    let names = |a: &Answer| {
+        assert_eq!((a.status, a.header("content-type")), (200, "application/zip"));
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(a.body.clone())).unwrap();
+        (0..z.len())
+            .map(|i| {
+                let mut f = z.by_index(i).unwrap();
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut f, &mut text).unwrap();
+                (f.name().unwrap().to_string(), text)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let z = get("/download").await;
+    assert!(z.header("content-disposition").contains("Trip.zip"));
+    let all = names(&z);
+    assert_eq!(all.keys().collect::<Vec<_>>(), ["<b>&.txt", "Day 1/", "Day 1/a.txt", "Day 1/deep/", "Day 1/deep/b.txt"]);
+    assert_eq!((all["Day 1/a.txt"].as_str(), all["Day 1/deep/b.txt"].as_str()), ("aaaa", "bb"));
+    assert_eq!(names(&get("/download?files=Day+1").await).keys().collect::<Vec<_>>(), ["a.txt", "deep/", "deep/b.txt"]);
+    // Too large: said before anything is sent.
+    sqlx::query("UPDATE dav_nodes SET size = 5000000000 WHERE path = 'files/Trip/Day 1/a.txt'").execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(get("/download").await.status, 413);
+    sqlx::query("UPDATE dav_nodes SET size = 4 WHERE path = 'files/Trip/Day 1/a.txt'").execute(&s.state.db.pool).await.unwrap();
+
+    // It follows the folder, stops with the setting, and goes with the folder.
+    let to = format!("{root}/Moved");
+    assert_eq!(dav(&s, BOB, "MOVE", &format!("{root}/Trip"), &[("destination", &to)], b"").await.status, 201);
+    assert_eq!(get("/download?path=/Day+1&files=a.txt").await.body, b"aaaa");
+    set(&s, |v| v.dav.public_folder_links = false).await;
+    assert_eq!((get("").await.status, get("/download").await.status), (404, 404));
+    set(&s, |v| v.dav.public_folder_links = true).await;
+    assert_eq!(s.state.db.dav_links_prune(None).await.unwrap(), 0);
+    // A password holds for all of it.
+    let id = d["id"].as_str().unwrap();
+    assert_eq!(ocs(&s, Auth::Basic(BOB), "PUT", &format!("{SHARES}/{id}"), &[("password", "pw")]).await.status, 200);
+    for more in ["", "?path=/Day+1", "/download", "/download?path=/Day+1&files=a.txt", "?path=/nope"] {
+        assert_eq!(get(more).await.status, 401, "{more}");
+    }
+    assert_eq!(dav(&s, BOB, "DELETE", &to, &[], b"").await.status, 204);
+    assert_eq!(get("").await.status, 404);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dav_links").fetch_one(&s.state.db.pool).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+/// A database from before links had passwords.
+#[tokio::test]
+async fn old_links_keep_working() {
+    let s = server(true).await;
+    assert_eq!(dav(&s, BOB, "MKCOL", &format!("/dav/files/{BOB}/Mail"), &[], b"").await.status, 201);
+    let (url, _) = shared(&s, "/Mail/a.zip", b"old").await;
+    sqlx::query("ALTER TABLE dav_links DROP COLUMN password_hash").execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(send(&s, Auth::None, "GET", &url, &[], vec![]).await.status, 500);
+    picacho_server::dbx::migrate(&s.state.db, false).await.unwrap();
+    assert_eq!(send(&s, Auth::None, "GET", &url, &[], vec![]).await.body, b"old");
 }

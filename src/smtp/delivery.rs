@@ -148,7 +148,7 @@ async fn add_destinations(state: &State, dests: &str, out: &mut BTreeSet<Target>
 
 // ---------------------------------------------------------------- SRS
 
-async fn srs_secret(state: &State) -> Vec<u8> {
+pub(crate) async fn srs_secret(state: &State) -> Vec<u8> {
     if let Ok(Some(s)) = state.db.get_setting("srs_secret").await {
         if let Ok(b) = hex::decode(s) {
             return b;

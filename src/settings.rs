@@ -15,6 +15,7 @@ pub struct LiveSettings {
     pub security: SecuritySettings,
     pub limits: LimitSettings,
     pub imap: ImapSettings,
+    pub sieve: SieveSettings,
     pub delivery: DeliverySettings,
     pub auth: AuthSettings,
     pub branding: Branding,
@@ -33,6 +34,19 @@ pub struct ImapSettings {
     /// then refuses APPEND, COPY, MOVE and REPLACE, so apps that snooze by
     /// moving mail there stop working over IMAP.
     pub snooze: bool,
+    /// CREATE gives a new folder its parent's ACL (RFC 4314 §4), so it's
+    /// shared with the same people. Not in zero-access accounts. Folders made
+    /// in someone else's account always get it.
+    pub create_inherits_acl: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SieveSettings {
+    /// `foreverypart` starts with the message itself, then its parts, as in
+    /// Dovecot. RFC 5703 §3 leaves it open, and scripts written for one way
+    /// can do harm the other way: `replace` there replaces all of it.
+    pub foreverypart_message: bool,
 }
 
 /// The contact directory: a read-only address book (`addressbooks/<me>/directory/`)
@@ -222,6 +236,11 @@ impl Default for GreylistSettings {
 pub struct ReportSettings {
     /// Send DMARC aggregate reports to domains that ask for them (rua).
     pub send_dmarc: bool,
+    /// Send DMARC failure reports (RFC 9991) to domains that ask for them
+    /// (ruf): one for each kind of failure, without the message's content or
+    /// recipients (src/reports/failures.rs). The contact's domain needs a
+    /// DKIM key.
+    pub send_dmarc_failures: bool,
     /// Send SMTP TLS reports (RFC 8460) to domains that ask for them.
     pub send_tls: bool,
     /// Parse DMARC/TLS reports arriving at these local addresses and keep
@@ -328,11 +347,32 @@ pub struct DavSettings {
     /// Let people share their calendars and address books with each other
     /// (WebDAV ACL, RFC 3744; JMAP shareWith).
     pub sharing: bool,
+    /// Turn new shares made through the ACL method or JMAP shareWith into
+    /// invitations (src/dav/invites.rs), so nothing is shared with someone
+    /// before they accept. Not for folders, which have no invitations. Off
+    /// by default: only apps that read WebDAV notifications show them.
+    pub ask_before_sharing: bool,
+    /// Let calendar delegates who may write also make, delete and share the
+    /// owner's calendars (src/dav/manage.rs). Off by default: it's more than
+    /// owners gave them when they were chosen.
+    pub delegates_manage_calendars: bool,
+    /// Show what zero-access accounts share with each other over CalDAV and
+    /// CardDAV too, while both use Open mode (src/za_dav_shares.rs). Off by
+    /// default: the shared folder key is then open here during the requests
+    /// of the person it's shared with, the owner's apps connected or not.
+    pub zero_access_sharing: bool,
     /// Let people make public, read-only, expiring links to their WebDAV
     /// files (`/s/<token>`, made through the Nextcloud-compatible OCS share
     /// API; src/dav/links.rs). Off by default: links reach files without
     /// signing in. Turning it off stops every existing link at once.
     pub public_links: bool,
+    /// Let those links be to folders too (listing, downloads, zip). Off by
+    /// default: such a link also shows what's put in the folder later.
+    /// Turning it off stops the folder links there are.
+    pub public_folder_links: bool,
+    /// Let people share folders of their files with each other (WebDAV ACL;
+    /// JMAP FileNode shareWith). Off by default; needs `sharing` too.
+    pub file_sharing: bool,
     /// Days a link works when its maker doesn't say.
     pub link_default_days: u32,
     /// The most days ahead a link may expire (every link expires).
@@ -350,7 +390,12 @@ impl Default for DavSettings {
             free_busy_lookup: true,
             server_scheduling: false,
             sharing: true,
+            ask_before_sharing: false,
+            delegates_manage_calendars: false,
+            zero_access_sharing: false,
             public_links: false,
+            public_folder_links: false,
+            file_sharing: false,
             link_default_days: 7,
             link_max_days: 30,
         }
@@ -595,6 +640,11 @@ pub struct OidcSettings {
     /// This server's resource identifier (RFC 8707): tokens must carry it in
     /// `aud`. Apps request it with `resource=`.
     pub resource: String,
+    /// `/dav/`, `/dav/files/`, `/.well-known/jmap` and `/jmap/session` name
+    /// themselves in their metadata, at `resource`'s origin, and tokens for
+    /// them are taken there. For apps that want the exact address (RFC 9728
+    /// §3.3); the provider has to know these resources too.
+    pub endpoint_resources: bool,
     /// DPoP proofs must carry this server's nonce (RFC 9449 §9), so one made
     /// ahead of time is no use later. Apps that can't would be locked out.
     pub dpop_nonce: bool,
@@ -622,6 +672,7 @@ impl Default for OidcSettings {
             require_verified_email: true,
             access_tokens: false,
             resource: String::new(),
+            endpoint_resources: false,
             dpop_nonce: false,
         }
     }
@@ -733,6 +784,12 @@ pub struct SecuritySettings {
     /// Addresses here whose mail, sent signed in, is marked `$istrusted`
     /// for its recipients here (RFC 9979 §7.4).
     pub trusted_senders: Vec<String>,
+    /// Check S/MIME signers' certificates for revocation, by the CRLs they
+    /// name (src/revocation.rs). Off by default: fetching those tells the
+    /// authority that this server got mail from one of its customers.
+    pub smime_revocation: bool,
+    /// Fail signatures whose certificates can't be checked.
+    pub smime_revocation_required: bool,
 }
 
 impl Default for SecuritySettings {
@@ -754,6 +811,8 @@ impl Default for SecuritySettings {
             scram: "auto".into(),
             no_soliciting: vec![],
             trusted_senders: vec![],
+            smime_revocation: false,
+            smime_revocation_required: false,
         }
     }
 }
@@ -1074,6 +1133,10 @@ impl LiveSettings {
             }
             if url::Url::parse(o.resource.trim()).is_err() {
                 return Err("Set this server's resource identifier (an absolute URL) to accept access tokens.".into());
+            }
+            let resource = o.resource.trim();
+            if o.endpoint_resources && !(resource.starts_with("https://") || is_local_http(resource)) {
+                return Err("Metadata for each address needs an https:// resource identifier.".into());
             }
         }
         let local = self.delivery.cfbl_local_part.trim();

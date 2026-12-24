@@ -70,7 +70,9 @@
     if (rec.name.includes('._domainkey.')) return rec.value.includes('k=ed25519') ? check.dkim_ed25519 : check.dkim;
     if (rec.name.startsWith('_dmarc.')) return check.dmarc;
     if (rec.name.includes('._bimi.')) return check.bimi;
-    if (t === 'TXT') return check.spf;
+    if (rec.name === `ua-auto-config.${detail.name}`) return check.pacc?.host;
+    if (rec.name === `_ua-auto-config.${detail.name}`) return check.pacc?.record;
+    if (t === 'TXT' && rec.value.startsWith('v=spf1')) return check.spf;
     return null;
   }
 
@@ -257,7 +259,8 @@
                   <span class="mono small name">{r.name}</span>
                   <span class="spacer"></span>
                   {#if st}
-                    {#if st.optional && !st.found}<span class="chip">Optional</span>
+                    {#if st.error}<span class="chip warning">Not checked</span>
+                    {:else if st.optional && !st.found}<span class="chip">Optional</span>
                     {:else if st.ok}<span class="chip accent"><Icon name="check" size={12} stroke={2.6} /> Found</span>
                     {:else if st.found && (Array.isArray(st.found) ? st.found.length : true)}<span class="chip warning">Different</span>
                     {:else}<span class="chip danger">Missing</span>{/if}
@@ -265,6 +268,7 @@
                 </div>
                 <div class="rec-val"><code>{r.value}</code><Copy value={r.zone_value ?? r.value} /></div>
                 <div class="hint">{r.purpose}</div>
+                {#if st?.error}<div class="hint">{st.error}</div>{/if}
                 {#if st?.issues?.length}{#each st.issues as issue}<div class="hint">{issue}</div>{/each}{/if}
               </div>
             {/each}

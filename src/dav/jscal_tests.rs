@@ -910,3 +910,17 @@ fn vtimezones_change_on_the_hour() {
     // The last year there is ends too.
     assert!(vtimezone("America/New_York", 9999).is_some() && vtimezone("America/New_York", 10_000).is_none());
 }
+
+/// SKIP needs an RSCALE in iCalendar (RFC 7529 4.1), and JSCalendar's
+/// defaults to the Gregorian one.
+#[test]
+fn skipped_dates_in_the_gregorian_calendar() {
+    let rule = json!({"@type": "RecurrenceRule", "frequency": "monthly", "skip": "backward"});
+    let text = rrule_of(&rule, None).unwrap();
+    assert_eq!(text, "RSCALE=GREGORIAN;FREQ=MONTHLY;SKIP=BACKWARD");
+    let back = rule_of(&text, None).unwrap();
+    assert_eq!((&back["rscale"], &back["skip"]), (&json!("gregorian"), &json!("backward")));
+    assert_eq!(rrule_of(&back, None).unwrap(), text);
+    assert_eq!(rrule_of(&json!({"frequency": "monthly", "rscale": "gregorian", "skip": "omit"}), None).unwrap(), "FREQ=MONTHLY");
+    assert_eq!(rrule_of(&json!({"frequency": "yearly", "rscale": "hebrew", "skip": "forward"}), None).unwrap(), "RSCALE=HEBREW;FREQ=YEARLY;SKIP=FORWARD");
+}

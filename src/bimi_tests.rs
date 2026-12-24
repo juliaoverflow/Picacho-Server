@@ -244,6 +244,40 @@ fn certificates_are_fetched_from_the_public_internet_only() {
     assert!(!private_literal(&url::Url::parse("https://example.com/").unwrap()));
 }
 
+/// draft-fetch-validation-vmc-wchuang §5.1.
+#[tokio::test]
+async fn revoked_mark_certificates_are_refused() {
+    use crate::revocation::tests::{Authority, LEAF};
+    use rcgen::{CustomExtension, ExtendedKeyUsagePurpose, KeyPair, SanType};
+    let a = Authority::new("mark");
+    let anchors = vec![webpki::anchor_from_trusted_cert(a.root.der()).unwrap().to_owned()];
+    // Each has a key of its own, so what was found of one isn't used for another.
+    let issue = |listed: bool| {
+        let mut p = a.params();
+        p.subject_alt_names = vec![SanType::DnsName("example.com".try_into().unwrap())];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::Other(vec![1, 3, 6, 1, 5, 5, 7, 3, 31])];
+        p.custom_extensions = vec![CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 12], b"\x16\x1adata:image/svg+xml;base64,".to_vec())];
+        if !listed {
+            p.crl_distribution_points.clear();
+        }
+        let leaf = p.signed_by(&KeyPair::generate().unwrap(), &a.issuing).unwrap();
+        format!("{}{}", leaf.pem(), a.issuing.pem()).into_bytes()
+    };
+    let check = |pem: Vec<u8>, domain: &'static str| {
+        let anchors = anchors.clone();
+        async move { check_chain(&pem, &[domain], &anchors).await }
+    };
+    a.publish(&[], &[1]);
+    assert!(matches!(check(issue(true), "example.com").await, CertCheck::Valid(_)));
+    assert!(matches!(check(issue(true), "other.example").await, CertCheck::Invalid(e) if e.contains("another domain")));
+    assert!(matches!(check(issue(false), "example.com").await, CertCheck::Invalid(e) if e.contains("where to check")));
+    a.publish(&[], &[LEAF]);
+    assert!(matches!(check(issue(true), "example.com").await, CertCheck::Invalid(e) if e.contains("revoked")));
+    // A list out of reach is no pass.
+    crate::revocation::preload(&a.address(), vec![]);
+    assert!(matches!(check(issue(true), "example.com").await, CertCheck::Unavailable(_)));
+}
+
 #[test]
 fn the_certificate_cache_is_bounded() {
     for i in 0..(CACHE_ENTRIES + 10) {

@@ -2,7 +2,8 @@
 //! keeps every right; each grant gives another principal CalDAV's
 //! `read-free-busy` (RFC 4791 6.1.1), `read`, or `read` and `write` on one
 //! calendar or address book. The ACL method replaces a collection's grants
-//! (only the owner may: `grant-only`, `no-invert`, principals by URL).
+//! (only the owner may, or a delegate who runs their calendars, manage.rs:
+//! `grant-only`, `no-invert`, principals by URL).
 //!
 //! Shared collections are reached at their owner's URLs. A person they're
 //! shared with finds them through their own `calendar-home-set` and
@@ -23,6 +24,9 @@ use crate::xml::Element;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Access {
+    /// A folder on the way to a shared one: its name, and which way
+    /// (file_share.rs). Never a grant.
+    List,
     FreeBusy,
     Read,
     ReadWrite,
@@ -31,6 +35,7 @@ pub enum Access {
 impl Access {
     pub fn name(self) -> &'static str {
         match self {
+            Access::List => "list",
             Access::FreeBusy => "freebusy",
             Access::Read => "read",
             Access::ReadWrite => "readwrite",
@@ -47,6 +52,7 @@ impl Access {
     /// The privileges this access is reported as (current-user-privilege-set, acl).
     pub fn privileges(self) -> Vec<(&'static str, &'static str)> {
         match self {
+            Access::List => vec![(DAV, "read-current-user-privilege-set")],
             Access::FreeBusy => vec![(CALDAV, "read-free-busy")],
             Access::Read => vec![(DAV, "read"), (DAV, "read-current-user-privilege-set"), (CALDAV, "read-free-busy")],
             Access::ReadWrite => vec![
@@ -196,20 +202,24 @@ pub async fn access(state: &State, owner: &Principal, me: &Principal, path: &str
     if !state.settings().dav.sharing {
         return Ok(None);
     }
+    if file_share::in_files(path) {
+        return Ok(file_share::grants(state, owner.id, me.id).await?.reach(path));
+    }
     if !path.contains('/') {
         if !matches!(path, "calendars" | "addressbooks") {
             return Ok(None);
         }
         let any = state.db.dav_shared_with(me.id).await?.into_iter().any(|(n, o, a)| o == owner.id && n.section() == path && a >= Access::Read);
         let delegate = path == "calendars" && state.db.dav_proxy_access(owner.id, me.id).await?.is_some();
-        return Ok((any || delegate).then_some(Access::Read));
+        let sealed = !crate::za_dav_shares::collections_in(path).is_empty();
+        return Ok((any || delegate || sealed).then_some(Access::Read));
     }
     let Some(coll) = collection_of(path) else { return Ok(None) };
     let Some(n) = state.db.dav_node(owner.id, &coll).await? else { return Ok(None) };
     if !(n.is_calendar() || n.is_addressbook()) {
         return Ok(None);
     }
-    granted(state, &n, me.id).await
+    Ok(granted(state, &n, me.id).await?.max(crate::za_dav_shares::access(&n)))
 }
 
 /// What `who` may do in someone else's calendar or address book: its
@@ -224,11 +234,14 @@ pub async fn granted(state: &State, n: &Node, who: i64) -> Result<Option<Access>
 /// segments (1: the home, 2: the collection, 3+: a member).
 pub fn allowed(method: &str, path: &str, access: Access, body: &[u8]) -> bool {
     let depth = path.split('/').count();
-    let fb_report = || method == "REPORT" && String::from_utf8_lossy(body).contains("free-busy-query");
+    // The root element, which picks the report (report.rs): the name alone
+    // could stand in a comment of one that reads whole events.
+    let fb_report = || method == "REPORT" && crate::xml::parse(body).is_ok_and(|d| d.is(CALDAV, "free-busy-query"));
     if depth == 1 {
         return method == "PROPFIND";
     }
     match access {
+        Access::List => false,
         Access::FreeBusy => depth == 2 && (method == "PROPFIND" || fb_report()),
         Access::Read => matches!(method, "GET" | "HEAD" | "PROPFIND" | "REPORT"),
         Access::ReadWrite => {
@@ -253,6 +266,11 @@ pub async fn shared_homes(state: &State, me: &Principal, section: &str) -> Vec<S
             }
         }
     }
+    for o in crate::za_dav_shares::homes(state, me, section).await.unwrap_or_default() {
+        if !out.contains(&o.username) {
+            out.push(o.username);
+        }
+    }
     out
 }
 
@@ -262,7 +280,9 @@ pub async fn visible_in_home(state: &State, owner: i64, me: i64, section: &str) 
     if section == "calendars" && proxy::on(state) && matches!(state.db.dav_proxy_access(owner, me).await, Ok(Some(_))) {
         return state.db.dav_children(owner, section).await.unwrap_or_default().into_iter().filter(|c| c.is_calendar()).map(|c| c.id).collect();
     }
-    state.db.dav_shared_with(me).await.unwrap_or_default().into_iter().filter(|(n, o, a)| *o == owner && n.section() == section && *a >= Access::Read).map(|x| x.0.id).collect()
+    let mut ids: Vec<i64> = state.db.dav_shared_with(me).await.unwrap_or_default().into_iter().filter(|(n, o, a)| *o == owner && n.section() == section && *a >= Access::Read).map(|x| x.0.id).collect();
+    ids.extend(crate::za_dav_shares::collections_in(section));
+    ids
 }
 
 /// Whether `me` may see another principal's properties: one of them shares
@@ -278,7 +298,7 @@ pub async fn may_see(state: &State, me: &Principal, other: &Principal) -> bool {
 /// Whether one of them shares something with the other, or is the other's
 /// delegate.
 pub async fn shares_with(state: &State, me: &Principal, other: &Principal) -> bool {
-    if proxy::between(state, me.id, other.id).await {
+    if proxy::between(state, me.id, other.id).await || crate::za_dav_shares::between(state, me, other).await {
         return true;
     }
     state.db.dav_grants_by(me.id).await.unwrap_or_default().iter().any(|(_, g, _)| *g == other.id) || state.db.dav_shared_with(me.id).await.unwrap_or_default().iter().any(|(_, o, _)| *o == other.id)
@@ -305,14 +325,20 @@ pub async fn free_busy_owners(state: &State, me: i64) -> Vec<i64> {
     out
 }
 
-/// The ACL method (RFC 3744 8.1) on one's own calendar or address book.
+/// The ACL method (RFC 3744 8.1) on one's own calendar, address book or
+/// folder, or a calendar one runs as a delegate (manage.rs). Where people
+/// are asked first (`dav.ask_before_sharing`) it answers 202: the ACL says
+/// so once they accept.
 pub async fn acl_method(ctx: &Ctx, t: &Target, body: &[u8]) -> Result<Response> {
     let Target::Node(_, path) = t else { return Ok(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges")) };
-    if ctx.me.is_some() || !ctx.state.settings().dav.sharing {
+    if !ctx.state.settings().dav.sharing {
         return Ok(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges"));
     }
     let Some(n) = ctx.state.db.dav_node(ctx.principal.id, path).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
-    if !(n.is_calendar() || n.is_addressbook()) || super::directory::is_virtual(&n) {
+    if !manage::runs(ctx, &n).await {
+        return Ok(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges"));
+    }
+    if !(n.is_calendar() || n.is_addressbook() || file_share::shareable(&ctx.state, &n).await?) || super::directory::is_virtual(&n) {
         return Ok(precondition(StatusCode::FORBIDDEN, DAV, "no-ace-conflict"));
     }
     let doc = match crate::xml::parse(body) {
@@ -362,37 +388,46 @@ pub async fn acl_method(ctx: &Ctx, t: &Target, body: &[u8]) -> Result<Response> 
         want.push((who, a));
     }
     let old = ctx.state.db.dav_grants(n.id).await?;
-    for (g, a) in &old {
-        if !want.iter().any(|(p, _)| p.id == *g) {
-            ctx.state.db.dav_set_grant(n.id, *g, None).await?;
-            announce_share(&ctx.state, &ctx.principal, &n, *g, Some(*a), None).await;
-        }
+    let gone = old.iter().filter(|(g, _)| !want.iter().any(|(p, _)| p.id == *g)).map(|(g, _)| (*g, None));
+    let want: Vec<(i64, Option<Access>)> = gone.chain(want.iter().map(|(p, a)| (p.id, Some(*a)))).collect();
+    if raises_own(ctx.me(), &ctx.principal, &old, &want) {
+        return Ok(precondition(StatusCode::FORBIDDEN, DAV, "allowed-principal"));
     }
-    for (p, a) in &want {
-        let before = old.iter().find(|(g, _)| *g == p.id).map(|x| x.1);
-        if before != Some(*a) {
-            ctx.state.db.dav_set_grant(n.id, p.id, Some(*a)).await?;
-            announce_share(&ctx.state, &ctx.principal, &n, p.id, before, Some(*a)).await;
-        }
+    if want.iter().all(|(_, a)| a.is_none()) {
+        withdraw_all(&ctx.state, &n).await?;
     }
+    let asked = apply_grants(&ctx.state, ctx.me(), &ctx.principal, &n, &old, &want).await?;
     let _ = ctx.state.db.dav_change(n.id, "", false).await;
     jmap_change(&ctx.state, ctx.principal.id, &n, "u").await;
-    Ok(empty(StatusCode::OK))
+    Ok(empty(if asked { StatusCode::ACCEPTED } else { StatusCode::OK }))
 }
 
-/// A ShareNotification (RFC 9670 5) for the person a grant changed for.
-pub async fn announce_share(state: &State, owner: &Principal, n: &Node, grantee: i64, old: Option<Access>, new: Option<Access>) {
+/// A ShareNotification (RFC 9670 5) for the person a grant changed for;
+/// `by` changed it (the owner, or a delegate of theirs).
+pub async fn announce_share(state: &State, by: &Principal, owner: &Principal, n: &Node, grantee: i64, old: Option<Access>, new: Option<Access>) {
     let Ok(Some(g)) = state.db.dav_principal_by_id(grantee).await else { return };
     let Some(acc) = g.account_id else { return };
+    if file_share::in_files(&n.path) {
+        return file_share::announce(state, owner, n, acc, old, new).await;
+    }
     let cal = n.is_calendar();
     let none = || if cal { json!({"mayReadFreeBusy": false, "mayReadItems": false, "mayWriteAll": false, "mayWriteOwn": false, "mayUpdatePrivate": false, "mayRSVP": false, "mayShare": false, "mayDelete": false}) } else { json!({"mayRead": false, "mayWrite": false, "mayShare": false, "mayDelete": false}) };
+    let manages = cal && manage::manages(state, owner.id, grantee).await;
+    let rights = |a: Access| {
+        let mut r = a.jmap_rights(cal);
+        if manages && a == Access::ReadWrite {
+            r["mayShare"] = json!(true);
+            r["mayDelete"] = json!(true);
+        }
+        r
+    };
     let data = json!({
-        "changedBy": crate::jmap::notify::changed_by(&owner.display_name, &owner.email, owner.account_id),
+        "changedBy": crate::jmap::notify::changed_by(&by.display_name, &by.email, by.account_id),
         "objectType": if cal { "Calendar" } else { "AddressBook" },
         "objectAccountId": owner.account_id.map(|a| format!("a{a}")),
         "objectId": format!("{}{}", if cal { 'c' } else { 'b' }, n.id),
-        "oldRights": old.map(|a| a.jmap_rights(cal)).unwrap_or_else(none),
-        "newRights": new.map(|a| a.jmap_rights(cal)).unwrap_or_else(none),
+        "oldRights": old.map(rights).unwrap_or_else(none),
+        "newRights": new.map(rights).unwrap_or_else(none),
         "name": n.prop_str("displayname").unwrap_or_else(|| n.name().to_string()),
     });
     crate::jmap::notify::add(state, acc, "ShareNotification", data).await;
@@ -410,7 +445,9 @@ pub async fn announce_change(ctx: &Ctx, path: &str, kind: &str, text: &str) {
 /// CalDAV, or JMAP in a shared account).
 pub async fn announce_change_by(state: &State, owner: &Principal, me: &Principal, path: &str, kind: &str, text: &str) {
     let Some(acc) = owner.account_id else { return };
-    if !path.starts_with("calendars/") {
+    // The notification holds the event, which a zero-access owner's isn't
+    // kept readable (and JMAP refuses them, so no one would see it).
+    if !path.starts_with("calendars/") || crate::za::is_zero_access(state, acc).await {
         return;
     }
     let Ok(cal) = ical::parse(text) else { return };
@@ -441,7 +478,9 @@ pub async fn write_acl(ctx: &Ctx, n: &Node, w: &mut crate::xml::Writer) {
     w.close(DAV, "grant");
     w.empty(DAV, "protected");
     w.close(DAV, "ace");
-    for (g, a) in ctx.state.db.dav_grants(n.id).await.unwrap_or_default() {
+    let own = ctx.state.db.dav_grants(n.id).await.unwrap_or_default().into_iter().map(|(g, a)| (g, a, None));
+    let above = file_share::inherited(ctx, n).await.into_iter().map(|(g, a, from)| (g, a, Some(from)));
+    for (g, a, from) in own.chain(above) {
         let Ok(Some(p)) = ctx.state.db.dav_principal_by_id(g).await else { continue };
         w.open(DAV, "ace");
         w.open(DAV, "principal");
@@ -454,6 +493,12 @@ pub async fn write_acl(ctx: &Ctx, n: &Node, w: &mut crate::xml::Writer) {
             w.close(DAV, "privilege");
         }
         w.close(DAV, "grant");
+        // RFC 3744 5.5.4.
+        if let Some(from) = from {
+            w.open(DAV, "inherited");
+            w.text_el(DAV, "href", &href_node(&ctx.principal.username, &from, true));
+            w.close(DAV, "inherited");
+        }
         w.close(DAV, "ace");
     }
     w.close(DAV, "acl");
@@ -463,6 +508,12 @@ pub async fn write_acl(ctx: &Ctx, n: &Node, w: &mut crate::xml::Writer) {
 pub async fn acl_principals(ctx: &Ctx, path: &str) -> Result<Vec<Principal>> {
     let Some(coll) = collection_of(path).or_else(|| (!path.contains('/')).then(|| path.to_string())) else { return Ok(vec![]) };
     let mut out = vec![ctx.principal.clone()];
+    if file_share::in_files(path) {
+        for id in file_share::grantees(ctx, path).await? {
+            out.extend(ctx.state.db.dav_principal_by_id(id).await?);
+        }
+        return Ok(out);
+    }
     if let Some(n) = ctx.state.db.dav_node(ctx.principal.id, &coll).await? {
         for (g, _) in ctx.state.db.dav_grants(n.id).await? {
             if let Some(p) = ctx.state.db.dav_principal_by_id(g).await? {
@@ -476,7 +527,15 @@ pub async fn acl_principals(ctx: &Ctx, path: &str) -> Result<Vec<Principal>> {
 /// RFC 3744 9.2: the requested properties of each principal in the ACL.
 pub async fn acl_principal_prop_set(ctx: &Ctx, t: &Target, doc: &Element) -> Result<Response> {
     let Target::Node(_, path) = t else { return Ok(empty(StatusCode::NOT_FOUND)) };
-    if ctx.me.is_some() {
+    let node = match collection_of(path) {
+        Some(c) if ctx.me.is_some() => ctx.state.db.dav_node(ctx.principal.id, &c).await?,
+        _ => None,
+    };
+    let reads = match &node {
+        Some(n) => manage::runs(ctx, n).await,
+        None => ctx.me.is_none(),
+    };
+    if !reads {
         return Ok(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges"));
     }
     let want = match doc.child(DAV, "prop") {
@@ -669,7 +728,7 @@ pub fn unsupported_right(rights: &Map<String, Value>, calendar: bool) -> Option<
 
 /// The principal (`P<account id>`) a grant may go to: an active account
 /// with calendars and contacts.
-async fn grantee_for(state: &State, pid: &str) -> Result<std::result::Result<i64, SetErr>> {
+pub(crate) async fn grantee_for(state: &State, pid: &str) -> Result<std::result::Result<i64, SetErr>> {
     let unknown = || ("invalidProperties", format!("Unknown principal {}", pid.chars().take(64).collect::<String>()));
     let Some(acc) = pid.strip_prefix('P').filter(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())).and_then(|x| x.parse::<i64>().ok()) else { return Ok(Err(unknown())) };
     let Some(a) = state.db.get_account(acc).await?.filter(|a| a.active) else { return Ok(Err(unknown())) };
@@ -686,17 +745,49 @@ fn want_grant(want: &mut Vec<(i64, Option<Access>)>, g: i64, a: Option<Access>) 
     }
 }
 
-/// Make a collection's grants `want` (grantee, access; None: no grant),
-/// telling each person whose grant changes.
-async fn apply_grants(state: &State, owner: &Principal, n: &Node, old: &[(i64, Access)], want: &[(i64, Option<Access>)]) -> Result<()> {
-    for (g, a) in want {
-        let before = old.iter().find(|(o, _)| o == g).map(|x| x.1);
-        if before != *a {
-            state.db.dav_set_grant(n.id, *g, *a).await?;
-            announce_share(state, owner, n, *g, before, *a).await;
-        }
+/// Whether `want` gives `by`, a delegate, more of `owner`'s collection than
+/// their own grant does now: it would outlast their delegation.
+fn raises_own(by: &Principal, owner: &Principal, old: &[(i64, Access)], want: &[(i64, Option<Access>)]) -> bool {
+    let had = old.iter().find(|(g, _)| *g == by.id).map(|x| x.1);
+    by.id != owner.id && want.iter().any(|(g, a)| *g == by.id && *a > had)
+}
+
+fn not_oneself() -> SetErr {
+    ("forbidden", "A delegate can't share a calendar with themselves".into())
+}
+
+/// Shared with no one takes back the invitations not answered as well. A
+/// list that names someone doesn't: `DAV:acl` and `shareWith` leave out
+/// those asked, so whoever sent it may not know of them.
+async fn withdraw_all(state: &State, n: &Node) -> Result<()> {
+    if state.settings().dav.ask_before_sharing {
+        state.db.dav_uninvite_all(n.id).await?;
     }
     Ok(())
+}
+
+/// Make a collection's grants `want` (grantee, access; None: no grant),
+/// telling each person whose grant changes. With `dav.ask_before_sharing`,
+/// people it's new to are invited instead (invites.rs); true when some were.
+async fn apply_grants(state: &State, by: &Principal, owner: &Principal, n: &Node, old: &[(i64, Access)], want: &[(i64, Option<Access>)]) -> Result<bool> {
+    let ask = state.settings().dav.ask_before_sharing && !file_share::in_files(&n.path);
+    let mut asked = false;
+    for (g, a) in want {
+        let before = old.iter().find(|(o, _)| o == g).map(|x| x.1);
+        if let Some(a) = a.filter(|a| ask && *a >= Access::Read && before < Some(Access::Read)) {
+            state.db.dav_ask(n.id, *g, a).await?;
+            asked = true;
+            continue;
+        }
+        if ask && *a < Some(Access::Read) {
+            state.db.dav_uninvite(n.id, *g).await?;
+        }
+        if before != *a {
+            state.db.dav_set_grant(n.id, *g, *a).await?;
+            announce_share(state, by, owner, n, *g, before, *a).await;
+        }
+    }
+    Ok(asked)
 }
 
 /// Check the `shareWith` a JMAP /set create gives (an object or null),
@@ -735,20 +826,21 @@ pub async fn check_new_share_with(state: &State, o: &Map<String, Value>, calenda
     Ok(Ok(()))
 }
 
-/// Set a collection's grants from JMAP `shareWith` (principal id -> rights).
-pub async fn set_share_with(state: &State, owner: &Principal, n: &Node, v: &Value) -> Result<std::result::Result<(), String>> {
+/// Set a collection's grants from JMAP `shareWith` (principal id -> rights),
+/// as `by` asks. True when someone was invited rather than given it.
+pub async fn set_share_with(state: &State, by: &Principal, owner: &Principal, n: &Node, v: &Value) -> Result<std::result::Result<bool, SetErr>> {
     let mut want: Vec<(i64, Option<Access>)> = vec![];
     for (pid, rights) in v.as_object().into_iter().flatten() {
         let g = match grantee_for(state, pid).await? {
             Ok(g) => g,
-            Err((_, e)) => return Ok(Err(e)),
+            Err(e) => return Ok(Err(e)),
         };
         if g == owner.id {
             continue;
         }
-        let Some(r) = rights.as_object() else { return Ok(Err(format!("The rights of {} are an object", pid.chars().take(64).collect::<String>()))) };
+        let Some(r) = rights.as_object() else { return Ok(Err(("invalidProperties", format!("The rights of {} are an object", pid.chars().take(64).collect::<String>())))) };
         if let Some(e) = unsupported_right(r, n.is_calendar()) {
-            return Ok(Err(e));
+            return Ok(Err(("invalidProperties", e)));
         }
         let Some(access) = access_of_rights(r, n.is_calendar()) else { continue };
         want_grant(&mut want, g, Some(access));
@@ -759,19 +851,25 @@ pub async fn set_share_with(state: &State, owner: &Principal, n: &Node, v: &Valu
             want.push((*g, None));
         }
     }
-    apply_grants(state, owner, n, &old, &want).await?;
-    Ok(Ok(()))
+    if raises_own(by, owner, &old, &want) {
+        return Ok(Err(not_oneself()));
+    }
+    if want.iter().all(|(_, a)| a.is_none()) {
+        withdraw_all(state, n).await?;
+    }
+    Ok(Ok(apply_grants(state, by, owner, n, &old, &want).await?))
 }
 
 /// Apply the `shareWith` part of a JMAP collection update: the whole map,
 /// or `shareWith/<principal>` (an object or null) and
 /// `shareWith/<principal>/<right>` pointers (RFC 8620 5.3), which add,
 /// change or take away one person's grant and leave the others as they
-/// are. Nothing changes unless the whole patch is valid.
-pub async fn patch_share_with(state: &State, owner: &Principal, n: &Node, patch: &Map<String, Value>) -> Result<std::result::Result<(), SetErr>> {
+/// are. Nothing changes unless the whole patch is valid. True when someone
+/// was invited rather than given it (`dav.ask_before_sharing`).
+pub async fn patch_share_with(state: &State, by: &Principal, owner: &Principal, n: &Node, patch: &Map<String, Value>) -> Result<std::result::Result<bool, SetErr>> {
     let edit = match parse_share_patch(patch) {
         Ok(Some(e)) => e,
-        Ok(None) => return Ok(Ok(())),
+        Ok(None) => return Ok(Ok(false)),
         Err(e) => return Ok(Err(e)),
     };
     if !state.settings().dav.sharing {
@@ -779,15 +877,17 @@ pub async fn patch_share_with(state: &State, owner: &Principal, n: &Node, patch:
     }
     let entries = match edit {
         ShareEdit::Replace(m) => {
-            return Ok(set_share_with(state, owner, n, &Value::Object(m)).await?.map_err(|e| ("invalidProperties", e)));
+            return set_share_with(state, by, owner, n, &Value::Object(m)).await;
         }
         ShareEdit::Entries(e) => e,
     };
     let calendar = n.is_calendar();
     let old = state.db.dav_grants(n.id).await?;
     // RFC 8620 5.3: the parts before the last must exist; shared with no
-    // one, shareWith is null.
-    if old.is_empty() {
+    // one, shareWith is null. Taking back an invitation still goes: those
+    // asked aren't in it.
+    let taking_back = state.settings().dav.ask_before_sharing && entries.iter().all(|(_, e)| *e == EntryEdit::Remove);
+    if old.is_empty() && !taking_back {
         return Ok(Err(("invalidPatch", "shareWith is null: set the whole of it".into())));
     }
     // The current entries as shareWith names them.
@@ -801,7 +901,12 @@ pub async fn patch_share_with(state: &State, owner: &Principal, n: &Node, patch:
     for (pid, edit) in entries {
         let had = current.iter().find(|(p, _, _)| *p == pid);
         let change = match edit {
-            EntryEdit::Remove => had.map(|(_, g, _)| (*g, None)),
+            EntryEdit::Remove => match had {
+                Some((_, g, _)) => Some((*g, None)),
+                // Asked, and not in shareWith: this takes it back.
+                None if state.settings().dav.ask_before_sharing => grantee_for(state, &pid).await?.ok().map(|g| (g, None)),
+                None => None,
+            },
             EntryEdit::Set(rights) => {
                 let g = match had {
                     Some((_, g, _)) => *g,
@@ -851,8 +956,10 @@ pub async fn patch_share_with(state: &State, owner: &Principal, n: &Node, patch:
             want_grant(&mut want, g, a);
         }
     }
-    apply_grants(state, owner, n, &old, &want).await?;
-    Ok(Ok(()))
+    if raises_own(by, owner, &old, &want) {
+        return Ok(Err(not_oneself()));
+    }
+    Ok(Ok(apply_grants(state, by, owner, n, &old, &want).await?))
 }
 
 #[cfg(test)]

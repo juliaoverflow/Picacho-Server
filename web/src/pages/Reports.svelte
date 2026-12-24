@@ -125,6 +125,7 @@
       <p class="sub">Tell other domains how their mail fared when it reached you. Sent once a day to domains that ask for it.</p>
       <Toggle bind:checked={rep.send_dmarc} label="Send DMARC aggregate reports" />
       <Toggle bind:checked={rep.send_tls} label="Send SMTP TLS reports" />
+      <Toggle bind:checked={rep.send_dmarc_failures} label="Send DMARC failure reports" hint="One for each kind of failure, without content or recipients" />
       <div class="grid2" style="margin-top:10px">
         <label class="field"><span>Organization name</span><input class="input" value={rep.org_name ?? ''} oninput={(e) => (rep.org_name = e.target.value || null)} placeholder={s.data.server.hostname || 'Host name'} /></label>
         <label class="field"><span>Contact address</span><input class="input" type="email" value={rep.contact ?? ''} oninput={(e) => (rep.contact = e.target.value || null)} placeholder="postmaster@{s.data.server.primary_domain || 'your domain'}" /></label>

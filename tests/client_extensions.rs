@@ -2186,6 +2186,7 @@ async fn connect(h2: &mut H2, addr: SocketAddr, path: &str, protocol: &'static s
 
 /// What the app offers.
 const APP_OFFER: &str = "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
+const SMALL_OFFER: &str = "permessage-deflate; client_no_context_takeover; server_no_context_takeover; server_max_window_bits=10";
 
 struct Ws {
     io: Box<dyn Io>,
@@ -2200,7 +2201,7 @@ impl Ws {
         io.write_all(format!("GET /jmap/ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: jmap\r\n{offer}Authorization: {auth}\r\n\r\n").as_bytes()).await.unwrap();
         let head = http_head(&mut io).await;
         assert!(head.starts_with("http/1.1 101") && head.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=") && head.contains("sec-websocket-protocol: jmap"), "{head}");
-        let deflate = head.contains(&format!("sec-websocket-extensions: {APP_OFFER}\r\n"));
+        let deflate = [APP_OFFER, SMALL_OFFER].iter().any(|o| head.contains(&format!("sec-websocket-extensions: {o}\r\n")));
         assert_eq!(deflate, head.contains("sec-websocket-extensions"), "{head}");
         Ws { io, deflate }
     }
@@ -2214,7 +2215,7 @@ impl Ws {
         assert_eq!(r.headers()["sec-websocket-protocol"], "jmap");
         assert!(r.headers().get("sec-websocket-accept").is_none());
         let deflate = r.headers().get("sec-websocket-extensions").map(|v| v.to_str().unwrap().to_string());
-        assert!(deflate.as_deref().is_none_or(|d| d == APP_OFFER), "{deflate:?}");
+        assert!(deflate.as_deref().is_none_or(|d| d == if offer == Some(SMALL_OFFER) { SMALL_OFFER } else { APP_OFFER }), "{deflate:?}");
         Ws { io: Box::new(hyper_util::rt::TokioIo::new(hyper::upgrade::on(r).await.unwrap())), deflate: deflate.is_some() }
     }
 
@@ -2329,10 +2330,10 @@ async fn jmap_websocket_over_both_http_versions_compressed_or_not() {
         let inbox_id = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id;
         let account = format!("a{inbox_id}");
         let mut conn = h2(s.web, tls).await;
-        for (over_h2, offer) in [(false, None), (false, Some(APP_OFFER)), (true, None), (true, Some(APP_OFFER)), (true, Some("permessage-deflate; server_max_window_bits=10"))] {
+        for (over_h2, offer) in [(false, None), (false, Some(APP_OFFER)), (true, None), (true, Some(APP_OFFER)), (false, Some(SMALL_OFFER)), (true, Some(SMALL_OFFER)), (true, Some("permessage-deflate; server_max_window_bits=8"))] {
             let what = format!("tls {tls}, HTTP/2 {over_h2}, {offer:?}");
             let mut ws = if over_h2 { Ws::over_h2(&mut conn, s.web, offer).await } else { Ws::over_h1(s.web, tls, offer).await };
-            assert_eq!(ws.deflate, offer == Some(APP_OFFER), "{what}");
+            assert_eq!(ws.deflate, matches!(offer, Some(APP_OFFER | SMALL_OFFER)), "{what}");
             // Larger than any window or buffer on the way, both ways.
             let filler = "Mañana ".repeat(60_000);
             ws.send(&json!({"@type": "Request", "id": "r1", "using": ["urn:ietf:params:jmap:core"], "methodCalls": [["Core/echo", {"x": filler}, "0"]]})).await;
@@ -2402,7 +2403,7 @@ async fn connect_opens_only_the_jmap_websocket() {
     assert_eq!(connect(&mut conn, s.web, "/jmap/ws", "websocket", &[]).await.status(), 401);
     assert_eq!(connect(&mut conn, s.web, "/jmap/ws", "websocket", &[signed, ("sec-websocket-extensions", "permessage-deflate; =")]).await.status(), 400);
     // Several offers in several headers: the first that can be had.
-    let r = connect(&mut conn, s.web, "/jmap/ws", "websocket", &[signed, ("sec-websocket-extensions", "permessage-deflate; server_max_window_bits=9"), ("sec-websocket-extensions", "x, permessage-deflate; server_max_window_bits=15")]).await;
+    let r = connect(&mut conn, s.web, "/jmap/ws", "websocket", &[signed, ("sec-websocket-extensions", "permessage-deflate; server_max_window_bits=8"), ("sec-websocket-extensions", "x, permessage-deflate; server_max_window_bits=15")]).await;
     assert_eq!(r.headers()["sec-websocket-extensions"], format!("{APP_OFFER}; server_max_window_bits=15"));
     let get = axum::http::Request::get(format!("http://{}/jmap/ws", s.web)).header("authorization", &auth).body(axum::body::Body::empty()).unwrap();
     assert_eq!(conn.send_request(get).await.unwrap().status(), 405);

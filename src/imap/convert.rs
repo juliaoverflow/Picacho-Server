@@ -1,6 +1,7 @@
 //! CONVERT (RFC 5259): CONVERSIONS, CONVERT and UID CONVERT. What can be
 //! converted is in `transcode.rs`.
 use super::fetch::{self, Att, Spec};
+use super::lang::{say, Text};
 use super::proto::Arg;
 use super::transcode::{self, Charset, Converted, Failure, Target, CONVERSIONS};
 use super::{Resp, Session};
@@ -49,13 +50,13 @@ impl Item {
         }
     }
 
-    fn parse(a: &str) -> Result<Item, String> {
+    fn parse(a: &str) -> Result<Item, Text> {
         let up = a.to_ascii_uppercase();
         for (name, make) in [("BODYPARTSTRUCTURE", Item::Structure as fn(_, _) -> _), ("AVAILABLECONVERSIONS", Item::Available)] {
             if let Some(section) = up.strip_prefix(name) {
                 return match fetch::parse_att(&format!("BINARY{section}"))? {
                     Att::Binary { peek: false, path, partial: None, label } => Ok(make(path, label)),
-                    _ => Err(format!("Invalid item {a}")),
+                    _ => Err(say!("Invalid item {}", a)),
                 };
             }
         }
@@ -64,7 +65,7 @@ impl Item {
             Att::Binary { peek: false, path, partial, label } => Item::Binary(path, partial, label),
             Att::BinarySize { path, label } => Item::Size(path, label),
             Att::Section { peek: false, path, spec: spec @ (Spec::Header | Spec::Mime), partial: None, label } => Item::Header(path, spec, label),
-            _ => return Err(format!("{a} can't be converted")),
+            _ => return Err(say!("{} can't be converted", a)),
         })
     }
 }
@@ -124,11 +125,18 @@ fn param_list(params: &[(String, String)]) -> String {
     s
 }
 
-fn error_phrase(f: &Failure) -> String {
+fn error_phrase(f: &Failure, language: &str) -> String {
     match f {
-        Failure::Temporary => "(ERROR \"The server is busy.\" TEMPFAIL 1)".into(),
+        Failure::Temporary => {
+            let mut s = String::from("(ERROR ");
+            quote(&mut s, &Text::from("The server is busy.").render(language));
+            s.push_str(" TEMPFAIL 1)");
+            s
+        }
         Failure::Bad { why, from, to, params } => {
-            let mut s = format!("(ERROR \"{why}\" BADPARAMETERS ");
+            let mut s = String::from("(ERROR ");
+            quote(&mut s, &Text::from(*why).render(language));
+            s.push_str(" BADPARAMETERS ");
             match from {
                 Some(f) => quote(&mut s, f),
                 None => s.push_str("NIL"),
@@ -211,7 +219,7 @@ impl Session {
         for a in atoms {
             match Item::parse(a) {
                 Ok(i) => items.push(i),
-                Err(e) => return Ok(Resp::Bad(format!("{e}."))),
+                Err(e) => return Ok(Resp::Bad(say!("{}.", e))),
             }
         }
         // 8.1: the UID comes first, and always with UID CONVERT.
@@ -233,10 +241,10 @@ impl Session {
             Err(r) => return Ok(r),
         };
         if idx.len() > MAX_MESSAGES {
-            return Ok(Resp::No(format!("[MAXCONVERTMESSAGES {MAX_MESSAGES}] Too many messages at once.")));
+            return Ok(Resp::No(say!("[MAXCONVERTMESSAGES {}] Too many messages at once.", MAX_MESSAGES)));
         }
         if items.iter().filter_map(|i| i.path()).collect::<HashSet<_>>().len() > MAX_PARTS {
-            return Ok(Resp::No(format!("[MAXCONVERTPARTS {MAX_PARTS}] Too many parts at once.")));
+            return Ok(Resp::No(say!("[MAXCONVERTPARTS {}] Too many parts at once.", MAX_PARTS)));
         }
         let (mut worked, mut failed, mut temporary, mut missing) = (false, false, false, false);
         for i in idx {
@@ -311,7 +319,7 @@ impl Session {
                             Item::Header(_, _, l) => format!("BODY[{l}]"),
                             Item::Uid => continue,
                         };
-                        self.conn.push(&format!("{name} {}", error_phrase(&e)));
+                        self.conn.push(&format!("{name} {}", error_phrase(&e, self.conn.language)));
                     }
                 }
                 if self.conn.out.len() > 512 * 1024 {

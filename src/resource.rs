@@ -10,6 +10,8 @@
 //!
 //! Provider scopes are capability-based (`mail.read`, `mail.send`, …); they
 //! are translated into this server's per-protocol scopes by [`map_scopes`].
+pub mod endpoints;
+
 use crate::auth::Principal;
 use crate::settings::OidcSettings;
 use crate::state::State;
@@ -27,8 +29,7 @@ use std::time::{Duration, Instant};
 /// implied by it.
 pub const EXTERNAL: &str = "@external";
 
-/// Capability scopes this server understands, as advertised in the
-/// protected-resource metadata.
+/// Capability scopes advertised in the protected-resource metadata.
 pub const SCOPES: [&str; 10] = [
     "mail.metadata",
     "mail.read",
@@ -41,6 +42,11 @@ pub const SCOPES: [&str; 10] = [
     "calendar.read",
     "calendar.write",
 ];
+
+/// Scopes for files (WebDAV, JMAP FileNode), of the same kind. Apps ask for
+/// all the metadata lists, and a provider may refuse a sign-in over one it
+/// doesn't know, so these are named only where files are asked for.
+pub const FILE_SCOPES: [&str; 2] = ["files.read", "files.write"];
 
 const MAX_TOKEN: usize = 8192;
 
@@ -62,12 +68,12 @@ pub fn looks_like_jwt(t: &str) -> bool {
 /// - `mail.read` + `mail.labels` + `mail.compose` → full IMAP and JMAP (a mail app)
 /// - `mail.send` → SMTP submission
 /// - `mail.settings` → Sieve filters and account settings (forwarding, vacation)
-/// - `calendar.*` → CalDAV, `contacts.*` → CardDAV
+/// - `calendar.*` → CalDAV, `contacts.*` → CardDAV, `files.*` → WebDAV files
 pub fn map_scopes(raw: &str) -> String {
     let have: Vec<&str> = raw.split_whitespace().collect();
     let has = |s: &str| have.contains(&s);
     let mut out: Vec<&str> = vec![EXTERNAL];
-    out.extend(have.iter().filter(|s| SCOPES.contains(s)).copied());
+    out.extend(have.iter().filter(|s| SCOPES.contains(s) || FILE_SCOPES.contains(s)).copied());
     if has("mail.read") {
         if has("mail.labels") && has("mail.compose") {
             out.extend(["imap", "jmap"]);
@@ -90,6 +96,11 @@ pub fn map_scopes(raw: &str) -> String {
         out.push("carddav");
     } else if has("contacts.read") {
         out.push("carddav:read");
+    }
+    if has("files.write") {
+        out.push("files");
+    } else if has("files.read") {
+        out.push("files:read");
     }
     out.join(" ")
 }
@@ -243,6 +254,8 @@ pub struct Claims {
     pub scope: String,
     pub exp: i64,
     pub client_id: Option<String>,
+    /// The endpoints it's for (`endpoints`), when not the whole server.
+    pub endpoints: Vec<&'static str>,
     /// The whole verified payload (groups and contact-detail claims).
     pub raw: Value,
 }
@@ -262,11 +275,12 @@ fn cnsa_signature(alg: &str, k: &Jwk) -> bool {
 
 /// Verify a JWT access token for this resource.
 pub async fn verify(cfg: &OidcSettings, token: &str) -> Result<Claims, String> {
-    verify_with(cfg, token, false).await
+    verify_with(cfg, token, false, None).await
 }
 
 /// `verify`; `cnsa`: only signatures CNSA approves (`cnsa_signature`).
-pub async fn verify_with(cfg: &OidcSettings, token: &str, cnsa: bool) -> Result<Claims, String> {
+/// `origin`: where endpoints are taken as audiences too (`endpoints`).
+pub async fn verify_with(cfg: &OidcSettings, token: &str, cnsa: bool, origin: Option<&str>) -> Result<Claims, String> {
     let issuer = cfg.issuer.trim().trim_end_matches('/');
     let resource = cfg.resource.trim();
     if issuer.is_empty() || resource.is_empty() {
@@ -307,15 +321,14 @@ pub async fn verify_with(cfg: &OidcSettings, token: &str, cnsa: bool) -> Result<
     if s("iss").map(|i| i.trim_end_matches('/')) != Some(issuer) {
         return Err("Token from another issuer.".into());
     }
-    let aud_ok = match c.get("aud") {
-        Some(Value::String(a)) => a.trim_end_matches('/') == resource.trim_end_matches('/'),
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str())
-            .any(|a| a.trim_end_matches('/') == resource.trim_end_matches('/')),
-        _ => false,
+    let audiences: Vec<&str> = match c.get("aud") {
+        Some(Value::String(a)) => vec![a],
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect(),
+        _ => vec![],
     };
-    if !aud_ok {
+    let whole = audiences.iter().any(|a| a.trim_end_matches('/') == resource.trim_end_matches('/'));
+    let endpoints = origin.filter(|_| !whole).map(|o| endpoints::named(o, &audiences)).unwrap_or_default();
+    if !whole && endpoints.is_empty() {
         return Err("Token is for another resource.".into());
     }
     let t = now();
@@ -351,6 +364,7 @@ pub async fn verify_with(cfg: &OidcSettings, token: &str, cnsa: bool) -> Result<
         scope,
         exp,
         client_id,
+        endpoints,
         raw: c,
     })
 }
@@ -361,13 +375,15 @@ pub async fn principal(state: &State, token: &str) -> Option<Principal> {
     if !cfg.access_tokens || !looks_like_jwt(token) {
         return None;
     }
-    let key = crate::util::sha256_hex(token.as_bytes());
+    // With what decides the audience, so a change there counts at once.
+    let origin = endpoints::origin(state);
+    let key = crate::util::sha256_hex(format!("{token}\n{}\n{}", cfg.resource, origin.as_deref().unwrap_or("")).as_bytes());
     let t = now();
     let cached = token_cache().get(&key).map(|c| c.clone());
     let (account_id, scopes, jkt) = match cached {
         Some((id, scopes, exp, jkt)) if exp + 30 >= t => (id, scopes, jkt),
         _ => {
-            let claims = match verify_with(&cfg, token, state.config.crypto.cnsa).await {
+            let claims = match verify_with(&cfg, token, state.config.crypto.cnsa, origin.as_deref()).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::debug!("access token refused: {e}");
@@ -376,7 +392,10 @@ pub async fn principal(state: &State, token: &str) -> Option<Principal> {
             };
             let link = format!("{}|{}", cfg.issuer.trim().trim_end_matches('/'), claims.sub);
             let account = state.db.account_by_oidc(&link).await.ok()??;
-            let scopes = map_scopes(&claims.scope);
+            let mut scopes = map_scopes(&claims.scope);
+            for mark in &claims.endpoints {
+                scopes.push_str(&format!(" {mark}"));
+            }
             // Tokens rarely carry groups or profile claims; when they do, keep the
             // directory current (absent claims change nothing). Most apps' tokens
             // may carry a filtered groups claim, so they only add. Clients listed
@@ -435,6 +454,15 @@ pub fn metadata(state: &State) -> Option<Value> {
     }))
 }
 
+/// The same for one endpoint, when `path` is one's (`endpoints`).
+pub fn endpoint_metadata(state: &State, base: &str, path: &str) -> Option<Value> {
+    let (resource, scopes) = endpoints::describe(state, base, path)?;
+    let mut m = metadata(state)?;
+    m["resource"] = resource.into();
+    m["scopes_supported"] = scopes.into();
+    Some(m)
+}
+
 /// The path of the resource identifier, which its metadata's address ends
 /// with (RFC 9728 §3.1); empty when it has none.
 pub fn path(state: &State) -> String {
@@ -449,12 +477,16 @@ pub fn metadata_url(state: &State, base: &str) -> Option<String> {
 
 /// Offers the provider's tokens next to the Basic challenge `r` has, when
 /// they're accepted (RFC 9728 §5.1). In a field line of its own: older apps
-/// read the first one only.
-pub fn offer(state: &State, base: &str, error: Option<&str>, r: &mut Response) {
+/// read the first one only. For `files`, with the scopes they take.
+pub fn offer(state: &State, base: &str, error: Option<&str>, files: bool, r: &mut Response) {
     if !state.settings().auth.oidc.access_tokens {
         return;
     }
-    if let Ok(v) = HeaderValue::from_str(&challenge(state, base, error)) {
+    let mut c = challenge(state, base, error);
+    if files {
+        c.push_str(&format!(", scope=\"{}\"", FILE_SCOPES.join(" ")));
+    }
+    if let Ok(v) = HeaderValue::from_str(&c) {
         r.headers_mut().append(header::WWW_AUTHENTICATE, v);
     }
 }
@@ -489,6 +521,10 @@ mod tests {
         let m = map_scopes("calendar.read contacts.write mail.settings");
         let has = |s: &str| m.split(' ').any(|x| x == s);
         assert!(has("caldav:read") && has("carddav") && has("sieve") && has("account"));
+        assert!(!has("files") && !has("files:read"));
+        assert!(map_scopes("files.read").ends_with(" files:read") && map_scopes("files.read files.write").ends_with(" files"));
+        // They're the provider's to give, not a token's own words.
+        assert!(!map_scopes("files dav").contains("files"));
         assert!(!looks_like_jwt("pmk_abc"));
         assert!(looks_like_jwt("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"));
     }

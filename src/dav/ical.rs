@@ -847,7 +847,7 @@ pub fn span(c: &Comp, start: When) -> (Utc, Utc) {
     }
 }
 
-fn overlaps(s: Utc, e: Utc, rs: Utc, re: Utc) -> bool {
+pub fn overlaps(s: Utc, e: Utc, rs: Utc, re: Utc) -> bool {
     if s == e {
         // Zero-length: inside [rs, re) or exactly at rs.
         (rs <= s && s < re) || s == rs

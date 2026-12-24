@@ -13,6 +13,8 @@
 //!
 //! Zero-access accounts are left out: who read their mail, and the
 //! Message-IDs to tell by, would be kept where this server can read them.
+//! Even with both sealed, that a report was linked, and when, would tell
+//! which of their sealed messages is one.
 use crate::db::Db;
 use crate::mime::Part;
 use crate::state::State;
@@ -199,6 +201,77 @@ pub async fn received(state: &State, account_id: i64, raw: &[u8], stored: &[u8])
     }
 }
 
+/// Setting that says [`catch_up`] has run.
+const CAUGHT_UP: &str = "submission_reports_caught_up";
+const PAGE: i64 = 200;
+
+/// Links the reports about mail sent before they were linked: remembers
+/// what names it (the ENVID it was sent with, the Message-ID of its message
+/// if that's still here), and reads the reports already in the mailbox.
+/// Runs once. Returns how many submissions reports can name now.
+pub async fn catch_up(state: &State) -> Result<usize> {
+    if state.db.get_setting(CAUGHT_UP).await?.is_some() {
+        return Ok(0);
+    }
+    let (mut named, mut after) = (0, 0i64);
+    loop {
+        let rows = sqlx::query(
+            "SELECT s.id, s.account_id, s.dsn, s.delivery, (SELECT m.msgid FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id WHERE m.id = s.email_id AND b.account_id = s.account_id)
+             FROM submissions s WHERE s.id > $1 AND NOT EXISTS (SELECT 1 FROM submission_refs r WHERE r.submission_id = s.id) ORDER BY s.id LIMIT $2",
+        )
+        .bind(after)
+        .bind(PAGE)
+        .fetch_all(&state.db.pool)
+        .await?;
+        let Some(last) = rows.last() else { break };
+        after = last.get(0);
+        for r in &rows {
+            let (id, account): (i64, i64) = (r.get(0), r.get(1));
+            let envid = crate::outbound::Dsn::from_json(&r.get::<String, _>(2)).envid;
+            let msgid = r.try_get::<Option<String>, _>(4).ok().flatten().filter(|m| m.len() <= MAX_ID).unwrap_or_default();
+            if (envid.is_empty() && msgid.is_empty()) || crate::za::is_zero_access(state, account).await {
+                continue;
+            }
+            state.db.name_old_submission(id, account, &msgid, &envid, &r.get::<String, _>(3)).await?;
+            named += 1;
+        }
+    }
+    let accounts = sqlx::query("SELECT DISTINCT account_id FROM submission_refs").fetch_all(&state.db.pool).await?;
+    for account in accounts.iter().map(|r| r.get::<i64, _>(0)) {
+        read_old_reports(state, account).await?;
+    }
+    state.db.set_setting(CAUGHT_UP, "1").await?;
+    Ok(named)
+}
+
+/// Reports in an account's mailboxes other than junk, which isn't believed.
+async fn read_old_reports(state: &State, account: i64) -> Result<()> {
+    let mut after = 0i64;
+    loop {
+        let rows = sqlx::query(
+            "SELECT m.id, m.blob FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+             WHERE b.account_id = $1 AND m.id > $2 AND LOWER(m.bodystructure) LIKE '%\"report\"%' AND LOWER(b.special_use) NOT LIKE '%junk%' AND LOWER(b.name) <> 'junk' ORDER BY m.id LIMIT $3",
+        )
+        .bind(account)
+        .bind(after)
+        .bind(PAGE)
+        .fetch_all(&state.db.pool)
+        .await?;
+        let Some(last) = rows.last() else { return Ok(()) };
+        after = last.get(0);
+        for blob in rows.iter().map(|r| r.get::<String, _>(1)) {
+            // Turned zero-access meanwhile: nothing more is linked.
+            if crate::za::is_zero_access(state, account).await {
+                return Ok(());
+            }
+            let Ok(raw) = state.blobs.get(&blob).await else { continue };
+            if let Some(report) = parse(&raw) {
+                state.db.link_report(account, &report, &blob).await?;
+            }
+        }
+    }
+}
+
 /// What one linked report says of one recipient, in order of arrival.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Linked {
@@ -210,6 +283,28 @@ pub struct Linked {
 }
 
 impl Db {
+    /// Remember what names a submission from before that was kept. What the
+    /// server saw itself wasn't marked either (`known`): refusals, and
+    /// deliveries to mailboxes here, by the reply those have.
+    async fn name_old_submission(&self, id: i64, account: i64, msgid: &str, envid: &str, delivery: &str) -> Result<()> {
+        let mut status: Map<String, Value> = serde_json::from_str(delivery).unwrap_or_default();
+        for s in status.values_mut().filter_map(Value::as_object_mut) {
+            if s.get("delivered") == Some(&json!("no")) || s.get("smtpReply") == Some(&json!("250 2.0.0 Delivered")) {
+                s.insert("known".into(), json!(true));
+            }
+        }
+        let mut tx = self.begin().await?;
+        sqlx::query("INSERT INTO submission_refs (submission_id, account_id, msgid, envid) VALUES ($1, $2, $3, $4) ON CONFLICT (submission_id) DO NOTHING")
+            .bind(id)
+            .bind(account)
+            .bind(msgid)
+            .bind(envid)
+            .execute(&mut *tx.tx)
+            .await?;
+        sqlx::query("UPDATE submissions SET delivery = $1 WHERE id = $2 AND delivery = $3").bind(Value::Object(status).to_string()).bind(id).bind(delivery).execute(&mut *tx.tx).await?;
+        tx.commit().await
+    }
+
     async fn link_report(&self, account_id: i64, report: &Report, blob: &str) -> Result<()> {
         let mut tx = self.begin().await?;
         let ids: Vec<&String> = report.envids.iter().chain(&report.msgids).collect();

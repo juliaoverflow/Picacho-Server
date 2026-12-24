@@ -45,8 +45,14 @@
 //!   `isVisible` for the collection, which nobody else sees.
 //!
 //! The collection itself (name, sharing, ...) stays the owner's to change.
+//! With `dav.delegates_manage_calendars` a delegate who may write also
+//! makes, shares and destroys the owner's calendars and task lists
+//! (`src/dav/manage.rs`), and has the account even with no calendar in it.
 //! Free/busy-only grants aren't listed (as over CalDAV); they count for
 //! Principal/getAvailability.
+//!
+//! Folders under `files/` shared with it (src/dav/file_share.rs) make an
+//! owner an account with the FileNode capability (filenode_share.rs).
 //!
 //! A standalone DAV account (no mail account) that shares is an account
 //! too, `a-<principal>` (`crate::dav::jmap_account_of`), with only those
@@ -81,12 +87,16 @@ pub struct SharedView {
     pub me_principal: Option<i64>,
     /// The grant on each shared calendar or address book, by node id.
     dav: HashMap<i64, crate::dav::share::Access>,
+    /// The sign-in runs the owner's calendars (src/dav/manage.rs).
+    manages: bool,
+    /// The folders shared with it (filenode_share.rs).
+    pub files: crate::dav::file_share::Grants,
 }
 
 impl SharedView {
     pub fn new(me: i64, owner_email: &str, rights: HashMap<i64, String>) -> Self {
         let rights = rights.into_iter().filter(|(_, r)| r.contains('l')).collect();
-        SharedView { me, prefix: format!("{}/{owner_email}/", crate::imap::acl::SHARED), rights, me_principal: None, dav: HashMap::new() }
+        SharedView { me, prefix: format!("{}/{owner_email}/", crate::imap::acl::SHARED), rights, me_principal: None, dav: HashMap::new(), manages: false, files: Default::default() }
     }
 
     /// With the calendars and address books shared with principal `me`.
@@ -96,14 +106,35 @@ impl SharedView {
         self
     }
 
+    /// With the owner's calendars to run, as their delegate.
+    pub fn managing(mut self, on: bool) -> Self {
+        self.manages = on;
+        self
+    }
+
+    /// Calendars may be made, shared and destroyed here.
+    pub fn manages_calendars(&self) -> bool {
+        self.manages
+    }
+
+    /// A calendar made in this request by one who runs them.
+    pub(super) fn add_calendar(&mut self, node: i64) {
+        self.dav.insert(node, crate::dav::share::Access::ReadWrite);
+    }
+
     /// The grant on calendar or address book `node`, if it's shared.
     pub fn dav_access(&self, node: i64) -> Option<crate::dav::share::Access> {
         self.dav.get(&node).copied()
     }
 
-    /// Calendars or address books are shared.
+    /// Calendars or address books are shared, or may be made.
     pub fn has_dav(&self) -> bool {
-        !self.dav.is_empty()
+        self.manages || !self.dav.is_empty()
+    }
+
+    /// Folders are shared.
+    pub fn has_files(&self) -> bool {
+        !self.files.is_empty()
     }
 
     /// Mailboxes are shared.
@@ -161,9 +192,9 @@ impl SharedView {
         self.rights.insert(mailbox, rights);
     }
 
-    /// No mailbox, calendar or address book lets anything be changed (`isReadOnly`).
+    /// No mailbox, calendar, address book or folder lets anything be changed (`isReadOnly`).
     pub fn read_only(&self) -> bool {
-        !self.changes_mailboxes() && !self.rights.keys().any(|m| self.can_remove(*m) || self.has(*m, 'i') || self.can_read(*m) && (self.has(*m, 's') || self.has(*m, 'w'))) && !self.dav.values().any(|a| *a == crate::dav::share::Access::ReadWrite)
+        !self.manages && !self.changes_mailboxes() && !self.rights.keys().any(|m| self.can_remove(*m) || self.has(*m, 'i') || self.can_read(*m) && (self.has(*m, 's') || self.has(*m, 'w'))) && !self.dav.values().any(|a| *a == crate::dav::share::Access::ReadWrite) && !self.files.writes()
     }
 
     /// RFC 8621 `myRights`: what JMAP lets the sign-in do here. `listed`:
@@ -183,7 +214,7 @@ pub(super) fn is_inside(x: &Mailbox, m: &Mailbox) -> bool {
     x.name.strip_prefix(m.name.as_str()).is_some_and(|r| r.starts_with('/'))
 }
 
-/// Accounts that share mailboxes, calendars or address books with `me`,
+/// Accounts that share mailboxes, calendars, address books or folders with `me`,
 /// each with what `me` may do there, by owner id. One query for the
 /// mailbox ACL entries, one for the DAV grants, one per owner.
 pub async fn shared_accounts(state: &State, me: &Account) -> anyhow::Result<Vec<(Account, SharedView)>> {
@@ -192,7 +223,15 @@ pub async fn shared_accounts(state: &State, me: &Account) -> anyhow::Result<Vec<
         by_owner.entry(mb.account_id).or_default().insert(mb.id, rights);
     }
     let (me_principal, dav) = dav_grants(state, me).await?;
-    for owner in dav.keys() {
+    let managed = match me_principal {
+        Some(p) => crate::dav::manage::accounts(state, p).await?,
+        None => vec![],
+    };
+    for owner in dav.keys().chain(&managed) {
+        by_owner.entry(*owner).or_default();
+    }
+    let (reader, folders) = folder_grants(state, me).await?;
+    for owner in folders.keys() {
         by_owner.entry(*owner).or_default();
     }
     let mut out = vec![];
@@ -205,10 +244,14 @@ pub async fn shared_accounts(state: &State, me: &Account) -> anyhow::Result<Vec<
             continue;
         }
         let mut view = SharedView::new(me.id, &a.email, rights);
-        if let (Some(p), Some(g)) = (me_principal, dav.get(&owner)) {
-            view = view.with_dav(p, g.clone());
+        if let Some(p) = me_principal.filter(|_| dav.contains_key(&owner) || managed.contains(&owner)) {
+            view = view.with_dav(p, dav.get(&owner).cloned().unwrap_or_default()).managing(managed.contains(&owner));
         }
-        if view.has_mail() || view.has_dav() {
+        if let (Some(p), Some(g)) = (reader, folders.get(&owner)) {
+            view.me_principal = Some(p);
+            view.files = g.clone();
+        }
+        if view.has_mail() || view.has_dav() || view.has_files() {
             out.push((a, view));
         }
     }
@@ -255,6 +298,15 @@ async fn dav_grants(state: &State, me: &Account) -> anyhow::Result<(Option<i64>,
     Ok((Some(p.id), out))
 }
 
+/// The folders shared with `me`, by owner account, and `me`'s principal.
+async fn folder_grants(state: &State, me: &Account) -> anyhow::Result<(Option<i64>, HashMap<i64, crate::dav::file_share::Grants>)> {
+    if !crate::dav::file_share::on(state) {
+        return Ok((None, HashMap::new()));
+    }
+    let Some(p) = state.db.dav_principal_for_account(me.id).await?.filter(|p| p.active) else { return Ok((None, HashMap::new())) };
+    Ok((Some(p.id), crate::dav::file_share::shared_with(state, p.id).await?.into_iter().map(|(o, g)| (o.account, g)).collect()))
+}
+
 /// The shared account `id` names, if it's one `me` reaches.
 pub async fn shared_account(state: &State, me: &Account, id: &str) -> anyhow::Result<Option<(Account, SharedView)>> {
     match num_id(id, 'a') {
@@ -292,6 +344,9 @@ pub async fn push_entry(state: &State, owner: &Account, view: &SharedView, wante
             m.insert(t.into(), json!(st));
         }
     }
+    if view.has_files() && want("FileNode") {
+        m.insert("FileNode".into(), json!(dav_state(state, owner, view).await?));
+    }
     Ok(m)
 }
 
@@ -325,6 +380,7 @@ const PUSH_CODES: &[(char, &str)] = &[
     ('X', "Task"),
     ('B', "AddressBook"),
     ('K', "ContactCard"),
+    ('F', "FileNode"),
 ];
 
 /// A pushState (RFC 8887 4.3.5) that covers accounts shared with the
@@ -446,6 +502,12 @@ async fn call_in(sub: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String,
             }
             super::dav::call(sub, name, args).await
         }
+        _ if name.starts_with("FileNode/") => {
+            if !sub.view.as_ref().is_some_and(|v| v.has_files()) {
+                return Err(MethodError("accountNotSupportedByMethod", "No files are shared with you here.".into()));
+            }
+            super::filenode::call(sub, name, args).await
+        }
         // Following a query needs the log of what left the shared mailboxes,
         // which isn't kept: the client runs the query again.
         "Mailbox/queryChanges" | "Email/queryChanges" => Err(MethodError("cannotCalculateChanges", "Run the query again in a shared account.".into())),
@@ -476,6 +538,12 @@ pub async fn blob_bytes(state: &State, owner: &Account, view: &SharedView, reach
     if let Some(id) = num_id(blob, 'u') {
         let Some((key, _, _)) = state.db.upload(view.me, id).await? else { return Ok(None) };
         return Ok(Some(state.blobs.get(&key).await?.to_vec()));
+    }
+    if blob.starts_with('F') {
+        if reach.files == crate::auth::Access::None || !view.has_files() {
+            return Ok(None);
+        }
+        return super::filenode::blob_bytes(state, owner, Some(&view.files), blob).await;
     }
     if let Some(id) = num_id(blob, 'D') {
         let Some(p) = crate::dav::principal_for_account(state, owner).await? else { return Ok(None) };
@@ -538,14 +606,15 @@ pub fn session_account(me: &Account, owner: &Account, view: &SharedView, kinds: 
         );
     }
     // As the sign-in's own account says, except that collections can't be
-    // made in another's account, only used.
+    // made in another's account, only used, unless one runs its calendars.
+    let makes = view.manages_calendars();
     if kinds.calendars {
         caps.insert(super::CALENDARS.into(), json!({"maxCalendarsPerEvent": 1, "minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00",
-            "maxExpandedQueryDuration": "P400D", "maxParticipantsPerEvent": 1000, "mayCreateCalendar": false}));
+            "maxExpandedQueryDuration": "P400D", "maxParticipantsPerEvent": 1000, "mayCreateCalendar": makes}));
         caps.insert(super::CALENDAR_PREFERENCES.into(), json!({}));
     }
     if kinds.tasks {
-        caps.insert(super::TASKS.into(), json!({"minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00", "mayCreateTaskList": false}));
+        caps.insert(super::TASKS.into(), json!({"minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00", "mayCreateTaskList": makes}));
     }
     if kinds.books {
         caps.insert(super::CONTACTS.into(), json!({"maxAddressBooksPerCard": 1, "mayCreateAddressBook": false}));
@@ -568,6 +637,7 @@ pub struct DavKinds {
     pub calendars: bool,
     pub tasks: bool,
     pub books: bool,
+    pub files: bool,
 }
 
 impl DavKinds {
@@ -577,13 +647,14 @@ impl DavKinds {
         self.calendars &= reach.calendars > none;
         self.tasks &= reach.calendars > none;
         self.books &= reach.contacts > none;
+        self.files &= reach.files > none;
     }
 }
 
 /// What's shared in `owner`'s account: calendars (taking events), task
 /// lists (calendars taking tasks), address books.
 pub async fn dav_kinds(state: &State, owner: &Account, view: &SharedView) -> anyhow::Result<DavKinds> {
-    let mut k = DavKinds::default();
+    let mut k = DavKinds { calendars: view.manages_calendars(), tasks: view.manages_calendars(), files: view.has_files(), ..Default::default() };
     if !view.has_dav() {
         return Ok(k);
     }

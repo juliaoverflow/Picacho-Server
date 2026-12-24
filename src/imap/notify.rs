@@ -6,6 +6,7 @@
 //! PERSONAL, INBOXES, SUBSCRIBED, SUBTREE or MAILBOXES get an untagged
 //! STATUS line when they change. MailboxName and SubscriptionChange
 //! events are accepted, but reported as STATUS only.
+use super::lang::{say, Text};
 use super::proto::Arg;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,7 +35,7 @@ const EVENTS: [&str; 8] =
 
 /// Parse NOTIFY's arguments. `name` turns a wire mailbox name into a
 /// stored one. `Ok(None)` is NOTIFY NONE.
-pub fn parse(args: &[Arg], name: &dyn Fn(&str) -> String) -> Result<Option<Watch>, String> {
+pub fn parse(args: &[Arg], name: &dyn Fn(&str) -> String) -> Result<Option<Watch>, Text> {
     let first = args.first().and_then(|a| a.as_atom()).map(|a| a.to_ascii_uppercase());
     match first.as_deref() {
         Some("NONE") if args.len() == 1 => return Ok(None),
@@ -63,14 +64,14 @@ pub fn parse(args: &[Arg], name: &dyn Fn(&str) -> String) -> Result<Option<Watch
                 let names: Vec<String> = match parts.get(1) {
                     Some(Arg::List(l)) => l.iter().filter_map(|a| a.string()).map(|n| name(&n)).collect(),
                     Some(a) => a.string().into_iter().map(|n| name(&n)).collect(),
-                    None => return Err(format!("{kind} needs mailbox names.")),
+                    None => return Err(say!("{} needs mailbox names.", kind)),
                 };
                 if names.is_empty() {
-                    return Err(format!("{kind} needs mailbox names."));
+                    return Err(say!("{} needs mailbox names.", kind));
                 }
                 (if kind == "SUBTREE" { Filter::Subtree(names) } else { Filter::Mailboxes(names) }, &parts[2..])
             }
-            other => return Err(format!("Unknown NOTIFY filter {other}.")),
+            other => return Err(say!("Unknown NOTIFY filter {}.", other)),
         };
         let none = match rest.first() {
             Some(Arg::Atom(a)) if a.eq_ignore_ascii_case("NONE") => true,
@@ -79,7 +80,7 @@ pub fn parse(args: &[Arg], name: &dyn Fn(&str) -> String) -> Result<Option<Watch
                     let e = e.as_atom().unwrap_or("").to_ascii_uppercase();
                     if !EVENTS.contains(&e.as_str()) {
                         // RFC 5465 3.1: [BADEVENT] lists what we support.
-                        return Err(format!("[BADEVENT ({})] Unknown event {e}.", EVENTS.join(" ")));
+                        return Err(say!("[BADEVENT ({})] Unknown event {}.", EVENTS.join(" "), e));
                     }
                 }
                 evs.is_empty()
@@ -137,6 +138,6 @@ mod tests {
         let w = parse(&args("SET (SELECTED NONE) (SUBTREE \"Lists\" (MessageNew))"), &|n| n.to_string()).unwrap().unwrap();
         assert!(!w.selected && w.matches("Lists/rust", false) && !w.matches("Listsx", false));
         assert!(parse(&args("NONE"), &|n| n.to_string()).unwrap().is_none());
-        assert!(parse(&args("SET (PERSONAL (Bogus))"), &|n| n.to_string()).unwrap_err().contains("BADEVENT"));
+        assert!(parse(&args("SET (PERSONAL (Bogus))"), &|n| n.to_string()).unwrap_err().has_code());
     }
 }

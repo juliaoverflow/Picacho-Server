@@ -2,6 +2,7 @@
 //! we send to other domains once a day, and the reports other providers send
 //! us (kept for the console).
 pub mod dmarc;
+pub mod failures;
 
 use crate::state::State;
 use crate::util::now;
@@ -174,7 +175,7 @@ async fn send_tls_reports(state: &State) {
                     let mail = report_mail(
                         state,
                         to,
-                        &format!("Report Domain: {domain} Submitter: {org_name} Report-ID: <{report_id}>"),
+                        &format!("Report Domain: {domain} Submitter: {} Report-ID: <{report_id}>", state.hostname()),
                         "tlsrpt",
                         &format!("SMTP TLS report for {domain} ({day}) from {org_name}."),
                         "application/tlsrpt+gzip",

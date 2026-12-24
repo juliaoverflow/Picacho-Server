@@ -3,6 +3,7 @@
 //! account's own) and a shared one. Private values are stored under the
 //! account's id, shared ones under owner 0. COPY copies them; MOVE within
 //! an account keeps the message, and so its annotations.
+use super::lang::{say, Text};
 use crate::db::Db;
 use anyhow::Result;
 use sqlx::Row;
@@ -172,7 +173,7 @@ pub struct Request {
     pub attrs: Vec<String>,
 }
 
-pub fn parse_request(arg: &super::proto::Arg) -> Result<Request, String> {
+pub fn parse_request(arg: &super::proto::Arg) -> Result<Request, Text> {
     use super::proto::Arg;
     let Arg::List(parts) = arg else { return Err("ANNOTATION needs (entries attributes)".into()) };
     let list = |a: Option<&Arg>| -> Vec<String> {
@@ -190,7 +191,7 @@ pub fn parse_request(arg: &super::proto::Arg) -> Result<Request, String> {
     for a in &attrs {
         let base = a.trim_end_matches(".priv").trim_end_matches(".shared");
         if !matches!(base, "value" | "size" | "*" | "value.*" | "size.*") && !a.ends_with('*') {
-            return Err(format!("Unknown annotation attribute {a}"));
+            return Err(say!("Unknown annotation attribute {}", a));
         }
     }
     Ok(Request { entries, attrs })
@@ -269,7 +270,7 @@ pub fn format(req: &Request, entries: &Entries) -> String {
 pub type StoreEntry = (String, String, Option<Vec<u8>>);
 
 /// `(entry (attr value ...) ...)` of STORE/APPEND: (entry, attribute, value).
-pub fn parse_store(arg: &super::proto::Arg) -> Result<Vec<StoreEntry>, String> {
+pub fn parse_store(arg: &super::proto::Arg) -> Result<Vec<StoreEntry>, Text> {
     use super::proto::Arg;
     let Arg::List(items) = arg else { return Err("ANNOTATION needs a list".into()) };
     let mut out = vec![];
@@ -279,7 +280,7 @@ pub fn parse_store(arg: &super::proto::Arg) -> Result<Vec<StoreEntry>, String> {
     for pair in items.chunks(2) {
         let Some(entry) = pair[0].string() else { return Err("Invalid annotation entry".into()) };
         if !valid_entry(&entry) {
-            return Err(format!("Invalid annotation entry {entry}"));
+            return Err(say!("Invalid annotation entry {}", entry));
         }
         let Arg::List(attrs) = &pair[1] else { return Err("Invalid annotation attributes".into()) };
         if attrs.len() % 2 != 0 || attrs.is_empty() {
@@ -288,7 +289,7 @@ pub fn parse_store(arg: &super::proto::Arg) -> Result<Vec<StoreEntry>, String> {
         for kv in attrs.chunks(2) {
             let Some(name) = kv[0].string().map(|s| s.to_ascii_lowercase()) else { return Err("Invalid annotation attribute".into()) };
             if !matches!(name.as_str(), "value.priv" | "value.shared") {
-                return Err(format!("Annotation attribute {name} can't be set"));
+                return Err(say!("Annotation attribute {} can't be set", name));
             }
             let value = if kv[1].is_nil() { None } else { kv[1].bytes() };
             if value.as_ref().is_some_and(|v| v.len() > MAX_VALUE) {

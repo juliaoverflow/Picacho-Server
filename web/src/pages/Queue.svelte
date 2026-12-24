@@ -96,7 +96,7 @@
               <tr><td class="muted">From</td><td class="mono">{detail.sender || '<> (null sender)'}</td></tr>
               <tr><td class="muted">To</td><td class="mono">{#each detail.recipients as r}<div>{r}</div>{/each}</td></tr>
               <tr><td class="muted">Attempts</td><td>{detail.attempts}</td></tr>
-              <tr><td class="muted">Next attempt</td><td>{detail.status === 'failed' ? '—' : dateTime(detail.next_attempt)}</td></tr>
+              <tr><td class="muted">Next attempt</td><td>{['failed', 'held'].includes(detail.status) ? '—' : dateTime(detail.next_attempt)}</td></tr>
             </tbody>
           </table>
         </div>

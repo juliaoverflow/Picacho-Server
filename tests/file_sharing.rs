@@ -1,0 +1,598 @@
+//! Folders shared with other people here (`dav.file_sharing`), over WebDAV
+//! (RFC 3744 ACLs, src/dav/file_share.rs) and JMAP FileNode (shareWith,
+//! draft-ietf-jmap-filenode-22 §6, src/jmap/filenode_share.rs): what a
+//! sharee reaches, and above all what they don't.
+use picacho_server::config::Config;
+use picacho_server::state::{AppState, State};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+
+const PW: &str = "Correct-Horse-9";
+const BOB: &str = "bob@example.test";
+const AMY: &str = "amy@example.test";
+const CAL: &str = "cal@example.test";
+const FILENODE: &str = "urn:ietf:params:jmap:filenode";
+
+struct Srv {
+    state: State,
+    web: SocketAddr,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+async fn server(file_sharing: bool) -> Srv {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
+    cfg.storage.data_dir = dir.path().to_path_buf();
+    // `PICACHO_TEST_POSTGRES=postgres://user@host:port` runs these tests on
+    // PostgreSQL instead of SQLite, each in a database of its own.
+    if let Ok(admin) = std::env::var("PICACHO_TEST_POSTGRES") {
+        use sqlx::Connection;
+        let admin = admin.trim_end_matches('/');
+        let name = format!("picacho_test_{}", uuid::Uuid::new_v4().simple());
+        let mut conn = sqlx::PgConnection::connect(&format!("{admin}/postgres")).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut conn).await.unwrap();
+        cfg.storage.database.kind = picacho_server::config::DatabaseKind::Postgres;
+        cfg.storage.database.url = Some(format!("{admin}/{name}"));
+        cfg.storage.database.max_connections = 4;
+    }
+    let state = AppState::new(cfg).await.unwrap();
+    let mut s = (*state.settings()).clone();
+    s.server.setup_complete = true;
+    s.server.primary_domain = Some("example.test".into());
+    s.security.verify_inbound = false;
+    s.security.require_tls_for_auth = false;
+    s.dav.file_sharing = file_sharing;
+    state.save_settings(s).await.unwrap();
+    let d = state.db.create_domain("example.test", "local", "").await.unwrap();
+    let hash = picacho_server::auth::hash_password(PW).unwrap();
+    for (email, name) in [(BOB, "Bob"), (AMY, "Amy"), (CAL, "Cal")] {
+        state.db.create_account(email, d, &hash, name, "user", 0).await.unwrap();
+    }
+    let web = picacho_server::web::serve(state.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let s = Srv { state, web, http: reqwest::Client::new(), _dir: dir };
+    // Their homes are made on first use.
+    for u in [BOB, AMY, CAL] {
+        assert_eq!(dav(&s, u, "PROPFIND", &format!("/dav/files/{u}/"), &[("depth", "0")], "").await.0, 207);
+    }
+    s
+}
+
+async fn dav(s: &Srv, user: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+    let mut r = s.http.request(method.parse().unwrap(), format!("http://{}{path}", s.web)).basic_auth(user, Some(PW)).body(body.to_string());
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let r = r.send().await.unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+/// A path in Bob's files.
+fn at(path: &str) -> String {
+    format!("/dav/files/{BOB}/{path}")
+}
+
+async fn id_of(s: &Srv, email: &str) -> i64 {
+    s.state.db.account_by_email(email).await.unwrap().unwrap().id
+}
+
+/// Bob's tree: `top/shared/in/deep.txt`, `top/shared/a.txt`, `top/secret.txt`, `private/p.txt`.
+async fn fill(s: &Srv) {
+    for d in ["top", "top/shared", "top/shared/in", "private"] {
+        assert_eq!(dav(s, BOB, "MKCOL", &at(d), &[], "").await.0, 201);
+    }
+    for f in ["top/shared/a.txt", "top/shared/in/deep.txt", "top/secret.txt", "private/p.txt"] {
+        assert_eq!(dav(s, BOB, "PUT", &at(f), &[("content-type", "text/plain")], &format!("text of {f}")).await.0, 201);
+    }
+}
+
+fn acl(grants: &[(&str, &[&str])]) -> String {
+    let aces: String = grants
+        .iter()
+        .map(|(who, privs)| {
+            let p: String = privs.iter().map(|p| format!("<D:privilege><D:{p}/></D:privilege>")).collect();
+            format!("<D:ace><D:principal><D:href>/dav/principals/{who}/</D:href></D:principal><D:grant>{p}</D:grant></D:ace>")
+        })
+        .collect();
+    format!("<D:acl xmlns:D=\"DAV:\">{aces}</D:acl>")
+}
+
+async fn share(s: &Srv, path: &str, grants: &[(&str, &[&str])]) {
+    assert_eq!(dav(s, BOB, "ACL", &at(path), &[], &acl(grants)).await.0, 200);
+}
+
+struct Client<'a> {
+    s: &'a Srv,
+    user: &'a str,
+}
+
+impl Client<'_> {
+    async fn session(&self) -> Value {
+        self.s.http.get(format!("http://{}/.well-known/jmap", self.s.web)).basic_auth(self.user, Some(PW)).send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn calls(&self, calls: Value) -> Vec<Value> {
+        let body = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:principals", FILENODE], "methodCalls": calls});
+        let r = self.s.http.post(format!("http://{}/jmap/api", self.s.web)).basic_auth(self.user, Some(PW)).json(&body).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["methodResponses"].as_array().unwrap().clone()
+    }
+
+    async fn call(&self, account: &str, name: &str, mut args: Value) -> Value {
+        args["accountId"] = json!(account);
+        self.calls(json!([[name, args, "0"]])).await[0][1].clone()
+    }
+
+    async fn tree(&self, account: &str) -> BTreeMap<String, Value> {
+        let v = self.call(account, "FileNode/get", json!({"ids": null})).await;
+        let list = v["list"].as_array().unwrap_or_else(|| panic!("{v}"));
+        list.iter()
+            .map(|n| {
+                let (mut path, mut at) = (n["name"].as_str().unwrap().to_string(), &n["parentId"]);
+                while let Some(p) = list.iter().find(|x| x["id"] == *at) {
+                    path = format!("{}/{path}", p["name"].as_str().unwrap());
+                    at = &p["parentId"];
+                }
+                assert!(at.is_null(), "every parent is in sight");
+                (path, n.clone())
+            })
+            .collect()
+    }
+
+    async fn upload(&self, account: &str, data: &'static [u8]) -> (u16, Value) {
+        let r = self.s.http.post(format!("http://{}/jmap/upload/{account}/", self.s.web)).basic_auth(self.user, Some(PW)).body(data).send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap()["blobId"].clone())
+    }
+
+    async fn download(&self, account: &str, blob: &Value) -> (u16, String) {
+        let r = self.s.http.get(format!("http://{}/jmap/download/{account}/{}/x", self.s.web, blob.as_str().unwrap())).basic_auth(self.user, Some(PW)).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+}
+
+fn sorted(v: &Value) -> Vec<String> {
+    let mut v: Vec<String> = v.as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|x| x.as_str().unwrap().to_string()).collect();
+    v.sort();
+    v
+}
+
+const READ: &[&str] = &["read"];
+const WRITE: &[&str] = &["read", "write"];
+
+#[tokio::test]
+async fn off_nothing_is_shared() {
+    let s = server(false).await;
+    fill(&s).await;
+    assert_eq!(dav(&s, BOB, "ACL", &at("top/shared"), &[], &acl(&[(AMY, READ)])).await.0, 403);
+    let bob = Client { s: &s, user: BOB };
+    let b = format!("a{}", id_of(&s, BOB).await);
+    let t = bob.tree(&b).await;
+    assert_eq!((&t["top"]["myRights"]["mayShare"], &t["top"]["shareWith"]), (&json!(false), &Value::Null));
+    let amy = id_of(&s, AMY).await;
+    let v = bob.call(&b, "FileNode/set", json!({"update": {t["top"]["id"].as_str().unwrap(): {"shareWith": {format!("P{amy}"): {"mayRead": true}}}}})).await;
+    assert_eq!(v["notUpdated"][t["top"]["id"].as_str().unwrap()]["type"], "forbidden", "{v}");
+
+    // Shared while on, out of reach once off, and there again after.
+    let set = |on: bool| {
+        let mut v = (*s.state.settings()).clone();
+        v.dav.file_sharing = on;
+        s.state.save_settings(v)
+    };
+    set(true).await.unwrap();
+    share(&s, "top/shared", &[(AMY, READ)]).await;
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 200);
+    set(false).await.unwrap();
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 403);
+    assert_eq!(dav(&s, AMY, "PROPFIND", &at(""), &[("depth", "1")], "").await.0, 403);
+    assert!(Client { s: &s, user: AMY }.session().await["accounts"].get(&b).is_none());
+    set(true).await.unwrap();
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 200);
+    // Nor what a zero-access account shared before it was one.
+    sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, '', 'open', 0)").bind(id_of(&s, BOB).await).execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 403);
+    assert!(Client { s: &s, user: AMY }.session().await["accounts"].get(&b).is_none());
+    sqlx::query("DELETE FROM za_accounts").execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 200);
+    // An account turned off shares nothing.
+    sqlx::query("UPDATE accounts SET active = 0 WHERE email = $1").bind(BOB).execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 403);
+}
+
+#[tokio::test]
+async fn webdav_readers_read_the_folder_only() {
+    let s = server(true).await;
+    fill(&s).await;
+    share(&s, "top/shared", &[(AMY, READ)]).await;
+    for (path, status) in [("top/shared/a.txt", 200), ("top/shared/in/deep.txt", 200), ("top/shared/", 200), ("top/shared/none", 404), ("top/secret.txt", 403), ("top/", 403), ("private/p.txt", 403), ("private/none", 403), ("", 403)] {
+        assert_eq!(dav(&s, AMY, "GET", &at(path), &[], "").await.0, status, "{path}");
+        assert_eq!(dav(&s, CAL, "GET", &at(path), &[], "").await.0, 403, "{path}");
+    }
+    // The way there shows names only, and only of what leads there.
+    let (status, home) = dav(&s, AMY, "PROPFIND", "/dav/files/", &[("depth", "1")], "").await;
+    assert!(status == 207 && home.contains(&format!("<D:href>{}</D:href>", at(""))), "{home}");
+    assert!(!dav(&s, CAL, "PROPFIND", "/dav/files/", &[("depth", "1")], "").await.1.contains(BOB));
+    let (status, top) = dav(&s, AMY, "PROPFIND", &at(""), &[("depth", "1")], "").await;
+    assert!(status == 207 && top.contains(&at("top/")) && !top.contains("private"), "{top}");
+    assert!(!top.contains("getlastmodified") && !top.contains("quota"), "{top}");
+    let (_, top) = dav(&s, AMY, "PROPFIND", &at("top/"), &[("depth", "1")], "").await;
+    assert!(top.contains(&at("top/shared/")) && !top.contains("secret"), "{top}");
+    assert_eq!(top.matches("getlastmodified").count(), 2, "of the shared folder: {top}");
+    assert_eq!(dav(&s, AMY, "PROPFIND", &at("top/"), &[("depth", "infinity")], "").await.0, 403);
+    let (status, all) = dav(&s, AMY, "PROPFIND", &at("top/shared/"), &[("depth", "infinity")], "").await;
+    assert!(status == 207 && all.contains("deep.txt"), "{all}");
+
+    // Nothing is written, by any method.
+    let to = at("top/shared/new");
+    let own = format!("/dav/files/{AMY}/x");
+    for (method, path, headers) in [
+        ("PUT", "top/shared/a.txt", vec![]),
+        ("PUT", "top/shared/new", vec![]),
+        ("DELETE", "top/shared/a.txt", vec![]),
+        ("MKCOL", "top/shared/new", vec![]),
+        ("PROPPATCH", "top/shared/a.txt", vec![]),
+        ("LOCK", "top/shared/a.txt", vec![]),
+        ("UNLOCK", "top/shared/a.txt", vec![]),
+        ("ACL", "top/shared", vec![]),
+        ("BIND", "top/shared", vec![]),
+        ("UNBIND", "top/shared", vec![]),
+        ("REBIND", "top/shared", vec![]),
+        ("POST", "top/shared/;add-member", vec![]),
+        ("COPY", "top/shared/a.txt", vec![("destination", to.as_str())]),
+        ("MOVE", "top/shared/a.txt", vec![("destination", to.as_str())]),
+        ("MOVE", "top/shared/a.txt", vec![("destination", own.as_str())]),
+        ("COPY", "private/p.txt", vec![("destination", own.as_str())]),
+        ("REPORT", "top", vec![]),
+    ] {
+        let r = dav(&s, AMY, method, &at(path), &headers, "x").await;
+        assert_eq!(r.0, 403, "{method} {path}: {}", r.1);
+    }
+    // From one's own files into another's, or by naming another's.
+    assert_eq!(dav(&s, AMY, "PUT", &own, &[], "mine").await.0, 201);
+    assert_eq!(dav(&s, AMY, "MOVE", &own, &[("destination", &to)], "").await.0, 502);
+    assert_eq!(dav(&s, BOB, "GET", &at("top/shared/a.txt"), &[], "").await, (200, "text of top/shared/a.txt".into()));
+
+    // Reports can't name what isn't shared.
+    let sync = "<D:sync-collection xmlns:D=\"DAV:\"><D:sync-token/><D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop></D:sync-collection>";
+    let (status, body) = dav(&s, AMY, "REPORT", &at("top/shared/"), &[], sync).await;
+    assert!(status == 207 && body.contains("a.txt"), "{body}");
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260101T000000Z\r\nSUMMARY:Private matter\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let event = format!("/dav/calendars/{BOB}/default/e.ics");
+    assert_eq!(dav(&s, BOB, "PUT", &event, &[("content-type", "text/calendar")], ics).await.0, 201);
+    let multiget = format!("<C:calendar-multiget xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{event}</D:href><D:href>{}</D:href></C:calendar-multiget>", at("top/secret.txt"));
+    let (_, body) = dav(&s, AMY, "REPORT", &at("top/shared/"), &[], &multiget).await;
+    assert!(!body.contains("Private matter") && !body.contains("getetag>\""), "{body}");
+    assert_eq!(body.matches("404 Not Found").count(), 2, "{body}");
+    // The same through a shared calendar: another of the owner's stays shut.
+    assert_eq!(dav(&s, BOB, "MKCALENDAR", &format!("/dav/calendars/{BOB}/open/"), &[], "").await.0, 201);
+    assert_eq!(dav(&s, BOB, "ACL", &format!("/dav/calendars/{BOB}/open/"), &[], &acl(&[(AMY, READ)])).await.0, 200);
+    let (_, body) = dav(&s, AMY, "REPORT", &format!("/dav/calendars/{BOB}/open/"), &[], &multiget).await;
+    assert!(!body.contains("Private matter"), "{body}");
+    assert!(dav(&s, BOB, "REPORT", &format!("/dav/calendars/{BOB}/default/"), &[], &multiget).await.1.contains("Private matter"));
+
+    // Where else a shared file is bound isn't told.
+    let bind = format!("<D:bind xmlns:D=\"DAV:\"><D:segment>alias.txt</D:segment><D:href>{}</D:href></D:bind>", at("top/shared/a.txt"));
+    assert_eq!(dav(&s, BOB, "BIND", &at("private/"), &[], &bind).await.0, 201);
+    let parents = "<D:propfind xmlns:D=\"DAV:\"><D:prop><D:parent-set/></D:prop></D:propfind>";
+    let (_, body) = dav(&s, AMY, "PROPFIND", &at("top/shared/a.txt"), &[("depth", "0")], parents).await;
+    assert!(body.contains("a.txt") && !body.contains("private"), "{body}");
+
+    // Only folders are shared, not the whole of someone's files.
+    assert_eq!(dav(&s, BOB, "ACL", &at(""), &[], &acl(&[(AMY, READ)])).await.0, 403);
+    assert_eq!(dav(&s, BOB, "ACL", &at("private/p.txt"), &[], &acl(&[(AMY, READ)])).await.0, 403);
+}
+
+#[tokio::test]
+async fn webdav_writers_write_in_the_folder_only() {
+    let s = server(true).await;
+    fill(&s).await;
+    share(&s, "top/shared", &[(AMY, WRITE)]).await;
+    let used = || async { (s.state.db.dav_principal(BOB).await.unwrap().unwrap().used_bytes, s.state.db.dav_principal(AMY).await.unwrap().unwrap().used_bytes) };
+    let before = used().await.0;
+    assert_eq!(dav(&s, AMY, "PUT", &at("top/shared/new.txt"), &[], "12345").await.0, 201);
+    assert_eq!(used().await, (before + 5, 0), "the owner's space");
+    assert_eq!(dav(&s, AMY, "MKCOL", &at("top/shared/dir"), &[], "").await.0, 201);
+    assert_eq!(dav(&s, AMY, "MOVE", &at("top/shared/new.txt"), &[("destination", &at("top/shared/dir/new.txt"))], "").await.0, 201);
+    assert_eq!(dav(&s, AMY, "COPY", &at("top/shared/dir"), &[("destination", &at("top/shared/dir2"))], "").await.0, 201);
+    assert_eq!(dav(&s, AMY, "DELETE", &at("top/shared/dir"), &[], "").await.0, 204);
+    assert_eq!(dav(&s, BOB, "GET", &at("top/shared/dir2/new.txt"), &[], "").await, (200, "12345".into()));
+    // Out of it, onto it, or in from beside it.
+    for (method, path, to) in [
+        ("MOVE", "top/shared/a.txt", Some("top/a.txt")),
+        ("COPY", "top/shared/a.txt", Some("private/p.txt")),
+        ("COPY", "private/p.txt", Some("top/shared/p.txt")),
+        ("MOVE", "top/secret.txt", Some("top/shared/s.txt")),
+        ("MOVE", "top/shared", Some("top/renamed")),
+        ("MOVE", "top/shared/dir2", Some("top/shared")),
+        ("COPY", "top/shared/a.txt", Some("top/shared/../secret.txt")),
+        ("PUT", "top/new", None),
+        ("MKCOL", "top/new", None),
+        ("PROPPATCH", "top/shared", None),
+        ("LOCK", "top/shared", None),
+        ("ACL", "top/shared/dir2", None),
+    ] {
+        let to = to.map(at);
+        let h: Vec<(&str, &str)> = to.iter().map(|t| ("destination", t.as_str())).collect();
+        let r = dav(&s, AMY, method, &at(path), &h, "x").await.0;
+        assert!(matches!(r, 403 | 502), "{method} {path} {to:?}: {r}");
+    }
+    // A file bound from where one only reads can't be made writable.
+    share(&s, "private", &[(AMY, READ)]).await;
+    let bind = format!("<D:bind xmlns:D=\"DAV:\"><D:segment>b.txt</D:segment><D:href>{}</D:href></D:bind>", at("private/p.txt"));
+    assert_eq!(dav(&s, AMY, "BIND", &at("top/shared/"), &[], &bind).await.0, 403);
+    assert_eq!(dav(&s, AMY, "COPY", &at("private/p.txt"), &[("destination", &at("top/shared/p.txt"))], "").await.0, 201);
+    // Locks hold for both.
+    let lock = "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    assert_eq!(dav(&s, AMY, "LOCK", &at("top/shared/a.txt"), &[], lock).await.0, 200);
+    assert_eq!(dav(&s, BOB, "PUT", &at("top/shared/a.txt"), &[], "x").await.0, 423);
+    sqlx::query("DELETE FROM dav_locks").execute(&s.state.db.pool).await.unwrap();
+    // Bob's quota stops Amy.
+    let mut p = s.state.db.dav_principal(BOB).await.unwrap().unwrap();
+    p.quota_bytes = p.used_bytes + 3;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+    assert_eq!(dav(&s, AMY, "PUT", &at("top/shared/big"), &[], "1234").await.0, 507);
+
+    // The owner reads who it's shared with, also from above; a rename keeps it.
+    let prop = "<D:propfind xmlns:D=\"DAV:\"><D:prop><D:acl/><D:inherited-acl-set/></D:prop></D:propfind>";
+    let (_, body) = dav(&s, BOB, "PROPFIND", &at("top/shared/in/deep.txt"), &[("depth", "0")], prop).await;
+    assert!(body.contains(&format!("/dav/principals/{AMY}/")) && body.contains(&format!("<D:inherited><D:href>{}</D:href></D:inherited>", at("top/shared/"))), "{body}");
+    assert!(!dav(&s, AMY, "PROPFIND", &at("top/shared/in/deep.txt"), &[("depth", "0")], prop).await.1.contains("principals"));
+    assert_eq!(dav(&s, BOB, "MOVE", &at("top/shared"), &[("destination", &at("moved"))], "").await.0, 201);
+    assert_eq!(dav(&s, AMY, "GET", &at("moved/in/deep.txt"), &[], "").await.0, 200);
+    assert_eq!(dav(&s, AMY, "PROPFIND", &at("top"), &[("depth", "0")], "").await.0, 403);
+    // A copy isn't shared.
+    assert_eq!(dav(&s, BOB, "MOVE", &at("moved"), &[("destination", &at("private/moved"))], "").await.0, 201);
+    p.quota_bytes = 0;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+    assert_eq!(dav(&s, BOB, "COPY", &at("private/moved"), &[("destination", &at("copy"))], "").await.0, 201);
+    assert_eq!(dav(&s, AMY, "GET", &at("copy/in/deep.txt"), &[], "").await.0, 403);
+
+    // Deleting the shared folder itself is leaving it.
+    assert_eq!(dav(&s, AMY, "DELETE", &at("private"), &[], "").await.0, 204);
+    assert_eq!(dav(&s, AMY, "GET", &at("private/p.txt"), &[], "").await.0, 403);
+    assert_eq!(dav(&s, AMY, "GET", &at("private/moved/in/deep.txt"), &[], "").await.0, 200);
+    assert_eq!(dav(&s, AMY, "DELETE", &at("private/moved"), &[], "").await.0, 204);
+    assert_eq!(dav(&s, AMY, "DELETE", &at("private/moved"), &[], "").await.0, 403);
+    assert_eq!(dav(&s, BOB, "GET", &at("private/moved/in/deep.txt"), &[], "").await.0, 200);
+}
+
+fn full() -> Value {
+    json!({"mayRead": true, "mayAddChildren": true, "mayRename": true, "mayDelete": true, "mayModifyContent": true, "mayShare": false})
+}
+
+#[tokio::test]
+async fn jmap_shares_and_unshares() {
+    let s = server(true).await;
+    fill(&s).await;
+    let (bob, amy) = (Client { s: &s, user: BOB }, Client { s: &s, user: AMY });
+    let (b, pa, pc) = (format!("a{}", id_of(&s, BOB).await), format!("P{}", id_of(&s, AMY).await), format!("P{}", id_of(&s, CAL).await));
+    let t = bob.tree(&b).await;
+    let id = t["top/shared"]["id"].as_str().unwrap().to_string();
+    assert_eq!((&t["top/shared"]["myRights"]["mayShare"], &t["top/shared"]["shareWith"]), (&json!(true), &Value::Null));
+    let set = |patch: Value| bob.call(&b, "FileNode/set", json!({"update": {&id: patch}}));
+    let with = || async { bob.tree(&b).await["top/shared"]["shareWith"].clone() };
+
+    for (bad, kind) in [
+        (json!({"shareWith": {&pa: {"mayRead": true, "mayDelete": true}}}), "invalidProperties"),
+        (json!({"shareWith": {&pa: {"mayRead": true, "mayShare": true}}}), "forbidden"),
+        (json!({"shareWith": {"P999999": {"mayRead": true}}}), "invalidProperties"),
+        (json!({"shareWith": {b.replace('a', "P"): {"mayRead": true}}}), "invalidProperties"),
+        (json!({"shareWith": {&pa: true}}), "invalidProperties"),
+        (json!({"shareWith": 5}), "invalidProperties"),
+        (json!({format!("shareWith/{pa}"): {"mayRead": true}}), "invalidPatch"),
+    ] {
+        let v = set(bad.clone()).await;
+        assert_eq!(v["notUpdated"][&id]["type"], kind, "{bad}: {v}");
+    }
+    assert_eq!(with().await, Value::Null);
+    assert!(amy.session().await["accounts"].get(&b).is_none());
+
+    let v = set(json!({"shareWith": {&pa: full(), &pc: {"mayRead": true}}})).await;
+    assert_eq!(v["notUpdated"], Value::Null, "{v}");
+    let mut read = file_rights();
+    read["mayRead"] = json!(true);
+    assert_eq!(with().await, json!({&pa: full(), &pc: read}));
+    // Each is told.
+    let n = amy.calls(json!([["ShareNotification/get", {"accountId": pa.replace('P', "a"), "ids": null}, "0"]])).await;
+    let n = &n[0][1]["list"][0];
+    assert_eq!((&n["objectType"], &n["objectId"], &n["newRights"]["mayAddChildren"]), (&json!("FileNode"), &json!(id), &json!(true)), "{n}");
+    // Pointers change one, and one right of a kind can't be changed alone.
+    assert_eq!(set(json!({format!("shareWith/{pa}/mayDelete"): false})).await["notUpdated"][&id]["type"], "invalidProperties");
+    assert_eq!(set(json!({format!("shareWith/{pc}"): null, format!("shareWith/{pa}"): {"mayRead": true}})).await["notUpdated"], Value::Null);
+    assert_eq!(with().await, json!({&pa: read}));
+    assert_eq!(set(json!({"shareWith": null})).await["notUpdated"], Value::Null);
+    assert_eq!(with().await, Value::Null);
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 403);
+
+    // Made shared; a file can't be; a copy isn't.
+    let v = bob.call(&b, "FileNode/set", json!({"create": {
+        "d": {"@type": "Directory", "name": "made", "shareWith": {&pa: full()}},
+        "l": {"@type": "SymLink", "name": "l", "target": ["x"], "shareWith": {&pa: full()}},
+    }})).await;
+    assert_eq!(v["notCreated"]["l"]["type"], "invalidProperties", "{v}");
+    let made = v["created"]["d"]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert_eq!(dav(&s, AMY, "PUT", &at("made/x"), &[], "x").await.0, 201);
+    bob.call(&b, "FileNode/copy", json!({"fromAccountId": b, "create": {"c": {"id": made, "name": "copied"}}})).await;
+    let t = bob.tree(&b).await;
+    assert_eq!((&t["made"]["shareWith"], &t["copied"]["shareWith"]), (&json!({&pa: full()}), &Value::Null));
+    assert_eq!(dav(&s, AMY, "GET", &at("copied/x"), &[], "").await.0, 403);
+}
+
+fn file_rights() -> Value {
+    json!({"mayRead": false, "mayAddChildren": false, "mayRename": false, "mayDelete": false, "mayModifyContent": false, "mayShare": false})
+}
+
+#[tokio::test]
+async fn jmap_sharees_see_and_do_what_they_may() {
+    let s = server(true).await;
+    fill(&s).await;
+    share(&s, "top/shared", &[(AMY, WRITE), (CAL, READ)]).await;
+    let (bob, amy, cal) = (Client { s: &s, user: BOB }, Client { s: &s, user: AMY }, Client { s: &s, user: CAL });
+    let b = format!("a{}", id_of(&s, BOB).await);
+    let a = format!("a{}", id_of(&s, AMY).await);
+    let session = amy.session().await;
+    let account = &session["accounts"][&b];
+    let caps = &account["accountCapabilities"][FILENODE];
+    assert_eq!((&account["isPersonal"], &account["isReadOnly"], &caps["mayCreateTopLevelFileNode"]), (&json!(false), &json!(false), &json!(false)));
+    assert_eq!(cal.session().await["accounts"][&b]["isReadOnly"], true);
+
+    let all = bob.tree(&b).await;
+    let id = |p: &str| all[p]["id"].as_str().unwrap().to_string();
+    let t = amy.tree(&b).await;
+    assert_eq!(t.keys().collect::<Vec<_>>(), ["top", "top/shared", "top/shared/a.txt", "top/shared/in", "top/shared/in/deep.txt"]);
+    // §6: of the way there, only what it is and is called.
+    let top = &t["top"];
+    assert_eq!((&top["myRights"], &top["created"], &top["changed"], &top["role"], &top["isSubscribed"]), (&file_rights(), &Value::Null, &Value::Null, &Value::Null, &json!(true)));
+    assert_eq!((&t["top/shared"]["myRights"], &t["top/shared"]["shareWith"]), (&full(), &Value::Null));
+    assert_eq!(cal.tree(&b).await["top/shared/in"]["myRights"]["mayRead"], true);
+    assert_eq!(cal.tree(&b).await["top/shared/in"]["myRights"]["mayDelete"], false);
+    let v = amy.call(&b, "FileNode/get", json!({"ids": [id("top/secret.txt"), id("private"), id("private/p.txt")]})).await;
+    assert_eq!(v["notFound"].as_array().unwrap().len(), 3, "{v}");
+    let q = |f: Value| amy.call(&b, "FileNode/query", json!({ "filter": f }));
+    assert_eq!(q(json!({"parentId": id("top")})).await["ids"], json!([id("top/shared")]));
+    assert_eq!(q(json!({"text": "secret"})).await["ids"], json!([]));
+    assert_eq!(q(json!({"body": "text of"})).await["ids"].as_array().unwrap().len(), 2);
+    assert_eq!(q(json!({"hasAnyRole": false})).await["ids"].as_array().unwrap().len(), 2, "not the one it can't read");
+    // Contents, by blob id.
+    assert_eq!(amy.download(&b, &all["top/shared/a.txt"]["blobId"]).await, (200, "text of top/shared/a.txt".into()));
+    assert_eq!(amy.download(&b, &all["top/secret.txt"]["blobId"]).await.0, 404);
+    assert_eq!(amy.download(&a, &all["top/shared/a.txt"]["blobId"]).await.0, 404);
+
+    // What Cal, a reader, can't.
+    let (dir, file) = (id("top/shared"), id("top/shared/a.txt"));
+    let v = cal.call(&b, "FileNode/set", json!({"create": {"d": {"@type": "Directory", "name": "d", "parentId": dir}}, "update": {&file: {"name": "x"}, &dir: {"isSubscribed": false}}, "destroy": [id("top/shared/in/deep.txt"), id("private")]})).await;
+    assert_eq!((&v["notCreated"]["d"]["type"], &v["notUpdated"][&file]["type"]), (&json!("forbidden"), &json!("forbidden")), "{v}");
+    assert_eq!((&v["notDestroyed"][id("top/shared/in/deep.txt")]["type"], &v["notDestroyed"][id("private")]["type"]), (&json!("forbidden"), &json!("notFound")), "{v}");
+    assert!(v["updated"].get(&dir).is_some(), "one's own choice: {v}");
+    assert_eq!((&cal.tree(&b).await["top/shared"]["isSubscribed"], &amy.tree(&b).await["top/shared"]["isSubscribed"], &bob.tree(&b).await["top/shared"]["isSubscribed"]), (&json!(false), &json!(true), &json!(true)));
+    assert_eq!(cal.upload(&b, b"x").await.0, 403);
+
+    // What Amy, a writer, can and can't.
+    let (_, blob) = amy.upload(&b, b"hello").await;
+    let secret = all["top/secret.txt"]["blobId"].clone();
+    let v = amy.call(&b, "FileNode/set", json!({"create": {
+        "ok": {"@type": "File", "name": "new.txt", "parentId": dir, "blobId": blob},
+        "top": {"@type": "Directory", "name": "x"},
+        "way": {"@type": "Directory", "name": "x", "parentId": id("top")},
+        "hidden": {"@type": "Directory", "name": "x", "parentId": id("private")},
+        "steal": {"@type": "File", "name": "s", "parentId": dir, "blobId": secret},
+        "role": {"@type": "Directory", "name": "r", "parentId": dir, "role": "trash"},
+        "share": {"@type": "Directory", "name": "r", "parentId": dir, "shareWith": {a.replace('a', "P"): {"mayRead": true}}},
+    }, "update": {
+        &file: {"parentId": null},
+        id("top/shared/in"): {"parentId": id("top")},
+        id("top"): {"name": "mine"},
+        &dir: {"shareWith": null, format!("shareWith/{}", a.replace('a', "P")): null},
+        id("private"): {"name": "mine"},
+    }, "destroy": [id("top"), id("top/secret.txt")]})).await;
+    assert!(v["created"]["ok"]["id"].is_string(), "{v}");
+    let kinds: BTreeMap<&str, &str> = v["notCreated"].as_object().unwrap().iter().map(|(k, e)| (k.as_str(), e["type"].as_str().unwrap())).collect();
+    assert_eq!(kinds, BTreeMap::from([("top", "forbidden"), ("way", "forbidden"), ("hidden", "invalidProperties"), ("steal", "blobNotFound"), ("role", "forbidden"), ("share", "forbidden")]));
+    let of = |x: &str| v["notUpdated"][id(x)]["type"].clone();
+    assert_eq!((of("top/shared/a.txt"), of("top/shared/in"), of("top"), of("top/shared"), of("private")), (json!("forbidden"), json!("forbidden"), json!("willDestroy"), json!("forbidden"), json!("notFound")), "{v}");
+    assert_eq!((&v["notDestroyed"][id("top")]["type"], &v["notDestroyed"][id("top/secret.txt")]["type"]), (&json!("forbidden"), &json!("notFound")));
+    assert_eq!(v["destroyed"], Value::Null);
+    let v = amy.call(&b, "FileNode/set", json!({"update": {id("top"): {"name": "mine"}}})).await;
+    assert_eq!(v["notUpdated"][id("top")]["type"], "forbidden", "{v}");
+    // The space is Bob's.
+    assert_eq!(s.state.db.dav_principal(AMY).await.unwrap().unwrap().used_bytes, 0);
+
+    // PUT at the write URL, by the same rules.
+    let template = caps["webWriteUrlTemplate"].as_str().unwrap();
+    let put = |user: &'static str, node: String| s.http.put(template.replace("{id}", &node)).basic_auth(user, Some(PW)).body("written").send();
+    assert_eq!(put(AMY, file.clone()).await.unwrap().status(), 200);
+    assert_eq!(put(CAL, file.clone()).await.unwrap().status(), 403);
+    assert_eq!(put(AMY, dir.clone()).await.unwrap().status(), 400);
+    assert_eq!(put(AMY, id("top/secret.txt")).await.unwrap().status(), 404);
+    assert_eq!(dav(&s, BOB, "GET", &at("top/shared/a.txt"), &[], "").await.1, "written");
+
+    // Copies between the two accounts; not of what's only on the way.
+    let v = amy.call(&a, "FileNode/copy", json!({"fromAccountId": b, "create": {"c": {"id": dir, "name": "from bob"}, "t": {"id": id("top")}, "p": {"id": id("private")}}})).await;
+    assert!(v["created"]["c"]["id"].is_string(), "{v}");
+    assert_eq!((&v["notCreated"]["t"]["type"], &v["notCreated"]["p"]["type"]), (&json!("forbidden"), &json!("notFound")), "{v}");
+    let mine = amy.tree(&a).await;
+    assert_eq!(mine.keys().collect::<Vec<_>>(), ["from bob", "from bob/a.txt", "from bob/in", "from bob/in/deep.txt", "from bob/new.txt"]);
+    assert_eq!(dav(&s, AMY, "GET", &format!("/dav/files/{AMY}/from%20bob/a.txt"), &[], "").await.1, "written");
+    let back = json!({"accountId": b, "fromAccountId": a, "onSuccessDestroyOriginal": true, "create": {"c": {"id": mine["from bob/in"]["id"], "name": "back", "parentId": dir}, "n": {"id": mine["from bob/a.txt"]["id"]}}});
+    let r = amy.calls(json!([["FileNode/copy", back, "0"]])).await;
+    assert!(r[0][1]["created"]["c"]["id"].is_string(), "{r:?}");
+    assert_eq!(r[0][1]["notCreated"]["n"]["type"], "forbidden", "to the top level: {r:?}");
+    assert_eq!((&r[1][1]["accountId"], r[1][1]["destroyed"].as_array().unwrap().len()), (&json!(a), 2), "{r:?}");
+    assert!(bob.tree(&b).await.contains_key("top/shared/back/deep.txt"));
+    let v = cal.call(&b, "FileNode/copy", json!({"fromAccountId": b, "create": {"c": {"id": file, "name": "x"}}})).await;
+    assert_eq!(v["notCreated"]["c"]["type"], "forbidden", "{v}");
+    // Not an account that shares nothing with them.
+    assert_eq!(cal.call(&a, "FileNode/get", json!({"ids": null})).await["type"], "accountNotFound");
+}
+
+#[tokio::test]
+async fn jmap_sharees_hear_of_changes() {
+    let s = server(true).await;
+    fill(&s).await;
+    share(&s, "top/shared", &[(AMY, WRITE)]).await;
+    let (bob, amy) = (Client { s: &s, user: BOB }, Client { s: &s, user: AMY });
+    let b = format!("a{}", id_of(&s, BOB).await);
+    let all = bob.tree(&b).await;
+    let id = |p: &str| all[p]["id"].as_str().unwrap().to_string();
+    let state = || async { amy.call(&b, "FileNode/get", json!({"ids": []})).await["state"].as_str().unwrap().to_string() };
+    let since = |st: String| amy.call(&b, "FileNode/changes", json!({ "sinceState": st }));
+    let bobs = |update: Value| bob.call(&b, "FileNode/set", json!({ "update": update }));
+
+    let st = state().await;
+    assert_eq!(dav(&s, BOB, "PUT", &at("top/shared/n.txt"), &[], "n").await.0, 201);
+    assert_eq!(dav(&s, BOB, "PUT", &at("private/n.txt"), &[], "n").await.0, 201);
+    assert_eq!(dav(&s, BOB, "PUT", &at("top/shared/a.txt"), &[], "changed").await.0, 204);
+    let v = since(st.clone()).await;
+    let n = bob.tree(&b).await["top/shared/n.txt"]["id"].clone();
+    assert_eq!((&v["created"], &v["updated"], &v["destroyed"]), (&json!([n]), &json!([id("top/shared/a.txt")]), &json!([])), "{v}");
+    assert_eq!(since(v["newState"].as_str().unwrap().to_string()).await["updated"], json!([]));
+    // ifInState holds against what's in sight.
+    assert_eq!(amy.call(&b, "FileNode/set", json!({ "ifInState": st })).await["type"], "stateMismatch");
+    let st = state().await;
+    assert_eq!(dav(&s, BOB, "PUT", &at("private/n2.txt"), &[], "n").await.0, 201);
+    assert!(amy.call(&b, "FileNode/set", json!({ "ifInState": st })).await["newState"].is_string());
+
+    // Moves that change rights without changing the nodes: read all again.
+    let st = state().await;
+    assert_eq!(bobs(json!({id("private"): {"parentId": id("top/shared")}})).await["notUpdated"], Value::Null);
+    assert_eq!(since(st).await["type"], "cannotCalculateChanges");
+    assert!(amy.tree(&b).await.contains_key("top/shared/private/p.txt"));
+    let st = state().await;
+    assert_eq!(bobs(json!({id("private"): {"parentId": null}})).await["notUpdated"], Value::Null);
+    assert_eq!(since(st).await["type"], "cannotCalculateChanges");
+    assert!(!amy.tree(&b).await.contains_key("private"));
+    // The shared folder itself: shared where it goes, under what's then above it.
+    let st = state().await;
+    assert_eq!(bobs(json!({id("top/shared"): {"parentId": id("private"), "name": "s"}})).await["notUpdated"], Value::Null);
+    assert_eq!(since(st).await["type"], "cannotCalculateChanges");
+    assert_eq!(amy.tree(&b).await.keys().take(2).collect::<Vec<_>>(), ["private", "private/s"]);
+    // Within what's shared, a move is a change like another.
+    let st = state().await;
+    assert_eq!(amy.call(&b, "FileNode/set", json!({"update": {id("top/shared/in"): {"name": "inside"}}})).await["notUpdated"], Value::Null);
+    assert_eq!(since(st).await["updated"], json!([id("top/shared/in")]));
+    // Renamed by the sharee, who may (mayRename), it's still theirs to use.
+    let v = amy.call(&b, "FileNode/set", json!({"update": {id("top/shared"): {"name": "ours"}}})).await;
+    assert_eq!(v["notUpdated"], Value::Null, "{v}");
+    assert_eq!(sorted(&amy.call(&b, "FileNode/query", json!({"filter": {"name": "ours"}})).await["ids"]), [id("top/shared")]);
+
+    // Pushed, and gone when it's no longer shared.
+    let r = s.http.get(format!("http://{}/jmap/eventsource?types=FileNode&closeafter=state&ping=0", s.web)).basic_auth(AMY, Some(PW)).send().await.unwrap();
+    assert_eq!(dav(&s, BOB, "PUT", &at("private/ours/pushed"), &[], "x").await.0, 201);
+    let events = tokio::time::timeout(std::time::Duration::from_secs(20), r.text()).await.unwrap().unwrap();
+    assert!(events.contains(&format!("\"{b}\":{{\"FileNode\":")), "{events}");
+    share(&s, "private/ours", &[]).await;
+    assert_eq!(amy.call(&b, "FileNode/get", json!({"ids": null})).await["type"], "accountNotFound");
+}
+
+/// Folders have no invitations, so asking first is for calendars alone.
+#[tokio::test]
+async fn folders_are_shared_without_asking() {
+    let s = server(true).await;
+    fill(&s).await;
+    let mut set = (*s.state.settings()).clone();
+    set.dav.ask_before_sharing = true;
+    s.state.save_settings(set).await.unwrap();
+    assert_eq!(dav(&s, BOB, "ACL", &at("top/shared/"), &[], &acl(&[(AMY, READ)])).await.0, 200);
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 200);
+    assert_eq!(dav(&s, BOB, "MKCALENDAR", &format!("/dav/calendars/{BOB}/open/"), &[], "").await.0, 201);
+    assert_eq!(dav(&s, BOB, "ACL", &format!("/dav/calendars/{BOB}/open/"), &[], &acl(&[(AMY, READ)])).await.0, 202);
+}

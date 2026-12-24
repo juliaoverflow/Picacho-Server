@@ -91,6 +91,11 @@
       <label class="field" style="margin-top:10px"><span>DNS block lists (one per line)</span><textarea class="input mono" rows="2" placeholder="zen.spamhaus.org" bind:value={listText.dnsbl} onchange={() => (sec.dnsbl = lines(listText.dnsbl))}></textarea></label>
       <label class="field" style="margin-top:10px"><span>Refused solicitations (one class per line)</span><textarea class="input mono" rows="2" placeholder="com.example:ADV" bind:value={listText.no_soliciting} onchange={() => (sec.no_soliciting = lines(listText.no_soliciting))}></textarea><span class="hint">Senders that label their advertising are told which classes this server refuses (RFC 3865).</span></label>
     </div>
+    <div class="card">
+      <h3>S/MIME signatures</h3>
+      <Toggle bind:checked={sec.smime_revocation} label="Check signers' certificates for revocation" hint="Downloads revocation lists from the authorities that issued them, which shows them this server got mail from their customers." />
+      <Toggle bind:checked={sec.smime_revocation_required} label="Fail signatures that can't be checked" hint="Includes old mail whose certificate has expired." disabled={!sec.smime_revocation} />
+    </div>
     <SaveBar {s} />
   {/if}
   <div class="card">

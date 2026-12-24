@@ -217,6 +217,10 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
     if !refused.is_empty() {
         return Ok(Ingested::Rejected(crate::solicit::refusal(&refused)));
     }
+    let refused = crate::relay::refused_by_peers(state, &targets, &crate::solicit::of_message(&raw)).await;
+    if !refused.is_empty() {
+        return Ok(Ingested::Rejected(crate::solicit::refusal(&refused)));
+    }
     let auth = cloudflare_results(&raw);
     let sec = state.settings().security.clone();
     // BIMI, on Cloudflare's DMARC result; then a sender's BIMI-Location and

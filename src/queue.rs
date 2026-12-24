@@ -31,7 +31,7 @@ pub async fn enqueue_ext(state: &State, sender: &str, rcpts: &[String], message:
 }
 
 #[derive(Debug, Clone)]
-enum Outcome {
+pub(crate) enum Outcome {
     Sent,
     Temporary(String),
     Permanent(String),
@@ -72,7 +72,7 @@ impl crate::db::Db {
         Ok(ids.len())
     }
 
-    async fn set_queue_dsn(&self, id: i64, dsn: &Dsn) -> anyhow::Result<()> {
+    pub(crate) async fn set_queue_dsn(&self, id: i64, dsn: &Dsn) -> anyhow::Result<()> {
         let _g = self.wl().await;
         sqlx::query("UPDATE queue SET dsn = $1 WHERE id = $2").bind(dsn.to_json()).bind(id).execute(&self.pool).await?;
         Ok(())
@@ -87,6 +87,9 @@ pub fn spawn_worker(state: State) {
             loop {
                 if state.shutdown.is_cancelled() {
                     break;
+                }
+                if let Err(e) = crate::held::expire(&state).await {
+                    tracing::error!("held mail scan failed: {e:#}");
                 }
                 let due = match state.db.due_queue(200).await {
                     Ok(d) => d,
@@ -344,7 +347,7 @@ fn envelope(sender: &str, rcpts: &[String]) -> Result<Envelope, String> {
     Envelope::new(from, to).map_err(|e| e.to_string())
 }
 
-fn classify(e: lettre::transport::smtp::Error) -> Outcome {
+pub(crate) fn classify(e: lettre::transport::smtp::Error) -> Outcome {
     if e.is_permanent() {
         Outcome::Permanent(e.to_string())
     } else {
@@ -388,7 +391,17 @@ pub async fn mx_hosts(state: &State, domain: &str) -> Result<Vec<String>, String
     }
 }
 
-fn smtp_transport(state: &State, t: &Transport) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+pub(crate) const MECHANISMS: &[Mechanism] = &[Mechanism::Plain, Mechanism::Login];
+pub(crate) const RELAY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How to reach and sign in to an SMTP relay.
+pub(crate) struct RelayLogin {
+    pub port: u16,
+    pub tls: Tls,
+    pub credentials: Option<Credentials>,
+}
+
+fn relay_login(t: &Transport) -> Result<RelayLogin, String> {
     let port = if t.port == 0 {
         match t.tls {
             TlsMode::Tls => 465,
@@ -404,15 +417,22 @@ fn smtp_transport(state: &State, t: &Transport) -> Result<AsyncSmtpTransport<Tok
         TlsMode::Opportunistic => Tls::Opportunistic(params),
         TlsMode::None => Tls::None,
     };
+    let credentials = match (&t.username, &t.password) {
+        (Some(u), Some(p)) if !u.is_empty() => Some(Credentials::new(u.clone(), p.clone())),
+        _ => None,
+    };
+    Ok(RelayLogin { port, tls, credentials })
+}
+
+fn smtp_transport(state: &State, t: &Transport) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
+    let relay = relay_login(t)?;
     let mut b = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(t.host.as_str())
-        .port(port)
-        .tls(tls)
+        .port(relay.port)
+        .tls(relay.tls)
         .hello_name(ClientId::Domain(state.hostname()))
-        .timeout(Some(Duration::from_secs(60)));
-    if let (Some(u), Some(p)) = (&t.username, &t.password) {
-        if !u.is_empty() {
-            b = b.credentials(Credentials::new(u.clone(), p.clone())).authentication(vec![Mechanism::Plain, Mechanism::Login]);
-        }
+        .timeout(Some(RELAY_TIMEOUT));
+    if let Some(login) = relay.credentials {
+        b = b.credentials(login).authentication(MECHANISMS.to_vec());
     }
     Ok(b.build())
 }
@@ -422,6 +442,13 @@ async fn send_smtp(state: &State, t: &Transport, sender: &str, rcpts: &[String],
         Ok(e) => e,
         Err(e) => return Outcome::Permanent(e),
     };
+    let classes = crate::solicit::of_message(raw);
+    if !classes.is_empty() {
+        return match relay_login(t) {
+            Ok(relay) => crate::outbound::solicited::send(&t.host, &relay, &ClientId::Domain(state.hostname()), &env, raw, &classes).await,
+            Err(e) => Outcome::Temporary(e),
+        };
+    }
     let tr = match smtp_transport(state, t) {
         Ok(t) => t,
         Err(e) => return Outcome::Temporary(e),
@@ -622,7 +649,7 @@ async fn send_marked(state: &State, to: &str, bytes: &[u8], marks: &crate::keywo
                         enqueue(state, "", &[r], bytes, &format!("transport:{tr}")).await?;
                     }
                     crate::smtp::delivery::Target::Peer(r, p) => {
-                        crate::relay::hold_for_peer(state, &p, "", &[r], bytes).await?;
+                        crate::relay::hold_for_peer(state, &p, "", &[r], bytes, &Dsn::default(), false).await?;
                     }
                 }
             }

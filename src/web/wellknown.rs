@@ -277,11 +277,15 @@ async fn protected_resource(AxState(state): AxState<State>) -> Response {
 }
 
 /// The same at an address with a path, which is only the metadata's where
-/// it's the resource identifier's: apps must refuse a document that names
-/// another resource (RFC 9728 §3.3), and ask without the path after a 404.
-async fn protected_resource_at(state: AxState<State>, uri: axum::http::Uri) -> Response {
-    let path = uri.path().strip_prefix(crate::resource::WELL_KNOWN).unwrap_or_default().trim_end_matches('/');
-    if path != crate::resource::path(&state.0) {
+/// it's the resource identifier's, or an endpoint's with one of its own:
+/// apps must refuse a document that names another resource (RFC 9728 §3.3),
+/// and ask without the path after a 404.
+async fn protected_resource_at(state: AxState<State>, uri: axum::http::Uri, headers: HeaderMap) -> Response {
+    let path = uri.path().strip_prefix(crate::resource::WELL_KNOWN).unwrap_or_default();
+    if let Some(m) = crate::resource::endpoint_metadata(&state.0, &crate::jmap::base_url(&state.0, &headers), path) {
+        return ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], axum::Json(m)).into_response();
+    }
+    if path.trim_end_matches('/') != crate::resource::path(&state.0) {
         return StatusCode::NOT_FOUND.into_response();
     }
     protected_resource(state).await

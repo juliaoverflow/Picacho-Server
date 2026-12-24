@@ -404,7 +404,7 @@ async fn snapshot(state: &State, account: i64, types: Types) -> Result<Snapshot>
         }
     }
     for share in crate::za_collections::shared_with(&state.db, account).await? {
-        let Some(owner) = super::za_dav::usable_share(state, &share).await? else { continue };
+        let Some(owner) = crate::za_collections::usable_share(state, &share).await? else { continue };
         let sql = format!("{COLL_SQL} WHERE n.id = $1 AND n.collection = 1");
         let Some(r) = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(share.collection).fetch_optional(&state.db.pool).await? else { continue };
         let kind: String = r.get(1);

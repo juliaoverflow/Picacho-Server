@@ -101,7 +101,7 @@ pub fn unb64(s: &str) -> Result<Vec<u8>> {
     use base64::Engine;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim_end_matches('='))?)
 }
-fn array32(b: &[u8]) -> Result<[u8; 32]> {
+pub(crate) fn array32(b: &[u8]) -> Result<[u8; 32]> {
     b.try_into().ok().context("expected 32 bytes")
 }
 pub fn hkdf(ikm: &[u8], info: &str) -> Zeroizing<[u8; 32]> {
@@ -357,6 +357,9 @@ impl Unlocked {
 }
 
 fn keys_for(account_id: i64, key: &KeyRef) -> Option<Zeroizing<[u8; 32]>> {
+    if let Some(shared) = crate::za_dav_shares::key(account_id, key) {
+        return shared;
+    }
     let mut map = UNLOCKED.lock();
     let u = map.get_mut(&account_id)?;
     u.last_used = Instant::now();
@@ -370,6 +373,9 @@ fn keys_for(account_id: i64, key: &KeyRef) -> Option<Zeroizing<[u8; 32]>> {
 /// background readers, such as collection properties opened as nodes load,
 /// don't keep idle keys open).
 pub(crate) fn peek_keys(account_id: i64, key: &KeyRef) -> Option<Zeroizing<[u8; 32]>> {
+    if let Some(shared) = crate::za_dav_shares::key(account_id, key) {
+        return shared;
+    }
     let map = UNLOCKED.lock();
     let u = map.get(&account_id)?;
     match key {
@@ -897,7 +903,7 @@ pub fn canonical(v: &serde_json::Value) -> Option<String> {
 }
 
 /// The X25519 public half of a private key.
-fn public_of(private: &[u8; 32]) -> Option<[u8; 32]> {
+pub(crate) fn public_of(private: &[u8; 32]) -> Option<[u8; 32]> {
     let sk = PrivateKey::from_bytes(private).ok()?;
     <Kem as hpke::Kem>::sk_to_pk(&sk).to_bytes().as_slice().try_into().ok()
 }
@@ -1030,11 +1036,42 @@ pub fn is_collection_folder(folder: &str) -> bool {
 /// len u16 | ek | PZA1 file for a collection's folder key. The content key
 /// is bound to the object's random id (so it survives moves and renames).
 pub fn seal_dav(to: &SealKey, plaintext: &[u8]) -> Result<Vec<u8>> {
+    Ok(seal_dav_also(to, &[], plaintext)?.0)
+}
+
+/// A content key sealed to one more key: (that key, the sealed content key).
+pub type ExtraKey = (KeyRef, Vec<u8>);
+
+/// [`seal_dav`], with the content key sealed to each of `also` as well
+/// (kept beside the object: src/za_bindings.rs).
+pub(crate) fn seal_dav_also(to: &SealKey, also: &[SealKey], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<ExtraKey>)> {
     let id = random::<16>();
     let content_key = Zeroizing::new(random::<32>());
     let ek = seal(&to.public, content_key.as_ref(), CONTENT_KEY_INFO, &dav_item(&id))?;
     let mut out = dav_header(&to.key, &id, &ek)?;
     out.extend(encrypt_file(&content_key, "dav", plaintext));
+    Ok((out, seal_content_key(content_key.as_ref(), &id, also)?))
+}
+
+fn seal_content_key(content_key: &[u8], id: &[u8], to: &[SealKey]) -> Result<Vec<ExtraKey>> {
+    to.iter().map(|k| Ok((k.key.clone(), seal(&k.public, content_key, CONTENT_KEY_INFO, &dav_item(id))?))).collect()
+}
+
+/// A sealed DAV object's content key sealed to each of `also`, with the
+/// account's keys open; `None` when the object's key isn't open here.
+pub(crate) fn dav_extra_keys(account_id: i64, data: &[u8], also: &[SealKey]) -> Result<Option<Vec<ExtraKey>>> {
+    let (from, id, ek, _) = split_dav(data)?;
+    let Some(k) = keys_for(account_id, &from) else { return Ok(None) };
+    let content_key = open(&k, ek, CONTENT_KEY_INFO, &dav_item(id))?;
+    seal_content_key(&content_key, id, also).map(Some)
+}
+
+/// A sealed DAV object as it reads for the holder of `key`: the same file
+/// under a header with `ek`, its content key sealed to that key.
+pub(crate) fn dav_under(data: &[u8], key: &KeyRef, ek: &[u8]) -> Result<Vec<u8>> {
+    let (_, id, _, file) = split_dav(data)?;
+    let mut out = dav_header(key, id, ek)?;
+    out.extend_from_slice(file);
     Ok(out)
 }
 
@@ -1724,13 +1761,15 @@ pub async fn reseal_dav_account(state: &State, account_id: i64, collections: Opt
                 let (resource, blob, node_path): (i64, String, String) = (r.get(1), r.get(2), r.get(3));
                 // Bound into other collections too: sealed to what they share.
                 let bindings = state.db.dav_bindings(p.id, resource).await?;
-                let target = if bindings.len() > 1 {
+                let (target, also) = if bindings.len() > 1 {
                     let paths: Vec<String> = bindings.into_iter().map(|b| b.path).collect();
-                    dav_target(state, account_id, &mail, p.id, &paths).await?
+                    let target = dav_target(state, account_id, &mail, p.id, &paths).await?;
+                    let also = crate::za_bindings::extra_targets(state, account_id, &mail, p.id, &target, &paths).await?;
+                    (target, also)
                 } else {
-                    to.clone()
+                    (to.clone(), Vec::new())
                 };
-                match reseal_dav_object(state, account_id, p.id, &blob, &node_path, &target).await {
+                match reseal_dav_object(state, account_id, p.id, &blob, &node_path, &target, &also).await {
                     Ok(DavReseal::Resealed) => done += 1,
                     Ok(DavReseal::Already) => {}
                     Ok(DavReseal::Left) => left = true,
@@ -1756,21 +1795,24 @@ pub async fn reseal_dav_account(state: &State, account_id: i64, collections: Opt
 /// Reseals one DAV object (blob `blob`, bound at `path` among others) to
 /// `to`, with the account's keys open: its sealed content key changes, its
 /// file doesn't. The new blob replaces the old in every binding that still
-/// has it; its ETag stays (its content is the same).
-pub async fn reseal_dav_object(state: &State, account_id: i64, principal: i64, blob: &str, path: &str, to: &SealKey) -> Result<DavReseal> {
+/// has it; its ETag stays (its content is the same). Its content key is
+/// kept sealed to each of `also` too (src/za_bindings.rs).
+pub async fn reseal_dav_object(state: &State, account_id: i64, principal: i64, blob: &str, path: &str, to: &SealKey, also: &[SealKey]) -> Result<DavReseal> {
     let section = path.split('/').next().unwrap_or("");
     let data = crate::dav::read_stored_raw(state, section, blob).await?;
     let Ok(from) = dav_key_ref(&data) else { return Ok(DavReseal::Left) };
     if from == to.key {
         note_dav_key(state, blob, &from).await?;
-        return Ok(DavReseal::Already);
+        return crate::za_bindings::keep(state, account_id, blob, &data, also).await;
     }
     let Some(rekeyed) = rekey_dav(account_id, &data, to)? else {
         note_dav_key(state, blob, &from).await?;
         return Ok(DavReseal::Left);
     };
+    let extra = dav_extra_keys(account_id, &data, also)?.unwrap_or_default();
     drop(data);
     let new_blob = crate::dav::write_sealed_blob(state, section, &rekeyed).await?;
+    crate::za_bindings::store(state, &new_blob, &extra).await?;
     let updated = {
         let _g = state.db.wl().await;
         sqlx::query("UPDATE dav_nodes SET blob = $1 WHERE principal_id = $2 AND blob = $3")

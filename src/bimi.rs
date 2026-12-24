@@ -20,10 +20,11 @@
 //! organizational domain. A record naming a mark certificate (`a=`) passes
 //! only when the certificate (a VMC or CMC) chains to one of the Mark
 //! Verifying Authorities' roots in `assets/bimi/roots.pem`, is current, is
-//! for BIMI (extended key usage 1.3.6.1.5.5.7.3.31), names the domain and
-//! carries an SVG logo. Self-asserted records (no `a=`) pass with
-//! `policy.authority=none`, as the draft has it, so clients can tell them
-//! apart. The logo at `l=` is never fetched.
+//! for BIMI (extended key usage 1.3.6.1.5.5.7.3.31), names the domain,
+//! carries an SVG logo and hasn't been revoked (src/revocation.rs).
+//! Self-asserted records (no `a=`) pass with `policy.authority=none`, as the
+//! draft has it, so clients can tell them apart. The logo at `l=` is never
+//! fetched.
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -374,16 +375,17 @@ fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-/// A resolver for certificate fetches that never hands out non-public
+/// A resolver for certificate and CRL fetches that never hands out non-public
 /// addresses (so the record can't point the server at its own network,
-/// whatever the name resolves to, redirects included).
-struct PublicOnly;
+/// whatever the name resolves to, redirects included). Port 0 leaves the
+/// port to the URL.
+pub(crate) struct PublicOnly;
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host.as_str(), 443)))
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host.as_str(), 0)))
                 .await
                 .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> { "lookup timed out".into() })??
                 .filter(|a| crate::util::is_public_ip(a.ip()))
@@ -520,16 +522,33 @@ pub async fn certificate(uri: &str, domains: &[&str]) -> CertCheck {
         match fetch(&uri).await {
             Ok(pem) => {
                 let d: Vec<&str> = domains.iter().map(String::as_str).collect();
-                match verify_chain(&pem, &d, now()) {
-                    Ok(m) => CertCheck::Valid(m),
-                    Err(e) => CertCheck::Invalid(e),
-                }
+                check_chain(&pem, &d, trust_anchors()).await
             }
             Err((true, e)) => CertCheck::Unavailable(e),
             Err((false, e)) => CertCheck::Invalid(e),
         }
     })
     .await
+}
+
+/// `verify_chain`, and whether the chain has been revoked. The authorities'
+/// rules have every certificate name its list, and receivers must check it
+/// (draft-fetch-validation-vmc-wchuang §5.1), so a list out of reach is no
+/// pass, but no failure of the sender's either.
+async fn check_chain(pem: &[u8], domains: &[&str], anchors: &[rustls::pki_types::TrustAnchor<'static>]) -> CertCheck {
+    use crate::revocation::{check, Chain, Status};
+    let at = now();
+    let mark = match verify_chain_with(pem, domains, at, anchors) {
+        Ok(m) => m,
+        Err(e) => return CertCheck::Invalid(e),
+    };
+    let certs = CertificateDer::pem_slice_iter(pem).filter_map(Result::ok).collect();
+    match check(Chain { certs, anchors: anchors.to_vec(), at }).await {
+        Status::Good => CertCheck::Valid(mark),
+        Status::Revoked => CertCheck::Invalid("the certificate has been revoked".into()),
+        Status::Unlisted => CertCheck::Invalid("the certificate doesn't say where to check for revocation".into()),
+        Status::Unknown => CertCheck::Unavailable("the authority's revocation list couldn't be used".into()),
+    }
 }
 
 /// The cached result for `key`, else `check`'s, run once however many ask
@@ -894,7 +913,7 @@ where
         }
         CertCheck::Unavailable(_) => {
             out.verdict = Verdict::TempError;
-            out.reason = "mark certificate unavailable";
+            out.reason = "mark certificate not checked";
         }
     }
     out

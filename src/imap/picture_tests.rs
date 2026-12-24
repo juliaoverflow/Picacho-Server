@@ -1,0 +1,191 @@
+use super::*;
+use image::{Delay, GrayImage, Rgb, RgbImage, Rgba, RgbaImage};
+
+fn encoded(p: &DynamicImage, f: ImageFormat) -> Vec<u8> {
+    let mut out = Cursor::new(vec![]);
+    p.write_to(&mut out, f).unwrap();
+    out.into_inner()
+}
+
+fn params(p: &[(&str, &str)]) -> Vec<(String, String)> {
+    p.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+fn red() -> DynamicImage {
+    RgbImage::from_pixel(64, 32, Rgb([200, 10, 10])).into()
+}
+
+const TYPES: [(&str, ImageFormat); 6] =
+    [("image/jpeg", ImageFormat::Jpeg), ("image/png", ImageFormat::Png), ("image/gif", ImageFormat::Gif), ("image/webp", ImageFormat::WebP), ("image/tiff", ImageFormat::Tiff), ("image/bmp", ImageFormat::Bmp)];
+
+#[test]
+fn each_type_becomes_a_jpeg_or_png() {
+    for (from, f) in TYPES {
+        let body = encoded(&red(), f);
+        assert!(readable(&body, from), "{from}");
+        for (to, want) in &TYPES[..2] {
+            let out = convert(&body, from, to, &[]).unwrap();
+            assert_eq!(image::guess_format(&out).unwrap(), *want, "{from}");
+            let back = image::load_from_memory(&out).unwrap().into_rgb8();
+            assert_eq!(back.dimensions(), (64, 32));
+            assert!(back.get_pixel(5, 5).0.iter().zip([200, 10, 10]).all(|(a, b)| a.abs_diff(b) < 8), "{from}: {:?}", back.get_pixel(5, 5));
+        }
+    }
+}
+
+#[test]
+fn sizes_fit_without_stretching_or_growing() {
+    let body = encoded(&red(), ImageFormat::Tiff);
+    let size = |p: &[(&str, &str)]| image::load_from_memory(&convert(&body, "image/tiff", "image/jpeg", &params(p)).unwrap()).map(|i| (i.width(), i.height())).unwrap();
+    assert_eq!(size(&[("pix-x", "16")]), (16, 8));
+    assert_eq!(size(&[("pix-y", "8")]), (16, 8));
+    assert_eq!(size(&[("pix-x", "32"), ("pix-y", "4")]), (8, 4));
+    assert_eq!(size(&[("pix-x", "640"), ("pix-y", "480")]), (64, 32));
+    for bad in ["0", "-3", "a", "", "20001", "99999999999"] {
+        assert_eq!(convert(&body, "image/tiff", "image/jpeg", &params(&[("pix-x", bad)])), Err(BAD_SIZE), "{bad}");
+    }
+}
+
+#[test]
+fn transparency_turns_white_and_gray_stays_gray() {
+    let clear: DynamicImage = RgbaImage::from_pixel(8, 8, Rgba([0, 0, 0, 0])).into();
+    let out = convert(&encoded(&clear, ImageFormat::Png), "image/png", "image/jpeg", &[]).unwrap();
+    assert!(image::load_from_memory(&out).unwrap().into_rgb8().pixels().all(|p| p.0.iter().all(|c| *c > 250)));
+    let out = convert(&encoded(&clear, ImageFormat::Png), "image/png", "image/png", &[]).unwrap();
+    assert!(image::load_from_memory(&out).unwrap().into_rgba8().pixels().all(|p| p[3] == 0));
+    let gray: DynamicImage = GrayImage::new(8, 8).into();
+    let out = convert(&encoded(&gray, ImageFormat::Png), "image/png", "image/jpeg", &[]).unwrap();
+    assert!(!image::load_from_memory(&out).unwrap().color().has_color());
+}
+
+/// A JPEG with this Exif orientation, and a place in its metadata.
+fn turned(o: u8) -> Vec<u8> {
+    let jpeg = encoded(&red(), ImageFormat::Jpeg);
+    let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+    exif.extend_from_slice(&[o, 0, 0, 0, 0, 0, 0]);
+    exif.extend_from_slice(b"33.4N 111.9W");
+    let mut out = jpeg[..2].to_vec();
+    out.extend_from_slice(&[0xff, 0xe1]);
+    out.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+    out.extend_from_slice(&exif);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn photos_are_turned_upright_and_dont_tell_where() {
+    let body = turned(6);
+    let out = convert(&body, "image/jpeg", "image/jpeg", &params(&[("pix-x", "16")])).unwrap();
+    let back = image::load_from_memory(&out).unwrap();
+    assert_eq!((back.width(), back.height()), (16, 32));
+    let has = |b: &[u8]| b.windows(5).any(|w| w == b"111.9");
+    assert!(has(&body) && !has(&out));
+}
+
+#[test]
+fn hostile_pictures_are_refused() {
+    // A PNG that says it's enormous, one cut short, and other files.
+    let mut huge = encoded(&red(), ImageFormat::Png);
+    huge[16..24].copy_from_slice(&[0, 0, 0x40, 0, 0, 0, 0x40, 0]);
+    let mut wide = huge.clone();
+    wide[16..20].copy_from_slice(&[0x7f, 0xff, 0xff, 0xff]);
+    let mut bmp = encoded(&red(), ImageFormat::Bmp);
+    bmp[18..26].copy_from_slice(&[0, 0x40, 0, 0, 0, 0x40, 0, 0]);
+    for (body, from) in [(&huge[..], "image/png"), (&wide, "image/png"), (&bmp, "image/bmp"), (b"<svg/>", "image/png"), (b"", "image/gif"), (b"x", "image/heic")] {
+        assert!(!readable(body, from) && convert(body, from, "image/jpeg", &[]).is_err(), "{from}");
+    }
+    for (from, f) in TYPES {
+        let body = encoded(&red(), f);
+        for cut in [1, body.len() / 3, body.len() / 2] {
+            let _ = convert(&body[..cut], from, "image/png", &[]);
+        }
+    }
+}
+
+/// Three pictures, red to blue, `times` over (0 is forever).
+fn moving(times: Option<u16>) -> Vec<u8> {
+    let mut out = vec![];
+    let mut e = GifEncoder::new(&mut out);
+    match times {
+        Some(0) => e.set_repeat(Repeat::Infinite).unwrap(),
+        Some(n) => e.set_repeat(Repeat::Finite(n)).unwrap(),
+        None => {}
+    }
+    for (i, c) in [[200, 10, 10, 255], [10, 180, 10, 255], [10, 10, 200, 0]].into_iter().enumerate() {
+        e.encode_frame(Frame::from_parts(RgbaImage::from_pixel(64, 32, Rgba(c)), 0, 0, Delay::from_numer_denom_ms(100 * (i as u32 + 1), 1))).unwrap();
+    }
+    drop(e);
+    out
+}
+
+fn frames(gif: &[u8]) -> Vec<(u32, u32, [u8; 4], u32)> {
+    let d = GifDecoder::new(Cursor::new(gif)).unwrap();
+    d.into_frames().map(|f| f.unwrap()).map(|f| (f.buffer().width(), f.buffer().height(), f.buffer().get_pixel(5, 5).0, f.delay().numer_denom_ms().0)).collect()
+}
+
+#[test]
+fn animations_stay_animations_as_gif() {
+    for times in [None, Some(0), Some(3)] {
+        let out = convert(&moving(times), "image/gif", "image/gif", &params(&[("pix-x", "16")])).unwrap();
+        assert_eq!(frames(&out), [(16, 8, [200, 10, 10, 255], 100), (16, 8, [10, 180, 10, 255], 200), (16, 8, [0; 4], 300)]);
+        let says = out.windows(11).position(|w| w == b"NETSCAPE2.0").map(|i| u16::from_le_bytes([out[i + 13], out[i + 14]]));
+        assert_eq!(says, times);
+    }
+    // As anything else, the first picture.
+    let out = convert(&moving(None), "image/gif", "image/png", &[]).unwrap();
+    assert_eq!(image::load_from_memory(&out).unwrap().into_rgb8().get_pixel(5, 5).0, [200, 10, 10]);
+}
+
+/// A WebP animation of these pictures, played `times` over: the encoder only
+/// makes single ones, which go in as they are.
+fn moving_webp(pictures: &[DynamicImage], times: u16) -> Vec<u8> {
+    let chunk = |name: &[u8], data: &[u8]| {
+        let mut c = [name, &(data.len() as u32).to_le_bytes(), data].concat();
+        c.resize(c.len().next_multiple_of(2), 0);
+        c
+    };
+    let size = |p: &DynamicImage| [&(p.width() - 1).to_le_bytes()[..3], &(p.height() - 1).to_le_bytes()[..3]].concat();
+    let mut body = chunk(b"VP8X", &[&[0x12, 0, 0, 0][..], &size(&pictures[0])].concat());
+    body.extend(chunk(b"ANIM", &[&[0; 4][..], &times.to_le_bytes()].concat()));
+    for p in pictures {
+        // RIFF, its size and WEBP come before the picture's chunk.
+        let one = encoded(p, ImageFormat::WebP);
+        body.extend(chunk(b"ANMF", &[&[0; 6][..], &size(p), &[80, 0, 0, 2], &one[12..]].concat()));
+    }
+    [b"RIFF", &(body.len() as u32 + 4).to_le_bytes()[..], b"WEBP", &body].concat()
+}
+
+#[test]
+fn webp_becomes_gif_moving_or_not() {
+    let blue: DynamicImage = RgbaImage::from_pixel(64, 32, Rgba([10, 10, 200, 255])).into();
+    let red = DynamicImage::from(red().into_rgba8());
+    for (times, wanted) in [(0, Some(0)), (1, None), (4, Some(3))] {
+        let out = convert(&moving_webp(&[red.clone(), blue.clone()], times), "image/webp", "image/gif", &[]).unwrap();
+        assert_eq!(frames(&out), [(64, 32, [200, 10, 10, 255], 80), (64, 32, [10, 10, 200, 255], 80)]);
+        let says = out.windows(11).position(|w| w == b"NETSCAPE2.0").map(|i| u16::from_le_bytes([out[i + 13], out[i + 14]]));
+        assert_eq!(says, wanted, "{times}");
+    }
+    let out = convert(&encoded(&red, ImageFormat::WebP), "image/webp", "image/gif", &[]).unwrap();
+    assert_eq!(frames(&out).len(), 1);
+}
+
+#[test]
+fn endless_animations_are_refused() {
+    // One pixel changes, on a large picture, thousands of times: small to
+    // send, and long to do.
+    let mut gif = vec![];
+    let mut e = GifEncoder::new(&mut gif);
+    e.encode_frame(Frame::new(RgbaImage::new(4000, 4000))).unwrap();
+    for _ in 0..5000 {
+        e.encode_frame(Frame::new(RgbaImage::new(1, 1))).unwrap();
+    }
+    drop(e);
+    assert!(gif.len() < 1 << 20);
+    let start = Instant::now();
+    assert!(matches!(convert(&gif, "image/gif", "image/gif", &[]), Err(TOO_LONG | UNWRITABLE)));
+    assert!(start.elapsed() < 2 * TIME);
+    let cut = moving(None);
+    for n in [1, cut.len() / 3, cut.len() / 2, cut.len() - 20] {
+        let _ = convert(&cut[..n], "image/gif", "image/gif", &[]);
+    }
+}

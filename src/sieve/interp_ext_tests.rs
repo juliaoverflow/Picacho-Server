@@ -35,6 +35,7 @@ fn go_with(script: &str, seen: Option<SeenReader>) -> Outcome {
         seen,
         owner: "b@example.org".into(),
         convert: None,
+        message_as_part: false,
     };
     run(&s, &env)
 }

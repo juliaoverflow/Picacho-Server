@@ -42,6 +42,8 @@ const COMPRESS_FROM: usize = 128;
 const COMPRESS_APART: usize = 256 * 1024;
 
 const DEFLATE: &str = "permessage-deflate";
+/// The largest deflate window (32 KiB), used unless the client wants less.
+const MAX_WINDOW: u8 = 15;
 /// The end of a sync flush, left out of each message (RFC 7692 §7.2.1).
 const FLUSH_TAIL: [u8; 4] = [0, 0, 0xff, 0xff];
 
@@ -53,8 +55,16 @@ pub struct Handshake {
     /// Its `Sec-WebSocket-Accept`; none over HTTP/2.
     accept: Option<String>,
     protocol: Option<&'static str>,
-    /// The `Sec-WebSocket-Extensions` answer, where compression was agreed.
-    deflate: Option<String>,
+    deflate: Option<Deflate>,
+}
+
+/// Compression as agreed.
+#[derive(Debug, PartialEq, Eq)]
+struct Deflate {
+    /// The `Sec-WebSocket-Extensions` answer.
+    answer: String,
+    /// The window messages are compressed with, as a power of two.
+    window: u8,
 }
 
 fn refused(status: StatusCode, why: &'static str) -> Box<Response> {
@@ -118,7 +128,7 @@ impl Handshake {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let deflate = self.deflate.is_some();
+        let deflate = self.deflate.as_ref().map(|d| d.window);
         let on_upgrade = self.on_upgrade;
         tokio::spawn(async move {
             if let Ok(io) = on_upgrade.await {
@@ -137,7 +147,7 @@ impl Handshake {
         if let Some(p) = self.protocol {
             h.insert(header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(p));
         }
-        if let Some(d) = self.deflate.and_then(|d| HeaderValue::try_from(d).ok()) {
+        if let Some(d) = self.deflate.and_then(|d| HeaderValue::try_from(d.answer).ok()) {
             h.insert(header::SEC_WEBSOCKET_EXTENSIONS, d);
         }
         r
@@ -203,7 +213,7 @@ fn extensions(v: &str) -> Option<Vec<(String, Vec<(String, Option<String>)>)>> {
 
 /// The answer to the first offer of permessage-deflate that can be taken
 /// (RFC 7692 §7); `Err` for a header that isn't valid.
-fn agree_deflate(headers: &HeaderMap) -> Result<Option<String>, ()> {
+fn agree_deflate(headers: &HeaderMap) -> Result<Option<Deflate>, ()> {
     let mut agreed = None;
     for v in headers.get_all(header::SEC_WEBSOCKET_EXTENSIONS) {
         for (name, params) in extensions(v.to_str().map_err(|_| ())?).ok_or(())? {
@@ -216,10 +226,11 @@ fn agree_deflate(headers: &HeaderMap) -> Result<Option<String>, ()> {
 }
 
 /// The answer to one offer, unless it must be declined.
-fn answer_offer(params: &[(String, Option<String>)]) -> Option<String> {
+fn answer_offer(params: &[(String, Option<String>)]) -> Option<Deflate> {
     // Decimal, without leading zeroes, 8 to 15 (§7.1.2).
     let bits = |v: &str| (8..=15u8).find(|n| n.to_string() == v);
-    let mut out = format!("{DEFLATE}; client_no_context_takeover; server_no_context_takeover");
+    let mut answer = format!("{DEFLATE}; client_no_context_takeover; server_no_context_takeover");
+    let mut window = MAX_WINDOW;
     for (i, (key, value)) in params.iter().enumerate() {
         if params[..i].iter().any(|(k, _)| k == key) {
             return None;
@@ -230,13 +241,16 @@ fn answer_offer(params: &[(String, Option<String>)]) -> Option<String> {
             ("client_max_window_bits", Some(v)) => {
                 bits(v)?;
             }
-            // flate2 compresses with the largest window alone, and taking
-            // the offer means saying so.
-            ("server_max_window_bits", Some(v)) if bits(v) == Some(15) => out.push_str("; server_max_window_bits=15"),
+            // Taking the offer means saying so. Not 8: zlib compresses with
+            // 512 bytes when asked for 256, and flate2 refuses it.
+            ("server_max_window_bits", Some(v)) => {
+                window = bits(v).filter(|b| *b >= 9)?;
+                answer.push_str(&format!("; server_max_window_bits={window}"));
+            }
             _ => return None,
         }
     }
-    Some(out)
+    Some(Deflate { answer, window })
 }
 
 // --------------------------------------------------------------------- frames
@@ -461,8 +475,8 @@ fn frame(b0: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// `text` compressed as one message (RFC 7692 §7.2.1), where that's shorter.
-fn deflated(text: &[u8]) -> Option<Vec<u8>> {
-    let mut z = flate2::Compress::new(flate2::Compression::fast(), false);
+fn deflated(text: &[u8], window: u8) -> Option<Vec<u8>> {
+    let mut z = flate2::Compress::new_with_window_bits(flate2::Compression::fast(), false, window);
     let mut out = Vec::with_capacity(text.len() / 4 + 64);
     loop {
         z.compress_vec(&text[z.total_in() as usize..], &mut out, flate2::FlushCompress::Sync).ok()?;
@@ -480,8 +494,8 @@ fn deflated(text: &[u8]) -> Option<Vec<u8>> {
     (len < text.len()).then_some(out)
 }
 
-fn text_frame(text: String, deflate: bool) -> Vec<u8> {
-    match deflate.then_some(text.as_bytes()).and_then(deflated) {
+fn text_frame(text: String, deflate: Option<u8>) -> Vec<u8> {
+    match deflate.and_then(|window| deflated(text.as_bytes(), window)) {
         Some(z) => frame(0xc1, &z),
         None => frame(0x81, text.as_bytes()),
     }
@@ -510,14 +524,15 @@ pub enum Incoming {
 pub struct Socket<S> {
     io: S,
     decoder: Decoder,
-    deflate: bool,
+    /// The window to compress with, where compression was agreed.
+    deflate: Option<u8>,
     /// When something was last read or written.
     active: Instant,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Socket<S> {
-    pub fn new(io: S, deflate: bool, most: usize) -> Socket<S> {
-        Socket { io, decoder: Decoder::new(deflate, most), deflate, active: Instant::now() }
+    pub fn new(io: S, deflate: Option<u8>, most: usize) -> Socket<S> {
+        Socket { io, decoder: Decoder::new(deflate.is_some(), most), deflate, active: Instant::now() }
     }
 
     /// The next thing the client sent. Only reads, and may be given up at
@@ -560,9 +575,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Socket<S> {
     }
 
     pub async fn send(&mut self, text: String) -> std::io::Result<()> {
-        let deflate = self.deflate && text.len() >= COMPRESS_FROM;
-        let f = if deflate && text.len() > COMPRESS_APART {
-            tokio::task::spawn_blocking(move || text_frame(text, true)).await.map_err(std::io::Error::other)?
+        let deflate = self.deflate.filter(|_| text.len() >= COMPRESS_FROM);
+        let f = if deflate.is_some() && text.len() > COMPRESS_APART {
+            tokio::task::spawn_blocking(move || text_frame(text, deflate)).await.map_err(std::io::Error::other)?
         } else {
             text_frame(text, deflate)
         };

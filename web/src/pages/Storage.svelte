@@ -57,6 +57,14 @@
       <h3>Snoozing</h3>
       <Toggle bind:checked={s.data.imap.snooze} label="Offer IMAP SNOOZE" hint="Stops IMAP apps that snooze by moving mail to the snoozed folder, such as Picacho." />
     </div>
+    <div class="card">
+      <h3>Mail filters</h3>
+      <Toggle bind:checked={s.data.sieve.foreverypart_message} label="Sieve foreverypart starts with the message itself" hint="As in Dovecot. Filters that replace every part then replace the whole message." />
+    </div>
+    <div class="card">
+      <h3>Shared folders</h3>
+      <Toggle bind:checked={s.data.imap.create_inherits_acl} label="Share new IMAP folders like their parent" hint="People who can use a folder can use new ones made in it." />
+    </div>
     <SaveBar {s} />
   {/if}
   <div class="card row">

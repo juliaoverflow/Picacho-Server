@@ -1,8 +1,8 @@
 //! What CONVERT (RFC 5259) can make of a body part: text/plain in another
-//! charset (7.1 requires it), the PDF preview iWork documents carry, and an
-//! EPUB's text. The Picacho app asks for a PDF or text of attachments it
+//! charset (7.1 requires it), the PDF preview iWork documents carry, an
+//! EPUB's text, and pictures (picture.rs). The Picacho app asks for a PDF or text of attachments it
 //! can't show itself. Parts are hostile: everything read or made is bounded.
-use super::fetch;
+use super::{apart, fetch, picture};
 use crate::mime::{self, Part};
 use encoding_rs::Encoding;
 use std::collections::HashMap;
@@ -31,8 +31,12 @@ pub struct Conversion {
     pub params: &'static [&'static str],
 }
 
-/// One target per type, so it's the default conversion too.
-pub const CONVERSIONS: [Conversion; 8] = [
+const fn picture(from: &'static str, to: &'static str) -> Conversion {
+    Conversion { from, to, params: picture::PARAMS }
+}
+
+/// A type's first one is its default conversion.
+pub const CONVERSIONS: [Conversion; 26] = [
     Conversion { from: "text/plain", to: "text/plain", params: TEXT_PARAMS },
     Conversion { from: "application/vnd.apple.pages", to: "application/pdf", params: &[] },
     Conversion { from: "application/vnd.apple.numbers", to: "application/pdf", params: &[] },
@@ -41,6 +45,24 @@ pub const CONVERSIONS: [Conversion; 8] = [
     Conversion { from: "application/x-iwork-numbers-sffnumbers", to: "application/pdf", params: &[] },
     Conversion { from: "application/x-iwork-keynote-sffkey", to: "application/pdf", params: &[] },
     Conversion { from: "application/epub+zip", to: "text/plain", params: TEXT_PARAMS },
+    picture("image/jpeg", "image/jpeg"),
+    picture("image/jpeg", "image/png"),
+    picture("image/png", "image/png"),
+    picture("image/png", "image/jpeg"),
+    picture("image/gif", "image/png"),
+    picture("image/gif", "image/jpeg"),
+    picture("image/gif", "image/gif"),
+    picture("image/webp", "image/jpeg"),
+    picture("image/webp", "image/png"),
+    picture("image/webp", "image/gif"),
+    picture("image/tiff", "image/jpeg"),
+    picture("image/tiff", "image/png"),
+    picture("image/bmp", "image/png"),
+    picture("image/bmp", "image/jpeg"),
+    picture("image/avif", "image/jpeg"),
+    picture("image/avif", "image/png"),
+    picture("image/svg+xml", "image/png"),
+    picture("image/svg+xml", "image/jpeg"),
 ];
 
 /// What was asked for: a type (None is the default conversion) and its
@@ -86,6 +108,10 @@ pub(crate) fn source_type(raw: &[u8], part: &Part) -> String {
         Some("numbers") => "application/vnd.apple.numbers".into(),
         Some("key") => "application/vnd.apple.keynote".into(),
         Some("epub") => "application/epub+zip".into(),
+        Some("jpg" | "jpeg") => "image/jpeg".into(),
+        Some("tif" | "tiff") => "image/tiff".into(),
+        Some("svg") => "image/svg+xml".into(),
+        Some(e @ ("png" | "gif" | "webp" | "bmp" | "avif")) => format!("image/{e}"),
         _ => declared,
     }
 }
@@ -149,7 +175,10 @@ pub fn available(raw: &[u8], path: &[usize], want: &Target) -> Result<Vec<&'stat
     if s.conversion.to == "application/pdf" && preview_name(&mut open(&s)?).is_none() {
         return if want.to.is_none() { Ok(vec![]) } else { Err(s.bad(NO_PREVIEW)) };
     }
-    Ok(vec![s.conversion.to])
+    if s.conversion.params == picture::PARAMS && !picture::readable(&s.body, &s.from) {
+        return if want.to.is_none() { Ok(vec![]) } else { Err(s.bad("This picture can't be read.")) };
+    }
+    Ok(CONVERSIONS.iter().filter(|c| c.from == s.from && want.to.as_deref().is_none_or(|t| t == c.to)).map(|c| c.to).collect())
 }
 
 pub fn convert(raw: &[u8], path: &[usize], want: &Target) -> Result<Converted, Failure> {
@@ -161,6 +190,10 @@ pub fn convert_part(raw: &[u8], part: &Part, want: &Target) -> Result<Converted,
     let s = source(raw, part, want)?;
     if s.conversion.to == "application/pdf" {
         return Ok(Converted { to: s.conversion.to, params: vec![], data: iwork_preview(&s)? });
+    }
+    if s.conversion.params == picture::PARAMS {
+        let data = picture::convert(&s.body, &s.from, s.conversion.to, &want.params).map_err(|why| if why == apart::BUSY { Failure::Temporary } else { s.bad(why) })?;
+        return if data.len() > MAX_OUTPUT { Err(s.bad("The result is too large.")) } else { Ok(Converted { to: s.conversion.to, params: vec![], data }) };
     }
     let (text, mut params) = if s.from == "text/plain" {
         // How lines are wrapped (RFC 3676) stays as it was.

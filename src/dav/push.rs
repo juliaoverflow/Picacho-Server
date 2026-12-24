@@ -122,8 +122,17 @@ async fn may_follow(state: &State, me: i64, n: &Node) -> Result<bool> {
     if n.principal_id == me {
         return Ok(true);
     }
-    let shared = state.settings().dav.sharing && (n.is_calendar() || n.is_addressbook());
-    Ok(shared && share::granted(state, n, me).await? >= Some(share::Access::Read))
+    if file_share::in_files(&n.path) {
+        return Ok(file_share::grants(state, n.principal_id, me).await?.at(&n.path) >= Some(share::Access::Read));
+    }
+    if !state.settings().dav.sharing || !(n.is_calendar() || n.is_addressbook()) {
+        return Ok(false);
+    }
+    if share::granted(state, n, me).await? >= Some(share::Access::Read) {
+        return Ok(true);
+    }
+    let account = state.db.dav_principal_by_id(me).await?.and_then(|p| p.account_id);
+    crate::za_dav_shares::follows(state, account, n.id).await
 }
 
 /// Registers or renews a subscription.

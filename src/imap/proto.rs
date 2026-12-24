@@ -1,4 +1,5 @@
 //! IMAP command reading (with literals) and argument tokenizing.
+use super::lang::Text;
 use crate::net::Stream;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -55,11 +56,13 @@ impl From<std::io::Error> for ReadError {
 pub struct Conn {
     pub reader: BufReader<Stream>,
     pub out: Vec<u8>,
+    /// The language of reply texts (LANGUAGE, RFC 5255 3).
+    pub language: &'static str,
 }
 
 impl Conn {
     pub fn new(stream: Stream) -> Self {
-        Self { reader: BufReader::with_capacity(16 * 1024, stream), out: Vec::with_capacity(8192) }
+        Self { reader: BufReader::with_capacity(16 * 1024, stream), out: Vec::with_capacity(8192), language: "en" }
     }
 
     pub fn stream(&mut self) -> &mut Stream {
@@ -68,6 +71,12 @@ impl Conn {
 
     pub fn push(&mut self, s: &str) {
         self.out.extend_from_slice(s.as_bytes());
+    }
+
+    /// A reply for people to read: `status` (`* OK`, `+`, `a1 NO`), then `text`.
+    pub fn say(&mut self, status: &str, text: impl Into<Text>) {
+        let text = text.into().render(self.language);
+        self.push(&format!("{status} {text}\r\n"));
     }
 
     pub fn push_bytes(&mut self, b: &[u8]) {
@@ -162,7 +171,7 @@ impl Conn {
                     }
                     total_literals += n;
                     if !nonsync {
-                        self.push("+ Ready for literal data\r\n");
+                        self.say("+", "Ready for literal data");
                         self.flush().await?;
                     }
                     cmd.extend_from_slice(b"\r\n");
@@ -216,12 +225,12 @@ pub struct Parser<'a> {
 }
 
 #[derive(Debug)]
-pub struct ParseError(pub String);
+pub struct ParseError(pub Text);
 
 type PResult<T> = Result<T, ParseError>;
 
-fn perr<T>(m: &str) -> PResult<T> {
-    Err(ParseError(m.to_string()))
+fn perr<T>(m: &'static str) -> PResult<T> {
+    Err(ParseError(m.into()))
 }
 
 impl<'a> Parser<'a> {

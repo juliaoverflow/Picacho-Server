@@ -131,6 +131,9 @@ pub struct Env<'a> {
     pub owner: String,
     /// Converts a body part; where there's none, `convert` fails.
     pub convert: Option<Converter<'a>>,
+    /// Whether `foreverypart` starts with the message itself when it has
+    /// parts (`sieve.foreverypart_message`).
+    pub message_as_part: bool,
 }
 
 /// Makes one part of a message into what's asked for; `None` if it can't.
@@ -367,21 +370,22 @@ pub(super) fn opts(args: &[Arg], with_value: &[&str]) -> Opts {
 
 /// `v` with the modifiers of `set` and `extracttext`, in their order of
 /// precedence (RFC 5229 §4.1).
+/// RFC 5229 §4.1's modifiers, which change the case of US-ASCII only.
 fn modified(o: &Opts, mut v: String) -> String {
     let has = |m: &str| o.tags.iter().any(|t| t == m);
     if has("lower") {
-        v = v.to_lowercase();
+        v.make_ascii_lowercase();
     }
     if has("upper") {
-        v = v.to_uppercase();
+        v.make_ascii_uppercase();
     }
     if has("lowerfirst") {
         let mut ch = v.chars();
-        v = ch.next().map(|f| f.to_lowercase().collect::<String>() + ch.as_str()).unwrap_or_default();
+        v = ch.next().map(|f| f.to_ascii_lowercase().to_string() + ch.as_str()).unwrap_or_default();
     }
     if has("upperfirst") {
         let mut ch = v.chars();
-        v = ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default();
+        v = ch.next().map(|f| f.to_ascii_uppercase().to_string() + ch.as_str()).unwrap_or_default();
     }
     if has("quotewildcard") {
         v = v.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?");
@@ -1175,8 +1179,9 @@ impl Run<'_, '_> {
                     }
                     let name = opts(&c.args, &["name"]).tag_values.get("name").map(|a| self.str1(Some(a)));
                     let (next, end) = match self.cur {
-                        // A message without parts is its own only one.
-                        None if self.parts.len() == 1 => (0, 1),
+                        // A message without parts is its own only one. RFC
+                        // 5703 §3 doesn't say if one with parts counts.
+                        None if self.parts.len() == 1 || self.env.message_as_part => (0, self.parts.len()),
                         at => {
                             let at = at.unwrap_or(0);
                             (at + 1, self.parts.get(at).map_or(0, |p| p.end))
@@ -1254,9 +1259,13 @@ impl Run<'_, '_> {
                     let tzid = o.tag_values.get("tzid").map(|a| self.str1(Some(a)));
                     let s = super::snooze::Snooze {
                         until: super::snooze::next(self.env.now.as_second(), tzid.as_deref(), list("weekdays").as_deref(), &self.strs(o.positional.first()))?,
-                        folder: self.by_mailbox_id(&o).or_else(|| o.tag_values.get("mailbox").map(|a| self.str1(Some(a)))),
-                        special_use: self.special_use_arg(&o)?,
-                        create: o.tags.iter().any(|t| t == "create"),
+                        target: super::snooze::Target {
+                            // An id that isn't there now never will be.
+                            id: self.by_mailbox_id(&o).and_then(|_| o.tag_values.get("mailboxid")).map(|a| self.str1(Some(a))),
+                            special_use: self.special_use_arg(&o)?,
+                            folder: o.tag_values.get("mailbox").map(|a| self.str1(Some(a))),
+                            create: o.tags.iter().any(|t| t == "create"),
+                        },
                         flags: self.flags.iter().cloned().collect(),
                         add: crate::keywords::by_script(flags("addflags")),
                         remove: crate::keywords::by_script(flags("removeflags")),
@@ -1491,6 +1500,7 @@ mod tests {
             seen: Some(&|_| Ok(false)),
             owner: "bob@example.org".into(),
             convert: None,
+            message_as_part: false,
         }
     }
 

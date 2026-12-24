@@ -49,12 +49,19 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     }
     if name.starts_with("FileNode/") {
         need(super::FILENODE)?;
-        ctx.check_account(args)?;
+        // Another's account sharing folders (filenode_share.rs).
+        let shared = super::shared::resolve(ctx, args).await?;
+        if shared.is_none() {
+            ctx.check_account(args)?;
+        }
         if ctx.reach.files == Access::None {
             return Err(MethodError("accountNotSupportedByMethod", "This app wasn't given access to files.".into()));
         }
-        if ctx.read_only && matches!(name, "FileNode/set" | "FileNode/copy") {
-            return Err(MethodError("forbidden", "This token has read-only access.".into()));
+        if (ctx.read_only || ctx.reach.files < Access::Write) && matches!(name, "FileNode/set" | "FileNode/copy") {
+            return Err(MethodError("forbidden", "This token has read-only access to files.".into()));
+        }
+        if let Some((owner, view)) = shared {
+            return super::shared::call(ctx, owner, view, name, args).await;
         }
         return super::filenode::call(ctx, name, args).await;
     }
@@ -1262,13 +1269,12 @@ async fn smime_of(ctx: &Ctx, row: &MessageRow) -> SmimeInfo {
     if !crate::smime::looks_signed(&raw) {
         return (None, None);
     }
-    let owned = raw.to_vec();
-    let now = tokio::task::spawn_blocking(move || crate::smime::check(&owned)).await.ok().flatten();
+    let (now, settled) = crate::smime::status(&ctx.state, raw.to_vec()).await.unzip();
     let at = match ctx.state.db.smime_at_delivery(&row.blob).await.ok().flatten() {
         Some((s, _)) => Some(s),
         None => {
             // Mail from before this was kept: what it is now stands for then.
-            if let Some(n) = &now {
+            if let Some(n) = now.as_ref().filter(|_| settled == Some(true)) {
                 let _ = ctx.state.db.set_smime_at_delivery(&row.blob, n).await;
             }
             now.clone()
@@ -1782,7 +1788,7 @@ pub async fn blob_bytes(state: &State, a: &Account, reach: crate::auth::Reach, b
         if reach.files == Access::None {
             return Ok(None);
         }
-        return super::filenode::blob_bytes(state, a, blob).await;
+        return super::filenode::blob_bytes(state, a, None, blob).await;
     }
     // A calendar or contact resource: D<node>.
     if let Some(id) = num_id(blob, 'D') {
@@ -1833,7 +1839,7 @@ fn snooze_of(ctx: &Ctx, v: &Value) -> Result<Option<crate::snooze::Snooze>, &'st
         Value::Object(k) if k.len() <= 100 && k.iter().all(|(k, on)| on.is_boolean() && keyword_to_flag(k).is_some()) => k.clone(),
         _ => return Err("setKeywords must be keywords set to true or false"),
     };
-    Ok(Some(crate::snooze::Snooze { until, move_to, keywords }))
+    Ok(Some(crate::snooze::Snooze { until, move_to, target: None, keywords }))
 }
 
 /// Apply an Email update (keywords, mailboxIds, snoozed). Returns an error object on failure.

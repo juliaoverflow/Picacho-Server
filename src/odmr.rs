@@ -96,7 +96,7 @@ pub async fn turn(state: &State, stream: Stream, hostname: &str, domains: &[Stri
     for d in domains {
         let peer = peer_name(d);
         loop {
-            let items = state.db.held_for_peer(&peer, 50).await?;
+            let items = crate::held::take(state, &peer, 50).await?;
             if items.is_empty() {
                 break;
             }
@@ -122,6 +122,7 @@ pub async fn turn(state: &State, stream: Stream, hostname: &str, domains: &[Stri
                         RcptOutcome::Permanent(e) => failed.push((r.clone(), e.clone())),
                     }
                 }
+                crate::held::passed_on(state, &item, &dsn, &results).await;
                 if !failed.is_empty() && !item.sender.is_empty() {
                     let notes: Vec<crate::queue::Notice> = failed
                         .iter()
@@ -139,7 +140,7 @@ pub async fn turn(state: &State, stream: Stream, hostname: &str, domains: &[Stri
                     sent += 1;
                     progressed = true;
                 } else if left.len() < item.recipients.len() {
-                    state.db.update_queue(item.id, &left, item.attempts + 1, crate::util::now(), "", "held").await?;
+                    state.db.update_queue(item.id, &left, item.attempts + 1, crate::held::deadline(&dsn), "", "held").await?;
                     progressed = true;
                 }
             }

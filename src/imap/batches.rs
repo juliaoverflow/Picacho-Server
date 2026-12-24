@@ -1,5 +1,6 @@
 //! UIDBATCHES (RFC 10022): the UID ranges that split the selected mailbox
 //! into batches of so many messages, newest first.
+use super::lang::say;
 use super::proto::Arg;
 use super::{Resp, Session};
 use std::collections::VecDeque;
@@ -37,7 +38,7 @@ fn parse(args: &[Arg]) -> Result<(usize, Range), Resp> {
         return Err(Resp::Bad("[CLIENTBUG] Invalid batch range.".into()));
     }
     if size < MIN_SIZE {
-        return Err(Resp::No(format!("[TOOFEW] Minimum batch size is {MIN_SIZE}.")));
+        return Err(Resp::No(say!("[TOOFEW] Minimum batch size is {}.", MIN_SIZE)));
     }
     // A single batch may be of any size: it's the number of batches asked
     // for that multiplies.
