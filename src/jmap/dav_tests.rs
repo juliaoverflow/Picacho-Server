@@ -217,10 +217,11 @@ fn rights_in_shared_accounts_follow_the_grant() {
     let l = sharee_rights(Kind::TaskList, Access::ReadWrite, true);
     assert_eq!((l["mayAdmin"].clone(), l["mayDelete"].clone(), l["mayShare"].clone()), (json!(true), json!(true), json!(false)));
     // Someone it's shared with sets only their own view of it.
-    assert_eq!(SHAREE_PROPS, &["color", "sortOrder", "isSubscribed", "isVisible"]);
-    for p in SHAREE_PROPS {
-        assert!(writable_props(Kind::Calendar).contains(p), "{p}");
+    for (kind, owners) in [(Kind::Calendar, vec!["description"]), (Kind::TaskList, vec!["description"]), (Kind::Book, vec!["name", "description"])] {
+        let left: Vec<&str> = writable_props(kind).iter().copied().filter(|k| !is_personal(kind, k)).collect();
+        assert_eq!(left, owners);
     }
+    assert!(NOT_INHERITED.iter().all(|k| writable_props(Kind::Calendar).contains(k)));
 }
 
 #[test]

@@ -14,7 +14,7 @@ use super::mail::{ids_arg, num_id, pick, set_error, state_str};
 use super::{account_id, Ctx, MethodError};
 use crate::dav::jscal;
 use crate::dav::share::Access;
-use crate::dav::{ical, store, Node, Principal};
+use crate::dav::{ical, personal, store, Node, Principal};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
@@ -298,7 +298,9 @@ fn rights_calendar() -> Value {
 // (draft-daboo-valarm-extensions 9: VEVENT ones for calendars, VTODO ones
 // for task lists). isSubscribed and isVisible have no DAV counterpart and
 // are each person's own choice: kept per principal (`dav_user_props`) as
-// `subscribed` and `visible`, present only when false.
+// `subscribed` and `visible`, present only when false. There, too, is what
+// people a calendar or task list is shared with set for themselves
+// (src/dav/personal.rs).
 //
 // isDefault: the calendar is the scheduling inbox's
 // `schedule-default-calendar-URL` (RFC 6638 9.2, where invitations go);
@@ -616,44 +618,37 @@ fn invalid_props(bad: Vec<String>, why: Vec<String>) -> Value {
     e
 }
 
-/// The collection properties someone it's shared with may set: their own,
-/// which nobody else sees (the rest are the owner's to change).
-const SHAREE_PROPS: &[&str] = &["color", "sortOrder", "isSubscribed", "isVisible"];
+/// Whether a writable property is each person's own, which nobody else sees
+/// (draft-ietf-jmap-calendars 4.3, draft-ietf-jmap-tasks 3.3). The rest are
+/// the owner's to change: the description, and the name of an address book,
+/// which RFC 9610 doesn't keep for each person.
+fn is_personal(kind: Kind, key: &str) -> bool {
+    key != "description" && (kind != Kind::Book || key != "name")
+}
+
+/// The personal properties that aren't taken from the owner: whoever makes a
+/// calendar in another's account sets them for themselves alone.
+const NOT_INHERITED: &[&str] = &["includeInAvailability", "defaultAlertsWithTime", "defaultAlertsWithoutTime"];
 
 /// The owner's collection properties a delegate who runs their calendars may
-/// set: those the drafts don't keep for each person (draft-ietf-jmap-calendars
-/// 4.3 and draft-ietf-jmap-tasks 3.3 do that with the name, time zone,
-/// default alerts and availability, so setting one can't change the owner's).
+/// set.
 const DELEGATE_PROPS: &[&str] = &["description"];
-
-/// Keys of the node properties a sharee's own color and sortOrder stand in for.
-const SHAREE_KEYS: &[&str] = &["color", "order"];
 
 /// A collection as the sign-in sees it here (`user`: its own choices). In
 /// its own account: as kept, with whom it's shared (a task list is a
-/// calendar: its grants are the calendar's). In another's: under the
-/// sign-in's own color and sortOrder, rights as granted, never the
-/// default, not part of the sign-in's availability, and without the
-/// owner's sharing, unless the sign-in runs the owner's calendars.
+/// calendar: its grants are the calendar's). In another's: as the sign-in
+/// set it up for itself, rights as granted, never the default, and without
+/// the owner's sharing, unless the sign-in runs the owner's calendars.
 async fn shown_json(ctx: &Ctx, kind: Kind, c: &Node, default: bool, user: &Map<String, Value>) -> Map<String, Value> {
     let Some(v) = &ctx.view else {
         let mut o = collection_json(kind, c, default, user);
         o.insert("shareWith".into(), crate::dav::share::share_with_json(&ctx.state, c).await);
         return o;
     };
-    let mut seen = c.clone();
-    for k in SHAREE_KEYS {
-        if let Some(x) = user.get(*k) {
-            seen.props.insert(k.to_string(), x.clone());
-        }
-    }
-    let mut o = collection_json(kind, &seen, false, user);
+    let mut o = collection_json(kind, &personal::seen_over_jmap(c, user), false, user);
     let a = v.dav_access(c.id).unwrap_or(Access::Read);
     let runs = manages(ctx, kind);
     o.insert("myRights".into(), sharee_rights(kind, a, runs));
-    if kind == Kind::Calendar {
-        o.insert("includeInAvailability".into(), json!("none"));
-    }
     o.insert("shareWith".into(), if runs { crate::dav::share::share_with_json(&ctx.state, c).await } else { Value::Null });
     o
 }
@@ -676,10 +671,10 @@ pub(super) fn sharee_rights(kind: Kind, a: Access, runs: bool) -> Value {
 }
 
 /// Calendar/set (TaskList/set, AddressBook/set) update in another's
-/// account: the sign-in's own color, sortOrder, isSubscribed and
-/// isVisible, kept for it alone; the rest is the owner's (`forbidden`),
-/// but for shareWith and `DELEGATE_PROPS` where the sign-in runs the owner's
-/// calendars. What `updated` says of it.
+/// account: what's each person's own (`is_personal`), kept for the sign-in
+/// alone; the rest is the owner's (`forbidden`), but for shareWith and
+/// `DELEGATE_PROPS` where the sign-in runs the owner's calendars. What
+/// `updated` says of it.
 async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &Map<String, Value>, mine: &mut HashMap<i64, Map<String, Value>>) -> Result<Result<Value, Value>, MethodError> {
     let top = |k: &str| k.split('/').next().unwrap_or("").replace("~1", "/").replace("~0", "~");
     let writable = writable_props(kind);
@@ -688,13 +683,11 @@ async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &M
     }
     let runs = manages(ctx, kind);
     let delegates = |k: &str| runs && DELEGATE_PROPS.contains(&k);
-    let mut owners: Vec<String> = patch.keys().map(|k| top(k)).filter(|k| (k == "shareWith" && !runs) || (writable.contains(&k.as_str()) && !SHAREE_PROPS.contains(&k.as_str()) && !delegates(k))).collect();
+    let mut owners: Vec<String> = patch.keys().map(|k| top(k)).filter(|k| (k == "shareWith" && !runs) || (writable.contains(&k.as_str()) && !is_personal(kind, k) && !delegates(k))).collect();
     owners.sort();
     owners.dedup();
     if !owners.is_empty() {
-        // Over CalDAV, someone who runs them may change some of these.
-        let why = if runs { "You can't change this here:" } else { "Only the owner may change" };
-        let mut e = set_error("forbidden", format!("{why} {}", owners.join(", ")));
+        let mut e = set_error("forbidden", format!("Only the owner may change {}", owners.join(", ")));
         e["properties"] = json!(owners);
         return Ok(Err(e));
     }
@@ -702,6 +695,7 @@ async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &M
     let before = mine.get(&c.id).cloned().unwrap_or_default();
     let mut user = before.clone();
     let mut props = c.props.clone();
+    let mut answer = Map::new();
     if !own.is_empty() {
         let mut current = shown_json(ctx, kind, c, false, &before).await;
         if let Err(e) = apply_patch(&mut current, &own) {
@@ -711,35 +705,48 @@ async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &M
         touched.sort();
         touched.dedup();
         let (mut bad, mut why) = (vec![], vec![]);
+        let mut reset = vec![];
         for key in touched {
-            // color and sortOrder land in `scratch` as the node keys, which
-            // here stand for the sign-in's own.
-            let mut scratch = Map::new();
-            let into = if delegates(&key) { &mut props } else { &mut scratch };
-            match set_collection_prop(kind, &key, current.get(&key).unwrap_or(&Value::Null), into, &mut user) {
-                Ok(()) => {
-                    for k in SHAREE_KEYS.iter().filter(|k| (**k == "color" && key == "color") || (**k == "order" && key == "sortOrder")) {
-                        match scratch.remove(*k) {
-                            Some(v) => user.insert(k.to_string(), v),
-                            None => user.remove(*k),
-                        };
-                    }
+            let v = current.get(&key).unwrap_or(&Value::Null);
+            if v.is_null() {
+                reset.push(key.clone());
+            }
+            // The owner's name again.
+            if key == "name" && v.is_null() {
+                user.remove("displayname");
+                continue;
+            }
+            let set = if delegates(&key) {
+                set_collection_prop(kind, &key, v, &mut props, &mut user)
+            } else {
+                // The sign-in's own are kept under the node's keys.
+                let mut own = user.clone();
+                let set = set_collection_prop(kind, &key, v, &mut own, &mut user);
+                if !matches!(key.as_str(), "isSubscribed" | "isVisible") {
+                    user = own;
                 }
-                Err(e) => {
-                    why.push(e);
-                    bad.push(key);
-                }
+                set
+            };
+            if let Err(e) = set {
+                why.push(e);
+                bad.push(key);
             }
         }
         if !bad.is_empty() {
             return Ok(Err(invalid_props(bad, why)));
         }
+        // RFC 8620 5.3: what a null became, where that's the owner's value.
+        let mut now = shown_json(ctx, kind, &Node { props: props.clone(), ..c.clone() }, false, &user).await;
+        answer.extend(reset.into_iter().filter_map(|k| now.remove(&k).filter(|v| !v.is_null()).map(|v| (k, v))));
     }
-    let mut answer = Value::Null;
     if patch.keys().any(|k| top(k) == "shareWith") {
         let Some(me) = sharee(ctx).await? else { return Ok(Err(set_error("forbidden", "Only the owner may change shareWith"))) };
         match crate::dav::share::patch_share_with(&ctx.state, &me, p, c, patch).await? {
-            Ok(asked) => answer = updated_share(ctx, c, asked).await,
+            Ok(asked) => {
+                if let Value::Object(share) = updated_share(ctx, c, asked).await {
+                    answer.extend(share);
+                }
+            }
             Err((ty, e)) => return Ok(Err(set_error(ty, e))),
         }
         crate::dav::jmap_collection_updated(&ctx.state, p.id, c).await;
@@ -763,7 +770,7 @@ async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &M
             }
         }
     }
-    Ok(Ok(answer))
+    Ok(Ok(if answer.is_empty() { Value::Null } else { Value::Object(answer) }))
 }
 
 /// What `updated` says after a change to shareWith: null, or where people
@@ -1547,14 +1554,15 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                     not_created.insert(cid.clone(), set_error("forbidden", "Collections can't be made in another's account"));
                     continue;
                 }
-                let (mut props, mut user) = (Map::new(), Map::new());
+                let (mut props, mut user, mut own) = (Map::new(), Map::new(), Map::new());
                 let (mut bad, mut why) = (vec![], vec![]);
                 if !o.contains_key("name") {
                     bad.push("name".to_string());
                     why.push("name is required".to_string());
                 }
                 for key in writable_props(kind).iter().filter(|k| o.contains_key(**k)) {
-                    if let Err(e) = set_collection_prop(kind, key, &o[*key], &mut props, &mut user) {
+                    let into = if shared && NOT_INHERITED.contains(key) { &mut own } else { &mut props };
+                    if let Err(e) = set_collection_prop(kind, key, &o[*key], into, &mut user) {
                         bad.push(key.to_string());
                         why.push(e);
                     }
@@ -1563,6 +1571,7 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                     not_created.insert(cid.clone(), invalid_props(bad, why));
                     continue;
                 }
+                user.extend(own);
                 // Unknown properties are refused, and server-set ones unless
                 // they say what the new collection will be (pointers inside
                 // shareWith are refused below).
@@ -2268,7 +2277,8 @@ async fn availability(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError>
     // calendars by includeInAvailability, floating times in each calendar's
     // zone, time outside availability (RFC 7953) busy, and overlapping
     // periods of one kind merged, so each busy stretch is listed once.
-    let mut list: Vec<Value> = crate::dav::busy_of(&ctx.state, &p, rs, re).await?.into_iter().map(|(s, e, kind)| busy_json(s, e, busy_status(&kind))).collect();
+    let asker = ctx.state.db.dav_principal_for_account(ctx.account.id).await?.map(|p| p.id);
+    let mut list: Vec<Value> = crate::dav::busy_of(&ctx.state, &p, asker, rs, re).await?.into_iter().map(|(s, e, kind)| busy_json(s, e, busy_status(&kind))).collect();
     list.sort_by(|a, b| a["utcStart"].as_str().cmp(&b["utcStart"].as_str()));
     Ok(json!({"accountId": account_id(&ctx.account), "list": list}))
 }

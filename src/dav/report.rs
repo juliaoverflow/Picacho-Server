@@ -4,6 +4,7 @@
 use super::props::{multistatus, response, Res, Want};
 use super::*;
 use crate::xml::Element;
+use std::collections::HashMap;
 
 pub async fn report(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Result<Response> {
     let doc = match crate::xml::parse(body) {
@@ -74,13 +75,23 @@ async fn members(ctx: &Ctx, t: &Target, depth: &str) -> Result<Option<(Node, Vec
 }
 
 /// Parse a calendar object, applying the collection's time zone to floating times.
-async fn load_object(ctx: &Ctx, n: &Node, query_tz: Option<&str>) -> Option<ical::Comp> {
+/// `zones`: those of the collections met so far.
+async fn load_object(ctx: &Ctx, n: &Node, query_tz: Option<&str>, zones: &mut HashMap<String, Option<String>>) -> Option<ical::Comp> {
     let data = read_blob(&ctx.state, n).await.ok()?;
     let mut obj = ical::parse(&String::from_utf8_lossy(&data)).ok()?;
     if obj.name == "VCALENDAR" {
         let tz = match query_tz {
             Some(t) => Some(t.to_string()),
-            None => ctx.state.db.dav_node(ctx.principal.id, &n.parent).await.ok().flatten().and_then(|p| p.prop_str("timezone")).and_then(|t| ical::floating_zone_of(&t)),
+            None => {
+                if !zones.contains_key(&n.parent) {
+                    let zone = match ctx.state.db.dav_node(ctx.principal.id, &n.parent).await.ok().flatten() {
+                        Some(c) => super::personal::shown(ctx, &c).await.prop_str("timezone").and_then(|t| ical::floating_zone_of(&t)),
+                        None => None,
+                    };
+                    zones.insert(n.parent.clone(), zone);
+                }
+                zones.get(&n.parent).cloned().flatten()
+            }
         };
         if let Some(tz) = tz {
             ical::apply_floating(&mut obj, &tz);
@@ -140,8 +151,9 @@ async fn query(ctx: &Ctx, t: &Target, doc: &Element, depth: &str, calendar: bool
     let mut count = 0;
     let mut truncated = false;
     let query_tz = doc.child(CALDAV, "timezone").and_then(|t| ical::floating_zone_of(&t.text()));
+    let mut zones = HashMap::new();
     for n in items {
-        let Some(obj) = load_object(ctx, &n, query_tz.as_deref()).await else { continue };
+        let Some(obj) = load_object(ctx, &n, query_tz.as_deref(), &mut zones).await else { continue };
         let ok = match filter {
             None => true,
             Some(f) if calendar => ical::calendar_filter(f, &obj),
@@ -210,6 +222,12 @@ async fn multiget(ctx: &Ctx, doc: &Element) -> Result<Response> {
     Ok(xml_response(StatusCode::MULTI_STATUS, w.finish()))
 }
 
+/// The zone floating times in calendar `c` are read in: that of the
+/// `calendar-timezone` the sign-in is shown (RFC 4791 7.10).
+async fn zone_shown(ctx: &Ctx, c: &Node) -> Option<String> {
+    super::schedule::zone_of(&super::personal::shown(ctx, c).await)
+}
+
 /// Collected busy periods merged once this many have piled up.
 const MERGE_EVERY: usize = 4096;
 
@@ -257,7 +275,10 @@ async fn free_busy(ctx: &Ctx, t: &Target, doc: &Element) -> Result<Response> {
     let db = &ctx.state.db;
     if !n.collection {
         // One calendar object: its own busy time, in its calendar's zone.
-        let tz = db.dav_node(ctx.principal.id, &n.parent).await?.as_ref().and_then(super::schedule::zone_of);
+        let tz = match db.dav_node(ctx.principal.id, &n.parent).await? {
+            Some(c) => zone_shown(ctx, &c).await,
+            None => None,
+        };
         let mut avail = vec![];
         let mut periods = match read_blob(&ctx.state, &n).await {
             Ok(data) => object_busy(&data, tz.as_deref(), None, rs, re, &mut avail),
@@ -271,20 +292,17 @@ async fn free_busy(ctx: &Ctx, t: &Target, doc: &Element) -> Result<Response> {
     // The calendars to read, each with the zone its floating times are in.
     let home = n.kind == "calendar-home";
     let calendars: Vec<(Node, Option<String>)> = if n.is_calendar() {
-        let tz = super::schedule::zone_of(&n);
+        let tz = zone_shown(ctx, &n).await;
         vec![(n, tz)]
     } else if n.kind == "calendar-home" {
         // A sharee sees only the calendars shared with them.
         let shared = if ctx.me.is_some() { Some(super::share::visible_in_home(&ctx.state, ctx.principal.id, ctx.me().id, n.section()).await) } else { None };
-        db.dav_children(ctx.principal.id, &n.path)
-            .await?
-            .into_iter()
-            .filter(|c| c.collection && c.is_calendar() && !super::schedule::is_transparent(c) && shared.as_ref().is_none_or(|s| s.contains(&c.id)))
-            .map(|c| {
-                let tz = super::schedule::zone_of(&c);
-                (c, tz)
-            })
-            .collect()
+        let mut v = vec![];
+        for c in db.dav_children(ctx.principal.id, &n.path).await?.into_iter().filter(|c| c.collection && c.is_calendar() && !super::schedule::is_transparent(c) && shared.as_ref().is_none_or(|s| s.contains(&c.id))) {
+            let tz = zone_shown(ctx, &c).await;
+            v.push((c, tz));
+        }
+        v
     } else {
         return Ok(empty(StatusCode::FORBIDDEN));
     };

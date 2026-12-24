@@ -824,7 +824,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
         (APPLE, "calendar-color") | (APPLE, "calendar-order") => {
             let Some(n) = node else { return false };
             let key = if name == "calendar-color" { "color" } else { "order" };
-            match manage::own(ctx, n, key).await.or_else(|| n.prop_str(key)) {
+            match n.prop_str(key) {
                 Some(v) => w.text_el(APPLE, name, &v),
                 None => return false,
             }
@@ -969,6 +969,14 @@ fn dead_names(res: &Res) -> Vec<(String, String)> {
 
 /// One <D:response> for a resource.
 pub async fn response(ctx: &Ctx, res: &Res, want: &Want, w: &mut Writer) {
+    let own;
+    let res = match res {
+        Res::Node(n) if ctx.me.is_some() && n.is_calendar() => {
+            own = Res::Node(personal::shown(ctx, n).await);
+            &own
+        }
+        _ => res,
+    };
     let user = ctx.principal.username.clone();
     w.open(DAV, "response");
     w.text_el(DAV, "href", &res.href(&user));
@@ -1237,7 +1245,13 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
             }
             if delegate.is_some() && !protected(&e.ns, &e.name) {
                 match manage::setting(&e.ns, &e.name) {
-                    manage::Setting::Shared => {}
+                    manage::Setting::Shared => {
+                        if set && manage::is_own_echoed(&own_before, e) {
+                            results.push((e.ns.clone(), e.name.clone(), StatusCode::OK));
+                            continue;
+                        }
+                        manage::drop_own(&mut own, e);
+                    }
                     manage::Setting::Own(key) => {
                         if set {
                             own.insert(key.into(), json!(e.text()));

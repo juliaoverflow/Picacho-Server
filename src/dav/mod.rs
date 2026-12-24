@@ -49,6 +49,7 @@ mod ocs;
 mod order;
 mod outside_groups;
 pub(crate) mod participant;
+pub(crate) mod personal;
 mod props;
 mod proxy;
 pub mod push;
@@ -570,7 +571,7 @@ impl crate::db::Db {
         Ok(id)
     }
     /// A principal's own choices for the collections they see (JMAP
-    /// isSubscribed/isVisible), by node id: one query on the primary key.
+    /// isSubscribed/isVisible, and personal.rs), by node id: one query on the primary key.
     pub async fn dav_user_props(&self, principal: i64) -> Result<std::collections::HashMap<i64, Map<String, Value>>> {
         let rows = sqlx::query("SELECT node_id, props FROM dav_user_props WHERE principal_id = $1").bind(principal).fetch_all(&self.pool).await?;
         Ok(rows
