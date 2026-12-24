@@ -169,7 +169,7 @@
       <h1>Accounts</h1><span class="count">{accounts.length}</span><span class="spacer"></span>
       <button class="icon-btn" onclick={load} title="Refresh" aria-label="Refresh"><Icon name="refresh" /></button>
     </div>
-    <div class="list-search"><input class="input" placeholder="Search accounts" bind:value={query} /></div>
+    <div class="list-search"><input class="input" placeholder="Search accounts" aria-label="Search accounts" bind:value={query} /></div>
     <div class="list">
       {#each filtered as a (a.id)}
         <button class="list-item" class:active={a.id === selectedId} onclick={() => router.go(`/accounts/${a.id}`)}>
@@ -191,8 +191,8 @@
     {#if detail}
       <div class="toolbar">
         <button class="btn ghost only-narrow" onclick={() => router.go('/accounts')}><Icon name="back" /> Accounts</button>
-        <button class="btn ghost" onclick={() => { newPassword = generatePassword(); resetting = true; }}><Icon name="key" /><span class="label-text">Reset password</span></button>
-        <button class="btn ghost" onclick={sendTest} disabled={testing}><Icon name="send" /><span class="label-text">Send test message</span></button>
+        <button class="btn ghost" onclick={() => { newPassword = generatePassword(); resetting = true; }} aria-label="Reset password"><Icon name="key" /><span class="label-text">Reset password</span></button>
+        <button class="btn ghost" onclick={sendTest} disabled={testing} aria-label="Send test message"><Icon name="send" /><span class="label-text">Send test message</span></button>
         <span class="spacer"></span>
         <button class="icon-btn" onclick={() => (confirmDelete = true)} title="Delete account" aria-label="Delete account"><Icon name="trash" /></button>
       </div>
@@ -204,7 +204,7 @@
             <div><strong>{detail.email}</strong> {#if detail.role === 'admin'}<span class="chip accent">Administrator</span>{/if} {#if !detail.active}<span class="chip danger">Disabled</span>{/if}</div>
             <div class="muted small">Last sign-in {ago(detail.last_login)} · {detail.sessions} IMAP session{detail.sessions === 1 ? '' : 's'} open</div>
           </div>
-          <Toggle checked={detail.active} onchange={setActive} />
+          <Toggle checked={detail.active} aria-label="Active" onchange={setActive} />
         </div>
 
         <div class="card">
@@ -283,7 +283,7 @@
           </div>
 
           <div class="card">
-            <div class="row"><h3>Calendars &amp; contacts</h3><span class="spacer"></span><a href="/dav" use:link class="small">Manage DAV users</a></div>
+            <div class="row"><h3>Calendars &amp; contacts</h3><span class="spacer"></span><a href="/calendars" use:link class="small">Manage DAV users</a></div>
             {#if davPrincipal}
               <p class="sub" style="margin:4px 0 0">DAV user <span class="mono">{davPrincipal.username}</span> · {bytes(davPrincipal.used_bytes)} of files{davPrincipal.quota_bytes ? ` of ${bytes(davPrincipal.quota_bytes)}` : ''}{davPrincipal.active ? '' : ' · disabled'}</p>
             {:else if davPrincipal === null}

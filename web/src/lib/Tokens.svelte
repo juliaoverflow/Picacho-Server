@@ -34,7 +34,7 @@
   }
 
   async function load() {
-    tokens = await get(`/tokens${admin ? '?all=1' : ''}`);
+    tokens = await get(`/tokens${admin ? '?all=true' : ''}`);
     if (admin) accounts = await get('/admin/accounts').catch(() => []);
   }
   onMount(() => load().catch((e) => toast.error(e)));

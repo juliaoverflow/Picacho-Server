@@ -141,7 +141,7 @@
   </div>
 
   <div class="card">
-    <div class="row"><h3>Users</h3><span class="count">{principals.length}</span><span class="spacer"></span><input class="input" style="max-width:240px" placeholder="Search" bind:value={query} /></div>
+    <div class="row"><h3>Users</h3><span class="count">{principals.length}</span><span class="spacer"></span><input class="input" style="max-width:240px" placeholder="Search" aria-label="Search users" bind:value={query} /></div>
     {#if filtered.length}
       <table class="table" style="margin-top:10px">
         <thead><tr><th>User</th><th>Sign-in</th><th>Files</th><th>Created</th><th></th></tr></thead>
@@ -223,7 +223,7 @@
         </div>
       {/each}
       <form class="row" style="margin-top:14px;gap:8px" onsubmit={runPreview}>
-        <input class="input" style="max-width:280px" placeholder="someone@example.com" bind:value={preview.account} list="dir-accounts" />
+        <input class="input" style="max-width:280px" placeholder="someone@example.com" aria-label="Account to preview" bind:value={preview.account} list="dir-accounts" />
         <datalist id="dir-accounts">{#each accounts as a}<option value={a.email}></option>{/each}</datalist>
         <button class="btn" type="submit" disabled={!preview.account.trim() || preview.busy}>Preview</button>
         <span class="hint">Uses the saved rules.</span>

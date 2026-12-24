@@ -92,7 +92,7 @@
 
   async function setActive(v) {
     try {
-      await patch(`/admin/domains/${detail.id}`, { active: v });
+      detail = { ...detail, ...(await patch(`/admin/domains/${detail.id}`, { active: v })) };
       toast.ok(v ? 'Domain enabled.' : 'Domain disabled; mail to it is refused.');
       load();
     } catch (e) {
@@ -162,7 +162,7 @@
       <button class="icon-btn" onclick={load} title="Refresh" aria-label="Refresh"><Icon name="refresh" /></button>
     </div>
     {#if domains.length > 6}
-      <div class="list-search"><input class="input" placeholder="Search domains" bind:value={query} /></div>
+      <div class="list-search"><input class="input" placeholder="Search domains" aria-label="Search domains" bind:value={query} /></div>
     {/if}
     <div class="list">
       {#each filtered as d (d.id)}
@@ -185,10 +185,10 @@
     {#if detail}
       <div class="toolbar">
         <button class="btn ghost only-narrow" onclick={() => router.go('/domains')}><Icon name="back" /> Domains</button>
-        <button class="btn ghost" onclick={() => runCheck(detail.id)} disabled={checking}><Icon name="refresh" /><span class="label-text">{checking ? 'Checking…' : 'Check DNS'}</span></button>
-        <button class="btn ghost" onclick={rotate}><Icon name="key" /><span class="label-text">New DKIM keys</span></button>
+        <button class="btn ghost" onclick={() => runCheck(detail.id)} disabled={checking} aria-label="Check DNS"><Icon name="refresh" /><span class="label-text">{checking ? 'Checking…' : 'Check DNS'}</span></button>
+        <button class="btn ghost" onclick={rotate} aria-label="New DKIM keys"><Icon name="key" /><span class="label-text">New DKIM keys</span></button>
         {#if detail.dkim_ed25519_allowed && !detail.dkim_ed25519_public}
-          <button class="btn ghost" onclick={addEd25519}><Icon name="plus" /><span class="label-text">Add Ed25519 key</span></button>
+          <button class="btn ghost" onclick={addEd25519} aria-label="Add Ed25519 key"><Icon name="plus" /><span class="label-text">Add Ed25519 key</span></button>
         {/if}
         <span class="spacer"></span>
         <button class="icon-btn" onclick={() => (confirmDelete = true)} title="Delete domain" aria-label="Delete domain"><Icon name="trash" /></button>
@@ -201,7 +201,7 @@
             <div class="row"><span class="chip accent">{MODES.find((m) => m[0] === detail.mode)?.[1]}</span>{#if !detail.active}<span class="chip danger">Disabled</span>{/if}</div>
             <div class="muted small">Added {date(detail.created_at)}</div>
           </div>
-          <Toggle checked={detail.active} label="" onchange={setActive} />
+          <Toggle checked={detail.active} aria-label="Active" onchange={setActive} />
         </div>
 
         <div class="card">
@@ -257,7 +257,6 @@
                 <div class="rec-head">
                   <span class="chip">{r.type}</span>
                   <span class="mono small name">{r.name}</span>
-                  <span class="spacer"></span>
                   {#if st}
                     {#if st.error}<span class="chip warning">Not checked</span>
                     {:else if st.optional && !st.found}<span class="chip">Optional</span>
@@ -317,13 +316,17 @@
 <style>
   .grow { flex: 1; display: grid; gap: 4px; }
   .modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
-  .mode { display: grid; gap: 4px; text-align: left; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; color: var(--muted); font-size: 13px; }
+  .mode { display: grid; gap: 4px; align-content: start; text-align: left; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); cursor: pointer; color: var(--muted); font-size: 13px; }
   .mode strong { color: var(--text); font-size: 14.5px; }
   .mode.on { border-color: var(--accent); background: var(--soft); }
   .records { display: grid; gap: 10px; }
   .rec { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--surface); display: grid; gap: 6px; }
-  .rec-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .rec-head .name { word-break: break-all; }
+  .rec-head { display: flex; align-items: center; gap: 6px 10px; }
+  .rec-head .name { flex: 1; min-width: 0; word-break: break-all; }
   .rec-val { display: flex; align-items: flex-start; gap: 6px; }
   .rec-val code { flex: 1; max-height: 160px; overflow: auto; word-break: break-all; background: var(--paper); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font-size: 12.5px; }
+  @media (max-width: 640px) {
+    .rec-head { flex-wrap: wrap; justify-content: space-between; }
+    .rec-head .name { order: 1; flex-basis: 100%; }
+  }
 </style>

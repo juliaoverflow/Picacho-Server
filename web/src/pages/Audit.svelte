@@ -47,7 +47,7 @@
   <div class="page-head"><div><h1>Audit log</h1><p class="muted" style="margin:6px 0 0">Every change made through this console or the API, by whom and from where. Kept for the period set under <a href="/maintenance" use:link>Retention</a>.</p></div></div>
   <div class="card">
     <div class="row">
-      <input class="input" style="max-width:280px" placeholder="Filter by action, path or IP" bind:value={query} />
+      <input class="input" style="max-width:280px" placeholder="Filter by action, path or IP" aria-label="Filter" bind:value={query} />
       <select class="input" style="max-width:240px" bind:value={actor} onchange={() => load()} aria-label="Who">
         <option value="">Everyone</option>
         {#if actor && !actors.includes(actor)}<option value={actor}>{actor}</option>{/if}

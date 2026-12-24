@@ -26,7 +26,7 @@
 <div class="page"><div class="page-inner">
   <div class="page-head">
     <h1>Activity</h1><span class="spacer"></span>
-    <input class="input" placeholder="Filter" bind:value={query} style="max-width:240px" />
+    <input class="input" placeholder="Filter" aria-label="Filter" bind:value={query} style="max-width:240px" />
     <button class="icon-btn" onclick={load} aria-label="Refresh"><Icon name="refresh" /></button>
   </div>
   <div class="segmented" style="margin-bottom:14px;flex-wrap:wrap">

@@ -51,8 +51,8 @@
           <h3>Accent color</h3>
           <p class="sub">Buttons, selection and highlights. Overrides each person's own accent choice.</p>
           <div class="row">
-            <input type="color" value={b.accent ?? '#246846'} oninput={(e) => (b.accent = e.target.value)} />
-            <input class="input mono" style="max-width:120px" value={b.accent ?? ''} oninput={(e) => (b.accent = /^#[0-9a-f]{6}$/i.test(e.target.value) ? e.target.value : b.accent)} placeholder="#246846" />
+            <input type="color" aria-label="Accent color" value={b.accent ?? '#246846'} oninput={(e) => (b.accent = e.target.value)} />
+            <input class="input mono" style="max-width:120px" aria-label="Accent color as hex" value={b.accent ?? ''} oninput={(e) => (b.accent = /^#[0-9a-f]{6}$/i.test(e.target.value) ? e.target.value : b.accent)} placeholder="#246846" />
             {#each ACCENTS as [name, light]}<button class="swatch" style="--c:{light}" title={name} aria-label={name} onclick={() => (b.accent = light)}></button>{/each}
             {#if b.accent}<button class="btn small" onclick={() => (b.accent = null)}>Use default</button>{/if}
           </div>

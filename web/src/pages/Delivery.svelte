@@ -100,8 +100,7 @@
   {#if d}
     <div class="card">
       <div class="row">
-        <div><h3>Transports</h3><p class="sub">Ways mail can leave this server. Without a matching route, mail is delivered directly to the recipient’s MX.</p></div>
-        <span class="spacer"></span>
+        <div style="flex:1;min-width:220px"><h3>Transports</h3><p class="sub">Ways mail can leave this server. Without a matching route, mail is delivered directly to the recipient’s MX.</p></div>
         <button class="btn small" onclick={() => openNew('smtp')}><Icon name="plus" size={16} /> SMTP relay</button>
         <button class="btn small" onclick={() => openNew('webhook')}><Icon name="link" size={16} /> Webhook</button>
         <button class="btn small" onclick={() => openNew('cloudflare')}><Icon name="plus" size={16} /> Cloudflare</button>
@@ -120,15 +119,15 @@
     </div>
 
     <div class="card">
-      <div class="row"><div><h3>Routing</h3><p class="sub">Rules are checked top to bottom by recipient domain. <code>*</code> matches everything, <code>*.example.com</code> matches subdomains.</p></div><span class="spacer"></span><button class="btn small" onclick={addRoute} disabled={!d.transports.length}><Icon name="plus" size={16} /> Add rule</button></div>
+      <div class="row"><div style="flex:1;min-width:220px"><h3>Routing</h3><p class="sub">Rules are checked top to bottom by recipient domain. <code>*</code> matches everything, <code>*.example.com</code> matches subdomains.</p></div><button class="btn small" onclick={addRoute} disabled={!d.transports.length}><Icon name="plus" size={16} /> Add rule</button></div>
       {#if d.routes.length}
         <table class="table">
           <thead><tr><th>Recipient domain</th><th>Send via</th><th></th></tr></thead>
           <tbody>
             {#each d.routes as r, i}
               <tr>
-                <td><input class="input mono" bind:value={r.pattern} /></td>
-                <td><select class="input" bind:value={r.transport}>{#each d.transports as tr}<option value={tr.id}>{tr.name || tr.id}</option>{/each}</select></td>
+                <td><input class="input mono" bind:value={r.pattern} aria-label="Recipient domain" /></td>
+                <td><select class="input" bind:value={r.transport} aria-label="Send via">{#each d.transports as tr}<option value={tr.id}>{tr.name || tr.id}</option>{/each}</select></td>
                 <td class="nowrap">
                   <button class="icon-btn" onclick={() => move(i, -1)} aria-label="Move up"><Icon name="up" size={16} /></button>
                   <button class="icon-btn" onclick={() => move(i, 1)} aria-label="Move down"><Icon name="down" size={16} /></button>
@@ -155,7 +154,7 @@
       </div>
       <Toggle bind:checked={d.send_bounces} label="Send bounce messages" hint="Tell senders when their mail can’t be delivered." />
       <Toggle bind:checked={d.dkim_sign} label="DKIM-sign outgoing mail" hint="Uses each domain’s keys (see Domains)." />
-      <label class="field"><span>Complaint address</span>
+      <label class="field" style="margin:6px 0"><span>Complaint address</span>
         <input class="input mono" bind:value={d.cfbl_local_part} placeholder="Off" disabled={!d.dkim_sign} style="max-width:320px" />
         <span class="hint">The part before the @, at each sending domain. Signed mail names it for spam complaints (CFBL-Address) where it takes mail. Leave empty to turn it off.</span>
       </label>
@@ -165,7 +164,7 @@
     <form class="card" onsubmit={sendTest}>
       <h3>Send a test message</h3>
       <p class="sub">Delivers a short message through your routing rules, signed with DKIM.</p>
-      <div class="row"><input class="input" type="email" bind:value={testTo} placeholder="you@gmail.com" required style="max-width:320px" /><button class="btn" disabled={sending}><Icon name="send" size={16} /> Send</button></div>
+      <div class="row"><input class="input" type="email" bind:value={testTo} placeholder="you@gmail.com" aria-label="Recipient" required style="max-width:320px" /><button class="btn" disabled={sending}><Icon name="send" size={16} /> Send</button></div>
     </form>
     <SaveBar {s} />
   {/if}
@@ -224,4 +223,5 @@
   .presets .chip { cursor: pointer; height: 26px; }
   .nowrap { white-space: nowrap; }
   .table td { vertical-align: middle; }
+  .table .input { min-width: 150px; }
 </style>

@@ -126,7 +126,7 @@
   .stat .label { color: var(--muted); font-size: 13px; font-weight: 600; }
   .stat strong { font-size: 30px; font-weight: 600; letter-spacing: -0.02em; }
   a.stat:hover { border-color: var(--accent); }
-  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-bottom: 14px; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 14px; margin-bottom: 14px; }
   .cols .card { margin: 0; }
   .queue { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
   .queue > * { display: grid; padding: 12px 14px; border-radius: 10px; background: var(--surface); color: var(--text); text-decoration: none !important; }

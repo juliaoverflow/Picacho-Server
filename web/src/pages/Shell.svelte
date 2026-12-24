@@ -43,7 +43,7 @@
         { path: '/domains', label: 'Domains', icon: 'globe', keywords: 'dns dkim mx spf dmarc' },
         { path: '/accounts', label: 'Accounts', icon: 'users', keywords: 'users mailboxes quota password sieve vacation export import migrate' },
         { path: '/aliases', label: 'Aliases', icon: 'at', keywords: 'forwarding catch-all' },
-        { path: '/dav', label: 'Calendars & contacts', icon: 'calendar', keywords: 'dav caldav carddav webdav files principals' },
+        { path: '/calendars', label: 'Calendars & contacts', icon: 'calendar', keywords: 'dav caldav carddav webdav files principals' },
       ],
     },
     {
@@ -81,10 +81,11 @@
     ...GROUPS.flatMap((g) => g.items.map((i) => ({ ...i, group: g.title || 'Page' }))),
     { path: '/settings', label: 'Settings', icon: 'settings', group: 'Page', keywords: 'appearance theme hostname greeting password' },
   ];
+  // Paths the server answers itself (/dav, /jmap) can't be pages: reloading one would leave the console.
   const PAGES = {
     '': Overview, domains: Domains, accounts: Accounts, aliases: Aliases, queue: Queue, delivery: Delivery,
     security: Security, storage: Storage, activity: Activity, settings: Settings, configuration: Configuration, api: ApiPage, access: Access, branding: Branding,
-    filter: Filter, tls: Tls, reports: Reports, relay: Relay, dav: Dav, audit: Audit, maintenance: Maintenance,
+    filter: Filter, tls: Tls, reports: Reports, relay: Relay, calendars: Dav, audit: Audit, maintenance: Maintenance,
   };
 
   const section = $derived(router.parts[0] ?? '');
@@ -113,12 +114,12 @@
   const queueCount = $derived(overview ? overview.queue.queued + overview.queue.deferred + overview.queue.failed : 0);
 
   function create() {
-    const kind = section === 'domains' ? 'domain' : section === 'aliases' ? 'alias' : section === 'dav' ? 'dav' : 'account';
-    const target = { domain: '/domains', alias: '/aliases', account: '/accounts', dav: '/dav' }[kind];
+    const kind = section === 'domains' ? 'domain' : section === 'aliases' ? 'alias' : section === 'calendars' ? 'dav' : 'account';
+    const target = { domain: '/domains', alias: '/aliases', account: '/accounts', dav: '/calendars' }[kind];
     if (!router.path.startsWith(target)) router.go(target);
     queueMicrotask(() => ui.requestCreate(kind));
   }
-  const createLabel = $derived(section === 'domains' ? 'New domain' : section === 'aliases' ? 'New alias' : section === 'dav' ? 'New DAV user' : 'New account');
+  const createLabel = $derived(section === 'domains' ? 'New domain' : section === 'aliases' ? 'New alias' : section === 'calendars' ? 'New DAV user' : 'New account');
 
   async function restart() {
     try {
@@ -225,7 +226,8 @@
 <style>
   .app { height: 100%; display: flex; flex-direction: column; }
   .titlebar { height: 50px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 12px 0 18px; border-bottom: 1px solid var(--border); background: var(--bg); }
-  .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 16px; color: var(--text); text-decoration: none !important; }
+  .brand { display: flex; align-items: center; gap: 9px; min-width: 0; font-weight: 600; font-size: 16px; color: var(--text); text-decoration: none !important; }
+  .brand span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .host { margin-left: 12px; font-size: 13.5px; max-width: 22vw; }
   .search { margin-left: 18px; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 10px; width: min(340px, 30vw); border-radius: 9px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; font-size: 13.5px; }
   .search:hover { border-color: color-mix(in srgb, var(--border) 60%, var(--text)); }
@@ -270,6 +272,7 @@
   }
   @media (max-width: 640px) {
     .host { display: none; }
+    .search { margin-left: 4px; }
     .sidebar.rail { width: 60px; padding: 12px 6px; }
     .rail .compose, .rail .collapse { width: 46px; }
   }

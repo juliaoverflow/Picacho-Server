@@ -38,7 +38,7 @@
 </script>
 
 <div class="card">
-  <div class="row"><h3>Groups &amp; contact details</h3><span class="spacer"></span><a href="/dav" use:link class="small">Directory rules</a></div>
+  <div class="row"><h3>Groups &amp; contact details</h3><span class="spacer"></span><a href="/calendars" use:link class="small">Directory rules</a></div>
   <p class="sub">Used by the contact directory. Synced values update at each sign-in.</p>
   {#if synced.length}
     <div class="chips">{#each synced as g}<span class="chip" title="From {SOURCE[g.source] ?? g.source}">{g.name}<span class="muted"> · {SOURCE[g.source] ?? g.source}</span></span>{/each}</div>

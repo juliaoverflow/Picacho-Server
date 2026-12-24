@@ -100,9 +100,10 @@ h1, h2, h3 { margin: 0; letter-spacing: -0.01em; }
 .icon-btn:hover { background: var(--surface); color: var(--text); }
 
 /* ---------- forms ---------- */
-.field { display: grid; gap: 6px; }
+.field { display: grid; gap: 6px; align-content: start; }
 .field > span, .label { font-size: 13px; font-weight: 600; color: var(--muted); }
-.field .hint, .hint { font-size: 12.5px; color: var(--muted); }
+.field .hint, .hint { font-size: 12.5px; color: var(--muted); font-weight: 400; }
+.field .error-text { color: var(--danger); font-weight: 400; }
 .input, select.input, textarea.input {
   width: 100%; height: 38px; padding: 0 12px; border-radius: 9px;
   border: 1px solid var(--border); background: var(--paper); outline: none;
@@ -125,7 +126,7 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; min-height:
 .card .sub { color: var(--muted); font-size: 13.5px; margin: 0 0 14px; }
 .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; margin: 22px 0 8px; }
 
-.chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
+.chip { display: inline-flex; flex: none; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
 .chip.accent { background: var(--soft); color: var(--accent); border-color: transparent; }
 .chip.danger { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
 .chip.warning { background: var(--warning-soft); color: var(--warning); border-color: transparent; }
@@ -172,7 +173,7 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; min-height:
 }
 .list-item:hover { background: color-mix(in srgb, var(--soft) 45%, transparent); }
 .list-item.active { background: var(--soft); }
-.list-item .main { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.list-item .main { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
 .list-item .top { display: flex; align-items: baseline; gap: 8px; }
 .list-item .name { font-weight: 500; font-size: 15.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-item .addr { color: var(--muted); font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

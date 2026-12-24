@@ -491,9 +491,9 @@
   .steps li.done .bullet { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   .sub-block { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
   .label { font-size: 13px; font-weight: 600; color: var(--muted); }
-  .addr { display: flex; align-items: center; gap: 8px; }
-  .addr .input { flex: 1; }
-  .at { color: var(--muted); white-space: nowrap; }
+  .addr { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
+  .addr .input { flex: 1 1 140px; width: auto; }
+  .at { color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
   .pw { position: relative; }
   .pw .icon-btn { position: absolute; right: 2px; top: 2px; }
   .strength { display: flex; align-items: center; gap: 12px; }

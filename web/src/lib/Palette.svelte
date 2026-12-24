@@ -32,7 +32,7 @@
       { icon: 'plus', label: 'New account', hint: 'Action', run: () => { router.go('/accounts'); queueMicrotask(() => ui.requestCreate('account')); } },
       { icon: 'plus', label: 'New domain', hint: 'Action', run: () => { router.go('/domains'); queueMicrotask(() => ui.requestCreate('domain')); } },
       { icon: 'plus', label: 'New alias', hint: 'Action', run: () => { router.go('/aliases'); queueMicrotask(() => ui.requestCreate('alias')); } },
-      { icon: 'plus', label: 'New DAV user', hint: 'Action', keywords: 'calendar contacts caldav carddav', run: () => { router.go('/dav'); queueMicrotask(() => ui.requestCreate('dav')); } },
+      { icon: 'plus', label: 'New DAV user', hint: 'Action', keywords: 'calendar contacts caldav carddav', run: () => { router.go('/calendars'); queueMicrotask(() => ui.requestCreate('dav')); } },
       { icon: 'key', label: 'Create API token', hint: 'Action', path: '/api' },
       { icon: 'link', label: 'Add downstream relay server', hint: 'Action', keywords: 'peer relay token', path: '/relay' },
       { icon: 'refresh', label: 'Renew TLS certificate', hint: 'Action', keywords: 'acme lets encrypt', path: '/tls' },
@@ -41,7 +41,7 @@
       ...accounts.map((a) => ({ icon: 'user', label: a.display_name || a.email, hint: a.email, path: `/accounts/${a.id}` })),
       ...domains.map((d) => ({ icon: 'globe', label: d.name, hint: 'Domain', path: `/domains/${d.id}` })),
       ...aliases.map((a) => ({ icon: 'at', label: a.source, hint: `→ ${a.destination}`, path: `/aliases/${a.id}` })),
-      ...principals.filter((p) => !p.account_id).map((p) => ({ icon: 'calendar', label: p.username, hint: 'DAV user', keywords: p.display_name, path: '/dav' })),
+      ...principals.filter((p) => !p.account_id).map((p) => ({ icon: 'calendar', label: p.username, hint: 'DAV user', keywords: p.display_name, path: '/calendars' })),
     ];
   }
 

@@ -5,6 +5,7 @@
   import { toast } from '../lib/toast.svelte.js';
   import { duration } from '../lib/format.js';
   import Icon from '../lib/Icon.svelte';
+  import ListField from '../lib/ListField.svelte';
   import Toggle from '../lib/Toggle.svelte';
   import SaveBar from '../lib/SaveBar.svelte';
 
@@ -39,11 +40,6 @@
       toast.error(err);
     }
   }
-  let listText = $state({ dnsbl: '', allowlist: '', no_soliciting: '', trusted_senders: '' });
-  $effect(() => {
-    if (sec) listText = { dnsbl: sec.dnsbl.join('\n'), allowlist: sec.allowlist.join('\n'), no_soliciting: sec.no_soliciting.join('\n'), trusted_senders: sec.trusted_senders.join('\n') };
-  });
-  const lines = (v) => v.split(/[\n,\s]+/).map((x) => x.trim()).filter(Boolean);
 </script>
 
 <div class="page"><div class="page-inner">
@@ -75,12 +71,12 @@
         <label class="field"><span>Ban length (seconds)</span><input class="input" type="number" min="10" bind:value={sec.ban_secs} /></label>
         <label class="field"><span>Minimum password length</span><input class="input" type="number" min="8" bind:value={sec.password_min_length} /></label>
       </div>
-      <label class="field" style="margin-top:12px"><span>Never ban (IP or CIDR, one per line)</span><textarea class="input mono" rows="2" bind:value={listText.allowlist} onchange={() => (sec.allowlist = lines(listText.allowlist))}></textarea></label>
+      <div style="margin-top:12px"><ListField bind:value={sec.allowlist} label="Never ban (IP or CIDR, one per line)" /></div>
     </div>
     <div class="card">
       <h3>Sending</h3>
       <Toggle bind:checked={sec.enforce_sender_ownership} label="Users may only send as their own addresses" hint="The envelope sender, From and Sender must be the account, one of its aliases, or a mailbox it may send as or on behalf of. Admins are exempt." />
-      <label class="field" style="margin-top:10px"><span>Trusted senders (one address per line)</span><textarea class="input mono" rows="2" placeholder="support@example.com" bind:value={listText.trusted_senders} onchange={() => (sec.trusted_senders = lines(listText.trusted_senders))}></textarea><span class="hint">Mail apps can show a check mark on mail sent from here by these addresses.</span></label>
+      <div style="margin-top:10px"><ListField bind:value={sec.trusted_senders} label="Trusted senders (one address per line)" placeholder="support@example.com" hint="Mail apps can show a check mark on mail sent from here by these addresses." /></div>
     </div>
     <div class="card">
       <h3>Incoming mail checks</h3>
@@ -88,8 +84,8 @@
       <Toggle bind:checked={sec.honor_dmarc_reject} label="Reject mail that fails DMARC with p=reject" disabled={!sec.verify_inbound} />
       <Toggle bind:checked={sec.quarantine_to_junk} label="File DMARC failures in Junk" disabled={!sec.verify_inbound} />
       <Toggle bind:checked={sec.require_rdns} label="Require reverse DNS on connecting servers" />
-      <label class="field" style="margin-top:10px"><span>DNS block lists (one per line)</span><textarea class="input mono" rows="2" placeholder="zen.spamhaus.org" bind:value={listText.dnsbl} onchange={() => (sec.dnsbl = lines(listText.dnsbl))}></textarea></label>
-      <label class="field" style="margin-top:10px"><span>Refused solicitations (one class per line)</span><textarea class="input mono" rows="2" placeholder="com.example:ADV" bind:value={listText.no_soliciting} onchange={() => (sec.no_soliciting = lines(listText.no_soliciting))}></textarea><span class="hint">Senders that label their advertising are told which classes this server refuses (RFC 3865).</span></label>
+      <div style="margin-top:10px"><ListField bind:value={sec.dnsbl} label="DNS block lists (one per line)" placeholder="zen.spamhaus.org" /></div>
+      <div style="margin-top:10px"><ListField bind:value={sec.no_soliciting} label="Refused solicitations (one class per line)" placeholder="com.example:ADV" hint="Senders that label their advertising are told which classes this server refuses (RFC 3865)." /></div>
     </div>
     <div class="card">
       <h3>S/MIME signatures</h3>
@@ -101,8 +97,8 @@
   <div class="card">
     <h3>Banned addresses</h3>
     <form class="row" onsubmit={ban} style="margin:10px 0">
-      <input class="input" bind:value={banIp} placeholder="203.0.113.7" required style="max-width:220px" />
-      <select class="input" bind:value={banMinutes} style="max-width:160px"><option value={60}>1 hour</option><option value={1440}>1 day</option><option value={10080}>1 week</option><option value={525600}>1 year</option></select>
+      <input class="input" bind:value={banIp} placeholder="203.0.113.7" aria-label="Address to ban" required style="max-width:220px" />
+      <select class="input" bind:value={banMinutes} aria-label="Ban length" style="max-width:160px"><option value={60}>1 hour</option><option value={1440}>1 day</option><option value={10080}>1 week</option><option value={525600}>1 year</option></select>
       <button class="btn"><Icon name="ban" size={16} /> Ban</button>
     </form>
     {#if info?.bans.length}

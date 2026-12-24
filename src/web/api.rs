@@ -3,12 +3,14 @@ use crate::db::{Account, Domain};
 use crate::settings::{LiveSettings, Transport};
 use crate::state::State;
 use crate::util::{normalize_address, now, sha256_hex, valid_domain};
-use axum::extract::{ConnectInfo, Path, Query, State as AxState};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{ConnectInfo, FromRequest, OptionalFromRequest, Path, Query, Request, State as AxState};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
-use serde::Deserialize;
+use axum::Router;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 
@@ -24,6 +26,38 @@ impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         tracing::error!("api error: {e:#}");
         ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal error. See the server log.".into())
+    }
+}
+
+/// axum's `Json`, but a body it refuses gets the API's own error, naming the field.
+pub struct Json<T>(T);
+
+impl<T: Serialize> IntoResponse for Json<T> {
+    fn into_response(self) -> Response {
+        axum::Json(self.0).into_response()
+    }
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
+        Ok(Json(<axum::Json<T> as FromRequest<S>>::from_request(req, state).await?.0))
+    }
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> OptionalFromRequest<S> for Json<T> {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, state: &S) -> Result<Option<Self>, ApiError> {
+        Ok(<axum::Json<T> as OptionalFromRequest<S>>::from_request(req, state).await?.map(|b| Json(b.0)))
+    }
+}
+
+/// `security.ban_secs: invalid type: null, expected u64` out of axum's text.
+impl From<JsonRejection> for ApiError {
+    fn from(e: JsonRejection) -> Self {
+        let text = e.body_text();
+        let t = text.strip_prefix("Failed to deserialize the JSON body into the target type: ").unwrap_or(&text);
+        ApiError(e.status(), t.rfind(" at line ").map_or(t, |at| &t[..at]).to_string())
     }
 }
 
@@ -2464,7 +2498,7 @@ async fn admin_delete_sieve(AxState(state): AxState<State>, headers: HeaderMap, 
 async fn admin_activate_sieve(AxState(state): AxState<State>, headers: HeaderMap, Path((key, name)): Path<(String, String)>, body: Option<Json<Activate>>) -> R {
     admin(&state, &headers).await?;
     let a = resolve_account(&state, &key).await?;
-    sieve_activate(&state, a.id, &name, body.map(|b| b.active).unwrap_or(true)).await
+    sieve_activate(&state, a.id, &name, body.map(|b| b.0.active).unwrap_or(true)).await
 }
 async fn admin_get_vacation(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>) -> R {
     admin(&state, &headers).await?;
@@ -2726,7 +2760,7 @@ async fn me_delete_sieve(AxState(state): AxState<State>, headers: HeaderMap, Pat
 }
 async fn me_activate_sieve(AxState(state): AxState<State>, headers: HeaderMap, Path(name): Path<String>, body: Option<Json<Activate>>) -> R {
     let a = me_account(&state, &headers, true).await?;
-    sieve_activate(&state, a.id, &name, body.map(|b| b.active).unwrap_or(true)).await
+    sieve_activate(&state, a.id, &name, body.map(|b| b.0.active).unwrap_or(true)).await
 }
 async fn me_get_vacation(AxState(state): AxState<State>, headers: HeaderMap) -> R {
     let a = me_account(&state, &headers, false).await?;

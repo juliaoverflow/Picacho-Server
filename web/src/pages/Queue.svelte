@@ -82,7 +82,7 @@
     {#if detail}
       <div class="toolbar">
         <button class="btn ghost only-narrow" onclick={() => router.go('/queue')}><Icon name="back" /> Queue</button>
-        <button class="btn ghost" onclick={() => retry(detail)}><Icon name="refresh" /><span class="label-text">Retry now</span></button>
+        <button class="btn ghost" onclick={() => retry(detail)} aria-label="Retry now"><Icon name="refresh" /><span class="label-text">Retry now</span></button>
         <span class="spacer"></span>
         <button class="icon-btn" onclick={() => remove(detail)} title="Remove from queue" aria-label="Remove"><Icon name="trash" /></button>
       </div>

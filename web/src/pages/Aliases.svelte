@@ -83,7 +83,7 @@
       <h1>Aliases</h1><span class="count">{aliases.length}</span><span class="spacer"></span>
       <button class="icon-btn" onclick={load} title="Refresh" aria-label="Refresh"><Icon name="refresh" /></button>
     </div>
-    <div class="list-search"><input class="input" placeholder="Search aliases" bind:value={query} /></div>
+    <div class="list-search"><input class="input" placeholder="Search aliases" aria-label="Search aliases" bind:value={query} /></div>
     <div class="list">
       {#each filtered as a (a.id)}
         <button class="list-item" class:active={a.id === selectedId} onclick={() => router.go(`/aliases/${a.id}`)}>

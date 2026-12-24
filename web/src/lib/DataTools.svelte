@@ -87,7 +87,7 @@
       <h4>Import</h4>
       <p class="sub">Upload a Picacho export or a zipped Maildir (.zip), or an mbox file. Messages already in the mailbox are skipped.</p>
       <form class="row" onsubmit={runImport}>
-        <input class="input file" type="file" accept=".zip,.mbox,.mbx,application/zip,application/mbox" onchange={(e) => (file = e.target.files[0] ?? null)} />
+        <input class="input file" type="file" aria-label="File to import" accept=".zip,.mbox,.mbx,application/zip,application/mbox" onchange={(e) => (file = e.target.files[0] ?? null)} />
         <input class="input" style="max-width:180px" bind:value={folder} placeholder="Imported" title="Folder for mbox messages" aria-label="Folder for mbox messages" />
         <button class="btn" disabled={!file || importing}><Icon name="upload" size={16} /> {importing ? 'Importing…' : 'Import'}</button>
       </form>

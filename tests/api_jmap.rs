@@ -80,6 +80,41 @@ async fn rest_api_with_tokens() {
 }
 
 #[tokio::test]
+async fn every_console_page_opens_at_its_own_address() {
+    let s = start().await;
+    let shell = include_str!("../web/src/pages/Shell.svelte");
+    let pages: Vec<&str> = shell.split("{ path: '").skip(1).filter_map(|p| p.split('\'').next()).collect();
+    assert!(pages.len() > 15 && pages.contains(&"/calendars"), "{pages:?}");
+    // Reloading a page asks the server for it, so no protocol may answer there
+    // (the calendars page was once at /dav, and asked for a password).
+    for page in pages {
+        let r = reqwest::get(format!("{}{page}", s.base)).await.unwrap();
+        assert_eq!(r.status(), 200, "{page}");
+        assert!(r.headers().get("www-authenticate").is_none(), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_body_says_which_field() {
+    let s = start().await;
+    let c = reqwest::Client::new();
+    let url = format!("{}/api/v1/settings", s.base);
+    let mut set: Value = c.get(&url).bearer_auth(&s.admin_token).send().await.unwrap().json().await.unwrap();
+    // An emptied number field, as the console sends it.
+    set["settings"]["security"]["ban_secs"] = Value::Null;
+    let r = c.put(&url).bearer_auth(&s.admin_token).json(&set["settings"]).send().await.unwrap();
+    assert_eq!(r.status(), 422);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e, json!({"error": "security.ban_secs: invalid type: null, expected u64"}));
+    assert_eq!(s.state.settings().security.ban_secs, 3600);
+    for (kind, body, status) in [("application/json", "{\"a\":", 400), ("text/plain", "{}", 415)] {
+        let r = c.put(&url).bearer_auth(&s.admin_token).header("content-type", kind).body(body).send().await.unwrap();
+        assert_eq!(r.status(), status, "{kind}");
+        assert!(!r.json::<Value>().await.unwrap()["error"].as_str().unwrap().is_empty(), "{kind}");
+    }
+}
+
+#[tokio::test]
 async fn domain_bimi_guidance() {
     let s = start().await;
     let c = reqwest::Client::new();

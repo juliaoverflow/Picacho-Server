@@ -1,5 +1,5 @@
 <script>
-  let { checked = $bindable(false), label = '', hint = '', disabled = false, onchange } = $props();
+  let { checked = $bindable(false), label = '', hint = '', disabled = false, onchange, 'aria-label': ariaLabel } = $props();
 </script>
 
 <label class="toggle" class:disabled>
@@ -7,7 +7,7 @@
     <span class="title">{label}</span>
     {#if hint}<span class="hint">{hint}</span>{/if}
   </span>
-  <input type="checkbox" bind:checked {disabled} onchange={() => onchange?.(checked)} />
+  <input type="checkbox" bind:checked {disabled} aria-label={ariaLabel} onchange={() => onchange?.(checked)} />
   <span class="track" aria-hidden="true"><span class="thumb"></span></span>
 </label>
 
