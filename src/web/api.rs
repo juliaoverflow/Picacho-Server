@@ -1504,6 +1504,7 @@ async fn put_settings(AxState(state): AxState<State>, headers: HeaderMap, Json(m
     s.validate().map_err(bad)?;
     state.save_settings(s).await?;
     crate::dav::file_groups::relisted(&state, &old.dav.file_sharing_groups).await?;
+    crate::dav::link_kept::forget(&state).await?;
     state.event("info", "admin", &format!("{} saved settings", who.email));
     Ok(Json(json!({"settings": state.settings().redacted()})))
 }

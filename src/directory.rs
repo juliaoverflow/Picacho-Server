@@ -130,35 +130,59 @@ pub fn claim_groups(v: Option<&Value>) -> Option<Vec<String>> {
 
 // ------------------------------------------------------------------ storage
 
+/// Groups kept per account and source.
+const MAX_GROUPS: usize = 500;
+
+fn clean_groups(groups: &[String]) -> Vec<String> {
+    let mut clean: Vec<String> = groups.iter().map(|g| g.trim().chars().take(512).collect::<String>()).filter(|g| !g.is_empty()).collect();
+    clean.sort();
+    clean.dedup();
+    clean
+}
+
 impl Db {
     /// Replace the groups an account has from one source.
     pub async fn set_account_groups(&self, account_id: i64, source: &str, groups: &[String]) -> Result<()> {
-        let mut clean: Vec<String> = groups.iter().map(|g| g.trim().chars().take(512).collect::<String>()).filter(|g| !g.is_empty()).collect();
-        clean.sort();
-        clean.dedup();
-        clean.truncate(500);
+        self.set_account_groups_told(account_id, source, groups, now()).await
+    }
+
+    /// `set_account_groups` with what the source said at `told_at`.
+    pub async fn set_account_groups_told(&self, account_id: i64, source: &str, groups: &[String], told_at: i64) -> Result<()> {
+        let mut clean = clean_groups(groups);
+        clean.truncate(MAX_GROUPS);
         let mut tx = self.begin().await?;
         sqlx::query("DELETE FROM account_groups WHERE account_id = $1 AND source = $2").bind(account_id).bind(source).execute(&mut *tx.tx).await?;
         for g in &clean {
-            sqlx::query("INSERT INTO account_groups (account_id, name, source) VALUES ($1, $2, $3)").bind(account_id).bind(g).bind(source).execute(&mut *tx.tx).await?;
+            sqlx::query("INSERT INTO account_groups (account_id, name, source, told_at) VALUES ($1, $2, $3, $4)").bind(account_id).bind(g).bind(source).bind(told_at).execute(&mut *tx.tx).await?;
         }
         tx.commit().await
     }
 
-    /// Add groups from one source without removing any.
-    pub async fn add_account_groups(&self, account_id: i64, source: &str, groups: &[String]) -> Result<()> {
-        let mut have: Vec<String> = self.account_group_sources(account_id).await?.into_iter().filter(|(_, s)| s == source).map(|(n, _)| n).collect();
-        let before = have.len();
-        for g in groups {
-            let g = g.trim();
-            if !g.is_empty() && !have.iter().any(|h| h == g) {
-                have.push(g.to_string());
+    /// Add groups from one source, as it said at `told_at`, without removing any.
+    pub async fn add_account_groups(&self, account_id: i64, source: &str, groups: &[String], told_at: i64) -> Result<()> {
+        let have: BTreeSet<String> = self.account_group_sources(account_id).await?.into_iter().filter(|(_, s)| s == source).map(|(n, _)| n).collect();
+        let mut room = MAX_GROUPS.saturating_sub(have.len());
+        let mut tx = self.begin().await?;
+        for g in clean_groups(groups) {
+            if !have.contains(&g) {
+                if room == 0 {
+                    continue;
+                }
+                room -= 1;
             }
+            // An older token doesn't make what a newer one said older.
+            sqlx::query(
+                "INSERT INTO account_groups (account_id, name, source, told_at) VALUES ($1, $2, $3, $4) ON CONFLICT (account_id, name, source)
+                 DO UPDATE SET told_at = excluded.told_at WHERE account_groups.told_at < excluded.told_at",
+            )
+            .bind(account_id)
+            .bind(g)
+            .bind(source)
+            .bind(told_at)
+            .execute(&mut *tx.tx)
+            .await?;
         }
-        if have.len() != before {
-            self.set_account_groups(account_id, source, &have).await?;
-        }
-        Ok(())
+        tx.commit().await
     }
 
     /// (name, source) pairs for one account.
@@ -243,12 +267,12 @@ impl Db {
     }
 }
 
-/// Store what a sign-in said: groups (when the claim/attribute was there) and
+/// Store what a sign-in said at `told_at`: groups (when the claim/attribute was there) and
 /// mapped contact details. Failures are logged, never block the sign-in.
-pub async fn sync(state: &State, account_id: i64, source: &str, groups: Option<&[String]>, details: &BTreeMap<String, Option<Vec<String>>>) {
+pub async fn sync(state: &State, account_id: i64, source: &str, groups: Option<&[String]>, details: &BTreeMap<String, Option<Vec<String>>>, told_at: i64) {
     let r: Result<()> = async {
         if let Some(g) = groups {
-            state.db.set_account_groups(account_id, source, g).await?;
+            state.db.set_account_groups_told(account_id, source, g, told_at).await?;
         }
         if details.values().any(|v| v.is_some()) {
             let mut p = state.db.account_profile(account_id).await?;

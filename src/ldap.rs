@@ -309,6 +309,30 @@ pub async fn authenticate(cfg: &LdapSettings, user: &str, password: &str) -> Res
         .unwrap_or_else(|_| Err("The directory didn't answer in time.".into()))
 }
 
+/// The groups (names or DNs) of whoever has the mailbox `email`, without
+/// their password: none when nobody does, or they may not sign in. Not
+/// with a DN template, as only they can read their entry then.
+pub async fn groups_of(cfg: &LdapSettings, email: &str) -> Result<Vec<String>, String> {
+    if !cfg.user_dn_template.trim().is_empty() {
+        return Err("The directory is set to bind as the user, so nobody can be looked up.".into());
+    }
+    if !valid_user(email) {
+        return Ok(vec![]);
+    }
+    let mut ldap = connect(cfg).await?;
+    service_bind(&mut ldap, cfg).await?;
+    let found = match find(&mut ldap, cfg, email).await? {
+        Some(e) => {
+            let g = groups(&mut ldap, cfg, email, &e).await?;
+            Some(dir_user(cfg, &e, g))
+        }
+        None => None,
+    };
+    let _ = ldap.unbind().await;
+    let may = |u: &DirUser| mailbox_address(email, u).is_some() && (cfg.required_groups.is_empty() || in_groups(&u.groups, &cfg.required_groups));
+    Ok(found.filter(may).map(|u| u.groups).unwrap_or_default())
+}
+
 /// For the console's "Test" button: connect, bind the service account,
 /// and optionally look up a user and check their password.
 pub async fn test(cfg: &LdapSettings, user: Option<&str>, password: Option<&str>) -> Result<serde_json::Value, String> {
@@ -421,7 +445,7 @@ pub async fn resolve_account(state: &State, cfg: &LdapSettings, typed: &str, u: 
     // LDAP returns no attribute when it's unset, so an empty value clears.
     let has_groups = !cfg.group_attr.trim().is_empty() || !cfg.group_base_dn.trim().is_empty();
     let details = u.details.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
-    crate::directory::sync(state, a.id, "ldap", has_groups.then_some(u.groups.as_slice()), &details).await;
+    crate::directory::sync(state, a.id, "ldap", has_groups.then_some(u.groups.as_slice()), &details, crate::util::now()).await;
     Ok(a)
 }
 

@@ -121,24 +121,11 @@ impl crate::db::Db {
     }
 }
 
-/// Whether Destination `to` is on another server (RFC 4918 9.8.5).
-fn elsewhere(to: &str, ours: &[&str]) -> bool {
-    let host = |url: &str| {
-        let (scheme, rest) = url.split_once("://")?;
-        let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?.to_ascii_lowercase();
-        let port = if scheme.eq_ignore_ascii_case("https") { ":443" } else { ":80" };
-        Some(authority.strip_suffix(port).map(String::from).unwrap_or(authority))
-    };
-    !to.starts_with('/') && !host(to).is_some_and(|h| ours.iter().any(|o| host(o).as_ref() == Some(&h)))
-}
-
 /// COPY or MOVE of `src`, of `user`'s (`ctx.principal`), to `dst` of `to`'s.
 /// That the sign-in may take `src` was asked before (`file_share::enter`).
 pub async fn copy_move(ctx: &Ctx, (user, src): (&str, &str), (to, dst): (&str, &str), h: &HeaderMap, mv: bool) -> Result<Response> {
     let st = &ctx.state;
-    let host = format!("{}://{}", ctx.base.split("://").next().unwrap_or("https"), header_str(h, "host").unwrap_or_default());
-    let files = file_share::in_files(src) && file_share::in_files(dst) && file_share::on(st);
-    if !files || header_str(h, "destination").is_none_or(|d| elsewhere(d, &[&ctx.base, &host])) {
+    if !(file_share::in_files(src) && file_share::in_files(dst) && file_share::on(st)) {
         return Ok(empty(StatusCode::BAD_GATEWAY));
     }
     let refused = || Ok(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges"));
@@ -232,7 +219,3 @@ async fn prepare(st: &State, owner: &Principal, (src, dst): (&str, &str), nodes:
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "copy_across_tests.rs"]
-mod tests;

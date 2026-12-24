@@ -678,13 +678,13 @@ async fn webdav_copies_and_moves_between_people() {
         (AMY, "COPY", mine("got"), cals("x"), 403),
         (AMY, "COPY", mine("got"), "/dav/files/nobody/x".into(), 403),
         (AMY, "COPY", mine("got"), format!("/dav/calendars/{BOB}/default/x"), 502),
-        (AMY, "COPY", mine("got"), format!("https://other.example{}", at("top/shared/x")), 502),
         (CAL, "MOVE", at("top/shared/a.txt"), cals("b.txt"), 403),
         (CAL, "COPY", cals("a.txt"), at("top/shared/x"), 403),
         (CAL, "MOVE", cals("a.txt"), at("top/shared/a.txt"), 403),
     ] {
         assert_eq!(go(user, method, from.clone(), to.clone(), &[]).await, status, "{user} {method} {from} {to}");
     }
+    assert_eq!(go(AMY, "COPY", mine("got"), format!("https://other.example{}", at("top/shared/x")), &[("host", "dav.example.test")]).await, 502);
     assert_eq!((stored(&s, BOB).await, stored(&s, AMY).await, stored(&s, CAL).await), before);
 
     // Into the shared folder: the owner's from then on, and theirs to pay for.
@@ -720,6 +720,120 @@ async fn webdav_copies_and_moves_between_people() {
     v.dav.file_sharing = false;
     s.state.save_settings(v).await.unwrap();
     assert_eq!(go(BOB, "COPY", at("top/shared"), mine("empty/x"), &[]).await, 502);
+}
+
+async fn quota(s: &Srv, user: &str, bytes: i64) {
+    let mut p = s.state.db.dav_principal(user).await.unwrap().unwrap();
+    p.quota_bytes = bytes;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+}
+
+/// COPY and MOVE within one's own files: the space a copy takes, and what
+/// an overwrite gives back. `stored` checks that what's counted is what's there.
+#[tokio::test]
+async fn copies_in_ones_own_files_count_against_the_quota() {
+    let s = server(false).await;
+    let go = async |method: &str, from: &str, to: &str| dav(&s, BOB, method, &at(from), &[("destination", &at(to))], "").await;
+    for d in ["d", "d/in"] {
+        assert_eq!(dav(&s, BOB, "MKCOL", &at(d), &[], "").await.0, 201);
+    }
+    for (f, text) in [("d/a", "0123456789"), ("d/in/b", "0123456789"), ("small", "1234")] {
+        assert_eq!(dav(&s, BOB, "PUT", &at(f), &[], text).await.0, 201);
+    }
+    // 24 bytes are used. One too few for a copy of the folder.
+    quota(&s, BOB, 43).await;
+    let before = stored(&s, BOB).await;
+    let (status, body) = go("COPY", "d", "e").await;
+    assert!(status == 507 && body.contains("quota-not-exceeded"), "{status} {body}");
+    // What's in the way isn't removed for a copy that doesn't fit.
+    quota(&s, BOB, 29).await;
+    assert_eq!(go("COPY", "d/a", "small").await.0, 507);
+    assert_eq!(stored(&s, BOB).await, before);
+    assert_eq!(orphans(&s).await, 0);
+    // Moving takes no space, nor does an empty copy.
+    assert_eq!(go("MOVE", "d/in", "in").await.0, 201);
+    assert_eq!(dav(&s, BOB, "COPY", &at("d"), &[("destination", &at("empty")), ("depth", "0")], "").await.0, 201);
+    // What the overwritten file gives back counts.
+    quota(&s, BOB, 30).await;
+    assert_eq!(go("COPY", "d/a", "small").await.0, 204);
+    assert_eq!(go("COPY", "in", "d").await.0, 204);
+    assert_eq!(stored(&s, BOB).await["files/d/b"].as_deref(), Some("0123456789"));
+    // Not when it's still bound elsewhere: nothing is given back then.
+    let bind = |to: &str, from: &str| format!("<D:bind xmlns:D=\"DAV:\"><D:segment>{to}</D:segment><D:href>{}</D:href></D:bind>", at(from));
+    assert_eq!(dav(&s, BOB, "BIND", &at("empty"), &[], &bind("x", "small")).await.0, 201);
+    assert_eq!(go("COPY", "in/b", "small").await.0, 507);
+    assert_eq!(dav(&s, BOB, "BIND", &at("empty"), &[], &bind("y", "small")).await.0, 201);
+    assert_eq!(dav(&s, BOB, "DELETE", &at("small"), &[], "").await.0, 204);
+    stored(&s, BOB).await;
+    // Two bindings of one file gone at once: its space comes back once.
+    assert_eq!(go("COPY", "in/b", "empty").await.0, 204);
+    stored(&s, BOB).await;
+    assert_eq!(orphans(&s).await, 0);
+
+    // Several at once don't get past it together.
+    quota(&s, BOB, 50).await;
+    let to: Vec<String> = (0..6).map(|i| format!("c{i}")).collect();
+    let all = futures::future::join_all(to.iter().map(|t| go("COPY", "in/b", t))).await;
+    let status: Vec<u16> = all.iter().map(|r| r.0).collect();
+    assert!(status.iter().filter(|c| **c == 201).count() == 2 && status.iter().filter(|c| **c == 507).count() == 4, "{status:?}");
+    stored(&s, BOB).await;
+
+    // Calendars are the same account's.
+    let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20261101T120000Z\r\nDTSTART:20261124T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let cal = |p: &str| format!("/dav/calendars/{BOB}/{p}");
+    quota(&s, BOB, 50 + event.len() as i64).await;
+    assert_eq!(dav(&s, BOB, "PUT", &cal("default/u1.ics"), &[("content-type", "text/calendar")], event).await.0, 201);
+    assert_eq!(dav(&s, BOB, "MKCALENDAR", &cal("two/"), &[], "").await.0, 201);
+    assert_eq!(dav(&s, BOB, "COPY", &cal("default/u1.ics"), &[("destination", &cal("two/u1.ics"))], "").await.0, 507);
+    assert_eq!(dav(&s, BOB, "MOVE", &cal("default/u1.ics"), &[("destination", &cal("two/u1.ics"))], "").await.0, 201);
+}
+
+/// Replacing a folder with something in it would delete that something.
+#[tokio::test]
+async fn nothing_replaces_the_folder_its_in() {
+    let s = server(false).await;
+    fill(&s).await;
+    let before = stored(&s, BOB).await;
+    for (method, from, to) in [("COPY", "top/shared", "top"), ("MOVE", "top/shared", "top"), ("MOVE", "top/shared/a.txt", "top"), ("COPY", "top/shared/a.txt", "top/shared"), ("COPY", "top", "top/shared"), ("MOVE", "top", "top")] {
+        assert_eq!(dav(&s, BOB, method, &at(from), &[("destination", &at(to))], "").await.0, 403, "{method} {from} {to}");
+    }
+    assert_eq!(stored(&s, BOB).await, before);
+}
+
+/// RFC 4918 9.8.5: a Destination on another server is 502, whichever way
+/// this one is reached.
+#[tokio::test]
+async fn copies_to_other_servers_are_refused() {
+    let s = server(false).await;
+    assert_eq!(dav(&s, BOB, "PUT", &at("a.txt"), &[], "a").await.0, 201);
+    let copy = async |to: &str, more: &[(&str, &str)]| {
+        let to = format!("{to}{}", at("b.txt"));
+        let mut h = vec![("destination", to.as_str())];
+        h.extend_from_slice(more);
+        dav(&s, BOB, "COPY", &at("a.txt"), &h, "").await.0
+    };
+    let here = format!("http://{}", s.web);
+    assert_eq!(copy(&here, &[]).await, 201);
+    assert_eq!(copy("", &[]).await, 204);
+    assert_eq!(copy(&here.replace("http:", "https:"), &[]).await, 204);
+    // A proxy that ends TLS and passes Host on, with or without saying so.
+    let host = ("host", "dav.example.test");
+    assert_eq!(copy("https://dav.example.test", &[host]).await, 204);
+    assert_eq!(copy("http://dav.example.test", &[host, ("x-forwarded-proto", "https")]).await, 204);
+    assert_eq!(copy("https://DAV.example.test:443", &[host]).await, 204);
+    // One that puts its own name for this server in Host.
+    assert_eq!(copy("https://dav.example.test", &[("host", "127.0.0.1:8080")]).await, 204);
+    assert_eq!(copy("https://dav.example.test", &[("host", "backend.internal.test"), ("x-forwarded-host", "dav.example.test")]).await, 204);
+    assert_eq!(copy("https://dav.example.test", &[("host", "backend.internal.test"), ("forwarded", "for=192.0.2.1;proto=https;host=\"dav.example.test\"")]).await, 204);
+
+    let before = stored(&s, BOB).await;
+    for there in ["https://other.example", "https://dav.example.test:8443", "https://dav.example.test@other.example", "//other.example"] {
+        assert_eq!(copy(there, &[host]).await, 502, "{there}");
+    }
+    assert_eq!(copy("https://other.example", &[("host", "127.0.0.1:8080"), ("x-forwarded-host", "dav.example.test")]).await, 502);
+    let to = format!("https://other.example{}", at("gone.txt"));
+    assert_eq!(dav(&s, BOB, "MOVE", &at("a.txt"), &[("destination", &to), host], "").await.0, 502);
+    assert_eq!(stored(&s, BOB).await, before);
 }
 
 /// What a move between people leaves behind, and what stops it.
@@ -908,7 +1022,7 @@ async fn folders_are_shared_with_groups() {
     for (c, st) in [(&amy, sa), (&cal, sc)] {
         assert_eq!(c.call(&b, "FileNode/changes", json!({ "sinceState": st })).await["type"], "cannotCalculateChanges", "{}", c.user);
     }
-    // Groups from elsewhere are as old as the last sign-in there.
+    // Groups from elsewhere are as old as the last sign-in there, and off.
     let a = id_of(&s, AMY).await;
     for source in ["oidc", "ldap"] {
         s.state.db.set_account_groups(a, source, &["team".into()]).await.unwrap();
@@ -931,6 +1045,123 @@ async fn folders_are_shared_with_groups() {
     // An account that shares nothing any more, or is zero-access by now.
     sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, '', 'open', 0)").bind(id_of(&s, BOB).await).execute(&s.state.db.pool).await.unwrap();
     assert_eq!(dav(&s, CAL, "GET", &at("moved/a.txt"), &[], "").await.0, 403);
+}
+
+/// `dav.file_sharing_sso_hours` (src/dav/outside_groups.rs): what single
+/// sign-on said of someone counts for that long, and not a moment more.
+#[tokio::test]
+async fn single_sign_on_groups_count_for_a_time() {
+    let s = server(true).await;
+    fill(&s).await;
+    let admin = Admin::new(&s).await;
+    let (bob, amy) = (Client { s: &s, user: BOB }, Client { s: &s, user: AMY });
+    let b = format!("a{}", id_of(&s, BOB).await);
+    let (a, c) = (id_of(&s, AMY).await, id_of(&s, CAL).await);
+    let reads = async |who: &str| dav(&s, who, "GET", &at("top/shared/a.txt"), &[], "").await.0;
+    let now = || picacho_server::time::Utc::now().timestamp();
+    let told = async |who: i64, at: i64| s.state.db.set_account_groups_told(who, "oidc", &["Team".into()], at).await.unwrap();
+    let hours = async |h: u32| {
+        let mut v = admin.send("GET", "/settings", Value::Null).await.1["settings"].clone();
+        v["dav"]["file_sharing_sso_hours"] = json!(h);
+        admin.send("PUT", "/settings", v).await.0
+    };
+    let mut v = (*s.state.settings()).clone();
+    v.auth.oidc.enabled = true;
+    v.auth.oidc.issuer = "https://id.example.test/".into();
+    v.auth.oidc.client_id = "mail".into();
+    s.state.save_settings(v).await.unwrap();
+    assert_eq!(admin.list(&["team"]).await, 200);
+    s.state.db.set_oidc_sub(a, "https://id.example.test|amy").await.unwrap();
+    told(a, now()).await;
+    told(c, now()).await;
+    let id = bob.tree(&b).await["top/shared"]["id"].as_str().unwrap().to_string();
+    let team = bob.call(&format!("a{}", id_of(&s, BOB).await), "Principal/query", json!({"filter": {"type": "group"}})).await["ids"][0].as_str().unwrap().to_string();
+    let with_team = json!({"update": {&id: {"shareWith": {&team: {"mayRead": true}}}}});
+    assert_eq!(bob.call(&b, "FileNode/set", with_team).await["notUpdated"], Value::Null);
+
+    // Off unless set, and within bounds.
+    assert_eq!(reads(AMY).await, 403);
+    assert_eq!(hours(721).await, 400);
+    assert_eq!(hours(2).await, 200);
+    assert_eq!(reads(AMY).await, 200);
+    assert_eq!(reads(CAL).await, 403, "never linked to the provider");
+    assert!(amy.tree(&b).await.contains_key("top/shared/a.txt"));
+
+    // Her own share keeps her in the account, so its state has to tell her.
+    share(&s, "private", &[(AMY, READ)]).await;
+    let state = async || amy.call(&b, "FileNode/get", json!({"ids": []})).await["state"].clone();
+    let before = state().await;
+    let changes = async |since: Value| amy.call(&b, "FileNode/changes", json!({ "sinceState": since })).await["type"].clone();
+    assert_eq!(changes(before.clone()).await, Value::Null);
+    // Two hours after the provider last said so it's over, on its own.
+    told(a, now() - 7201).await;
+    assert_eq!(reads(AMY).await, 403);
+    assert!(!amy.tree(&b).await.contains_key("top/shared/a.txt"));
+    assert_eq!(changes(before).await, "cannotCalculateChanges");
+    // Said again, it's back, and she hears of that too.
+    let before = state().await;
+    for age in [7000, 7300] {
+        // As an app's token says it, a newer one and then an older.
+        s.state.db.add_account_groups(a, "oidc", &["Team".into(), "more".into()], now() - age).await.unwrap();
+        assert_eq!(reads(AMY).await, 200);
+    }
+    assert_eq!(changes(before).await, "cannotCalculateChanges");
+    assert_eq!(changes(state().await).await, Value::Null, "told once");
+
+    // She left there: the next sign-in says so, and it ends at once.
+    s.state.db.set_account_groups_told(a, "oidc", &["other".into()], now()).await.unwrap();
+    assert_eq!(reads(AMY).await, 403);
+    told(a, now()).await;
+    assert_eq!(reads(AMY).await, 200);
+    // Groups of no known age, another provider's people, the provider off.
+    sqlx::query("UPDATE account_groups SET told_at = 0").execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(reads(AMY).await, 403);
+    told(a, now()).await;
+    s.state.db.set_oidc_sub(a, "https://old.example.test|amy").await.unwrap();
+    assert_eq!(reads(AMY).await, 403);
+    s.state.db.set_oidc_sub(a, "https://id.example.test|amy").await.unwrap();
+    assert_eq!(reads(AMY).await, 200);
+    let mut v = (*s.state.settings()).clone();
+    v.auth.oidc.enabled = false;
+    s.state.save_settings(v.clone()).await.unwrap();
+    assert_eq!(reads(AMY).await, 403);
+    v.auth.oidc.enabled = true;
+    s.state.save_settings(v).await.unwrap();
+    assert_eq!(reads(AMY).await, 200);
+
+    // A share made when she may have left tells her nothing about it.
+    let heard = async || amy.call(&format!("a{a}"), "ShareNotification/get", json!({"ids": null})).await["list"].as_array().unwrap().len();
+    let set = async |folder: &str, patch: Value| {
+        let id = bob.tree(&b).await[folder]["id"].as_str().unwrap().to_string();
+        assert_eq!(bob.call(&b, "FileNode/set", json!({"update": {&id: patch}})).await["notUpdated"], Value::Null);
+    };
+    let n = heard().await;
+    set("top/shared/in", json!({"shareWith": {&team: {"mayRead": true}}})).await;
+    assert_eq!(heard().await, n + 1);
+    told(a, now() - 7201).await;
+    set("private", json!({format!("shareWith/{team}"): {"mayRead": true}})).await;
+    assert_eq!(heard().await, n + 1);
+
+    // Off again.
+    told(a, now()).await;
+    assert_eq!(reads(AMY).await, 200);
+    assert_eq!(hours(0).await, 200);
+    assert_eq!(reads(AMY).await, 403);
+}
+
+/// A database from before groups had an age: what it says of them counts
+/// for nothing until the provider says it again.
+#[tokio::test]
+async fn groups_from_before_have_no_age() {
+    let s = server(true).await;
+    let a = id_of(&s, AMY).await;
+    s.state.db.set_account_groups(a, "oidc", &["team".into()]).await.unwrap();
+    sqlx::query("ALTER TABLE account_groups DROP COLUMN told_at").execute(&s.state.db.pool).await.unwrap();
+    sqlx::query("DROP TABLE dav_group_seen").execute(&s.state.db.pool).await.unwrap();
+    picacho_server::dbx::migrate(&s.state.db, false).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT told_at FROM account_groups").fetch_all(&s.state.db.pool).await.unwrap(), [0]);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM dav_group_seen").fetch_one(&s.state.db.pool).await.unwrap(), 0);
+    assert_eq!(s.state.db.account_groups(a).await.unwrap(), ["team"]);
 }
 
 /// The same over WebDAV: groups as principals in ACLs (RFC 3744).

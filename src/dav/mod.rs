@@ -26,6 +26,7 @@
 pub mod attach;
 mod bind;
 mod copy_across;
+mod destination;
 pub mod ical;
 pub mod rrule;
 pub mod rscale;
@@ -38,12 +39,14 @@ mod directory;
 pub(crate) mod file_groups;
 pub(crate) mod file_share;
 mod link_folder;
+pub(crate) mod link_kept;
 mod link_password;
 pub mod links;
 pub(crate) mod locks;
 pub(crate) mod manage;
 mod ocs;
 mod order;
+mod outside_groups;
 pub(crate) mod participant;
 mod props;
 mod proxy;
@@ -88,6 +91,8 @@ pub struct Stores {
     pub contacts: Backend,
     /// The installation's namespace for DAV:resource-id URNs (src/dav/bind.rs).
     pub(crate) resource_ns: tokio::sync::OnceCell<String>,
+    /// Who LDAP says is in the groups folders are shared with (src/dav/outside_groups.rs).
+    pub(crate) directory: outside_groups::Directory,
 }
 
 impl Stores {
@@ -114,6 +119,7 @@ impl Stores {
             calendars: build(&cfg.storage.dav.calendars, "calendars")?,
             contacts: build(&cfg.storage.dav.contacts, "contacts")?,
             resource_ns: Default::default(),
+            directory: Default::default(),
         })
     }
 
@@ -608,10 +614,32 @@ impl crate::db::Db {
         tx.commit().await?;
         Ok(())
     }
+    /// Count `bytes` more as used, unless that's over the quota even once
+    /// `freed` are given back. In one statement, so that several at once
+    /// don't each find room for themselves alone.
+    async fn dav_reserve(&self, id: i64, bytes: i64, freed: i64) -> Result<bool> {
+        let _g = self.wl().await;
+        let r = sqlx::query("UPDATE dav_principals SET used_bytes = used_bytes + $1 WHERE id = $2 AND (quota_bytes <= 0 OR used_bytes + $1 - $3 <= quota_bytes)")
+            .bind(bytes)
+            .bind(id)
+            .bind(freed)
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() > 0)
+    }
+    /// What removing `path` gives back: its files that aren't bound outside it.
+    async fn dav_frees(&self, principal: i64, path: &str) -> Result<i64> {
+        let nodes = self.dav_subtree(principal, path).await?;
+        let sizes: std::collections::HashMap<i64, i64> = nodes.iter().filter(|n| !n.collection).map(|n| (n.resource_id, n.size)).collect();
+        let resources: Vec<i64> = sizes.keys().copied().collect();
+        let kept = self.dav_bound_outside(principal, path, &resources).await?;
+        Ok(sizes.iter().filter(|(r, _)| !kept.contains(r)).map(|x| x.1).sum())
+    }
     /// Remove the node at `path` and everything below it; returns what was
     /// removed. A resource still bound elsewhere (RFC 5842) keeps its
     /// content: its node comes back without `blob` and with `size` 0, so
-    /// callers neither delete the object nor give the space back.
+    /// callers neither delete the object nor give the space back. So does
+    /// all but one of several bindings that went together.
     pub async fn dav_delete(&self, principal: i64, path: &str) -> Result<Vec<Node>> {
         let mut nodes = self.dav_subtree(principal, path).await?;
         let mut tx = self.begin().await?;
@@ -651,7 +679,7 @@ impl crate::db::Db {
                 sqlx::query("DELETE FROM dav_changes WHERE collection_id = $1").bind(n.id).execute(&mut *tx.tx).await?;
             }
         }
-        for n in nodes.iter_mut().filter(|n| !n.collection && kept.contains(&n.resource_id)) {
+        for n in nodes.iter_mut().filter(|n| !n.collection && !kept.insert(n.resource_id)) {
             n.blob.clear();
             n.size = 0;
         }
@@ -2640,6 +2668,9 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
     let pid = ctx.principal.id;
     let Some(dest_h) = header_str(h, "destination") else { return Ok(empty(StatusCode::BAD_REQUEST)) };
     let Some(Target::Node(du, dst)) = target(dest_h) else { return Ok(empty(StatusCode::BAD_GATEWAY)) };
+    if destination::elsewhere(st.config.web.public_url.as_deref(), h) {
+        return Ok(empty(StatusCode::BAD_GATEWAY));
+    }
     if du != *user {
         return copy_across::copy_move(ctx, (user, src), (&du, &dst), h, mv).await;
     }
@@ -2650,7 +2681,8 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
     if node.is_home() {
         return Ok(empty(StatusCode::FORBIDDEN));
     }
-    if dst == *src || dst.starts_with(&format!("{src}/")) {
+    // Overwriting a folder the source is in would delete the source first.
+    if dst == *src || dst.starts_with(&format!("{src}/")) || src.starts_with(&format!("{dst}/")) {
         return Ok(empty(StatusCode::FORBIDDEN));
     }
     let depth_inf = !matches!(header_str(h, "depth"), Some("0"));
@@ -2686,37 +2718,55 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
             return Ok(r);
         }
     }
-    if existing.is_some() {
-        remove_tree(ctx, &dst).await?;
-    }
     let nodes = if node.collection && depth_inf { st.db.dav_subtree(pid, src).await? } else { vec![node.clone()] };
+    let added = if mv { 0 } else { nodes.iter().map(|n| n.size).sum::<i64>() };
+    let freed = if added > 0 && existing.is_some() { st.db.dav_frees(pid, &dst).await? } else { 0 };
+    if added > 0 && !st.db.dav_reserve(pid, added, freed).await? {
+        return Ok(precondition(StatusCode::INSUFFICIENT_STORAGE, DAV, "quota-not-exceeded"));
+    }
+    let mut stored = 0i64;
     let types_before = if mv && !node.collection { resource_types(st, pid, node.resource_id).await } else { vec![] };
-    let mut added = 0i64;
     let sharees = if mv { file_share::affected(st, &ctx.principal, src, None).await? } else { vec![] };
-    for n in &nodes {
-        let new_path = format!("{dst}{}", &n.path[src.len()..]);
-        let blob = if mv || n.blob.is_empty() {
-            n.blob.clone()
-        } else {
-            let data = read_blob(st, n).await?;
-            added += n.size;
-            write_blob(st, pid, n.section(), &new_path, &data).await?
-        };
-        let mut props = n.props.clone();
-        if !mv {
-            crate::jmap::filenode::drop_role(&mut props);
+    let done: Result<()> = async {
+        if existing.is_some() {
+            remove_tree(ctx, &dst).await?;
         }
-        // A move keeps the resource (and so its other bindings' object);
-        // a copy is a new one with an object of its own.
-        let resource = if mv { Some(n.resource_id) } else { None };
-        let new_id = st
-            .db
-            .dav_put_as(pid, &NewNode { path: &new_path, collection: n.collection, kind: &n.kind, blob: &blob, size: n.size, etag: &n.etag, ctype: &n.ctype, props: &props, uid: &n.uid, comp: &n.comp, dtstart: n.dtstart, dtend: n.dtend }, resource)
-            .await?;
-        if mv && n.collection && n.section() == "files" {
-            st.db.dav_move_grants(n.id, new_id).await?;
+        for n in &nodes {
+            let new_path = format!("{dst}{}", &n.path[src.len()..]);
+            let blob = if mv || n.blob.is_empty() {
+                n.blob.clone()
+            } else {
+                let data = read_blob(st, n).await?;
+                write_blob(st, pid, n.section(), &new_path, &data).await?
+            };
+            let mut props = n.props.clone();
+            if !mv {
+                crate::jmap::filenode::drop_role(&mut props);
+            }
+            // A move keeps the resource (and so its other bindings' object);
+            // a copy is a new one with an object of its own.
+            let resource = if mv { Some(n.resource_id) } else { None };
+            let new_id = st
+                .db
+                .dav_put_as(pid, &NewNode { path: &new_path, collection: n.collection, kind: &n.kind, blob: &blob, size: n.size, etag: &n.etag, ctype: &n.ctype, props: &props, uid: &n.uid, comp: &n.comp, dtstart: n.dtstart, dtend: n.dtend }, resource)
+                .await?;
+            if mv && n.collection && n.section() == "files" {
+                st.db.dav_move_grants(n.id, new_id).await?;
+            }
+            if !mv {
+                stored += n.size;
+            }
+            note_change(st, pid, &new_path, false, false).await;
         }
-        note_change(st, pid, &new_path, false, false).await;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = done {
+        // What wasn't written takes no space.
+        if stored < added {
+            st.db.dav_usage(pid, stored - added).await?;
+        }
+        return Err(e);
     }
     if mv {
         // Remove the source rows without deleting blobs now owned by the destination.
@@ -2736,8 +2786,6 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
         // Zero-access: moved objects keep their seal; resealed to the
         // destination's key (a moved collection is a new one: everything).
         za_reseal(st, &ctx.principal, (!node.collection).then_some(dp.id));
-    } else if added > 0 {
-        st.db.dav_usage(pid, added).await?;
     }
     Ok(empty(if existing.is_some() { StatusCode::NO_CONTENT } else { StatusCode::CREATED }))
 }

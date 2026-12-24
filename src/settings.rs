@@ -375,13 +375,27 @@ pub struct DavSettings {
     /// default: such a link also shows what's put in the folder later.
     /// Turning it off stops the folder links there are.
     pub public_folder_links: bool,
+    /// Keep the links' tokens, sealed, so that their addresses can be shown
+    /// again (src/dav/link_kept.rs). Off by default: whoever has the database
+    /// and the storage key can then use the links. Does nothing without
+    /// storage encryption. Turning it off forgets them.
+    pub public_links_kept: bool,
     /// Let people share folders of their files with each other (WebDAV ACL;
     /// JMAP FileNode shareWith). Off by default; needs `sharing` too.
     pub file_sharing: bool,
     /// Groups folders can be shared with too, by name (src/dav/file_groups.rs).
-    /// Only groups set here per account count, not those from single sign-on
-    /// or LDAP. Empty by default: everyone who can share sees these names.
+    /// Groups set here per account count, and those of LDAP and single
+    /// sign-on as the next two say. Empty by default: everyone who can share
+    /// sees these names.
     pub file_sharing_groups: Vec<String>,
+    /// Who LDAP says is in those groups counts too (src/dav/outside_groups.rs).
+    /// Off by default: someone taken out there keeps access for up to 5
+    /// minutes. Needs LDAP set to search for people, not to bind as them.
+    pub file_sharing_ldap_groups: bool,
+    /// Hours that what single sign-on last said of someone's groups counts
+    /// too. 0, the default: it doesn't. Someone taken out at the provider
+    /// keeps access for up to this long.
+    pub file_sharing_sso_hours: u32,
     /// Days a link works when its maker doesn't say.
     pub link_default_days: u32,
     /// The most days ahead a link may expire (every link expires).
@@ -406,6 +420,9 @@ impl Default for DavSettings {
             public_folder_links: false,
             file_sharing: false,
             file_sharing_groups: vec![],
+            file_sharing_ldap_groups: false,
+            file_sharing_sso_hours: 0,
+            public_links_kept: false,
             link_default_days: 7,
             link_max_days: 30,
         }
@@ -416,6 +433,8 @@ impl DavSettings {
     /// The longest a link may be set to last.
     pub const LINK_DAYS_LIMIT: u32 = 3650;
     const MAX_GROUPS: usize = 100;
+    /// The longest `file_sharing_sso_hours` may be.
+    const MAX_SSO_HOURS: u32 = 720;
 
     pub fn validate(&self) -> Result<(), String> {
         if self.link_max_days == 0 || self.link_max_days > Self::LINK_DAYS_LIMIT {
@@ -423,6 +442,9 @@ impl DavSettings {
         }
         if self.link_default_days == 0 || self.link_default_days > self.link_max_days {
             return Err("How long file links last by default must be at least 1 day and no more than the longest allowed.".into());
+        }
+        if self.file_sharing_sso_hours > Self::MAX_SSO_HOURS {
+            return Err(format!("Groups from single sign-on can count for at most {} hours.", Self::MAX_SSO_HOURS));
         }
         let groups = &self.file_sharing_groups;
         if groups.len() > Self::MAX_GROUPS {

@@ -447,7 +447,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - PACC doesn't name the identity provider (that promises the OAuth profile for open public clients, whose calendar or contacts scope alone opens JMAP; here JMAP needs `mail.read`) or ManageSieve (it has no port with TLS from the start), and lists only servers on their usual ports (the draft has no way to name others).
 - WebSocket clients that ask for a 256-byte deflate window (`server_max_window_bits=8`) go uncompressed.
 - JMAP `logs` name an error inside the server by a reference only; its text is in the server's log beside the same reference.
-- FileNode: PATCH at the write URL takes unified diffs (`text/x-diff`, named in `Accept-Patch`) on files up to 64 MiB; other formats answer 415. Folders are shared (`dav.file_sharing`) to read or to read and write, and never from zero-access accounts, whose files WebDAV doesn't copy or move to anyone else's either. Folders can be shared with groups set on accounts here (`dav.file_sharing_groups`), not with groups from single sign-on or LDAP: the server only learns that someone left one at their next sign-in. Searching in files reads text files up to 1 MiB, and is refused past 5000 files or 64 MiB.
+- FileNode: PATCH at the write URL takes unified diffs (`text/x-diff`, named in `Accept-Patch`) on files up to 64 MiB; other formats answer 415, and apps that look for formats only in the draft `blob2` capability find none. Folders are shared (`dav.file_sharing`) to read or to read and write, and never from zero-access accounts, whose files WebDAV doesn't copy or move to anyone else's either. Groups folders are shared with (`dav.file_sharing_groups`) are those set on accounts here. LDAP's count too with `dav.file_sharing_ldap_groups`, as the directory said within the last 5 minutes, but not where LDAP binds as the user. Single sign-on's count with `dav.file_sharing_sso_hours`, for that many hours after the provider last named them: it can't be asked, so someone who left there keeps access until then or until they sign in again. Searching in files reads text files up to 1 MiB, and is refused past 5000 files or 64 MiB.
 - CONVERT doesn't convert HEIC pictures, or iWork documents saved without a PDF preview. Pictures over 64 megapixels are refused.
 - CONVERT refuses SVG drawings with text or that need other files, and AVIF pictures in HDR or made of a grid of tiles.
 - An animation stays one only when a GIF or WebP is converted to GIF. As JPEG or PNG it's the first picture.
@@ -467,7 +467,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - DMARC failure reports (`reports.send_dmarc_failures`) cover only mail that failed DMARC altogether, also under `fo=1`, and leave out the content and hide all addresses. Mail received through Cloudflare or for people on other servers, relay peers' included, isn't reported.
 - An aggregate DMARC report tells apart 5,000 kinds of mail a day for a domain (50,000 for all); past that, only mail like what was already seen is counted.
 - S/MIME checks trust the system certificate bundle plus `[smime] trust_anchors`. Revocation is checked only with `security.smime_revocation`, by CRLs of up to 10 MiB on public addresses (no delta or indirect CRLs), and where a certificate names none of those by OCSP, only with `security.smime_ocsp`.
-- Public file links (`dav.public_links`) are read-only, and their URLs can't be shown again after they're made, because only the token's hash is kept. A folder's zip holds at most 10,000 files and folders and 4 GB.
+- Public file links (`dav.public_links`) are read-only. Their URLs can be shown again only with `dav.public_links_kept` and storage encryption, for links made since both are on: otherwise only the token's hash is kept. A folder's zip holds at most 10,000 files and folders and 4 GB.
 
 ## Security
 
@@ -561,9 +561,9 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/jmap/filenode.rs`, `src/jmap/filenode_plan.rs` | JMAP FileNode; the order its changes are made in |
 | `src/jmap/filenode_share.rs`, `src/jmap/filenode_write.rs`, `src/dav/replace.rs` | FileNode rights and `shareWith`; direct HTTP writes; replacing a file only while it's the one known |
 | `src/jmap/unified_diff.rs` | applying a unified diff, for PATCH |
-| `src/dav/file_share.rs`, `src/dav/file_groups.rs`, `src/dav/symlink.rs` | folders shared with people here; and with groups; symbolic links |
-| `src/dav/copy_across.rs` | WebDAV COPY and MOVE between two people's files |
-| `src/dav/links.rs`, `src/dav/link_password.rs`, `src/dav/link_folder.rs`, `src/dav/ocs.rs` | public file links; their passwords; links to folders; the Nextcloud share API |
+| `src/dav/file_share.rs`, `src/dav/file_groups.rs`, `src/dav/outside_groups.rs`, `src/dav/symlink.rs` | folders shared with people here; and with groups; who LDAP and single sign-on say is in them; symbolic links |
+| `src/dav/copy_across.rs`, `src/dav/destination.rs` | WebDAV COPY and MOVE between two people's files; whether a Destination is on another server |
+| `src/dav/links.rs`, `src/dav/link_password.rs`, `src/dav/link_folder.rs`, `src/dav/link_kept.rs`, `src/dav/ocs.rs` | public file links; their passwords; links to folders; showing their URLs again; the Nextcloud share API |
 | `src/jmap/shared_mailbox.rs`, `src/submission_reports.rs` | Mailbox/set in shared accounts; bounces and read receipts linked to sent mail |
 | `src/jmap/ws.rs`, `src/websocket.rs` | JMAP over WebSocket; WebSocket handshake, frames and compression |
 | `src/jmap/compose.rs`, `src/jmap/mail_sharing.rs`, `src/snooze.rs` | messages Email/set makes from parts; Mailbox `shareWith`; snoozed mail |

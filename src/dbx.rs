@@ -173,6 +173,10 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         s("CREATE TABLE IF NOT EXISTS dav_group_acl (node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
             group_key TEXT NOT NULL, access TEXT NOT NULL, PRIMARY KEY (node_id, group_key))"),
         s("CREATE INDEX IF NOT EXISTS dav_group_acl_group ON dav_group_acl (group_key)"),
+        // The groups each person was last found in by LDAP or single sign-on
+        // (src/dav/outside_groups.rs).
+        s("CREATE TABLE IF NOT EXISTS dav_group_seen (principal_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,
+            group_key TEXT NOT NULL, PRIMARY KEY (principal_id, group_key))"),
         // Invitations not accepted (src/dav/invites.rs): one that is becomes
         // a row of dav_acl. `hidden`: removed by its receiver unanswered.
         s("CREATE TABLE IF NOT EXISTS dav_invites (id {id}, node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
@@ -282,6 +286,11 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
     let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE dav_nodes ADD COLUMN resource_id {int} NOT NULL DEFAULT 0"))).execute(&db.pool).await;
     // Public file links: Argon2 of the password, empty for none.
     let _ = sqlx::query("ALTER TABLE dav_links ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
+    // ...and the token, sealed, where it's kept (src/dav/link_kept.rs).
+    let _ = sqlx::query("ALTER TABLE dav_links ADD COLUMN token_sealed TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
+    // Groups: when their source last said so. Those from before are of no
+    // known age (0), so they don't count where age matters.
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE account_groups ADD COLUMN told_at {int} NOT NULL DEFAULT 0"))).execute(&db.pool).await;
     // Zero-access folder keys (src/za.rs): the record's public key, and
     // whether the app proved the service key when registering it (and under
     // which service key version). Only proven keys are sealed to; records

@@ -2,10 +2,11 @@
 //! (file_share.rs). A grant is a row of `dav_group_acl`, and counts for
 //! whoever is in the group when they ask.
 //!
-//! Only groups set here for each account count (`account_groups` with the
-//! source `manual`, src/directory.rs). Those copied from single sign-on or
-//! LDAP are as of someone's last sign-in there, which with an app password
-//! may be long ago: someone who left would keep what's shared.
+//! Groups set here for each account count at once (`account_groups` with the
+//! source `manual`, src/directory.rs). Those of LDAP and single sign-on
+//! count only where the administrator lets them (outside_groups.rs): the
+//! copies made at sign-in may be old, and someone who left would keep
+//! what's shared.
 //!
 //! An administrator lists the groups by name, as everyone who can share
 //! sees them: over WebDAV as principals under `/dav/principals/groups/`
@@ -13,6 +14,7 @@
 //! in one isn't told. One taken off the list hides what's shared with it
 //! without forgetting it.
 use super::file_share::{self, Grants, Owner};
+use super::outside_groups;
 use super::share::Access;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,6 +117,12 @@ impl crate::db::Db {
         Ok(())
     }
 
+    /// The groups anything is shared with.
+    async fn dav_groups_shared_with(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT DISTINCT group_key FROM dav_group_acl").fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
     /// The owners who share a folder with a group.
     async fn dav_group_sharers(&self, key: &str) -> Result<Vec<i64>> {
         let rows = sqlx::query("SELECT DISTINCT n.principal_id FROM dav_group_acl a JOIN dav_nodes n ON n.id = a.node_id WHERE a.group_key = $1").bind(key).fetch_all(&self.pool).await?;
@@ -128,19 +136,20 @@ pub async fn of(state: &State, who: i64) -> Result<Vec<Group>> {
     if all.is_empty() {
         return Ok(all);
     }
-    let theirs: Vec<String> = state.db.groups_set_for(who).await?.iter().map(|n| key(n)).collect();
+    let mut theirs: BTreeSet<String> = state.db.groups_set_for(who).await?.iter().map(|n| key(n)).collect();
+    theirs.extend(outside_groups::of(state, who, &all).await?);
     all.retain(|g| theirs.contains(&g.key));
     Ok(all)
 }
 
-/// Who is in the listed groups now.
+/// Who is in the listed groups, those from elsewhere as last seen.
 async fn members(state: &State) -> Result<BTreeMap<String, BTreeSet<i64>>> {
     let all = listed(state);
     let mut out: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     if all.is_empty() {
         return Ok(out);
     }
-    for (name, who) in state.db.groups_set().await? {
+    for (name, who) in state.db.groups_set().await?.into_iter().chain(outside_groups::seen(state).await?) {
         let k = key(&name);
         if all.iter().any(|g| g.key == k) {
             out.entry(k).or_default().insert(who);
@@ -151,6 +160,10 @@ async fn members(state: &State) -> Result<BTreeMap<String, BTreeSet<i64>>> {
 
 /// Add what's shared with `me` through groups to `all`, by owner.
 pub async fn add_shared(state: &State, me: i64, all: &mut BTreeMap<Owner, Grants>) -> Result<()> {
+    // Nothing to find: no need to ask a directory who is where.
+    if listed(state).is_empty() || state.db.dav_groups_shared_with().await?.iter().all(|k| by_key(state, k).is_none()) {
+        return Ok(());
+    }
     let groups: Vec<String> = of(state, me).await?.into_iter().map(|g| g.key).collect();
     if groups.is_empty() {
         return Ok(());
@@ -198,7 +211,13 @@ pub async fn set_grant(state: &State, owner: &Principal, n: &Node, key: &str, ac
         return Ok(());
     }
     state.db.dav_set_group_grant(n.id, key, access).await?;
-    for m in members(state).await?.remove(key).unwrap_or_default().into_iter().filter(|m| *m != owner.id) {
+    let set_here = state.db.groups_set().await?.into_iter().filter(|(g, _)| self::key(g) == key).map(|x| x.1);
+    let mut now = outside_groups::known(state, key).await?;
+    now.extend(set_here);
+    // Someone who may have left isn't told whose folder it is, or its name.
+    let maybe: Vec<i64> = members(state).await?.remove(key).unwrap_or_default().into_iter().filter(|m| *m != owner.id && !now.contains(m)).collect();
+    file_share::tell(state, owner, &maybe).await;
+    for m in now.into_iter().filter(|m| *m != owner.id) {
         share::announce_share(state, owner, owner, n, m, old, access).await;
     }
     Ok(())
@@ -206,7 +225,7 @@ pub async fn set_grant(state: &State, owner: &Principal, n: &Node, key: &str, ac
 
 /// Tell `people` that what's shared with the groups `keys` is to be read
 /// again: they came into one or left, or it was put on the list or taken off.
-async fn tell(state: &State, keys: &[String], people: &BTreeSet<i64>) -> Result<()> {
+pub(super) async fn tell(state: &State, keys: &[String], people: &BTreeSet<i64>) -> Result<()> {
     let mut owners = BTreeSet::new();
     for k in keys {
         owners.extend(state.db.dav_group_sharers(k).await?);
@@ -239,7 +258,7 @@ pub async fn relisted(state: &State, before: &[String]) -> Result<()> {
     if changed.is_empty() {
         return Ok(());
     }
-    let people = state.db.groups_set().await?.into_iter().filter(|(n, _)| changed.contains(&key(n))).map(|x| x.1).collect();
+    let people = state.db.groups_set().await?.into_iter().chain(outside_groups::seen(state).await?).filter(|(n, _)| changed.contains(&key(n))).map(|x| x.1).collect();
     tell(state, &changed, &people).await
 }
 

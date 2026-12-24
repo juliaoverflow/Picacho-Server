@@ -408,17 +408,19 @@ pub async fn principal(state: &State, token: &str) -> Option<Principal> {
             let trusted = claims.client_id.as_ref().is_some_and(|c| cfg.token_groups_clients.iter().any(|t| t.trim() == c));
             let groups = if cfg.groups_claim.is_empty() { None } else { crate::directory::claim_groups(claims.raw.get(&cfg.groups_claim)).filter(|g| trusted || !g.is_empty()) };
             let details: std::collections::BTreeMap<_, _> = crate::directory::extract(&claims.raw, &cfg.profile_claims).into_iter().filter(|(_, v)| v.as_ref().is_some_and(|v| trusted || !v.is_empty())).collect();
+            // What it says is as old as it is (0: of no known age).
+            let issued = claims.raw.get("iat").and_then(Value::as_f64).map_or(0, |i| (i as i64).clamp(0, t));
             if trusted {
                 // Same as a sign-in: replaces the identity provider's groups.
-                crate::directory::sync(state, account.id, "oidc", groups.as_deref(), &details).await;
+                crate::directory::sync(state, account.id, "oidc", groups.as_deref(), &details, issued).await;
             } else {
                 if let Some(g) = groups.as_deref().filter(|g| !g.is_empty()) {
-                    if let Err(e) = state.db.add_account_groups(account.id, "oidc", g).await {
+                    if let Err(e) = state.db.add_account_groups(account.id, "oidc", g, issued).await {
                         tracing::warn!("directory groups from token for account {}: {e:#}", account.id);
                     }
                 }
                 if !details.is_empty() {
-                    crate::directory::sync(state, account.id, "oidc", None, &details).await;
+                    crate::directory::sync(state, account.id, "oidc", None, &details, issued).await;
                 }
             }
             if token_cache().len() > 50_000 {

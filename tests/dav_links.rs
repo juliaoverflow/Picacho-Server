@@ -21,9 +21,14 @@ struct Srv {
 }
 
 async fn server(public_links: bool) -> Srv {
+    server_with(public_links, false).await
+}
+
+async fn server_with(public_links: bool, encrypt: bool) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
+    cfg.storage.encrypt = encrypt;
     // `PICACHO_TEST_POSTGRES=postgres://user@host:port` runs these tests on
     // PostgreSQL instead of SQLite, each in a database of its own.
     if let Ok(admin) = std::env::var("PICACHO_TEST_POSTGRES") {
@@ -624,13 +629,82 @@ async fn folder_links_show_the_folder_and_nothing_else() {
     assert_eq!(left, 0);
 }
 
-/// A database from before links had passwords.
+/// `dav.public_links_kept`: the address of a link made earlier, for those
+/// who may share, and not from the database alone.
+#[tokio::test]
+async fn kept_links_can_be_shown_again() {
+    let s = server_with(true, true).await;
+    assert_eq!(dav(&s, BOB, "MKCOL", &format!("/dav/files/{BOB}/Mail"), &[], b"").await.status, 201);
+    let bob = s.state.db.account_by_email(BOB).await.unwrap().unwrap().id;
+    let url_of = async |auth: Auth<'_>, id: &str| {
+        let one = ocs(&s, auth, "GET", &format!("{SHARES}/{id}"), &[]).await.json()["ocs"]["data"][0].clone();
+        assert_eq!(one["id"], id);
+        assert_eq!(one["url"].is_null(), one["token"].is_null());
+        one["url"].as_str().map(String::from)
+    };
+    let id_of = |v: &Value| v["ocs"]["data"]["id"].as_str().unwrap().to_string();
+    let sealed = async || sqlx::query_scalar::<_, String>("SELECT token_sealed FROM dav_links ORDER BY id").fetch_all(&s.state.db.pool).await.unwrap();
+
+    // Off, nothing is kept, and turning it on doesn't bring it back.
+    let (_, old) = shared(&s, "/Mail/old.zip", b"old").await;
+    assert_eq!(sealed().await, [""]);
+    set(&s, |v| v.dav.public_links_kept = true).await;
+    assert_eq!(url_of(Auth::Basic(BOB), &id_of(&old)).await, None);
+
+    let (url, v) = shared(&s, "/Mail/a.zip", b"first").await;
+    let (id, token) = (id_of(&v), url.rsplit('/').next().unwrap().to_string());
+    assert_eq!(url_of(Auth::Basic(BOB), &id).await.as_ref(), Some(&url));
+    let list = ocs(&s, Auth::Basic(BOB), "GET", SHARES, &[]).await.json();
+    assert_eq!((&list["ocs"]["data"][0]["url"], &list["ocs"]["data"][1]["url"]), (&Value::Null, &Value::from(url.as_str())));
+    assert_eq!(ocs(&s, Auth::Basic(BOB), "PUT", &format!("{SHARES}/{id}"), &[("label", "x")]).await.json()["ocs"]["data"]["url"], url.as_str());
+    assert_eq!(send(&s, Auth::None, "GET", &url, &[], vec![]).await.body, b"first");
+    // Someone else's link, and a sign-in that only reads: passing a link on is sharing.
+    assert_eq!(ocs(&s, Auth::Basic(AMY), "GET", &format!("{SHARES}/{id}"), &[]).await.status, 404);
+    let (reads, hash, prefix) = picacho_server::auth::generate_token();
+    s.state.db.create_token(bob, "t", &hash, &prefix, "dav:read", None).await.unwrap();
+    assert_eq!(url_of(Auth::Bearer(&reads), &id).await, None);
+
+    // The database holds neither the token nor what opens it.
+    let kept = sealed().await[1].clone();
+    assert!(!kept.is_empty() && !kept.contains(&token) && !kept.contains(&hex::encode(&token)));
+    let key = std::fs::read_to_string(s._dir.path().join("storage.key")).unwrap();
+    let settings: Vec<String> = sqlx::query_scalar("SELECT value FROM settings").fetch_all(&s.state.db.pool).await.unwrap();
+    assert!(!settings.iter().any(|v| v.contains(key.trim())));
+    // Put in another's row, it isn't opened for them.
+    assert_eq!(dav(&s, AMY, "PUT", &format!("/dav/files/{AMY}/b.zip"), &[], b"hers").await.status, 201);
+    let hers = ocs(&s, Auth::Basic(AMY), "POST", SHARES, &[("path", "/b.zip"), ("shareType", "3")]).await.json();
+    sqlx::query("UPDATE dav_links SET token_sealed = $1 WHERE id = $2").bind(&kept).bind(id_of(&hers).parse::<i64>().unwrap()).execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(url_of(Auth::Basic(AMY), &id_of(&hers)).await, None);
+
+    // Off again: not shown, and forgotten, while the links go on working.
+    set(&s, |v| v.dav.public_links_kept = false).await;
+    assert_eq!(url_of(Auth::Basic(BOB), &id).await, None);
+    picacho_server::dav::links::prune(&s.state).await;
+    assert_eq!(sealed().await, ["", "", ""]);
+    assert_eq!(send(&s, Auth::None, "GET", &url, &[], vec![]).await.body, b"first");
+}
+
+/// Without storage encryption there's no key outside the database.
+#[tokio::test]
+async fn links_arent_kept_without_a_key() {
+    let s = server(true).await;
+    set(&s, |v| v.dav.public_links_kept = true).await;
+    assert_eq!(dav(&s, BOB, "MKCOL", &format!("/dav/files/{BOB}/Mail"), &[], b"").await.status, 201);
+    shared(&s, "/Mail/a.zip", b"first").await;
+    let kept: String = sqlx::query_scalar("SELECT token_sealed FROM dav_links").fetch_one(&s.state.db.pool).await.unwrap();
+    assert_eq!(kept, "");
+    assert!(ocs(&s, Auth::Basic(BOB), "GET", SHARES, &[]).await.json()["ocs"]["data"][0]["url"].is_null());
+}
+
+/// A database from before links had passwords, and tokens that are kept.
 #[tokio::test]
 async fn old_links_keep_working() {
     let s = server(true).await;
     assert_eq!(dav(&s, BOB, "MKCOL", &format!("/dav/files/{BOB}/Mail"), &[], b"").await.status, 201);
     let (url, _) = shared(&s, "/Mail/a.zip", b"old").await;
-    sqlx::query("ALTER TABLE dav_links DROP COLUMN password_hash").execute(&s.state.db.pool).await.unwrap();
+    for column in ["password_hash", "token_sealed"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE dav_links DROP COLUMN {column}"))).execute(&s.state.db.pool).await.unwrap();
+    }
     assert_eq!(send(&s, Auth::None, "GET", &url, &[], vec![]).await.status, 500);
     picacho_server::dbx::migrate(&s.state.db, false).await.unwrap();
     assert_eq!(send(&s, Auth::None, "GET", &url, &[], vec![]).await.body, b"old");

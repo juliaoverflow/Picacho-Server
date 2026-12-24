@@ -15,6 +15,13 @@
   const s = liveSettings();
   const dav = $derived(s.data?.dav);
   const dir = $derived(s.data?.directory);
+  const encrypted = $derived(!!s.meta?.storage?.encrypted);
+  const ldapGroups = $derived.by(() => {
+    const l = s.data?.auth?.ldap;
+    if (!l?.enabled) return 'Needs LDAP sign-in, which is off.';
+    if (l.user_dn_template) return 'Needs LDAP set to “Search, then bind”.';
+    return null;
+  });
   const FIELDS = [['name', 'Name'], ['email', 'Email'], ['aliases', 'Aliases'], ['groups', 'Groups'], ['phone', 'Phone'], ['given_name', 'Given name'], ['family_name', 'Family name'], ['nickname', 'Nickname'], ['photo', 'Photo'], ['address', 'Address'], ['website', 'Website'], ['birthday', 'Birthday'], ['organization', 'Organization'], ['title', 'Title'], ['department', 'Department']];
   const list = (v) => (v ?? []).join(', ');
   const parse = (t) => t.split(',').map((x) => x.trim()).filter(Boolean);
@@ -185,11 +192,16 @@
       {#if dav.file_sharing}
         <label class="field" style="margin-top:10px"><span>Groups folders can be shared with</span>
           <input class="input" value={list(dav.file_sharing_groups)} onchange={(e) => (dav.file_sharing_groups = parse(e.target.value))} placeholder="family, team" disabled={!dav.enabled || !dav.sharing} />
-          <span class="hint">Comma-separated. Only groups set on accounts here count, not those from single sign-on or LDAP. Everyone who can share sees these names.</span></label>
+          <span class="hint">Comma-separated. Groups set on accounts here count. Everyone who can share sees these names.</span></label>
+        <Toggle bind:checked={dav.file_sharing_ldap_groups} label="Count LDAP groups with these names" hint={ldapGroups ?? 'The directory is asked for people by their mailbox address. Someone taken out of a group there keeps access for up to 5 minutes.'} disabled={!dav.enabled || !dav.sharing || (!!ldapGroups && !dav.file_sharing_ldap_groups)} />
+        <label class="field" style="margin-top:10px"><span>Count single sign-on groups for (hours)</span>
+          <input class="input" type="number" min="0" max="720" bind:value={dav.file_sharing_sso_hours} disabled={!dav.enabled || !dav.sharing} />
+          <span class="hint">0: they don't count. Someone removed from a group at the provider keeps access to what's shared with it for up to this long. Members who don't sign in there again within this time lose access until they do.</span></label>
       {/if}
       <Toggle bind:checked={dav.public_links} label="Let people share files by public link" hint="Mail apps that support Nextcloud (such as Picacho) can upload large attachments to someone's files and send a read-only download link instead. Anyone with a link can download that file until the link expires. Turning it off stops every link at once." disabled={!dav.enabled} />
       {#if dav.public_links}
         <Toggle bind:checked={dav.public_folder_links} label="Links to folders too" hint="Such a link also shows what's added to the folder later." disabled={!dav.enabled} />
+        <Toggle bind:checked={dav.public_links_kept} label="Show links' addresses again" hint={encrypted ? 'Apps can then show the address of a link made earlier. Addresses are kept encrypted: whoever has the database and the storage key can use the links. Turning it off forgets them.' : 'Needs storage encryption, which is off.'} disabled={!dav.enabled || (!encrypted && !dav.public_links_kept)} />
         <div class="grid2" style="margin-top:10px">
           <label class="field"><span>Links last (days)</span><input class="input" type="number" min="1" max={dav.link_max_days} bind:value={dav.link_default_days} disabled={!dav.enabled} /><span class="hint">When the app doesn't choose.</span></label>
           <label class="field"><span>Longest a link may last (days)</span><input class="input" type="number" min="1" max="3650" bind:value={dav.link_max_days} disabled={!dav.enabled} /><span class="hint">Every link expires.</span></label>

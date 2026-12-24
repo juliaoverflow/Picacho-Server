@@ -497,7 +497,7 @@ pub async fn resolve_account(state: &State, cfg: &OidcSettings, id: &Identity) -
     if !groups_allowed(cfg, &id.groups) {
         // Record the groups first, so mail apps and tokens stop working too.
         if let (Some(a), true) = (&account, id.groups_present) {
-            crate::directory::sync(state, a.id, "oidc", Some(&id.groups), &Default::default()).await;
+            crate::directory::sync(state, a.id, "oidc", Some(&id.groups), &Default::default(), now()).await;
         }
         return Err("You aren't in a group that may use this server.".into());
     }
@@ -564,7 +564,7 @@ pub async fn resolve_account(state: &State, cfg: &OidcSettings, id: &Identity) -
         }
     }
     let groups = id.groups_present.then_some(id.groups.as_slice());
-    crate::directory::sync(state, a.id, "oidc", groups, &id.details).await;
+    crate::directory::sync(state, a.id, "oidc", groups, &id.details, now()).await;
     // Without a groups claim nothing is known about membership: aliases stay.
     if mapped && id.groups_present {
         sync_group_aliases(state, &a, &addrs).await;

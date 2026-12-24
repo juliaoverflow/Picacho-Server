@@ -5,8 +5,9 @@
 //!
 //! PATCH changes it by a unified diff (unified_diff.rs). §5.3 has clients
 //! look for the formats in the `blob2` capability (JMAP blob extensions),
-//! which would promise methods this server doesn't have, so they're named
-//! in Accept-Patch (RFC 5789 3.1) instead. 415 for any other.
+//! which would promise methods this server doesn't have (Blob/set and
+//! Blob/convert), so they're named in Accept-Patch (RFC 5789 3.1) instead.
+//! 415 for any other.
 use super::filenode;
 use super::filenode_share::Sight;
 use super::unified_diff;
