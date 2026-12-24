@@ -574,6 +574,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/imap/folders.rs`, `src/imap/lang_catalog.rs` | IMAP CREATE, RENAME and DELETE under `Shared/`; reply texts in German, French and Spanish |
 | `src/imap/folder_move.rs` | IMAP RENAME between accounts |
 | `src/jmap/call.rs` | JMAP REST calls and `logs` |
+| `src/jmap/without_mail.rs` | JMAP for tokens without mail: what each method needs, and states that don't tell of mail |
 | `src/sieve/edit.rs`, `src/sieve/stored.rs` | Sieve editheader; annotations and duplicates |
 | `src/sieve/interp/body.rs`, `src/sieve/compose.rs` | Sieve extracttext, replace, enclose and convert; the messages they make |
 | `src/keywords.rs`, `src/solicit.rs` | Keywords set at delivery (RFC 9979); solicitation classes (RFC 3865) |

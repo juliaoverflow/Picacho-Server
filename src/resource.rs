@@ -68,7 +68,8 @@ pub fn looks_like_jwt(t: &str) -> bool {
 /// - `mail.read` + `mail.labels` + `mail.compose` → full IMAP and JMAP (a mail app)
 /// - `mail.send` → SMTP submission
 /// - `mail.settings` → Sieve filters and account settings (forwarding, vacation)
-/// - `calendar.*` → CalDAV, `contacts.*` → CardDAV, `files.*` → WebDAV files
+/// - `calendar.*` → CalDAV, `contacts.*` → CardDAV, `files.*` → WebDAV files;
+///   each without mail → JMAP for that data alone (`auth::Reach`)
 /// - `files.share` → links to files and sharing folders, next to `files.read` or `files.write`
 pub fn map_scopes(raw: &str) -> String {
     let have: Vec<&str> = raw.split_whitespace().collect();

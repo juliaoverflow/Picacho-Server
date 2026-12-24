@@ -49,7 +49,7 @@ pub(super) async fn from_account(ctx: &Ctx, args: &Value) -> Result<(Account, Op
     if *from == account_id(&me) {
         return Ok((me, None));
     }
-    match super::shared::shared_account(&ctx.state, &me, from).await? {
+    match super::shared::shared_account(&ctx.state, &me, ctx.reach, from).await? {
         Some((owner, view)) => Ok((owner, Some(view))),
         None => Err(MethodError("fromAccountNotFound", "This sign-in can't copy from that account.".into())),
     }
@@ -333,10 +333,10 @@ async fn blob_exists(ctx: &Ctx, a: &Account, blob: &str) -> anyhow::Result<bool>
         return Ok(ctx.reach.settings && ctx.state.db.sieve_script_by_id(a.id, id).await?.is_some());
     }
     if let Some(id) = num_id(blob, 'u') {
-        return Ok(ctx.state.db.upload(a.id, id).await?.is_some());
+        return Ok(ctx.state.db.upload(a.id, ctx.reach, id).await?.is_some());
     }
     if let Some(key) = blob.strip_prefix('b') {
-        return ctx.state.db.account_owns_blob(a.id, &key.replacen("a_", "a/", 1)).await;
+        return Ok(ctx.reach.mail && ctx.state.db.account_owns_blob(a.id, &key.replacen("a_", "a/", 1)).await?);
     }
     Ok(blob_bytes(&ctx.state, a, ctx.reach, blob).await?.is_some())
 }
@@ -401,12 +401,12 @@ pub async fn blob_copy(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
         }
         // Uploads aren't shared, so only the sign-in's own could be one.
         let upload_type = match num_id(&blob, 'u').filter(|_| view.is_none()) {
-            Some(n) => ctx.state.db.upload(from.id, n).await?.map(|u| u.2),
+            Some(n) => ctx.state.db.upload(from.id, ctx.reach, n).await?.map(|u| u.2),
             None => None,
         };
         let ctype = blob_type(&blob, upload_type.as_deref());
         let key = ctx.state.blobs.put_message(&data).await?;
-        let id = format!("u{}", ctx.state.db.add_upload(ctx.account.id, &key, data.len() as i64, &ctype).await?);
+        let id = format!("u{}", ctx.state.db.add_upload(ctx.account.id, ctx.reach, &key, data.len() as i64, &ctype).await?);
         copied.insert(blob, json!(id));
     }
     Ok(json!({"fromAccountId": account_id(&from), "accountId": account_id(&ctx.account), "copied": map_or_null(copied), "notCopied": map_or_null(not_copied)}))

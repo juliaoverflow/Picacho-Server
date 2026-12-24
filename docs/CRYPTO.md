@@ -59,6 +59,7 @@ The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/confi
 | Storage encryption (`src/blob.rs`), zero-access content | AES-256-GCM | ✓ | Already secure against quantum attacks. |
 | TLS cipher suites | AES-256-GCM first, then AES-128-GCM and ChaCha20 (TLS 1.2 allowed) | TLS_AES_256_GCM_SHA384 only, TLS 1.3 only | |
 | DPoP nonces (`src/dpop.rs`) | HMAC-SHA-384 | ✓ | The key is made at first use and kept in the database. |
+| JMAP states for tokens without mail (`src/jmap/without_mail.rs`) | AES-256-GCM, nonce from HMAC-SHA-384 | ✓ | Hides how far the account's change counter moved. The same state encrypts the same way, because apps compare them. The key is made at first use and kept in the database. |
 | Cookies for public links with a password (`src/dav/link_password.rs`) | HMAC-SHA-384 | ✓ | The key is made at first use and kept in the database. A new link password ends the cookies. |
 | HMACs (sessions, URLAUTH, storage keys, SRS, webhooks, addresses hidden in DMARC failure reports), SCRAM-SHA-256 | SHA-256 | ✗ unchanged | Secure against quantum attacks at this strength. Moving them to SHA-384 would invalidate existing sessions, tokens and stored SCRAM keys. SCRAM-SHA-512 is offered once every account has keys. The -PLUS mechanisms bind to the connection with `tls-exporter` (TLS 1.3) or `tls-server-end-point`. |
 | Passwords, those of public file links too | Argon2 | not covered | |

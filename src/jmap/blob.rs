@@ -62,7 +62,7 @@ pub async fn blob_upload(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodErr
         }
         let ctype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("application/octet-stream").chars().take(200).collect::<String>();
         let key = ctx.state.blobs.put_message(&data).await?;
-        let id = format!("u{}", ctx.state.db.add_upload(ctx.account.id, &key, data.len() as i64, &ctype).await?);
+        let id = format!("u{}", ctx.state.db.add_upload(ctx.account.id, ctx.reach, &key, data.len() as i64, &ctype).await?);
         ctx.created.insert(cid.clone(), id.clone());
         created.insert(cid.clone(), json!({"id": id, "type": ctype, "size": data.len()}));
     }

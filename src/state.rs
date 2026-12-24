@@ -49,6 +49,8 @@ pub struct AppState {
     pub scram_offer: parking_lot::Mutex<(i64, u8)>,
     /// The key of DPoP nonces, once read (src/dpop.rs).
     pub dpop_nonce_key: tokio::sync::OnceCell<ring::hmac::Key>,
+    /// Encrypts the JMAP states of tokens without mail, once its key is read (src/jmap/without_mail.rs).
+    pub(crate) jmap_state_cipher: tokio::sync::OnceCell<Arc<crate::jmap::StateCipher>>,
     /// Expanded calendar queries clients may follow (src/jmap/dav/expanded_changes.rs).
     pub(crate) expanded_queries: crate::jmap::ExpandedQueries,
 }
@@ -108,6 +110,7 @@ impl AppState {
             za_kicked: Default::default(),
             scram_offer: Default::default(),
             dpop_nonce_key: Default::default(),
+            jmap_state_cipher: Default::default(),
             expanded_queries: Default::default(),
         }))
     }

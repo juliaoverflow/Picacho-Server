@@ -102,7 +102,8 @@ pub enum Service {
 /// `dav`, `dav:read` (every DAV section), `caldav`, `caldav:read`,
 /// `carddav`, `carddav:read`, `files`, `files:read`, `files:share`, `account`, `account:read`, `admin`, and the
 /// older `mail` (= imap + smtp). Tokens from the identity provider are
-/// translated by `resource::map_scopes` and marked external.
+/// translated by `resource::map_scopes` and marked external: over JMAP, those
+/// for calendars, contacts or files open that data without mail.
 pub fn access(scopes: &str, svc: Service) -> Access {
     let has = |x: &str| scopes.split([',', ' ']).any(|s| s == x);
     let external = has(crate::resource::EXTERNAL);
@@ -117,6 +118,8 @@ pub fn access(scopes: &str, svc: Service) -> Access {
         Service::Smtp if has("smtp") || has("mail") => Access::Write,
         Service::Jmap if has("jmap") => Access::Write,
         Service::Jmap if has("jmap:read") => Access::Read,
+        // `dav` on a token made here names a protocol, so it opens no other.
+        Service::Jmap if external => Reach::of(scopes).without_mail(),
         // Filters can forward mail, so outside apps need mail.settings for them.
         Service::Sieve if has("sieve") || has("account") || (!external && (has("mail") || has("imap"))) => Access::Write,
         Service::Dav => ["files", "calendars", "addressbooks"].iter().map(|s| dav_access(scopes, s)).max().unwrap_or(Access::None),
@@ -153,12 +156,14 @@ pub fn shares_files(scopes: &str) -> bool {
     has("dav") || has("files:share") && dav_access(scopes, "files") > Access::None
 }
 
-/// What a sign-in may do over JMAP besides reading and filing mail. Tokens
-/// made here with `jmap` may do all of it, as a password may. The identity
-/// provider's are held to their own scopes, as over SMTP, ManageSieve and
-/// DAV.
+/// What a sign-in may do over JMAP. Tokens made here with `jmap` may do all
+/// of it, as a password may. The identity provider's are held to their own
+/// scopes, as over IMAP, SMTP, ManageSieve and DAV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reach {
+    /// Reading and filing mail. Without it nothing of mail is told, not even
+    /// that some came (src/jmap/without_mail.rs).
+    pub mail: bool,
     pub calendars: Access,
     pub contacts: Access,
     pub files: Access,
@@ -170,23 +175,62 @@ pub struct Reach {
     pub settings: bool,
 }
 
+/// The DAV sections, as `Reach::section` knows them.
+const SECTIONS: [&str; 3] = ["calendars", "addressbooks", "files"];
+
 impl Reach {
-    pub const ALL: Reach = Reach { calendars: Access::Write, contacts: Access::Write, files: Access::Write, share_files: true, send: true, settings: true };
-    pub const MAIL: Reach = Reach { calendars: Access::None, contacts: Access::None, files: Access::None, share_files: false, send: false, settings: false };
+    pub const ALL: Reach = Reach { mail: true, calendars: Access::Write, contacts: Access::Write, files: Access::Write, share_files: true, send: true, settings: true };
+    pub const MAIL: Reach = Reach { mail: true, calendars: Access::None, contacts: Access::None, files: Access::None, share_files: false, send: false, settings: false };
 
     pub fn of(scopes: &str) -> Reach {
         if !scopes.split([',', ' ']).any(|s| s == crate::resource::EXTERNAL) {
             return Reach::ALL;
         }
         let scopes = &crate::resource::endpoints::unmarked(scopes);
+        let mail = scopes.split([',', ' ']).any(|s| s == "jmap" || s == "jmap:read");
         Reach {
+            mail,
             calendars: dav_access(scopes, "calendars"),
             contacts: dav_access(scopes, "addressbooks"),
             files: dav_access(scopes, "files"),
             share_files: shares_files(scopes),
-            send: access(scopes, Service::Smtp) == Access::Write,
-            settings: access(scopes, Service::Sieve) == Access::Write,
+            send: mail && access(scopes, Service::Smtp) == Access::Write,
+            settings: mail && access(scopes, Service::Sieve) == Access::Write,
         }
+    }
+
+    /// What it may do at most with calendars, contacts and files.
+    pub fn without_mail(&self) -> Access {
+        let most = self.calendars.max(self.contacts).max(self.files);
+        if self.share_files { Access::Write } else { most }
+    }
+
+    /// Whether it may add to calendars, contacts or files.
+    pub fn adds(&self) -> bool {
+        self.mail || SECTIONS.iter().any(|s| self.section(s) == Access::Write)
+    }
+
+    /// The data it reaches, kept with what it leaves on the server (uploads,
+    /// push subscriptions). Empty with mail.
+    pub fn mark(&self) -> String {
+        if self.mail {
+            return String::new();
+        }
+        SECTIONS.into_iter().filter(|s| self.section(s) > Access::None).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Whether it may see what was left with `mark`: it reaches all that data.
+    pub fn covers(&self, mark: &str) -> bool {
+        self.mail || !mark.is_empty() && mark.split(' ').all(|s| SECTIONS.contains(&s) && self.section(s) > Access::None)
+    }
+
+    /// The reach `mark` was made from, for reading.
+    pub fn of_mark(mark: &str) -> Reach {
+        if mark.is_empty() {
+            return Reach::ALL;
+        }
+        let of = |s: &str| if mark.split(' ').any(|m| m == s) { Access::Read } else { Access::None };
+        Reach { mail: false, calendars: of("calendars"), contacts: of("addressbooks"), files: of("files"), share_files: false, send: false, settings: false }
     }
 
     /// Access to what's in one DAV section.
@@ -704,6 +748,37 @@ mod tests {
         assert!(Reach::of(&format!("{} @jmap", crate::resource::map_scopes("mail.read files.read files.share"))).share_files);
         assert!(!Reach::of(&crate::resource::map_scopes("mail.read files.write")).share_files);
         assert!(Reach::of("jmap").share_files);
+    }
+    #[test]
+    fn data_without_mail_opens_jmap_for_itself() {
+        let of = |s: &str| crate::resource::map_scopes(s);
+        for (scopes, level, mark) in [
+            ("calendar.read", Access::Read, "calendars"),
+            ("calendar.write", Access::Write, "calendars"),
+            ("contacts.read", Access::Read, "addressbooks"),
+            ("contacts.write mail.send mail.settings", Access::Write, "addressbooks"),
+            ("files.read calendar.read", Access::Read, "calendars files"),
+            ("files.read files.share", Access::Write, "files"),
+        ] {
+            let r = Reach::of(&of(scopes));
+            assert_eq!(access(&of(scopes), Service::Jmap), level, "{scopes}");
+            assert!(!r.mail && !r.send && !r.settings, "{scopes}");
+            assert_eq!(r.mark(), mark, "{scopes}");
+            assert!(r.covers(mark) && Reach::ALL.covers(mark) && !r.covers(""), "{scopes}");
+            assert_eq!(Reach::of_mark(mark).mark(), mark);
+        }
+        for s in ["mail.send", "mail.settings", "mail.metadata", "mail.labels mail.compose", "files.share", "openid", ""] {
+            assert_eq!(access(&of(s), Service::Jmap), Access::None, "{s}");
+        }
+        // Tokens made here open what they name.
+        assert_eq!(access("dav", Service::Jmap), Access::None);
+        // One for the DAV address alone still opens no JMAP.
+        assert_eq!(access(&format!("{} @dav", of("calendar.write")), Service::Jmap), Access::None);
+        assert_eq!(access(&format!("{} @jmap", of("calendar.write")), Service::Jmap), Access::Write);
+        let both = Reach::of(&of("calendar.read files.write"));
+        assert!(both.covers("calendars") && both.covers("calendars files") && !both.covers("addressbooks") && !both.covers("calendars addressbooks") && !both.covers("mail"));
+        assert!(Reach::of(&of("mail.read")).mail && Reach::of(&of("mail.read")).covers(""));
+        assert!(!Reach::of(&of("files.read files.share")).adds() && both.adds());
     }
     #[test]
     fn strength() {
