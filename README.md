@@ -442,7 +442,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - Zero-access accounts are told what this server saw of the mail they send (`GET /v1/mail/za/submissions/{id}`), not what bounces and read receipts say: those are in their mailbox, sealed, for the app to read. For other accounts, mail sent before reports were linked gets them only if its message is still here or it was sent with an ENVID.
 - On a vCard 3.0 card another app made, a JSContact address in parts that vCard 3.0 has no fields for (street number, floor, district) comes back with one street, without its order and separators. New cards that need those parts in order are written as 4.0.
 - `CalendarEvent/queryChanges` doesn't take `expandRecurrences`: run the query again. An expanded query that finds more than 50,000 occurrences is refused (`cannotCalculateOccurrences`).
-- Delegates can't rename the owner's calendars or change their settings, even with `dav.delegates_manage_calendars` on.
+- With `dav.delegates_manage_calendars`, delegates rename the owner's calendars and set their time zone over CalDAV only: JMAP Calendars makes both each person's own, which this server doesn't keep yet (`forbidden`). Default alarms and whether a calendar counts as busy stay the owner's.
 - Zero-access calendars can't be delegated: each needs its key sealed to the other person by the owner's app. Sharing them one by one works.
 - DAV invitations: what's shared stays at its owner's address, and people can't be invited from other servers. Invitations and answers are WebDAV notifications only, so apps that use JMAP alone don't show them.
 - PACC doesn't name the identity provider (that promises the OAuth profile for open public clients, whose calendar or contacts scope alone opens JMAP; here JMAP needs `mail.read`) or ManageSieve (it has no port with TLS from the start), and lists only servers on their usual ports (the draft has no way to name others).
@@ -566,7 +566,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/jmap/compose.rs`, `src/jmap/mail_sharing.rs`, `src/snooze.rs` | messages Email/set makes from parts; Mailbox `shareWith`; snoozed mail |
 | `src/dav/push.rs` | WebDAV Push |
 | `src/dav/invites.rs`, `src/dav/order.rs` | DAV sharing by invitation; ordered collections |
-| `src/dav/manage.rs` | delegates who make, delete and share the owner's calendars |
+| `src/dav/manage.rs` | delegates who make, delete, share and rename the owner's calendars |
 | `src/imap/objectid.rs`, `src/imap/quota.rs` | IMAP OBJECTID+, SETQUOTA |
 | `src/imap/folders.rs`, `src/imap/lang_catalog.rs` | IMAP CREATE, RENAME and DELETE under `Shared/`; reply texts in German, French and Spanish |
 | `src/jmap/call.rs` | JMAP REST calls and `logs` |

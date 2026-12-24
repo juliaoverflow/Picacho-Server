@@ -46,8 +46,9 @@
 //!
 //! The collection itself (name, sharing, ...) stays the owner's to change.
 //! With `dav.delegates_manage_calendars` a delegate who may write also
-//! makes, shares and destroys the owner's calendars and task lists
-//! (`src/dav/manage.rs`), and has the account even with no calendar in it.
+//! makes, shares and destroys the owner's calendars and task lists, and sets
+//! their description (`src/dav/manage.rs`), and has the account even with no
+//! calendar in it.
 //! Free/busy-only grants aren't listed (as over CalDAV); they count for
 //! Principal/getAvailability.
 //!

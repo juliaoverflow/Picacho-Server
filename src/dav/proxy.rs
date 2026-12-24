@@ -12,7 +12,7 @@
 //! Members are people, never groups, so being a delegate of a delegate
 //! gives nothing. Nothing is cached: a delegate taken away is out at the
 //! next request. With `dav.delegates_manage_calendars` those who may write
-//! also make, delete and share the calendars (manage.rs). Zero-access calendars are sealed to their owner, so they
+//! also make, delete, share and rename the calendars (manage.rs). Zero-access calendars are sealed to their owner, so they
 //! can't be delegated.
 use super::share::Access;
 use super::*;
