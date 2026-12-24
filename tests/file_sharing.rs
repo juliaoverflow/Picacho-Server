@@ -1022,7 +1022,7 @@ async fn folders_are_shared_with_groups() {
     for (c, st) in [(&amy, sa), (&cal, sc)] {
         assert_eq!(c.call(&b, "FileNode/changes", json!({ "sinceState": st })).await["type"], "cannotCalculateChanges", "{}", c.user);
     }
-    // Groups from elsewhere are as old as the last sign-in there.
+    // Groups from elsewhere are as old as the last sign-in there, and off.
     let a = id_of(&s, AMY).await;
     for source in ["oidc", "ldap"] {
         s.state.db.set_account_groups(a, source, &["team".into()]).await.unwrap();
@@ -1045,6 +1045,123 @@ async fn folders_are_shared_with_groups() {
     // An account that shares nothing any more, or is zero-access by now.
     sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, '', 'open', 0)").bind(id_of(&s, BOB).await).execute(&s.state.db.pool).await.unwrap();
     assert_eq!(dav(&s, CAL, "GET", &at("moved/a.txt"), &[], "").await.0, 403);
+}
+
+/// `dav.file_sharing_sso_hours` (src/dav/outside_groups.rs): what single
+/// sign-on said of someone counts for that long, and not a moment more.
+#[tokio::test]
+async fn single_sign_on_groups_count_for_a_time() {
+    let s = server(true).await;
+    fill(&s).await;
+    let admin = Admin::new(&s).await;
+    let (bob, amy) = (Client { s: &s, user: BOB }, Client { s: &s, user: AMY });
+    let b = format!("a{}", id_of(&s, BOB).await);
+    let (a, c) = (id_of(&s, AMY).await, id_of(&s, CAL).await);
+    let reads = async |who: &str| dav(&s, who, "GET", &at("top/shared/a.txt"), &[], "").await.0;
+    let now = || picacho_server::time::Utc::now().timestamp();
+    let told = async |who: i64, at: i64| s.state.db.set_account_groups_told(who, "oidc", &["Team".into()], at).await.unwrap();
+    let hours = async |h: u32| {
+        let mut v = admin.send("GET", "/settings", Value::Null).await.1["settings"].clone();
+        v["dav"]["file_sharing_sso_hours"] = json!(h);
+        admin.send("PUT", "/settings", v).await.0
+    };
+    let mut v = (*s.state.settings()).clone();
+    v.auth.oidc.enabled = true;
+    v.auth.oidc.issuer = "https://id.example.test/".into();
+    v.auth.oidc.client_id = "mail".into();
+    s.state.save_settings(v).await.unwrap();
+    assert_eq!(admin.list(&["team"]).await, 200);
+    s.state.db.set_oidc_sub(a, "https://id.example.test|amy").await.unwrap();
+    told(a, now()).await;
+    told(c, now()).await;
+    let id = bob.tree(&b).await["top/shared"]["id"].as_str().unwrap().to_string();
+    let team = bob.call(&format!("a{}", id_of(&s, BOB).await), "Principal/query", json!({"filter": {"type": "group"}})).await["ids"][0].as_str().unwrap().to_string();
+    let with_team = json!({"update": {&id: {"shareWith": {&team: {"mayRead": true}}}}});
+    assert_eq!(bob.call(&b, "FileNode/set", with_team).await["notUpdated"], Value::Null);
+
+    // Off unless set, and within bounds.
+    assert_eq!(reads(AMY).await, 403);
+    assert_eq!(hours(721).await, 400);
+    assert_eq!(hours(2).await, 200);
+    assert_eq!(reads(AMY).await, 200);
+    assert_eq!(reads(CAL).await, 403, "never linked to the provider");
+    assert!(amy.tree(&b).await.contains_key("top/shared/a.txt"));
+
+    // Her own share keeps her in the account, so its state has to tell her.
+    share(&s, "private", &[(AMY, READ)]).await;
+    let state = async || amy.call(&b, "FileNode/get", json!({"ids": []})).await["state"].clone();
+    let before = state().await;
+    let changes = async |since: Value| amy.call(&b, "FileNode/changes", json!({ "sinceState": since })).await["type"].clone();
+    assert_eq!(changes(before.clone()).await, Value::Null);
+    // Two hours after the provider last said so it's over, on its own.
+    told(a, now() - 7201).await;
+    assert_eq!(reads(AMY).await, 403);
+    assert!(!amy.tree(&b).await.contains_key("top/shared/a.txt"));
+    assert_eq!(changes(before).await, "cannotCalculateChanges");
+    // Said again, it's back, and she hears of that too.
+    let before = state().await;
+    for age in [7000, 7300] {
+        // As an app's token says it, a newer one and then an older.
+        s.state.db.add_account_groups(a, "oidc", &["Team".into(), "more".into()], now() - age).await.unwrap();
+        assert_eq!(reads(AMY).await, 200);
+    }
+    assert_eq!(changes(before).await, "cannotCalculateChanges");
+    assert_eq!(changes(state().await).await, Value::Null, "told once");
+
+    // She left there: the next sign-in says so, and it ends at once.
+    s.state.db.set_account_groups_told(a, "oidc", &["other".into()], now()).await.unwrap();
+    assert_eq!(reads(AMY).await, 403);
+    told(a, now()).await;
+    assert_eq!(reads(AMY).await, 200);
+    // Groups of no known age, another provider's people, the provider off.
+    sqlx::query("UPDATE account_groups SET told_at = 0").execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(reads(AMY).await, 403);
+    told(a, now()).await;
+    s.state.db.set_oidc_sub(a, "https://old.example.test|amy").await.unwrap();
+    assert_eq!(reads(AMY).await, 403);
+    s.state.db.set_oidc_sub(a, "https://id.example.test|amy").await.unwrap();
+    assert_eq!(reads(AMY).await, 200);
+    let mut v = (*s.state.settings()).clone();
+    v.auth.oidc.enabled = false;
+    s.state.save_settings(v.clone()).await.unwrap();
+    assert_eq!(reads(AMY).await, 403);
+    v.auth.oidc.enabled = true;
+    s.state.save_settings(v).await.unwrap();
+    assert_eq!(reads(AMY).await, 200);
+
+    // A share made when she may have left tells her nothing about it.
+    let heard = async || amy.call(&format!("a{a}"), "ShareNotification/get", json!({"ids": null})).await["list"].as_array().unwrap().len();
+    let set = async |folder: &str, patch: Value| {
+        let id = bob.tree(&b).await[folder]["id"].as_str().unwrap().to_string();
+        assert_eq!(bob.call(&b, "FileNode/set", json!({"update": {&id: patch}})).await["notUpdated"], Value::Null);
+    };
+    let n = heard().await;
+    set("top/shared/in", json!({"shareWith": {&team: {"mayRead": true}}})).await;
+    assert_eq!(heard().await, n + 1);
+    told(a, now() - 7201).await;
+    set("private", json!({format!("shareWith/{team}"): {"mayRead": true}})).await;
+    assert_eq!(heard().await, n + 1);
+
+    // Off again.
+    told(a, now()).await;
+    assert_eq!(reads(AMY).await, 200);
+    assert_eq!(hours(0).await, 200);
+    assert_eq!(reads(AMY).await, 403);
+}
+
+/// A database from before groups had an age: what it says of them counts
+/// for nothing until the provider says it again.
+#[tokio::test]
+async fn groups_from_before_have_no_age() {
+    let s = server(true).await;
+    let a = id_of(&s, AMY).await;
+    s.state.db.set_account_groups(a, "oidc", &["team".into()]).await.unwrap();
+    sqlx::query("ALTER TABLE account_groups DROP COLUMN told_at").execute(&s.state.db.pool).await.unwrap();
+    sqlx::query("DROP TABLE dav_group_seen").execute(&s.state.db.pool).await.unwrap();
+    picacho_server::dbx::migrate(&s.state.db, false).await.unwrap();
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT told_at FROM account_groups").fetch_all(&s.state.db.pool).await.unwrap(), [0]);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM dav_group_seen").fetch_one(&s.state.db.pool).await.unwrap(), 0);
+    assert_eq!(s.state.db.account_groups(a).await.unwrap(), ["team"]);
 }
 
 /// The same over WebDAV: groups as principals in ACLs (RFC 3744).

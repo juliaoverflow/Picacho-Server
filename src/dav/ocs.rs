@@ -18,7 +18,7 @@
 //! Sign-in is the same as for DAV (passwords, app passwords, DAV
 //! passwords, tokens); making, changing or removing links needs a token
 //! that may share files (`dav`, or `files.share` from the identity provider).
-use super::link_password;
+use super::{link_kept, link_password};
 use super::links::{self, Filter, Listed, Refused};
 use super::Principal;
 use crate::state::State;
@@ -288,7 +288,14 @@ impl Asked {
     }
 }
 
-/// A link as the share API describes it; `token` only when just made.
+/// `share_json` for a link made before, with its address where that's kept
+/// and the sign-in may share: passing one on is sharing.
+fn kept_json(state: &State, a: &Asked, l: &Listed) -> Value {
+    let token = if a.may_share { link_kept::token(state, &l.link) } else { None };
+    share_json(a, l, token.as_deref())
+}
+
+/// A link as the share API describes it; `token` where it can be told.
 fn share_json(a: &Asked, l: &Listed, token: Option<&str>) -> Value {
     let p = &a.principal;
     let display = if p.display_name.is_empty() { p.username.clone() } else { p.display_name.clone() };
@@ -371,7 +378,7 @@ async fn list(state: &State, a: &Asked) -> anyhow::Result<Response> {
             }
         }
     };
-    Ok(a.form.ok(Value::Array(found.iter().map(|l| share_json(a, l, None)).collect())))
+    Ok(a.form.ok(Value::Array(found.iter().map(|l| kept_json(state, a, l)).collect())))
 }
 
 async fn make(state: &State, a: &Asked) -> anyhow::Result<Response> {
@@ -408,7 +415,7 @@ async fn share(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<So
     let r = async {
         let Some(l) = state.db.dav_link(a.principal.id, id).await? else { return Ok(a.form.fail(StatusCode::NOT_FOUND, WRONG_ID)) };
         match a.method.as_str() {
-            "GET" | "HEAD" => Ok(a.form.ok(json!([share_json(&a, &l, None)]))),
+            "GET" | "HEAD" => Ok(a.form.ok(json!([kept_json(&state, &a, &l)]))),
             "PUT" => change(&state, &a, l).await,
             "DELETE" => {
                 if let Some(r) = a.refuse_sign_in() {
@@ -445,7 +452,7 @@ async fn change(state: &State, a: &Asked, mut l: Listed) -> anyhow::Result<Respo
     if !state.db.dav_link_update(a.principal.id, &l.link).await? {
         return Ok(a.form.fail(StatusCode::NOT_FOUND, WRONG_ID));
     }
-    Ok(a.form.ok(share_json(a, &l, None)))
+    Ok(a.form.ok(kept_json(state, a, &l)))
 }
 
 /// `cloud/capabilities`: what sharing can do here.

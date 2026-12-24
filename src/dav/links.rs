@@ -21,13 +21,14 @@
 //! - Every link expires (`dav.link_default_days` when not said, at most
 //!   `dav.link_max_days` ahead); an expiry date is the last day it works
 //!   (UTC). Tokens are 256-bit random values; only their SHA-256 is kept,
-//!   so a token is shown once, when the link is made.
+//!   so a token is shown once, when the link is made, unless
+//!   `dav.public_links_kept` is on (src/dav/link_kept.rs).
 //! - Downloads are always attachments, sandboxed, uncacheable and not
 //!   indexed, with single byte ranges (RFC 9110 14) and validators.
 //!   Stored objects are read whole (storage encryption seals them whole),
 //!   so public downloads share a memory budget and each address may run a
 //!   few at once.
-use super::{link_folder, link_password, node_from, read_blob, Node, Principal, N_COLS};
+use super::{link_folder, link_kept, link_password, node_from, read_blob, Node, Principal, N_COLS};
 use crate::state::State;
 use crate::time::{days, Utc};
 use crate::util::now;
@@ -74,6 +75,8 @@ pub struct Link {
     pub expires_at: i64,
     /// Argon2 of its password; empty where it has none.
     pub password_hash: String,
+    /// Its token as src/dav/link_kept.rs keeps it; empty where it doesn't.
+    pub token_sealed: String,
 }
 
 /// A link with the file or folder it is to now.
@@ -95,7 +98,7 @@ pub enum Filter<'a> {
     Parent(&'a str),
 }
 
-const L_COLS: &str = "id, principal_id, resource_id, prefix, label, created_at, expires_at, password_hash";
+const L_COLS: &str = "id, principal_id, resource_id, prefix, label, created_at, expires_at, password_hash, token_sealed";
 
 fn link_from(r: &sqlx::any::AnyRow) -> Result<Link> {
     Ok(Link {
@@ -107,14 +110,15 @@ fn link_from(r: &sqlx::any::AnyRow) -> Result<Link> {
         created_at: r.try_get("created_at")?,
         expires_at: r.try_get("expires_at")?,
         password_hash: r.try_get("password_hash")?,
+        token_sealed: r.try_get("token_sealed")?,
     })
 }
 
 impl crate::db::Db {
-    pub async fn dav_link_insert(&self, principal: i64, resource: i64, token_hash: &str, prefix: &str, asked: &Asked) -> Result<Link> {
+    pub async fn dav_link_insert(&self, principal: i64, resource: i64, token_hash: &str, prefix: &str, sealed: &str, asked: &Asked) -> Result<Link> {
         let _g = self.wl().await;
         let r = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO dav_links (principal_id, resource_id, token_hash, prefix, label, created_at, expires_at, password_hash) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING {L_COLS}"
+            "INSERT INTO dav_links (principal_id, resource_id, token_hash, prefix, label, created_at, expires_at, password_hash, token_sealed) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING {L_COLS}"
         )))
         .bind(principal)
         .bind(resource)
@@ -124,6 +128,7 @@ impl crate::db::Db {
         .bind(now())
         .bind(asked.expires_at)
         .bind(&asked.password_hash)
+        .bind(sealed)
         .fetch_one(&self.pool)
         .await?;
         link_from(&r)
@@ -149,10 +154,10 @@ impl crate::db::Db {
     async fn dav_links_query(&self, principal: i64, extra: &str, int: Option<i64>, text: Option<&str>) -> Result<Vec<Listed>> {
         // A resource bound in several places is listed once, at its first path.
         let sql = format!(
-            "SELECT l.id, l.principal_id, l.resource_id, l.prefix, l.label, l.created_at, l.expires_at, l.password_hash, MIN(n.path) AS path, MIN(n.ctype) AS ctype, MAX(n.collection) AS folder
+            "SELECT l.id, l.principal_id, l.resource_id, l.prefix, l.label, l.created_at, l.expires_at, l.password_hash, l.token_sealed, MIN(n.path) AS path, MIN(n.ctype) AS ctype, MAX(n.collection) AS folder
              FROM dav_links l JOIN dav_nodes n ON n.resource_id = l.resource_id AND n.principal_id = l.principal_id
              WHERE l.principal_id = $1 AND l.expires_at > $2 AND n.path LIKE 'files/%' {extra}
-             GROUP BY l.id, l.principal_id, l.resource_id, l.prefix, l.label, l.created_at, l.expires_at, l.password_hash
+             GROUP BY l.id, l.principal_id, l.resource_id, l.prefix, l.label, l.created_at, l.expires_at, l.password_hash, l.token_sealed
              ORDER BY l.id LIMIT {MAX_LINKS}"
         );
         let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(principal).bind(now());
@@ -329,7 +334,7 @@ pub async fn create(state: &State, p: &Principal, node: &Node, asked: &Asked) ->
         }
     }
     let token = crate::util::random_token();
-    let link = state.db.dav_link_insert(p.id, node.resource_id, &token_hash(&token), &token[..6], asked).await?;
+    let link = state.db.dav_link_insert(p.id, node.resource_id, &token_hash(&token), &token[..6], &link_kept::sealed(state, p.id, node.resource_id, &token), asked).await?;
     Ok(Ok((link, token)))
 }
 
@@ -367,6 +372,10 @@ pub async fn forget_deleted(state: &State, principal: i64, nodes: &[Node]) {
 
 /// Daily: drop expired links and links to files that are gone.
 pub async fn prune(state: &State) {
+    // The setting may have been turned off in its file.
+    if let Err(e) = link_kept::forget(state).await {
+        tracing::warn!("dav links: {e:#}");
+    }
     match state.db.dav_links_prune(None).await {
         Ok(n) if n > 0 => tracing::debug!("dav links: removed {n} expired or orphaned"),
         Ok(_) => {}

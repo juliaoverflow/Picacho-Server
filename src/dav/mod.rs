@@ -39,12 +39,14 @@ mod directory;
 pub(crate) mod file_groups;
 pub(crate) mod file_share;
 mod link_folder;
+pub(crate) mod link_kept;
 mod link_password;
 pub mod links;
 pub(crate) mod locks;
 pub(crate) mod manage;
 mod ocs;
 mod order;
+mod outside_groups;
 pub(crate) mod participant;
 mod props;
 mod proxy;
@@ -89,6 +91,8 @@ pub struct Stores {
     pub contacts: Backend,
     /// The installation's namespace for DAV:resource-id URNs (src/dav/bind.rs).
     pub(crate) resource_ns: tokio::sync::OnceCell<String>,
+    /// Who LDAP says is in the groups folders are shared with (src/dav/outside_groups.rs).
+    pub(crate) directory: outside_groups::Directory,
 }
 
 impl Stores {
@@ -115,6 +119,7 @@ impl Stores {
             calendars: build(&cfg.storage.dav.calendars, "calendars")?,
             contacts: build(&cfg.storage.dav.contacts, "contacts")?,
             resource_ns: Default::default(),
+            directory: Default::default(),
         })
     }
 

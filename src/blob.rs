@@ -288,6 +288,7 @@ pub struct BlobStore {
     pub attachments: Option<(Backend, usize)>,
     cipher: Option<Aes256Gcm>,
     name_key: Option<[u8; 32]>,
+    link_key: Option<[u8; 32]>,
     db: Db,
     cache: Mutex<Cache>,
     msg_locks: Vec<tokio::sync::Mutex<()>>,
@@ -339,6 +340,10 @@ impl BlobStore {
         } else {
             None
         };
+        let link_key = key.map(|k| {
+            let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA384, &k), b"picacho-link-tokens");
+            tag.as_ref()[..32].try_into().expect("SHA-384 has 48 bytes")
+        });
         let (cipher, name_key) = match key {
             Some(k) => {
                 let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&k).unwrap();
@@ -353,6 +358,7 @@ impl BlobStore {
             attachments,
             cipher,
             name_key,
+            link_key,
             db: db.clone(),
             msg_locks: (0..256).map(|_| tokio::sync::Mutex::new(())).collect(),
             att_locks: (0..256).map(|_| tokio::sync::Mutex::new(())).collect(),
@@ -385,6 +391,12 @@ impl BlobStore {
 
     pub fn open_bytes(&self, data: Vec<u8>) -> Result<Vec<u8>> {
         self.open(data)
+    }
+
+    /// The key public links' tokens are kept under (src/dav/link_kept.rs),
+    /// when encryption is on.
+    pub(crate) fn link_key(&self) -> Option<&[u8; 32]> {
+        self.link_key.as_ref()
     }
 
     /// Content address. Keyed when encrypting, so names reveal nothing.
