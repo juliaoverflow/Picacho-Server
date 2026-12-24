@@ -34,9 +34,9 @@ const SECTIONS: [Section; 6] = [
 
 /// The vCard properties read as something else than `vCardProps`, besides
 /// those of `SECTIONS`.
-const MODELLED: [&str; 43] = [
+const MODELLED: [&str; 45] = [
     "VERSION", "UID", "KIND", "X-ADDRESSBOOKSERVER-KIND", "FN", "N", "X-PHONETIC-N", "X-PHONETIC-FIRST-NAME", "X-PHONETIC-MIDDLE-NAME", "X-PHONETIC-LAST-NAME",
-    "EMAIL", "TEL", "ADR", "X-PHONETIC-ADR", "ORG", "X-PHONETIC-ORG", "TITLE", "ROLE", "NICKNAME", "NOTE", "BDAY", "BIRTHPLACE", "DEATHDATE", "DEATHPLACE", "ANNIVERSARY",
+    "EMAIL", "TEL", "ADR", "X-PHONETIC-ADR", parts::N, parts::ADR, "ORG", "X-PHONETIC-ORG", "TITLE", "ROLE", "NICKNAME", "NOTE", "BDAY", "BIRTHPLACE", "DEATHDATE", "DEATHPLACE", "ANNIVERSARY",
     "GRAMGENDER", "PRONOUNS", "SOCIALPROFILE", "IMPP", "LANG", "URL", "CONTACT-URI", "CREATED", "MEMBER", "X-ADDRESSBOOKSERVER-MEMBER", "REV", "X-ABLABEL",
     "CATEGORIES", "RELATED", "LANGUAGE", "PRODID", "BEGIN", "END",
 ];
@@ -135,6 +135,13 @@ impl Was {
     /// The first line entry `id` of `key` was.
     pub(super) fn line(&self, key: &str, id: &str) -> Option<&Prop> {
         self.places.0.get(&format!("{key}/{id}"))?.first().and_then(|i| self.base.props.get(*i))
+    }
+
+    /// Whether address `id`'s full text in `x` is the one its lines were
+    /// given when read, which none of them says.
+    pub(super) fn derived_full(&self, id: &str, x: &Value) -> bool {
+        let lines = self.places.0.get(&format!("addresses/{id}")).into_iter().flatten().filter_map(|i| self.base.props.get(*i));
+        self.json.get("addresses").and_then(|a| a.get(id)).is_some_and(|was| was.get("full") == x.get("full")) && !lines.into_iter().any(|l| l.param("LABEL").or(l.param("X-LABEL")).is_some())
     }
 
     /// The lines entry `id` of `key` was, where it's still `x`.
