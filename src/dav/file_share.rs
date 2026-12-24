@@ -145,7 +145,7 @@ pub async fn enter(ctx: &Ctx, owner: &Principal, user: &str, path: &str, access:
             let to = header_str(h, "destination").and_then(target);
             let fits = match &to {
                 Some(Target::Node(u, dst)) if u == user => in_files(dst) && member(dst),
-                // Refused as another server's (`copy_move`).
+                // Someone else's files (copy_across.rs).
                 _ => true,
             };
             fits && access >= Access::Read && (method == "COPY" || member(path))

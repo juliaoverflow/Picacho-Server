@@ -174,29 +174,30 @@ fn submitted(lists: &[List]) -> Vec<String> {
 }
 
 /// Evaluate the If header (RFC 4918 10.4). Untagged lists apply to the
-/// request URI; tagged lists to the resource they name.
-async fn eval_if(ctx: &Ctx, user: &str, path: &str, lists: &[List]) -> bool {
-    let st = &ctx.state;
-    let locks = all_locks(st, ctx.principal.id).await;
+/// request URI, the first of `sides`; tagged lists to the resource they
+/// name in any of their homes.
+async fn eval_if(st: &State, sides: &[Side<'_>], lists: &[List]) -> bool {
     // Group lists by resource; the header is true if, for each tagged
     // resource, some list is true (no-tag lists: the request resource).
-    let mut groups: std::collections::BTreeMap<String, Vec<&List>> = Default::default();
+    let mut groups: std::collections::BTreeMap<(i64, String), Vec<&List>> = Default::default();
     for l in lists {
         let p = match &l.resource {
-            None => path.to_string(),
+            None => (sides[0].principal, sides[0].path.to_string()),
             Some(r) => match target(r) {
-                Some(Target::Node(u, p)) if u == user => p,
-                _ => String::from("\0foreign"),
-            },
+                Some(Target::Node(u, p)) => sides.iter().find(|s| s.user == u).map(|s| (s.principal, p)),
+                _ => None,
+            }
+            .unwrap_or_else(|| (0, String::from("\0foreign"))),
         };
         groups.entry(p).or_default().push(l);
     }
-    for (p, ls) in groups {
-        let node = if p == "\0foreign" { None } else { st.db.dav_node(ctx.principal.id, &p).await.ok().flatten() };
+    for ((principal, p), ls) in groups {
+        let locks = all_locks(st, principal).await;
+        let node = if p == "\0foreign" { None } else { st.db.dav_node(principal, &p).await.ok().flatten() };
         let etag = node.as_ref().map(|n| n.etag.clone()).unwrap_or_default();
         // A lock taken through another binding of the resource is on it too.
         let aliases = match &node {
-            Some(n) if !n.collection && !locks.is_empty() => st.db.dav_aliases(ctx.principal.id, &p).await.unwrap_or_default(),
+            Some(n) if !n.collection && !locks.is_empty() => st.db.dav_aliases(principal, &p).await.unwrap_or_default(),
             _ => vec![],
         };
         let mut any = false;
@@ -223,7 +224,21 @@ async fn eval_if(ctx: &Ctx, user: &str, path: &str, lists: &[List]) -> bool {
 /// Lock and If-header checks for a write to `path`. `subtree`: the write
 /// affects descendants too (DELETE/MOVE of a collection).
 pub async fn check_write(ctx: &Ctx, user: &str, path: &str, h: &HeaderMap, subtree: bool) -> Result<Option<Response>> {
-    let st = &ctx.state;
+    check_sides(&ctx.state, &[Side { user, principal: ctx.principal.id, path, writes: Some(subtree) }], h).await
+}
+
+/// One of the resources a request is about.
+pub struct Side<'a> {
+    pub user: &'a str,
+    pub principal: i64,
+    pub path: &'a str,
+    /// Whether it's written, and its subtree with it.
+    pub writes: Option<bool>,
+}
+
+/// `check_write` for a request about several people's resources, the first
+/// of them the request URI's.
+pub async fn check_sides(st: &State, sides: &[Side<'_>], h: &HeaderMap) -> Result<Option<Response>> {
     let ifh = h.get("if").and_then(|v| v.to_str().ok());
     let lists = match ifh {
         Some(v) => match parse_if(v) {
@@ -233,16 +248,18 @@ pub async fn check_write(ctx: &Ctx, user: &str, path: &str, h: &HeaderMap, subtr
         None => None,
     };
     if let Some(l) = &lists {
-        if !eval_if(ctx, user, path, l).await {
+        if !eval_if(st, sides, l).await {
             return Ok(Some(empty(StatusCode::PRECONDITION_FAILED)));
         }
     }
     let tokens = lists.as_ref().map(|l| submitted(l)).unwrap_or_default();
-    let locks = all_locks(st, ctx.principal.id).await;
     let mut blocking = vec![];
-    for l in &locks {
-        if blocks(l, path, subtree) && !tokens.contains(&l.token) {
-            blocking.push(l.clone());
+    for s in sides {
+        let Some(subtree) = s.writes else { continue };
+        for l in all_locks(st, s.principal).await {
+            if blocks(&l, s.path, subtree) && !tokens.contains(&l.token) {
+                blocking.push(href_node(s.user, &l.path, false));
+            }
         }
     }
     if blocking.is_empty() {
@@ -251,8 +268,8 @@ pub async fn check_write(ctx: &Ctx, user: &str, path: &str, h: &HeaderMap, subtr
     let mut w = Writer::new().prefix("D", DAV);
     w.open(DAV, "error");
     w.open(DAV, "lock-token-submitted");
-    for l in blocking {
-        w.text_el(DAV, "href", &href_node(user, &l.path, false));
+    for href in blocking {
+        w.text_el(DAV, "href", &href);
     }
     w.close(DAV, "lock-token-submitted");
     w.close(DAV, "error");

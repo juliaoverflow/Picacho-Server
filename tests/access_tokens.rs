@@ -1658,6 +1658,18 @@ async fn sharing_files_takes_a_scope_of_its_own() {
     assert_eq!(as_boss("ACL", &theirs, acl(Some(SAM), &["read", "write"])).await, 200);
     let write = idp.token("user-sam", "files.write");
     assert_eq!(dav(&write, false, "PUT", &format!("{theirs}s.txt"), "x".into()).await.0, 201);
+    // Copying and moving between the two takes writing.
+    let across = async |t: &str, method: &str, from: String, to: String| {
+        let r = http.request(method.parse().unwrap(), format!("{}{from}", s.base)).header("destination", to);
+        r.bearer_auth(t).send().await.unwrap().status().as_u16()
+    };
+    for scopes in ["files.read", "files.read files.share", "calendar.write"] {
+        let t = idp.token("user-sam", scopes);
+        assert_eq!(across(&t, "COPY", format!("{theirs}s.txt"), format!("{docs}s.txt")).await, 403, "{scopes}");
+        assert_eq!(across(&t, "MOVE", format!("{docs}a.txt"), format!("{theirs}a.txt")).await, 403, "{scopes}");
+    }
+    assert_eq!(across(&write, "COPY", format!("{theirs}s.txt"), format!("{docs}s.txt")).await, 201);
+    assert_eq!(across(&write, "MOVE", format!("{docs}s.txt"), format!("{theirs}s2.txt")).await, 201);
     assert_eq!(dav(&write, false, "DELETE", &theirs, String::new()).await.0, 403);
     assert_eq!(dav(&write, false, "PROPFIND", &theirs, String::new()).await.0, 207);
     assert_eq!(dav(&whole, false, "DELETE", &theirs, String::new()).await.0, 204);

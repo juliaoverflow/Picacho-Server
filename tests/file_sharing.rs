@@ -241,6 +241,7 @@ async fn webdav_readers_read_the_folder_only() {
         ("MOVE", "top/shared/a.txt", vec![("destination", to.as_str())]),
         ("MOVE", "top/shared/a.txt", vec![("destination", own.as_str())]),
         ("COPY", "private/p.txt", vec![("destination", own.as_str())]),
+        ("COPY", "top", vec![("destination", own.as_str())]),
         ("REPORT", "top", vec![]),
     ] {
         let r = dav(&s, AMY, method, &at(path), &headers, "x").await;
@@ -248,7 +249,7 @@ async fn webdav_readers_read_the_folder_only() {
     }
     // From one's own files into another's, or by naming another's.
     assert_eq!(dav(&s, AMY, "PUT", &own, &[], "mine").await.0, 201);
-    assert_eq!(dav(&s, AMY, "MOVE", &own, &[("destination", &to)], "").await.0, 502);
+    assert_eq!(dav(&s, AMY, "MOVE", &own, &[("destination", &to)], "").await.0, 403);
     assert_eq!(dav(&s, BOB, "GET", &at("top/shared/a.txt"), &[], "").await, (200, "text of top/shared/a.txt".into()));
 
     // Reports can't name what isn't shared.
@@ -595,4 +596,209 @@ async fn folders_are_shared_without_asking() {
     assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 200);
     assert_eq!(dav(&s, BOB, "MKCALENDAR", &format!("/dav/calendars/{BOB}/open/"), &[], "").await.0, 201);
     assert_eq!(dav(&s, BOB, "ACL", &format!("/dav/calendars/{BOB}/open/"), &[], &acl(&[(AMY, READ)])).await.0, 202);
+}
+
+/// Every node of someone's files: path, content (None: a folder), and the
+/// properties kept for it.
+async fn stored(s: &Srv, user: &str) -> BTreeMap<String, Option<String>> {
+    let p = s.state.db.dav_principal(user).await.unwrap().unwrap();
+    let mut out = BTreeMap::new();
+    // Files bound twice take their space once.
+    let mut sizes = BTreeMap::new();
+    for n in s.state.db.dav_subtree(p.id, "files").await.unwrap() {
+        let content = if n.collection { None } else { Some(String::from_utf8(picacho_server::dav::read_blob(&s.state, &n).await.unwrap()).unwrap()) };
+        sizes.insert(n.resource_id, content.as_ref().map_or(0, String::len));
+        out.insert(n.path, content);
+    }
+    // What's kept as used is what's there.
+    let size: usize = sizes.values().sum();
+    assert_eq!(p.used_bytes, size as i64, "{user}");
+    out
+}
+
+/// Stored objects no node has.
+async fn orphans(s: &Srv) -> usize {
+    let used: Vec<String> = sqlx::query_scalar("SELECT blob FROM dav_nodes").fetch_all(&s.state.db.pool).await.unwrap();
+    s.state.dav.files.list().await.unwrap().iter().filter(|k| !used.contains(k)).count()
+}
+
+/// RFC 4918 9.8, 9.9 between two people's files (src/dav/copy_across.rs).
+#[tokio::test]
+async fn webdav_copies_and_moves_between_people() {
+    let s = server(true).await;
+    fill(&s).await;
+    share(&s, "top/shared", &[(AMY, WRITE), (CAL, READ)]).await;
+    let mine = |p: &str| format!("/dav/files/{AMY}/{p}");
+    let go = async |user: &str, method: &str, from: String, to: String, more: &[(&str, &str)]| {
+        let mut h = vec![("destination", to.as_str())];
+        h.extend_from_slice(more);
+        dav(&s, user, method, &from, &h, "").await.0
+    };
+    let (bob, amy) = (Client { s: &s, user: BOB }, Client { s: &s, user: AMY });
+    let (b, a) = (format!("a{}", id_of(&s, BOB).await), format!("a{}", id_of(&s, AMY).await));
+    let set = "<D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop><X:note xmlns:X=\"urn:x\">kept</X:note></D:prop></D:set></D:propertyupdate>";
+    assert_eq!(dav(&s, BOB, "PROPPATCH", &at("top/shared/a.txt"), &[], set).await.0, 207);
+
+    // Out of a shared folder: a copy of one's own, with its properties.
+    assert_eq!(go(AMY, "COPY", at("top/shared"), mine("got"), &[]).await, 201);
+    assert_eq!(go(AMY, "COPY", at("top/shared"), mine("empty"), &[("depth", "0")]).await, 201);
+    assert_eq!(stored(&s, AMY).await.keys().collect::<Vec<_>>(), ["files", "files/empty", "files/got", "files/got/a.txt", "files/got/in", "files/got/in/deep.txt"]);
+    assert_eq!(dav(&s, AMY, "GET", &mine("got/in/deep.txt"), &[], "").await, (200, "text of top/shared/in/deep.txt".into()));
+    let ask = "<D:propfind xmlns:D=\"DAV:\"><D:prop><X:note xmlns:X=\"urn:x\"/><D:getcontenttype/></D:prop></D:propfind>";
+    let (_, body) = dav(&s, AMY, "PROPFIND", &mine("got/a.txt"), &[("depth", "0")], ask).await;
+    assert!(body.contains(">kept<") && body.contains("text/plain"), "{body}");
+    // It's Amy's alone.
+    assert_eq!(dav(&s, BOB, "GET", &mine("got/a.txt"), &[], "").await.0, 403);
+    assert_eq!(amy.tree(&a).await["got"]["shareWith"], Value::Null);
+    assert_eq!(go(CAL, "COPY", at("top/shared/a.txt"), format!("/dav/files/{CAL}/a.txt"), &[]).await, 201, "reading is enough");
+
+    // Overwrite, and where nothing is above it.
+    assert_eq!(go(AMY, "COPY", at("top/shared/a.txt"), mine("got/in/deep.txt"), &[("overwrite", "F")]).await, 412);
+    assert_eq!(go(AMY, "COPY", at("top/shared/a.txt"), mine("got/in/deep.txt"), &[]).await, 204);
+    assert_eq!(dav(&s, AMY, "GET", &mine("got/in/deep.txt"), &[], "").await.1, "text of top/shared/a.txt");
+    assert_eq!(go(AMY, "COPY", at("top/shared/a.txt"), mine("none/a.txt"), &[]).await, 409);
+    assert_eq!(go(AMY, "COPY", at("top/shared/none"), mine("x"), &[]).await, 404);
+    assert_eq!(go(AMY, "MOVE", at("top/shared/in"), mine("x"), &[("depth", "0")]).await, 400);
+
+    // Refused, and nothing changes: out of reach, read only, one's home,
+    // someone unknown, and another server.
+    let before = (stored(&s, BOB).await, stored(&s, AMY).await, stored(&s, CAL).await);
+    let cals = |p: &str| format!("/dav/files/{CAL}/{p}");
+    for (user, method, from, to, status) in [
+        (AMY, "COPY", at("top/secret.txt"), mine("x"), 403),
+        (AMY, "MOVE", at("private/p.txt"), mine("x"), 403),
+        (AMY, "COPY", at("top"), mine("x"), 403),
+        (AMY, "MOVE", at("top/shared"), mine("x"), 403),
+        (AMY, "MOVE", mine("got"), at("top/got"), 403),
+        (AMY, "COPY", mine("got"), at("top/shared"), 403),
+        (AMY, "COPY", mine("got"), at("x"), 403),
+        (AMY, "COPY", mine("got"), at(""), 403),
+        (AMY, "COPY", mine(""), at("top/shared/x"), 403),
+        (AMY, "COPY", mine("got"), at("top/shared/../secret.txt"), 502),
+        (AMY, "COPY", mine("got"), cals("x"), 403),
+        (AMY, "COPY", mine("got"), "/dav/files/nobody/x".into(), 403),
+        (AMY, "COPY", mine("got"), format!("/dav/calendars/{BOB}/default/x"), 502),
+        (AMY, "COPY", mine("got"), format!("https://other.example{}", at("top/shared/x")), 502),
+        (CAL, "MOVE", at("top/shared/a.txt"), cals("b.txt"), 403),
+        (CAL, "COPY", cals("a.txt"), at("top/shared/x"), 403),
+        (CAL, "MOVE", cals("a.txt"), at("top/shared/a.txt"), 403),
+    ] {
+        assert_eq!(go(user, method, from.clone(), to.clone(), &[]).await, status, "{user} {method} {from} {to}");
+    }
+    assert_eq!((stored(&s, BOB).await, stored(&s, AMY).await, stored(&s, CAL).await), before);
+
+    // Into the shared folder: the owner's from then on, and theirs to pay for.
+    let here = format!("http://{}{}", s.web, at("top/shared/from amy").replace(' ', "%20"));
+    assert_eq!(go(AMY, "MOVE", mine("got"), here, &[]).await, 201);
+    assert_eq!(stored(&s, AMY).await.keys().collect::<Vec<_>>(), ["files", "files/empty"]);
+    assert_eq!(stored(&s, BOB).await["files/top/shared/from amy/a.txt"].as_deref(), Some("text of top/shared/a.txt"));
+    assert!(bob.tree(&b).await.contains_key("top/shared/from amy/in/deep.txt"));
+    assert_eq!(dav(&s, CAL, "GET", &at("top/shared/from%20amy/a.txt"), &[], "").await.0, 200, "shared as the folder is");
+    // Both hear of it.
+    let states = async || (bob.call(&b, "FileNode/get", json!({"ids": []})).await["state"].clone(), amy.call(&a, "FileNode/get", json!({"ids": []})).await["state"].clone());
+    let (sb, sa) = states().await;
+    let gone = bob.tree(&b).await["top/shared/from amy/a.txt"]["id"].clone();
+    assert_eq!(go(AMY, "MOVE", at("top/shared/from%20amy/a.txt"), mine("back.txt"), &[]).await, 201);
+    assert_eq!(bob.call(&b, "FileNode/changes", json!({"sinceState": sb})).await["destroyed"], json!([gone]));
+    let made = amy.tree(&a).await["back.txt"]["id"].clone();
+    assert_eq!(amy.call(&a, "FileNode/changes", json!({"sinceState": sa})).await["created"], json!([made]));
+    stored(&s, BOB).await;
+    assert_eq!(orphans(&s).await, 0);
+
+    // The owner takes and gives as well, where the other shares.
+    let gives = acl(&[(BOB, WRITE), (CAL, WRITE)]);
+    assert_eq!(dav(&s, AMY, "ACL", &mine("empty"), &[], &gives).await.0, 200);
+    assert_eq!(go(BOB, "MOVE", at("private"), mine("empty/private"), &[]).await, 201);
+    assert!(!stored(&s, BOB).await.contains_key("files/private"));
+    // Between two others' folders, by someone both share with.
+    assert_eq!(go(CAL, "COPY", at("top/shared/in"), mine("empty/in"), &[]).await, 201);
+    assert_eq!(go(CAL, "MOVE", mine("empty/in"), at("top/shared/in2"), &[]).await, 403);
+    assert_eq!(stored(&s, AMY).await["files/empty/in/deep.txt"].as_deref(), Some("text of top/shared/in/deep.txt"));
+
+    // Turned off, it's as if they were on different servers.
+    let mut v = (*s.state.settings()).clone();
+    v.dav.file_sharing = false;
+    s.state.save_settings(v).await.unwrap();
+    assert_eq!(go(BOB, "COPY", at("top/shared"), mine("empty/x"), &[]).await, 502);
+}
+
+/// What a move between people leaves behind, and what stops it.
+#[tokio::test]
+async fn webdav_moves_between_people_leave_shares_and_locks_behind() {
+    let s = server(true).await;
+    fill(&s).await;
+    let mut set = (*s.state.settings()).clone();
+    set.dav.public_links = true;
+    s.state.save_settings(set).await.unwrap();
+    share(&s, "top/shared", &[(AMY, WRITE)]).await;
+    share(&s, "top/shared/in", &[(CAL, READ)]).await;
+    let mine = |p: &str| format!("/dav/files/{AMY}/{p}");
+    let go = async |method: &str, from: String, to: String, more: &[(&str, &str)]| {
+        let mut h = vec![("destination", to.as_str())];
+        h.extend_from_slice(more);
+        dav(&s, AMY, method, &from, &h, "").await.0
+    };
+    let links = async || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM dav_links").fetch_one(&s.state.db.pool).await.unwrap();
+    let r = s.http.post(format!("http://{}/ocs/v2.php/apps/files_sharing/api/v1/shares", s.web)).basic_auth(BOB, Some(PW)).header("ocs-apirequest", "true");
+    assert_eq!(r.form(&[("path", "/top/shared/in/deep.txt"), ("shareType", "3")]).send().await.unwrap().status(), 200);
+    assert_eq!(links().await, 1);
+    // A role, a link that's followed nowhere, and a file bound outside too.
+    let bob = Client { s: &s, user: BOB };
+    let b = format!("a{}", id_of(&s, BOB).await);
+    let t = bob.tree(&b).await;
+    let dir = t["top/shared/in"]["id"].as_str().unwrap();
+    let v = bob.call(&b, "FileNode/set", json!({"update": {dir: {"role": "documents"}}, "create": {"l": {"@type": "SymLink", "name": "l", "parentId": dir, "target": ["..", "..", "secret.txt"]}}})).await;
+    assert!(v["created"]["l"].is_object() && v["notUpdated"].is_null(), "{v}");
+    let bind = format!("<D:bind xmlns:D=\"DAV:\"><D:segment>alias.txt</D:segment><D:href>{}</D:href></D:bind>", at("top/shared/in/deep.txt"));
+    assert_eq!(dav(&s, BOB, "BIND", &at("private/"), &[], &bind).await.0, 201);
+
+    // Locks hold on both sides, each opened by its token.
+    let lock = "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    let token = |body: &str| body.split("opaquelocktoken:").nth(1).unwrap().split('<').next().unwrap().to_string();
+    let (status, body) = dav(&s, BOB, "LOCK", &at("top/shared/in/deep.txt"), &[], lock).await;
+    assert_eq!(status, 200);
+    let theirs = token(&body);
+    let (status, body) = dav(&s, AMY, "LOCK", &mine("in"), &[], lock).await;
+    assert_eq!(status, 201);
+    let own = token(&body);
+    let both = format!("<{}> (<opaquelocktoken:{theirs}>) <{}> (<opaquelocktoken:{own}>)", at("top/shared/in/deep.txt"), mine("in"));
+    let wrong = format!("<{}> (<opaquelocktoken:{theirs}>)", mine("in"));
+    let one = format!("<{}> (<opaquelocktoken:{own}>)", mine("in"));
+    let before = (stored(&s, BOB).await.len(), stored(&s, AMY).await);
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[]).await, 423);
+    assert_eq!(go("COPY", at("top/shared/in"), mine("in"), &[]).await, 423);
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[("if", &one)]).await, 423);
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[("if", &wrong)]).await, 412);
+    // Amy's quota.
+    let mut p = s.state.db.dav_principal(AMY).await.unwrap().unwrap();
+    p.quota_bytes = 10;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[("if", &both)]).await, 507);
+    assert_eq!((stored(&s, BOB).await.len(), stored(&s, AMY).await), before);
+    p.quota_bytes = 0;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[("if", &both)]).await, 204);
+    let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dav_locks").fetch_one(&s.state.db.pool).await.unwrap();
+    assert_eq!((locks, links().await), (0, 1), "the link follows the file still bound at Bob's");
+    assert_eq!(dav(&s, CAL, "GET", &mine("in/deep.txt"), &[], "").await.0, 403);
+    let amy = Client { s: &s, user: AMY };
+    let t = amy.tree(&format!("a{}", id_of(&s, AMY).await)).await;
+    assert_eq!((&t["in"]["role"], &t["in"]["shareWith"], &t["in/l"]["target"]), (&Value::Null, &Value::Null, &json!(["..", "..", "secret.txt"])));
+    // Bob's other binding is untouched, and another resource now.
+    assert_eq!(stored(&s, AMY).await["files/in/deep.txt"].as_deref(), Some("text of top/shared/in/deep.txt"));
+    assert_eq!(dav(&s, AMY, "PUT", &mine("in/deep.txt"), &[], "Amy's").await.0, 204);
+    assert_eq!(dav(&s, BOB, "GET", &at("private/alias.txt"), &[], "").await, (200, "text of top/shared/in/deep.txt".into()));
+    // Its last binding goes, and the link with it.
+    share(&s, "private", &[(AMY, WRITE)]).await;
+    assert_eq!(go("MOVE", at("private/alias.txt"), mine("alias.txt"), &[]).await, 201);
+    assert_eq!(links().await, 0);
+    assert_eq!(orphans(&s).await, 0);
+
+    // Two at once for the same file: one gets it, and it's nowhere twice.
+    let moves = futures::future::join_all((0..6).map(|i| go("MOVE", at("top/shared/a.txt"), mine(&format!("m{i}")), &[]))).await;
+    assert_eq!(moves.iter().filter(|m| **m == 201).count(), 1, "{moves:?}");
+    assert!(moves.iter().all(|m| matches!(m, 201 | 404 | 409)), "{moves:?}");
+    assert_eq!(stored(&s, AMY).await.keys().filter(|k| k.starts_with("files/m")).count(), 1);
+    assert!(!stored(&s, BOB).await.contains_key("files/top/shared/a.txt"));
 }
