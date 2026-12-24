@@ -1095,6 +1095,8 @@ async fn an_ed25519_key_joins_the_rsa_key() {
     assert_eq!((names(&d, rsa).len(), names(&d, ed25519).len()), (1, 0), "{d}");
     assert_eq!(d["dkim_ed25519_allowed"], true);
     let public = d["dkim_public"].clone();
+    // The form RFC 6376's examples have, which every verifier reads.
+    assert!(d["dns"].to_string().contains("k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEF"), "{}", d["dns"]);
     let d: Value = post("/example.test/dkim?algorithm=ed25519", json!({})).await.json().await.unwrap();
     assert_eq!(d["dkim_public"], public, "the RSA key stays");
     assert_eq!((names(&d, rsa).len(), names(&d, ed25519).len()), (1, 1), "{d}");
@@ -1197,6 +1199,208 @@ fn openpgp_key(user: &str) -> (String, String) {
     let armored = SignedPublicKey::from(params.build().unwrap().generate(&mut rand::rng()).unwrap()).to_armored_string(ArmorOptions::default()).unwrap();
     let (_, fingerprint) = picacho_server::encryption::parse_key(&armored).unwrap();
     (armored, fingerprint)
+}
+
+/// The app saves its filters as one script, made and turned on in one
+/// request (RFC 9661 §2.4), and only over what it showed.
+#[tokio::test]
+async fn filters_are_turned_on_as_they_are_saved() {
+    let s = server().await;
+    let acc = format!("a{}", s.id(BOB).await);
+    let call = async |method: &str, args: Value| -> Value {
+        let mut args = args;
+        args["accountId"] = json!(acc);
+        let body = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:sieve", "urn:ietf:params:jmap:vacationresponse"], "methodCalls": [[method, args, "0"]]});
+        let r: Value = s.http.post(format!("{}/jmap/api", s.base)).basic_auth(BOB, Some(PASSWORD)).json(&body).send().await.unwrap().json().await.unwrap();
+        r["methodResponses"][0][1].clone()
+    };
+    let mut blobs = vec![];
+    for folder in ["One", "Two"] {
+        blobs.push(s.upload(BOB, "application/sieve", format!("require \"fileinto\";\r\nfileinto \"{folder}\";\r\n").as_bytes()).await);
+    }
+    let shown = call("SieveScript/get", json!({"ids": null})).await["state"].clone();
+    let r = call("SieveScript/set", json!({"ifInState": shown, "create": {"s": {"name": "picacho", "blobId": blobs[0]}}, "onSuccessActivateScript": "#s"})).await;
+    let first = r["created"]["s"]["id"].clone();
+    assert!(r["created"]["s"]["isActive"] == true && r["oldState"] == shown && r["newState"] != shown, "{r}");
+    assert_eq!(s.state.db.sieve_active(s.id(BOB).await).await.unwrap().unwrap().name, "picacho");
+    // Another app's change since is told, not undone.
+    let r = call("SieveScript/set", json!({"ifInState": shown, "update": {first.as_str().unwrap(): {"blobId": blobs[1]}}})).await;
+    assert_eq!(r["type"], "stateMismatch", "{r}");
+    // Another script in its place: both are reported.
+    let r = call("SieveScript/set", json!({"create": {"s": {"name": "other", "blobId": blobs[1]}}, "onSuccessActivateScript": "#s"})).await;
+    let second = r["created"]["s"]["id"].clone();
+    assert!(r["created"]["s"]["isActive"] == true && r["updated"] == json!({first.as_str().unwrap(): {"isActive": false}}), "{r}");
+    // Not when something in the request failed, nor for an unknown script.
+    let r = call("SieveScript/set", json!({"destroy": ["S999"], "onSuccessActivateScript": first})).await;
+    assert!(r["notDestroyed"]["S999"].is_object() && r["updated"] == json!({}), "{r}");
+    for unknown in ["#nope", "S999", "nope", ""] {
+        let r = call("SieveScript/set", json!({"onSuccessActivateScript": unknown})).await;
+        assert!(r["updated"] == json!({}) && r["oldState"] == r["newState"], "{r}");
+    }
+    assert_eq!(s.state.db.sieve_active(s.id(BOB).await).await.unwrap().unwrap().name, "other");
+    // Off, then on again.
+    let r = call("SieveScript/set", json!({"onSuccessDeactivateScript": true})).await;
+    assert_eq!(r["updated"], json!({second.as_str().unwrap(): {"isActive": false}}), "{r}");
+    assert!(s.state.db.sieve_active(s.id(BOB).await).await.unwrap().is_none());
+    let r = call("SieveScript/set", json!({"onSuccessDeactivateScript": true, "onSuccessActivateScript": first})).await;
+    assert_eq!(r["updated"], json!({first.as_str().unwrap(): {"isActive": true}}), "{r}");
+
+    // The away reply likewise.
+    let shown = call("VacationResponse/get", json!({"ids": null})).await["state"].clone();
+    let away = json!({"ifInState": shown, "update": {"singleton": {"isEnabled": true, "textBody": "Away"}}});
+    assert!(call("VacationResponse/set", away.clone()).await["updated"].get("singleton").is_some());
+    assert_eq!(call("VacationResponse/set", away).await["type"], "stateMismatch");
+    assert_eq!(call("VacationResponse/changes", json!({"sinceState": shown})).await["type"], "cannotCalculateChanges");
+}
+
+/// The app's filters refuse mail with a reason of several lines. The report
+/// is from the host's address, so the domain signs it.
+#[tokio::test]
+async fn refusals_by_filter_say_why_and_are_signed() {
+    let s = server().await;
+    let mut d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    (d.dkim_private, d.dkim_public) = picacho_server::smtp::delivery::generate_dkim(2048).unwrap();
+    d.dkim_selector = "r".into();
+    s.state.db.update_domain(&d).await.unwrap();
+    let id = s.id(BOB).await;
+    s.state.db.sieve_put(id, "picacho", "require \"reject\";\r\nreject \"Not wanted.\r\nReally.\";\r\n").await.unwrap();
+    s.state.db.sieve_activate(id, Some("picacho")).await.unwrap();
+    s.send(None, "x@elsewhere.test", BOB, &format!("From: x@elsewhere.test\r\nTo: {BOB}\r\nSubject: Buy\r\n\r\nhi")).await;
+    let (to, report) = s.queued().await.remove(0);
+    assert_eq!(to, "x@elsewhere.test");
+    assert!(report.contains("Diagnostic-Code: smtp; 550 5.7.1 Not wanted. Really.\r\n"), "{report}");
+    assert!(report.starts_with("DKIM-Signature: ") && report.contains(" d=example.test;") && report.contains("From: Mail Delivery System <MAILER-DAEMON@mx.example.test>"), "{report}");
+}
+
+/// A filter on the address book, by someone who has never opened their
+/// contacts, matches nobody, and the rest of the script runs.
+#[tokio::test]
+async fn filters_work_before_there_is_an_address_book() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    let script = "require [\"extlists\", \"fileinto\", \"mailbox\"];\r\nif address :list \"from\" \"urn:ietf:params:sieve:addrbook:default\" { discard; }\r\nif header :contains \"subject\" \"bill\" { fileinto :create \"Bills\"; }\r\n";
+    s.state.db.sieve_put(id, "picacho", script).await.unwrap();
+    s.state.db.sieve_activate(id, Some("picacho")).await.unwrap();
+    s.send(None, "x@elsewhere.test", BOB, "From: x@elsewhere.test\r\nSubject: Your bill\r\n\r\nhi").await;
+    assert!(s.newest(BOB, "Bills").await.contains("Your bill"));
+}
+
+/// A contact made, changed and deleted within a second: an app that saw it
+/// in between hears that it's gone.
+#[tokio::test]
+async fn quick_changes_to_a_contact_dont_hide_its_deletion() {
+    let s = server().await;
+    let acc = format!("a{}", s.id(BOB).await);
+    let one = async |method: &str, mut args: Value| -> Value {
+        args["accountId"] = json!(acc);
+        s.jmap(BOB, json!([[method, args, "0"]])).await[0][1].take()
+    };
+    let book = one("AddressBook/get", json!({"ids": null})).await["list"][0]["id"].as_str().unwrap().to_string();
+    let calendar = one("Calendar/get", json!({"ids": null})).await["list"][0]["id"].as_str().unwrap().to_string();
+    for (kind, made) in [
+        ("ContactCard", json!({"@type": "Card", "version": "2.0", "name": {"full": "Cy"}, "addressBookIds": {book: true}})),
+        ("CalendarEvent", json!({"@type": "Event", "title": "Lunch", "start": "2026-12-24T12:00:00", "duration": "PT1H", "calendarIds": {calendar: true}})),
+    ] {
+        let before = one(&format!("{kind}/get"), json!({"ids": []})).await["state"].clone();
+        let r = one(&format!("{kind}/set"), json!({"create": {"c": made}})).await;
+        let id = r["created"]["c"]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+        let seen = r["newState"].clone();
+        let r = one(&format!("{kind}/set"), json!({"update": {&id: {"keywords": {"friend": true}}}})).await;
+        assert!(r["updated"].get(&id).is_some(), "{r}");
+        assert_eq!(one(&format!("{kind}/changes"), json!({"sinceState": seen})).await["updated"], json!([id]));
+        assert_eq!(one(&format!("{kind}/changes"), json!({"sinceState": before})).await["created"], json!([id]));
+        one(&format!("{kind}/set"), json!({"destroy": [id]})).await;
+        assert_eq!(one(&format!("{kind}/changes"), json!({"sinceState": seen})).await["destroyed"], json!([id]));
+        let r = one(&format!("{kind}/changes"), json!({"sinceState": before})).await;
+        assert!(r["created"] == json!([]) && r["destroyed"] == json!([]), "{r}");
+    }
+}
+
+/// Apps read the session again, over a new connection, when an answer's
+/// `sessionState` isn't its `state` (RFC 8620 §3.4): only its own changes
+/// may move it.
+#[tokio::test]
+async fn the_session_state_moves_with_the_session_alone() {
+    let s = server().await;
+    let session = async |user: &str| -> Value { s.http.get(format!("{}/jmap/session", s.base)).basic_auth(user, Some(PASSWORD)).send().await.unwrap().json().await.unwrap() };
+    let answered = async |user: &str, calls: Value| -> Value {
+        let body = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"], "methodCalls": calls});
+        let r: Value = s.http.post(format!("{}/jmap/api", s.base)).basic_auth(user, Some(PASSWORD)).json(&body).send().await.unwrap().json().await.unwrap();
+        r["sessionState"].clone()
+    };
+    let echo = || json!([["Core/echo", {}, "e"]]);
+    let first = session(BOB).await["state"].clone();
+    assert!(first.is_string());
+    // Mail that arrives or changes, and time, don't.
+    s.send(None, "x@elsewhere.test", BOB, "From: x@elsewhere.test\r\nSubject: One\r\n\r\nhi").await;
+    let inbox = s.mailbox(BOB, "inbox").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let made = json!([["Mailbox/set", {"accountId": format!("a{}", s.id(BOB).await), "create": {"n": {"name": "New"}}}, "m"]]);
+    assert_eq!(answered(BOB, made).await, first);
+    assert_eq!(answered(BOB, echo()).await, first);
+    assert_eq!(session(BOB).await["state"], first);
+    // Another's mailbox shared with the sign-in is another account.
+    let alice = format!("a{}", s.id(ALICE).await);
+    let shared = s.mailbox(ALICE, "inbox").await;
+    let patch = |rights: Value| json!([["Mailbox/set", {"accountId": alice, "update": {&shared: {"shareWith": rights}}}, "s"]]);
+    let bob = format!("P{}", s.id(BOB).await);
+    let r = s.jmap(ALICE, patch(json!({&bob: {"mayReadItems": true}}))).await;
+    assert!(r[0][1]["updated"].get(&shared).is_some(), "{r}");
+    let second = answered(BOB, echo()).await;
+    assert_ne!(second, first);
+    let now = session(BOB).await;
+    assert!(now["accounts"].get(&alice).is_some() && now["state"] == second, "{now}");
+    s.jmap(ALICE, patch(Value::Null)).await;
+    assert_eq!(answered(BOB, echo()).await, first);
+    // So do limits the session names.
+    let mut set = (*s.state.settings()).clone();
+    set.limits.max_message_bytes += 1;
+    s.state.save_settings(set).await.unwrap();
+    let third = answered(BOB, echo()).await;
+    assert!(third != first && session(BOB).await["state"] == third && !inbox.is_empty());
+}
+
+/// RFC 8620 §7.1: a StateChange has the types that changed, so mail doesn't
+/// have an app read its calendars and contacts again.
+#[tokio::test]
+async fn pushes_name_the_types_that_changed() {
+    let s = server().await;
+    let acc = format!("a{}", s.id(BOB).await);
+    let listen = async |last: Option<String>| {
+        let mut r = s.http.get(format!("{}/jmap/eventsource?types=*&closeafter=state&ping=0", s.base)).basic_auth(BOB, Some(PASSWORD));
+        if let Some(l) = last {
+            r = r.header("Last-Event-ID", l);
+        }
+        let r = r.send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        r
+    };
+    let read = async |r: reqwest::Response| {
+        let text = tokio::time::timeout(std::time::Duration::from_secs(15), r.text()).await.expect("a push").unwrap();
+        let of = |p: &str| text.lines().find_map(|l| l.strip_prefix(p)).unwrap_or_else(|| panic!("{text}")).to_string();
+        let v: Value = serde_json::from_str(&of("data: ")).unwrap();
+        (v["changed"][&acc].as_object().unwrap().keys().cloned().collect::<Vec<_>>(), of("id: "))
+    };
+    s.jmap(BOB, json!([["Calendar/get", {"accountId": acc, "ids": null}, "c"], ["AddressBook/get", {"accountId": acc, "ids": null}, "a"]])).await;
+    let mail = |subject: &str| format!("From: x@elsewhere.test\r\nSubject: {subject}\r\n\r\nhi");
+    let l = listen(None).await;
+    s.send(None, "x@elsewhere.test", BOB, &mail("One")).await;
+    let (types, id) = read(l).await;
+    assert_eq!(types, ["Email", "EmailDelivery", "Mailbox", "Thread"]);
+    // While away: read, and an event.
+    let inbox = s.mailbox(BOB, "inbox").await;
+    let r = s.jmap(BOB, json!([["Email/query", {"accountId": acc, "filter": {"inMailbox": inbox}}, "q"], ["Calendar/get", {"accountId": acc, "ids": null}, "c"]])).await;
+    let (email, calendar) = (r[0][1]["ids"][0].as_str().unwrap(), r[1][1]["list"][0]["id"].as_str().unwrap());
+    s.jmap(BOB, json!([["Email/set", {"accountId": acc, "update": {email: {"keywords/$seen": true}}}, "s"]])).await;
+    let (types, id) = read(listen(Some(id)).await).await;
+    assert_eq!(types, ["Email", "Mailbox"]);
+    let r = s.jmap(BOB, json!([["CalendarEvent/set", {"accountId": acc, "create": {"e": {"@type": "Event", "title": "Lunch", "start": "2026-12-24T12:00:00", "duration": "PT1H", "calendarIds": {calendar: true}}}}, "e"]])).await;
+    assert!(r[0][1]["created"]["e"].is_object(), "{r}");
+    let (types, _) = read(listen(Some(id)).await).await;
+    assert!(types.contains(&"CalendarEvent".into()) && !types.iter().any(|t| t.starts_with("Email") || t == "Mailbox" || t == "ContactCard"), "{types:?}");
+    // From a state that was never given, every type.
+    let (types, _) = read(listen(Some("999999".into())).await).await;
+    assert!(["Email", "CalendarEvent", "ContactCard", "FileNode"].iter().all(|t| types.contains(&t.to_string())), "{types:?}");
 }
 
 /// A resolver answering TXT queries from `zone`, SERVFAIL for names whose
