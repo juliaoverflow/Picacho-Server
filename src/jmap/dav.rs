@@ -1941,7 +1941,11 @@ async fn principal_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
     let visible = visible_principals(ctx).await?;
     let all: Vec<crate::db::Account> = match visible {
         None => ctx.state.db.list_accounts().await?.into_iter().filter(|a| a.active).collect(),
-        Some(ids) => {
+        Some(mut ids) => {
+            // The session names these as owners, whatever lookups allow.
+            ids.extend(super::shared::shared_accounts(&ctx.state, &ctx.account).await?.into_iter().map(|(o, _)| o.id).filter(|id| *id > 0));
+            ids.sort_unstable();
+            ids.dedup();
             let mut v = vec![ctx.account.clone()];
             for id in ids.into_iter().filter(|i| *i != ctx.account.id) {
                 if let Some(a) = ctx.state.db.get_account(id).await?.filter(|a| a.active) {

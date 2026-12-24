@@ -25,6 +25,8 @@ pub enum Att {
     Rfc822Header,
     Rfc822Text,
     ModSeq,
+    /// OBJECTID+'s bundle of the two below.
+    ObjectId,
     Section {
         peek: bool,
         path: Vec<usize>,
@@ -126,6 +128,7 @@ pub(super) fn parse_att(a: &str) -> Result<Att, String> {
         "MODSEQ" => Att::ModSeq,
         "EMAILID" => Att::EmailId,
         "THREADID" => Att::ThreadId,
+        "OBJECTID" => Att::ObjectId,
         "SAVEDATE" => Att::SaveDate,
         "PREVIEW" => Att::Preview,
         _ if up.starts_with("BINARY") => {

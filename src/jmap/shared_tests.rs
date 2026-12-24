@@ -80,12 +80,17 @@ fn changes_out_of_sight_are_gone_or_unmentioned() {
 #[test]
 fn shared_session_entries_are_not_personal() {
     let owner = ann();
-    let e = session_account(&owner, &view(&[(1, "lr")]), &DavKinds::default(), 1000);
+    let me = Account { id: 9, ..ann() };
+    let e = session_account(&me, &owner, &view(&[(1, "lr")]), &DavKinds::default(), 1000);
     assert_eq!(e["name"], "ann@example.test");
     assert_eq!(e["isPersonal"], false);
     assert_eq!(e["isReadOnly"], true);
     assert_eq!(e["accountCapabilities"][super::super::MAIL]["mayCreateTopLevelMailbox"], false);
-    assert_eq!(e["accountCapabilities"].as_object().unwrap().len(), 1);
+    assert_eq!(e["accountCapabilities"][super::super::PRINCIPALS_OWNER], json!({"accountIdForPrincipal": "a9", "principalId": "P4"}));
+    assert_eq!(e["accountCapabilities"].as_object().unwrap().len(), 2);
+    // A standalone DAV account has no principal to name.
+    let e = session_account(&me, &Account { id: -3, ..ann() }, &view(&[(1, "lr")]), &DavKinds::default(), 1000);
+    assert!(e["accountCapabilities"].get(super::super::PRINCIPALS_OWNER).is_none());
 }
 
 fn ann() -> Account {
@@ -142,13 +147,13 @@ fn session_entries_offer_only_what_is_shared() {
     use crate::dav::share::Access;
     let owner = ann();
     let dav = view(&[]).with_dav(7, [(10, Access::Read)].into_iter().collect());
-    let e = session_account(&owner, &dav, &DavKinds { calendars: true, tasks: false, books: false }, 1000);
+    let e = session_account(&owner, &owner, &dav, &DavKinds { calendars: true, tasks: false, books: false }, 1000);
     let caps = e["accountCapabilities"].as_object().unwrap();
     assert!(caps.contains_key(super::super::CALENDARS) && !caps.contains_key(super::super::MAIL) && !caps.contains_key(super::super::CONTACTS));
     assert_eq!(e["accountCapabilities"][super::super::CALENDARS]["mayCreateCalendar"], false);
     assert_eq!((e["isPersonal"].clone(), e["isReadOnly"].clone()), (json!(false), json!(true)));
     let both = view(&[(1, "lrte")]).with_dav(7, [(10, Access::Read)].into_iter().collect());
-    let e = session_account(&owner, &both, &DavKinds { calendars: false, tasks: true, books: true }, 1000);
+    let e = session_account(&owner, &owner, &both, &DavKinds { calendars: false, tasks: true, books: true }, 1000);
     let caps = e["accountCapabilities"].as_object().unwrap();
     assert!(caps.contains_key(super::super::MAIL) && caps.contains_key(super::super::TASKS) && caps.contains_key(super::super::CONTACTS));
     assert_eq!(e["isReadOnly"], false);

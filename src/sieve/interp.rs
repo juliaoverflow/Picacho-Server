@@ -1,9 +1,12 @@
 //! Sieve interpreter: runs a parsed script against one message and returns
 //! the actions to take. Pure (no I/O): everything the script may look at is
 //! in `Env`.
-use super::parse::{Arg, Command, Script, Test};
+use super::edit::Header;
+use super::parse::{Arg, Command, Known, Script, Test};
+use super::stored::{Seen, DEFAULT_SECONDS, MAX_SECONDS};
 use jiff::tz::{Offset, TimeZone};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -117,10 +120,29 @@ pub struct Env<'a> {
     pub address_book: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     /// Puts calendar data in the account's calendar, where mail arrives.
     pub calendar: Option<CalendarRunner<'a>>,
+    pub annotation: Option<AnnotationReader<'a>>,
+    /// Whether an id was seen before; `None` where no mail is delivered
+    /// (RFC 7352 §3.4).
+    pub seen: Option<SeenReader<'a>>,
 }
+
+/// Reads an annotation of a folder, or of the server.
+pub type AnnotationReader<'a> = &'a dyn Fn(Option<&str>, &str) -> Result<Option<String>, String>;
+
+/// Whether an id was seen before, by its key (`stored::key`).
+pub type SeenReader<'a> = &'a dyn Fn(&str) -> Result<bool, String>;
+
+/// A message's header as a script changed it.
+pub type EditedHeader = Arc<Vec<u8>>;
 
 pub struct Outcome {
     pub actions: Vec<Action>,
+    /// For each action, the header as the script had changed it by then.
+    pub edited: Vec<Option<EditedHeader>>,
+    /// The same for the implicit keep.
+    pub kept: Option<EditedHeader>,
+    /// Ids `duplicate` tests looked at, to note once the mail is delivered.
+    pub seen: Vec<Seen>,
     /// Implicit keep still applies.
     pub keep: bool,
     /// Flags for the implicit keep (imap4flags).
@@ -135,6 +157,13 @@ struct Run<'a, 'e> {
     matches: Vec<String>,
     flags: BTreeSet<String>,
     actions: Vec<Action>,
+    edited: Vec<Option<EditedHeader>>,
+    /// The header fields as the script has changed them.
+    headers: Vec<(String, String)>,
+    header: Option<Header>,
+    /// `header` as last given to an action, until it changes again.
+    snapshot: Option<EditedHeader>,
+    seen: Vec<Seen>,
     cancel_keep: bool,
     stopped: bool,
     steps: usize,
@@ -191,6 +220,14 @@ fn header_params(v: &str) -> Vec<(String, String)> {
     crate::mime::parse_disposition(v.as_bytes()).map(|(_, p)| p).unwrap_or_default()
 }
 
+/// `duplicate`'s tags that take a value.
+pub(super) const DUPLICATE_TAGS: &[&str] = &["handle", "header", "uniqueid", "seconds"];
+
+/// RFC 5322 §2.2: printable ASCII but the colon.
+pub(super) fn is_field_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+}
+
 const MAX_STEPS: usize = 100_000;
 const MAX_ACTIONS: usize = 64;
 /// Addresses `redirect :list` sends to.
@@ -204,6 +241,11 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         matches: vec![],
         flags: env.initial_flags.iter().cloned().collect(),
         actions: vec![],
+        edited: vec![],
+        headers: env.headers.clone(),
+        header: None,
+        snapshot: None,
+        seen: vec![],
         cancel_keep: false,
         stopped: false,
         steps: 0,
@@ -211,7 +253,7 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         depth: 0,
         returned: false,
         calendar_done: false,
-        parts: if script.requires.iter().any(|r| r == "mime" || r == "foreverypart") { mime_parts(env.raw) } else { vec![] },
+        parts: if script.uses("mime") || script.uses("foreverypart") { mime_parts(env.raw) } else { vec![] },
         cur: None,
         loops: vec![],
         breaking: None,
@@ -220,11 +262,17 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
     if let Err(e) = r.block(&script.commands) {
         errors.push(e);
         // RFC 5228 2.10.6: on a runtime error, fall back to implicit keep.
-        r.actions.retain(|a| !matches!(a, Action::Discard));
+        (r.actions, r.edited) = r.actions.into_iter().zip(r.edited).filter(|(a, _)| !matches!(a, Action::Discard)).unzip();
         r.cancel_keep = false;
+        // RFC 5293 §7: that keep has the original header; RFC 7352 §3: and
+        // the message isn't noted as seen.
+        r.header = None;
+        r.snapshot = None;
+        r.seen.clear();
     }
     let flags: Vec<String> = r.flags.iter().cloned().collect();
-    Outcome { actions: r.actions, keep: !r.cancel_keep, flags, errors }
+    let kept = r.edited_header();
+    Outcome { actions: r.actions, edited: r.edited, kept, seen: r.seen, keep: !r.cancel_keep, flags, errors }
 }
 
 // ------------------------------------------------------------------ helpers
@@ -248,18 +296,18 @@ enum MatchType {
     List,
 }
 
-struct Opts {
+pub(super) struct Opts {
     comparator: Comparator,
     mtype: MatchType,
     part: String,
-    positional: Vec<Arg>,
+    pub(super) positional: Vec<Arg>,
     tags: Vec<String>,
-    tag_values: HashMap<String, Arg>,
+    pub(super) tag_values: HashMap<String, Arg>,
 }
 
 /// Split tagged arguments from positional ones. `with_value` lists tags
 /// followed by an argument.
-fn opts(args: &[Arg], with_value: &[&str]) -> Opts {
+pub(super) fn opts(args: &[Arg], with_value: &[&str]) -> Opts {
     let mut o = Opts { comparator: Comparator::CaseMap, mtype: MatchType::Is, part: "all".into(), positional: vec![], tags: vec![], tag_values: HashMap::new() };
     let mut i = 0;
     while i < args.len() {
@@ -598,7 +646,7 @@ impl Run<'_, '_> {
 
     fn header_values(&self, names: &[String]) -> Vec<String> {
         let names: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
-        self.env.headers.iter().filter(|(n, _)| names.contains(n)).map(|(_, v)| v.clone()).collect()
+        self.headers.iter().filter(|(n, _)| names.contains(n)).map(|(_, v)| v.clone()).collect()
     }
 
     /// Header values for header/address/exists, honouring RFC 5703's
@@ -653,6 +701,9 @@ impl Run<'_, '_> {
         self.steps += 1;
         if self.steps > MAX_STEPS {
             return Err("script ran too long".into());
+        }
+        if self.has("ihave") {
+            self.check(|known| super::parse::check_test(known, t))?;
         }
         let mut caps = vec![];
         let r = match t.name.as_str() {
@@ -837,12 +888,101 @@ impl Run<'_, '_> {
                     None => false,
                 }
             }
+            "ihave" => {
+                let named = t.args.first().and_then(|a| a.strings()).unwrap_or_default();
+                let all = named.iter().all(|e| self.available(e));
+                if all {
+                    self.requires.extend(named);
+                }
+                all
+            }
+            "duplicate" => self.duplicate(&opts(&t.args, DUPLICATE_TAGS))?,
+            "metadata" | "servermetadata" => {
+                let o = opts(&t.args, &[]);
+                let (folder, rest) = match t.name.as_str() {
+                    "metadata" => (Some(self.str1(o.positional.first())), o.positional.get(1..).unwrap_or_default()),
+                    _ => (None, &o.positional[..]),
+                };
+                match self.annotation(folder.as_deref(), &self.str1(rest.first()))? {
+                    Some(v) => match_any(&o, &[v], &self.strs(rest.get(1)), &mut caps),
+                    None => false,
+                }
+            }
+            "metadataexists" | "servermetadataexists" => {
+                let (folder, names) = match t.name.as_str() {
+                    "metadataexists" => (Some(self.str1(t.args.first())), self.strs(t.args.get(1))),
+                    _ => (None, self.strs(t.args.first())),
+                };
+                let mut all = true;
+                for n in names {
+                    all = all && self.annotation(folder.as_deref(), &n)?.is_some();
+                }
+                all
+            }
             other => return Err(format!("unknown test {other}")),
         };
         if r {
             self.set_matches(caps);
         }
         Ok(r)
+    }
+
+    /// Once `ihave` may turn extensions on, what's used is checked as it runs
+    /// (RFC 5463 §4).
+    fn check(&self, f: impl Fn(&Known) -> Result<(), super::parse::Error>) -> Result<(), String> {
+        f(&Known { has: &|ext| self.has(ext), foreign: false }).map_err(|e| e.to_string())
+    }
+
+    fn available(&self, ext: &str) -> bool {
+        self.has(ext)
+            || (super::parse::EXTENSIONS.contains(&ext) && !super::parse::NOT_BY_IHAVE.contains(&ext) && (ext != "duplicate" || self.env.seen.is_some()))
+    }
+
+    fn annotation(&self, folder: Option<&str>, entry: &str) -> Result<Option<String>, String> {
+        self.env.annotation.map_or(Ok(None), |read| read(folder, entry))
+    }
+
+    /// RFC 7352.
+    fn duplicate(&mut self, o: &Opts) -> Result<bool, String> {
+        let Some(seen) = self.env.seen else { return Err("duplicate is for mail being delivered".into()) };
+        let text = |k: &str| o.tag_values.get(k).map(|a| self.str1(Some(a)));
+        let id = match text("uniqueid") {
+            Some(id) => Some(id),
+            None => {
+                let name = text("header").unwrap_or_else(|| "message-id".into());
+                self.header_values(&[name]).first().map(|v| v.trim().to_string())
+            }
+        };
+        let seconds = match o.tag_values.get("seconds") {
+            Some(Arg::Num(n)) => (*n).min(MAX_SECONDS as u64) as i64,
+            _ => DEFAULT_SECONDS,
+        };
+        let Some(id) = id.filter(|_| seconds > 0) else { return Ok(false) };
+        let key = super::stored::key(text("handle").as_deref(), &id);
+        let found = seen(&key)?;
+        self.seen.retain(|s| s.key != key);
+        self.seen.push(Seen { key, seconds, last: o.tags.iter().any(|t| t == "last") });
+        Ok(found)
+    }
+
+    /// Changes the header, and what tests read of it from here on (RFC 5293
+    /// §7).
+    fn edit(&mut self, change: impl FnOnce(&mut Header) -> Result<(), String>) -> Result<(), String> {
+        let raw = self.env.raw;
+        change(self.header.get_or_insert_with(|| Header::of(raw)))?;
+        self.snapshot = None;
+        let mut bytes = self.header.as_ref().map(Header::bytes).unwrap_or_default();
+        bytes.extend_from_slice(b"\r\n");
+        self.headers = super::deliver::headers(&bytes);
+        if let Some(top) = self.parts.first_mut() {
+            top.headers = self.headers.clone();
+        }
+        Ok(())
+    }
+
+    fn edited_header(&mut self) -> Option<EditedHeader> {
+        let header = self.header.as_ref()?;
+        Some(self.snapshot.get_or_insert_with(|| Arc::new(header.bytes())).clone())
     }
 
     /// `match_any`, or for `:list` whether a value is in one of the lists.
@@ -890,6 +1030,8 @@ impl Run<'_, '_> {
         }
         if !self.actions.contains(&a) {
             self.actions.push(a);
+            let edited = self.edited_header();
+            self.edited.push(edited);
         }
         Ok(())
     }
@@ -909,8 +1051,28 @@ impl Run<'_, '_> {
             if self.steps > MAX_STEPS {
                 return Err("script ran too long".into());
             }
+            if self.has("ihave") {
+                self.check(|known| super::parse::check_command(known, c))?;
+            }
             match c.name.as_str() {
                 "require" => {}
+                "error" => return Err(self.str1(c.args.first())),
+                "addheader" => {
+                    let o = opts(&c.args, &[]);
+                    let (name, value) = (self.str1(o.positional.first()), self.str1(o.positional.get(1)));
+                    self.edit(|h| h.add(&name, &value, o.tags.iter().any(|t| t == "last")))?;
+                }
+                "deleteheader" => {
+                    let o = opts(&c.args, &["index"]);
+                    let name = self.str1(o.positional.first());
+                    let values = o.positional.get(1).map(|v| self.strs(Some(v)));
+                    let index = match o.tag_values.get("index") {
+                        Some(Arg::Num(n)) => Some(*n as usize),
+                        _ => None,
+                    };
+                    let matches = |v: &str| values.as_ref().is_none_or(|keys| match_any(&o, &[v.to_string()], keys, &mut vec![]));
+                    self.edit(|h| h.delete(&name, index, o.tags.iter().any(|t| t == "last"), matches))?;
+                }
                 "if" => {
                     let ok = self.test(&c.tests[0])?;
                     if ok {
@@ -1271,6 +1433,8 @@ mod tests {
             mailbox_ids: vec![("m7".into(), "Entw&APw-rfe".into())],
             address_book: Some(std::sync::Arc::new(["alice@example.com".to_string()].into_iter().collect())),
             calendar: None,
+            annotation: None,
+            seen: Some(&|_| Ok(false)),
         }
     }
 
@@ -1436,3 +1600,7 @@ mod date_tests {
         assert_eq!(date_part(&far, "std11").as_deref(), Some("Thu, 30 Dec 9999 22:00:00 +0000"));
     }
 }
+
+#[cfg(test)]
+#[path = "interp_ext_tests.rs"]
+mod ext_tests;

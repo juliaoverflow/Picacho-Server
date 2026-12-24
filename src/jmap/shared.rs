@@ -516,8 +516,13 @@ pub async fn blob_bytes(state: &State, owner: &Account, view: &SharedView, reach
     Ok(None)
 }
 
+/// RFC 9670 §1.5.2: `owner`'s principal, as `me` reads it.
+pub fn owner_capability(me: &Account, owner: &Account) -> Value {
+    json!({"accountIdForPrincipal": super::account_id(me), "principalId": format!("P{}", owner.id)})
+}
+
 /// A shared account's session entry.
-pub fn session_account(owner: &Account, view: &SharedView, kinds: &DavKinds, max_upload: i64) -> Value {
+pub fn session_account(me: &Account, owner: &Account, view: &SharedView, kinds: &DavKinds, max_upload: i64) -> Value {
     let mut caps = Map::new();
     if view.has_mail() {
         caps.insert(
@@ -543,6 +548,10 @@ pub fn session_account(owner: &Account, view: &SharedView, kinds: &DavKinds, max
     }
     if kinds.books {
         caps.insert(super::CONTACTS.into(), json!({"maxAddressBooksPerCard": 1, "mayCreateAddressBook": false}));
+    }
+    // A standalone DAV account (negative id) has no principal here.
+    if owner.id > 0 {
+        caps.insert(super::PRINCIPALS_OWNER.into(), owner_capability(me, owner));
     }
     json!({
         "name": owner.email,

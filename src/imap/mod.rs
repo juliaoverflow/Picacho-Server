@@ -3,7 +3,7 @@
 //! ENABLE, CONDSTORE, QRESYNC, ESEARCH, ESORT, CONTEXT=SEARCH, CONTEXT=SORT,
 //! SORT, SORT=DISPLAY, THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, THREAD=REFS,
 //! BINARY, CONVERT, MULTIAPPEND, CATENATE, LIST-EXTENDED, LIST-STATUS, QUOTA,
-//! WITHIN, STATUS=SIZE, OBJECTID, SAVEDATE, PREVIEW, APPENDLIMIT, REPLACE,
+//! QUOTASET (for administrators), WITHIN, STATUS=SIZE, OBJECTID, OBJECTID+, SAVEDATE, PREVIEW, APPENDLIMIT, REPLACE,
 //! SEARCHRES, UTF8=ACCEPT, UIDONLY, UIDBATCHES, PARTIAL, NOTIFY, URLAUTH, and
 //! IMAP4rev2 (RFC 9051) once ENABLEd; also
 //! MESSAGELIMIT/SAVELIMIT, UNAUTHENTICATE, LANGUAGE and I18NLEVEL=2,
@@ -17,6 +17,8 @@ pub mod context;
 pub mod convert;
 pub mod imapsieve;
 pub mod lang;
+mod objectid;
+mod quota;
 pub mod fetch;
 pub mod proto;
 pub mod search;
@@ -203,6 +205,8 @@ struct Session {
     utf8: bool,
     /// UIDONLY (RFC 9586): messages are named by UID alone.
     uidonly: bool,
+    /// OBJECTID+ (objectid.rs): ids come bundled, with their account's.
+    objectid_plus: bool,
     /// NOTIFY (RFC 5465): what to report about mailboxes other than the selected one.
     notify: Option<notify::Watch>,
     /// Changes to any mailbox, while NOTIFY is set.
@@ -241,6 +245,7 @@ pub async fn handle(state: State, stream: Stream, peer: SocketAddr) {
         rev2: false,
         utf8: false,
         uidonly: false,
+        objectid_plus: false,
         notify: None,
         notify_rx: None,
         za: None,
@@ -291,7 +296,7 @@ impl Session {
             "IMAP4rev1 IMAP4rev2 SASL-IR LITERAL+ ID ENABLE IDLE NAMESPACE UNSELECT CHILDREN UIDPLUS MOVE SPECIAL-USE CREATE-SPECIAL-USE \
              CONDSTORE QRESYNC ESEARCH ESORT CONTEXT=SEARCH CONTEXT=SORT SORT SORT=DISPLAY THREAD=ORDEREDSUBJECT THREAD=REFERENCES THREAD=REFS BINARY CONVERT MULTIAPPEND \
              CATENATE LIST-EXTENDED LIST-STATUS QUOTA QUOTA=RES-STORAGE QUOTA=RES-DELETED-STORAGE QUOTA=RES-MESSAGE WITHIN STATUS=SIZE ACL RIGHTS=texk METADATA \
-             OBJECTID SAVEDATE PREVIEW REPLACE SEARCHRES UTF8=ACCEPT UIDONLY UIDBATCHES PARTIAL NOTIFY URLAUTH LIST-MYRIGHTS \
+             OBJECTID OBJECTID+ SAVEDATE PREVIEW REPLACE SEARCHRES UTF8=ACCEPT UIDONLY UIDBATCHES PARTIAL NOTIFY URLAUTH LIST-MYRIGHTS \
              METADATA-SERVER MULTISEARCH SEARCH=FUZZY JMAPACCESS INPROGRESS UNAUTHENTICATE LANGUAGE I18NLEVEL=2 \
              LIST-METADATA FILTERS ANNOTATE-EXPERIMENT-1 URLAUTH=BINARY LOGIN-REFERRALS MAILBOX-REFERRALS",
         );
@@ -308,6 +313,9 @@ impl Session {
         }
         if self.state.settings().imap.snooze {
             c.push_str(" SNOOZE");
+        }
+        if self.may_set_quota() {
+            c.push_str(" QUOTASET");
         }
         if !self.compressed {
             c.push_str(" COMPRESS=DEFLATE");
@@ -459,7 +467,7 @@ impl Session {
         }
         if self.access == crate::auth::Access::Read {
             let sub = args.first().and_then(|a| a.as_atom()).map(|a| a.to_ascii_uppercase()).unwrap_or_default();
-            let writes = matches!(name, "APPEND" | "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE" | "STORE" | "EXPUNGE" | "COPY" | "MOVE" | "REPLACE" | "SNOOZE")
+            let writes = matches!(name, "APPEND" | "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE" | "STORE" | "EXPUNGE" | "COPY" | "MOVE" | "REPLACE" | "SNOOZE" | "SETQUOTA")
                 || (name == "UID" && matches!(sub.as_str(), "STORE" | "EXPUNGE" | "COPY" | "MOVE" | "REPLACE" | "SNOOZE"));
             if writes {
                 return Ok(Resp::No("[NOPERM] This sign-in has read-only access.".into()));
@@ -528,6 +536,10 @@ impl Session {
                         Some("UIDONLY") if self.sel.is_none() => {
                             self.uidonly = true;
                             en.push("UIDONLY");
+                        }
+                        Some("OBJECTID+") => {
+                            self.objectid_plus = true;
+                            en.push("OBJECTID+");
                         }
                         _ => {}
                     }
@@ -1029,6 +1041,7 @@ impl Session {
         self.rev2 = false;
         self.utf8 = false;
         self.uidonly = false;
+        self.objectid_plus = false;
         self.notify = None;
         self.notify_rx = None;
         self.comparator = None;
@@ -1207,6 +1220,7 @@ impl Session {
             return Ok(Resp::Bad("Invalid mailbox name.".into()));
         };
         let mut qr: Option<(i64, i64, Option<SeqSet>)> = None;
+        let mut by_id = None;
         match args.get(1) {
             None => {}
             Some(Arg::List(params)) => {
@@ -1229,6 +1243,16 @@ impl Session {
                             let known = q.get(2).and_then(|a| a.as_atom()).and_then(SeqSet::parse);
                             qr = Some((v, m, known));
                         }
+                        Some("OBJECTID") => {
+                            self.activate_objectid();
+                            if let Some(Arg::List(pairs)) = params.get(i + 1) {
+                                i += 1;
+                                let Some(wanted) = objectid::Wanted::parse(pairs) else {
+                                    return Ok(Resp::Bad("Invalid OBJECTID parameters.".into()));
+                                };
+                                by_id = self.mailbox_by_objectid(&wanted).await?;
+                            }
+                        }
                         _ => return Ok(Resp::Bad("Unknown SELECT parameter.".into())),
                     }
                     i += 1;
@@ -1236,7 +1260,11 @@ impl Session {
             }
             Some(_) => return Ok(Resp::Bad("Invalid SELECT parameters.".into())),
         }
-        let Some((mb, rights)) = self.resolve_mb(&name).await? else {
+        let found = match by_id {
+            Some(found) => Some(found),
+            None => self.resolve_mb(&name).await?,
+        };
+        let Some((mb, rights)) = found else {
             if let Some(url) = self.referral_for(&name).await? {
                 return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
             }
@@ -1270,6 +1298,9 @@ impl Session {
             // RFC 9051 6.3.2: the selected mailbox's LIST line, no RECENT or UNSEEN.
             let mut l = String::from("* LIST () \"/\" ");
             self.name_out(&mut l, &mb.name);
+            if self.objectid_plus {
+                l.push_str(&format!(" ({})", objectid::list_item(Some((mb.id, mb.account_id)))));
+            }
             self.conn.push(&format!("* {} EXISTS\r\n{l}\r\n", view.len()));
         } else {
             self.conn.push(&format!("* {} EXISTS\r\n* {} RECENT\r\n", view.len(), recent.len()));
@@ -1280,7 +1311,8 @@ impl Session {
         self.conn.push(&format!("* OK [UIDVALIDITY {}] UIDs valid\r\n", mb.uidvalidity));
         self.conn.push(&format!("* OK [UIDNEXT {}] Predicted next UID\r\n", mb.uidnext));
         self.conn.push(&format!("* OK [HIGHESTMODSEQ {modseq}] Highest\r\n"));
-        self.conn.push(&format!("* OK [MAILBOXID (m{})] Ok\r\n", mb.id));
+        let code = self.mailbox_code(mb.id, mb.account_id);
+        self.conn.push(&format!("* OK [{code}] Ok\r\n"));
         let (validity, uidnext) = (mb.uidvalidity, mb.uidnext);
         let mb_id = mb.id;
         self.sel = Some(Selected { mb, read_only, view, modseq, rx, recent, keywords, rights, contexts: vec![], batches: Default::default(), converted: Default::default() });
@@ -1350,7 +1382,7 @@ impl Session {
         if let Some(Arg::List(opts)) = args.get(1) {
             if opts.first().and_then(|a| a.as_atom()).is_some_and(|a| a.eq_ignore_ascii_case("USE")) {
                 if let Some(Arg::List(uses)) = opts.get(1) {
-                    const ALLOWED: [&str; 8] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Sent", "\\Snoozed", "\\Trash"];
+                    const ALLOWED: [&str; 9] = ["\\All", "\\Archive", "\\Drafts", "\\Flagged", "\\Junk", "\\Memos", "\\Sent", "\\Snoozed", "\\Trash"];
                     for u in uses {
                         let u = u.as_atom().unwrap_or("");
                         match ALLOWED.iter().find(|a| a.eq_ignore_ascii_case(u)) {
@@ -1376,7 +1408,7 @@ impl Session {
             }
         }
         let id = self.state.db.create_mailbox(acc, &name, &special).await?;
-        Ok(Resp::Ok(format!("[MAILBOXID (m{id})] Create completed.")))
+        Ok(Resp::Ok(format!("[{}] Create completed.", self.mailbox_code(id, acc))))
     }
 
     async fn delete(&mut self, args: &[Arg]) -> anyhow::Result<Resp> {
@@ -1428,9 +1460,11 @@ impl Session {
                 self.state.db.create_mailbox(acc, &parent, "").await?;
             }
         }
+        let mut renamed = src.id;
         if from == "INBOX" {
             // Moving INBOX moves its messages and leaves INBOX empty.
             let dst = self.state.db.create_mailbox(acc, &to, "").await?;
+            renamed = dst;
             let uids: Vec<i64> = self.state.db.view(src.id).await?.iter().map(|r| r.uid).collect();
             self.state.db.copy_messages(src.id, &uids, dst).await?;
             // Zero-access, Open mode: resealed to the new mailbox's key.
@@ -1441,6 +1475,9 @@ impl Session {
         } else {
             self.state.db.rename_mailbox(acc, &from, &to, DELIM).await?;
             self.state.hub.notify(src.id);
+        }
+        if self.objectid_plus {
+            return Ok(Resp::Ok(format!("[{}] Rename completed.", self.mailbox_code(renamed, acc))));
         }
         Ok(Resp::Ok("Rename completed.".into()))
     }
@@ -1499,6 +1536,7 @@ impl Session {
         let (mut ret_subscribed, mut ret_children, mut ret_status) = (false, false, None::<Vec<String>>);
         // RFC 8440 MYRIGHTS and RFC 9590 METADATA (entries, MAXSIZE).
         let mut ret_myrights = false;
+        let mut ret_objectid = false;
         let mut ret_metadata: Option<(Vec<String>, Option<usize>)> = None;
         if let Some(a) = args.get(i) {
             if lsub || !a.as_atom().is_some_and(|x| x.eq_ignore_ascii_case("RETURN")) {
@@ -1517,10 +1555,18 @@ impl Session {
                         let Some(Arg::List(items)) = opts.get(j + 1) else {
                             return Ok(Resp::Bad("STATUS needs items.".into()));
                         };
-                        ret_status = Some(items.iter().filter_map(|x| x.as_atom().map(|s| s.to_ascii_uppercase())).collect());
+                        let items: Vec<String> = items.iter().filter_map(|x| x.as_atom().map(|s| s.to_ascii_uppercase())).collect();
+                        if items.iter().any(|i| i == "OBJECTID") {
+                            self.activate_objectid();
+                        }
+                        ret_status = Some(items);
                         j += 1;
                     }
                     Some("MYRIGHTS") => ret_myrights = true,
+                    Some("OBJECTID") => {
+                        self.activate_objectid();
+                        ret_objectid = true;
+                    }
                     Some("METADATA") => {
                         let entries: Vec<String> = match opts.get(j + 1) {
                             Some(Arg::List(l)) => l.iter().filter_map(|a| a.string()).collect(),
@@ -1683,8 +1729,15 @@ impl Session {
             }
             let mut line = format!("* {cmd} ({}) \"/\" ", attrs.join(" "));
             self.name_out(&mut line, &n);
+            let mut extended: Vec<String> = vec![];
             if childinfo {
-                line.push_str(" (\"CHILDINFO\" (\"SUBSCRIBED\"))");
+                extended.push("\"CHILDINFO\" (\"SUBSCRIBED\")".into());
+            }
+            if ret_objectid {
+                extended.push(objectid::list_item(mb.filter(|m| m.id > 0).map(|m| (m.id, m.account_id))));
+            }
+            if !extended.is_empty() {
+                line.push_str(&format!(" ({})", extended.join(" ")));
             }
             line.push_str("\r\n");
             lines.push((line, mb.filter(|m| m.id > 0).map(|m| (m.id, m.name.clone())), mb.filter(|m| m.id > 0).map(|m| m.account_id)));
@@ -1757,13 +1810,16 @@ impl Session {
         let Some(Arg::List(items)) = args.get(1) else {
             return Ok(Resp::Bad("STATUS expects a list of items.".into()));
         };
+        let items: Vec<String> = items.iter().map(|i| i.as_atom().unwrap_or("").to_ascii_uppercase()).collect();
+        if items.iter().any(|i| i == "OBJECTID") {
+            self.activate_objectid();
+        }
         let Some((mb, _)) = self.resolve_mb(&name).await? else {
             if let Some(url) = self.referral_for(&name).await? {
                 return Ok(Resp::No(format!("[REFERRAL {url}] This mailbox is on another server.")));
             }
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
         };
-        let items: Vec<String> = items.iter().map(|i| i.as_atom().unwrap_or("").to_ascii_uppercase()).collect();
         match self.status_line(&mb, &items).await? {
             Ok(l) => {
                 self.conn.push(&l);
@@ -1796,6 +1852,10 @@ impl Session {
                 }
                 "MAILBOXID" => {
                     out.push(format!("MAILBOXID (m{})", mb.id));
+                    continue;
+                }
+                "OBJECTID" => {
+                    out.push(objectid::mailbox(mb.id, mb.account_id));
                     continue;
                 }
                 "APPENDLIMIT" => self.state.settings().limits.max_message_bytes as i64,
@@ -1848,7 +1908,7 @@ impl Session {
                 self.conn.push(&line);
                 Ok(Resp::Ok("Getquota completed.".into()))
             }
-            _ => Ok(Resp::No("[NOPERM] Quotas are set by the administrator.".into())),
+            _ => self.set_quota(acc, args).await,
         }
     }
 
@@ -3048,6 +3108,9 @@ impl Session {
         if changed_since.is_some() || atts.contains(&Att::ModSeq) {
             self.enable_condstore();
         }
+        if atts.contains(&Att::ObjectId) {
+            self.activate_objectid();
+        }
         if self.uidonly {
             // UIDFETCH names the message by UID already (RFC 9586 3.3).
             atts.retain(|a| *a != Att::Uid);
@@ -3170,6 +3233,7 @@ impl Session {
                     Att::BodyStructure => push(&mut buf, format!("BODYSTRUCTURE {}", row.bodystructure)),
                     Att::ModSeq => push(&mut buf, format!("MODSEQ ({emodseq})")),
                     Att::EmailId => push(&mut buf, format!("EMAILID (e{})", row.id)),
+                    Att::ObjectId => push(&mut buf, format!("OBJECTID (EMAILID e{} THREADID t{})", row.id, row.thread_id)),
                     Att::ThreadId => push(&mut buf, format!("THREADID (t{})", row.thread_id)),
                     Att::SaveDate => {
                         let t = if row.saved_at > 0 { row.saved_at } else { row.internal_date };

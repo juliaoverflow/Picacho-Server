@@ -201,6 +201,9 @@ pub fn spawn_maintenance(state: State) {
                         tracing::warn!("orphan sweep: {e:#}");
                     }
                     crate::dav::links::prune(&state).await;
+                    if let Err(e) = state.db.sieve_prune_seen().await {
+                        tracing::warn!("sieve duplicates: {e:#}");
+                    }
                     let _g = state.db.wl().await;
                     let _ = sqlx::query("DELETE FROM mta_sts_cache WHERE expires_at < $1").bind(now() - 86400).execute(&state.db.pool).await;
                     let _ = sqlx::query("DELETE FROM dav_locks WHERE expires_at < $1").bind(now()).execute(&state.db.pool).await;

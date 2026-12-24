@@ -1642,7 +1642,11 @@ async fn dav_sharing_acl_and_discovery() {
     let (st, _) = http(&s, amy, "PUT", &format!("/dav/calendars/{bob}/default/e2.ics"), "", "text/calendar", &EVENT.replace("UID:e1", "UID:e2")).await;
     assert_eq!(st, 201);
     let (st, _) = http(&s, amy, "DELETE", &format!("/dav/calendars/{bob}/default/"), "", "", "").await;
-    assert_eq!(st, 403, "the calendar itself isn't hers to delete");
+    assert_eq!(st, 204);
+    let (st, b) = http(&s, bob, "GET", &format!("/dav/calendars/{bob}/default/e2.ics"), "", "", "").await;
+    assert!(st == 200 && b.contains("UID:e2"), "deleting what's shared with her is leaving it: {st}");
+    assert_eq!(http(&s, amy, "GET", &format!("/dav/calendars/{bob}/default/e1.ics"), "", "", "").await.0, 403);
+    http(&s, bob, "ACL", &format!("/dav/calendars/{bob}/default/"), "", "application/xml", &acl).await;
     // Bob is told (CalendarEventNotification).
     let (bobj, _) = Jmap::new(&s, bob).await;
     let n = bobj.one("CalendarEventNotification/get", json!({})).await;

@@ -11,6 +11,9 @@ pub enum Res {
     Principal(Principal),
     /// One of a principal's delegate groups (proxy.rs).
     Proxy(Principal, bool),
+    /// The signed-in principal's invitations (invites.rs), and one of them.
+    Notifications,
+    Notification(invites::Invite),
     SectionRoot(String),
     Node(Node),
 }
@@ -22,12 +25,14 @@ impl Res {
             Res::Principals => "/dav/principals/".into(),
             Res::Principal(p) => href_principal(&p.username),
             Res::Proxy(p, writes) => proxy::href_group(&p.username, *writes),
+            Res::Notifications => invites::href_notifications(user),
+            Res::Notification(i) => invites::href_notification(user, i.id),
             Res::SectionRoot(s) => format!("/dav/{s}/"),
             Res::Node(n) => href_node(user, &n.path, n.collection),
         }
     }
     fn is_collection(&self) -> bool {
-        !matches!(self, Res::Node(n) if !n.collection)
+        !matches!(self, Res::Node(n) if !n.collection) && !matches!(self, Res::Notification(_))
     }
 }
 
@@ -147,7 +152,7 @@ pub fn calendar_timezone(id: &str) -> Option<String> {
 
 fn protected(ns: &str, name: &str) -> bool {
     LIVE.iter().any(|(n, x)| *n == ns && *x == name && name != "displayname")
-        || matches!((ns, name), (CALDAV, "supported-calendar-component-set") | (CALDAV, "supported-calendar-data") | (CALDAV, "max-resource-size") | (CARDDAV, "supported-address-data") | (CARDDAV, "max-resource-size") | (CALDAV, "calendar-home-set") | (CARDDAV, "addressbook-home-set") | (DAV, "principal-URL") | (CALDAV, "schedule-outbox-URL") | (CALDAV, "schedule-inbox-URL") | (CALDAV, "max-attachment-size") | (CALDAV, "max-attachments-per-resource") | (CALDAV, "min-date-time") | (CALDAV, "max-date-time") | (CALDAV, "max-instances") | (CALDAV, "max-attendees-per-instance"))
+        || matches!((ns, name), (CALDAV, "supported-calendar-component-set") | (CALDAV, "supported-calendar-data") | (CALDAV, "max-resource-size") | (CARDDAV, "supported-address-data") | (CARDDAV, "max-resource-size") | (CALDAV, "calendar-home-set") | (CARDDAV, "addressbook-home-set") | (DAV, "principal-URL") | (DAV, "invite") | (DAV, "share-access") | (DAV, "share-resource-uri") | (DAV, "notification-URL") | (DAV, "notificationtype") | (DAV, "ordering-type") | (CARDDAV, "directory-gateway") | (CALDAV, "schedule-outbox-URL") | (CALDAV, "schedule-inbox-URL") | (CALDAV, "max-attachment-size") | (CALDAV, "max-attachments-per-resource") | (CALDAV, "min-date-time") | (CALDAV, "max-date-time") | (CALDAV, "max-instances") | (CALDAV, "max-attendees-per-instance"))
 }
 
 fn dead_key(ns: &str, name: &str) -> String {
@@ -271,7 +276,15 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 }
                 Res::Node(n) if n.is_calendar() => w.empty(CALDAV, "calendar"),
                 Res::Node(n) if n.kind == "schedule-inbox" => w.empty(CALDAV, "schedule-inbox"),
-                Res::Node(n) if n.is_addressbook() => w.empty(CARDDAV, "addressbook"),
+                Res::Node(n) if n.is_addressbook() => {
+                    w.empty(CARDDAV, "addressbook");
+                    // draft-daboo-carddav-directory-gateway: too large to
+                    // read whole, apps search it.
+                    if directory::is_virtual(n) && st.settings().directory.search_only {
+                        w.empty(CARDDAV, "directory");
+                    }
+                }
+                Res::Notifications => w.empty(DAV, "notifications"),
                 _ => {}
             }
             w.close(DAV, "resourcetype");
@@ -289,6 +302,10 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             };
             w.text_el(DAV, "displayname", &v);
         }
+        (DAV, "getetag") if matches!(res, Res::Notification(_)) => {
+            let Res::Notification(i) = res else { return false };
+            w.text_el(DAV, name, &i.etag());
+        }
         (DAV, "getetag") => match node {
             Some(n) if !n.collection => w.text_el(DAV, "getetag", &n.etag),
             _ => return false,
@@ -297,6 +314,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             Some(n) => w.text_el(DAV, "getcontentlength", &if n.collection { 0 } else { n.size }.to_string()),
             _ => return false,
         },
+        (DAV, "getcontenttype") if matches!(res, Res::Notification(_)) => w.text_el(DAV, name, "application/davnotification+xml"),
         (DAV, "getcontenttype") => match node {
             Some(n) if !n.collection => w.text_el(DAV, "getcontenttype", if n.ctype.is_empty() { "application/octet-stream" } else { &n.ctype }),
             Some(n) if n.collection => w.text_el(DAV, "getcontenttype", "httpd/unix-directory"),
@@ -369,6 +387,49 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             }
             w.close(DAV, "parent-set");
         }
+        // draft-pot-webdav-notifications: where invitations are, and what
+        // one is.
+        (DAV, "notification-URL") => match res {
+            Res::Principal(p) if p.id == ctx.me().id && st.settings().dav.sharing => {
+                w.open(DAV, name);
+                w.text_el(DAV, "href", &invites::href_notifications(&p.username));
+                w.close(DAV, name);
+            }
+            _ => return false,
+        },
+        (DAV, "notificationtype") => {
+            let Res::Notification(_) = res else { return false };
+            w.open(DAV, name);
+            w.empty(DAV, "share-invite-notification");
+            w.close(DAV, name);
+        }
+        (DAV, "invite") | (DAV, "share-access") | (DAV, "share-resource-uri") => match node.filter(|n| (n.is_calendar() || n.is_addressbook()) && !directory::is_virtual(n) && st.settings().dav.sharing) {
+            Some(n) if name == "share-access" => return invites::write_share_access(ctx, n, w).await,
+            Some(n) if name == "invite" && ctx.me.is_none() => invites::write_invite(ctx, n, w).await,
+            Some(_) if name == "share-resource-uri" => {
+                w.open(DAV, name);
+                w.text_el(DAV, "href", &res.href(&user));
+                w.close(DAV, name);
+            }
+            _ => return false,
+        },
+        // RFC 3648 §4.1.1.
+        (DAV, "ordering-type") => match node.filter(|n| n.collection) {
+            Some(n) => {
+                w.open(DAV, name);
+                w.text_el(DAV, "href", if order::is_ordered(n) { "DAV:custom" } else { "DAV:unordered" });
+                w.close(DAV, name);
+            }
+            None => return false,
+        },
+        (CARDDAV, "directory-gateway") => match res {
+            Res::Principal(p) if p.id == ctx.me().id && st.settings().directory.search_only && ctx.me.is_none() && matches!(directory::active(ctx).await, Ok(true)) => {
+                w.open(CARDDAV, name);
+                w.text_el(DAV, "href", &href_node(&p.username, directory::PATH, true));
+                w.close(CARDDAV, name);
+            }
+            _ => return false,
+        },
         (DAV, "current-user-principal") => {
             w.open(DAV, "current-user-principal");
             w.text_el(DAV, "href", &href_principal(&ctx.me().username));
@@ -419,6 +480,12 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             for p in privs {
                 w.open(DAV, "privilege");
                 w.empty(DAV, p);
+                w.close(DAV, "privilege");
+            }
+            // draft-pot-webdav-resource-sharing §4.2.
+            if !ctx.read_only && st.settings().dav.sharing && node.is_some_and(|n| (n.is_calendar() || n.is_addressbook()) && !directory::is_virtual(n)) {
+                w.open(DAV, "privilege");
+                w.empty(DAV, "share");
                 w.close(DAV, "privilege");
             }
             if !ctx.read_only && node.is_some_and(|n| n.is_calendar()) {
@@ -474,6 +541,9 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             leaf(w, DAV, "bind", "Add members");
             leaf(w, DAV, "unbind", "Remove members");
             w.close(DAV, "supported-privilege");
+            if node.is_some_and(|n| n.is_calendar() || n.is_addressbook()) {
+                leaf(w, DAV, "share", "Share with others");
+            }
             w.close(DAV, "supported-privilege");
             w.close(DAV, "supported-privilege-set");
         }
@@ -963,6 +1033,8 @@ pub async fn resolve(ctx: &Ctx, t: &Target) -> Result<Option<Res>> {
         Target::Principals => Some(Res::Principals),
         Target::Principal(u) => ctx.state.db.dav_principal(u).await?.map(Res::Principal),
         Target::Proxy(u, writes) => ctx.state.db.dav_principal(u).await?.map(|p| Res::Proxy(p, *writes)),
+        // Answered on their own (invites.rs).
+        Target::Notifications(..) => None,
         Target::SectionRoot(s) => Some(Res::SectionRoot(s.clone())),
         Target::Node(_, p) => directory::lookup(ctx, p).await?.map(Res::Node),
     })
@@ -988,13 +1060,19 @@ async fn children(ctx: &Ctx, res: &Res, infinite: bool) -> Result<Vec<Res>> {
         // A sharee listing an owner's home sees only what's shared with them.
         Res::Node(n) if n.is_home() && ctx.me.is_some() => {
             let ids = share::visible_in_home(st, me.id, ctx.me().id, n.section()).await;
-            st.db.dav_children(me.id, &n.path).await?.into_iter().filter(|c| ids.contains(&c.id)).map(Res::Node).collect()
+            let mut v: Vec<Node> = st.db.dav_children(me.id, &n.path).await?.into_iter().filter(|c| ids.contains(&c.id)).collect();
+            order::sort(&mut v);
+            v.into_iter().map(Res::Node).collect()
         }
         Res::Node(n) if n.collection => {
             if infinite {
                 st.db.dav_subtree(me.id, &n.path).await?.into_iter().filter(|x| x.path != n.path).take(20_000).map(Res::Node).collect()
             } else {
-                let mut v: Vec<Res> = st.db.dav_children(me.id, &n.path).await?.into_iter().map(Res::Node).collect();
+                let mut v = st.db.dav_children(me.id, &n.path).await?;
+                if order::is_ordered(n) {
+                    order::sort(&mut v);
+                }
+                let mut v: Vec<Res> = v.into_iter().map(Res::Node).collect();
                 if n.kind == "addressbook-home" {
                     if let Some((b, _)) = directory::book(ctx).await? {
                         v.push(Res::Node(b));

@@ -43,6 +43,9 @@ pub struct DirectorySettings {
     pub enabled: bool,
     /// Members of these groups see everyone with every field (administrators always do).
     pub full_access_groups: Vec<String>,
+    /// CardDAV apps are told to search the directory rather than read it
+    /// whole (draft-daboo-carddav-directory-gateway).
+    pub search_only: bool,
     pub rules: Vec<DirectoryRule>,
 }
 

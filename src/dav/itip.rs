@@ -195,7 +195,7 @@ async fn send(state: &State, from: &Principal, from_addr: &str, to: &str, msg: &
 }
 
 /// The principal an address delivers to here, if any.
-async fn local_principal(state: &State, addr: &str) -> Result<Option<Principal>> {
+pub(super) async fn local_principal(state: &State, addr: &str) -> Result<Option<Principal>> {
     match participant::account_at(state, addr).await? {
         Some(a) => Ok(principal_for_account(state, &a).await?.filter(|p| p.active)),
         None => Ok(None),

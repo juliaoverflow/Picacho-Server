@@ -322,6 +322,7 @@ pub(super) fn role_of(m: &Mailbox) -> Option<&'static str> {
         "\\All" => "all",
         "\\Flagged" => "flagged",
         crate::snooze::ROLE => "snoozed",
+        "\\Memos" => "memos",
         _ => return None,
     })
 }
@@ -336,6 +337,7 @@ fn special_of(role: &str) -> Option<&'static str> {
         "all" => "\\All",
         "flagged" => "\\Flagged",
         "snoozed" => crate::snooze::ROLE,
+        "memos" => "\\Memos",
         _ => return None,
     })
 }

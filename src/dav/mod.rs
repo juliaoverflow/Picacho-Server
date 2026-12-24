@@ -29,6 +29,7 @@ pub mod ical;
 pub mod rrule;
 pub mod rscale;
 pub mod imip;
+mod invites;
 pub mod itip;
 pub mod jcal;
 pub mod jscal;
@@ -36,6 +37,7 @@ mod directory;
 pub mod links;
 pub(crate) mod locks;
 mod ocs;
+mod order;
 pub(crate) mod participant;
 mod props;
 mod proxy;
@@ -733,6 +735,8 @@ pub enum Target {
     Principal(String),
     /// One of a principal's delegate groups (proxy.rs): the writing one or not.
     Proxy(String, bool),
+    /// A principal's invitations (invites.rs), or one of them.
+    Notifications(String, Option<i64>),
     /// A user's section root listing (e.g. /dav/calendars/) without a user.
     SectionRoot(String),
     /// (user, node path like "calendars/default/x.ics")
@@ -795,6 +799,8 @@ pub fn target(path: &str) -> Option<Target> {
             Some(u) if segs.len() == 2 => Some(Target::Principal(u.to_ascii_lowercase())),
             Some(u) if segs.len() == 3 && segs[2] == proxy::READ => Some(Target::Proxy(u.to_ascii_lowercase(), false)),
             Some(u) if segs.len() == 3 && segs[2] == proxy::WRITE => Some(Target::Proxy(u.to_ascii_lowercase(), true)),
+            Some(u) if segs.len() == 3 && segs[2] == invites::NOTIFICATIONS => Some(Target::Notifications(u.to_ascii_lowercase(), None)),
+            Some(u) if segs.len() == 4 && segs[2] == invites::NOTIFICATIONS => invites::notification_id(&segs[3]).map(|id| Target::Notifications(u.to_ascii_lowercase(), Some(id))),
             _ => None,
         },
         Some(sec @ ("calendars" | "addressbooks" | "files")) => match segs.get(1) {
@@ -1008,7 +1014,7 @@ async fn well_known() -> Response {
     (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, "/dav/")]).into_response()
 }
 
-pub const ALLOW: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MKCALENDAR, COPY, MOVE, LOCK, UNLOCK, REPORT, POST, ACL, BIND, UNBIND, REBIND";
+pub const ALLOW: &str = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MKCALENDAR, COPY, MOVE, LOCK, UNLOCK, REPORT, POST, ACL, BIND, UNBIND, REBIND, ORDERPATCH";
 
 fn options(state: &State) -> Response {
     let mut r = empty(StatusCode::OK);
@@ -1022,7 +1028,13 @@ fn options(state: &State) -> Response {
     };
     // Web Push needs algorithms CNSA doesn't allow (`push::off`).
     let classes = if state.config.crypto.cnsa { classes.trim_end_matches(", webdav-push") } else { classes };
-    let classes = if proxy::on(state) { format!("{classes}, calendar-proxy") } else { classes.to_string() };
+    let mut classes = format!("{classes}, ordered-collections");
+    if proxy::on(state) {
+        classes.push_str(", calendar-proxy");
+    }
+    if state.settings().dav.sharing {
+        classes.push_str(", resource-sharing");
+    }
     h.insert("DAV", HeaderValue::from_str(&classes).unwrap_or(HeaderValue::from_static("1, 2, 3")));
     h.insert(header::ALLOW, HeaderValue::from_static(ALLOW));
     h.insert("MS-Author-Via", HeaderValue::from_static("DAV"));
@@ -1082,7 +1094,10 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
                 secs.extend(sections(&d));
             }
         }
-        let lvl = if secs.is_empty() {
+        let lvl = if let Target::Notifications(..) = &t {
+            // Each invitation is held to its own section's.
+            ["calendars", "addressbooks"].into_iter().map(|s| dav_access(scopes, s)).max().unwrap_or(Access::None)
+        } else if secs.is_empty() {
             // Root and principals: readable with any DAV access, never writable.
             Access::Read
         } else {
@@ -1154,6 +1169,17 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
             return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
         }
     }
+    if let Target::Notifications(u, id) = &t {
+        if u != &ctx.principal.username {
+            return empty(StatusCode::NOT_FOUND);
+        }
+        let whole = if ctx.read_only { crate::auth::Access::Read } else { crate::auth::Access::Write };
+        let reach = |s: &str| grant.as_ref().map_or(whole, |scopes| crate::auth::dav_access(scopes, s));
+        return invites::notifications(&ctx, *id, method.as_str(), &headers, &body, &reach).await.unwrap_or_else(|e| {
+            tracing::warn!("dav notifications: {e:#}");
+            empty(StatusCode::INTERNAL_SERVER_ERROR)
+        });
+    }
     if let Target::Node(u, p) = &t {
         if u != &ctx.principal.username {
             let Ok(Some(owner)) = ctx.state.db.dav_principal(u).await else { return empty(StatusCode::NOT_FOUND) };
@@ -1165,6 +1191,16 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
                     return empty(StatusCode::INTERNAL_SERVER_ERROR);
                 }
             };
+            if method == Method::DELETE && p.split('/').count() == 2 {
+                match invites::leave(&ctx.state, &ctx.principal, &owner, p).await {
+                    Ok(Some(r)) => return r,
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("dav sharing: {e:#}");
+                        return empty(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                }
+            }
             if !share::allowed(method.as_str(), p, access, &body) {
                 return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
             }
@@ -1181,6 +1217,14 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     if writes && directory::touches(&ctx, &t, &headers).await {
         return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
     }
+    let position = match order::wanted(&ctx, &t, method.as_str(), &headers).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(r)) => return r,
+        Err(e) => {
+            tracing::warn!("dav order: {e:#}");
+            return empty(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
     let quiet = if writes { push::quiet(&ctx.state, ctx.me(), &headers, &t).await } else { None };
     let r = match method.as_str() {
         "PROPFIND" => props::propfind(&ctx, &t, &headers, &body).await,
@@ -1197,6 +1241,8 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
         "MKCOL" => mkcol(&ctx, &t, &headers, &body, false).await,
         "MKCALENDAR" => mkcol(&ctx, &t, &headers, &body, true).await,
         "ACL" => share::acl_method(&ctx, &t, &body).await,
+        "ORDERPATCH" => order::patch(&ctx, &t, &headers, &body).await,
+        "POST" if invites::shares(&t, &headers) => invites::share(&ctx, &t, &body).await,
         "REBIND" | "UNBIND" | "BIND" => bind::binding(&ctx, &t, &headers, &body, method.as_str()).await,
         "POST" if matches!(&t, Target::Node(_, p) if p.ends_with("/;add-member")) => add_member(&ctx, &t, &headers, body.clone()).await,
         "COPY" | "MOVE" => copy_move(&ctx, &t, &headers, method.as_str() == "MOVE").await,
@@ -1210,6 +1256,12 @@ async fn handle(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<S
     };
     if let Some(q) = quiet {
         q.done(&ctx.state).await;
+    }
+    let done = r.as_ref().is_ok_and(|r| r.status().is_success());
+    if let Some(p) = position.filter(|_| done) {
+        if let Err(e) = p.place(&ctx).await {
+            tracing::warn!("dav position: {e:#}");
+        }
     }
     match r {
         Ok(mut r) => {

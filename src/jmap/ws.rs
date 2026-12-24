@@ -1,7 +1,7 @@
 //! JMAP over WebSocket (RFC 8887), subprotocol `jmap`: Request objects in,
 //! Response objects out (with the request's `id`), and pushed StateChange
 //! objects after WebSocketPushEnable until WebSocketPushDisable.
-use super::{authenticate_access, process};
+use super::authenticate_access;
 use crate::state::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State as AxState};
@@ -86,7 +86,7 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
                         // Accounts can be disabled while connected.
                         let fresh = state.db.get_account(account.id).await.ok().flatten().filter(|a| a.active);
                         let Some(acc) = fresh else { return };
-                        match process(&state, acc, level, reach, &v).await {
+                        match super::call::run(&state, acc, level, reach, &v).await {
                             Ok(mut out) => {
                                 out["@type"] = json!("Response");
                                 if let Some(id) = &id {

@@ -49,6 +49,10 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
             from_date {int}, to_date {int}, days {int} NOT NULL DEFAULT 7)"),
         s("CREATE TABLE IF NOT EXISTS vacation_sent (account_id {int} NOT NULL, handle TEXT NOT NULL, sender TEXT NOT NULL,
             sent_at {int} NOT NULL, PRIMARY KEY (account_id, handle, sender))"),
+        // Ids scripts' `duplicate` tests saw, hashed (src/sieve/stored.rs).
+        s("CREATE TABLE IF NOT EXISTS sieve_seen (account_id {int} NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+            id TEXT NOT NULL, expires_at {int} NOT NULL, PRIMARY KEY (account_id, id))"),
+        s("CREATE INDEX IF NOT EXISTS sieve_seen_expires ON sieve_seen (expires_at)"),
         // ---- IMAP ACL and METADATA
         s("CREATE TABLE IF NOT EXISTS acl (mailbox_id {int} NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
             identifier TEXT NOT NULL, rights TEXT NOT NULL, PRIMARY KEY (mailbox_id, identifier))"),
@@ -161,6 +165,12 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         s("CREATE TABLE IF NOT EXISTS dav_acl (node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
             grantee_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, access TEXT NOT NULL, PRIMARY KEY (node_id, grantee_id))"),
         s("CREATE INDEX IF NOT EXISTS dav_acl_grantee ON dav_acl (grantee_id)"),
+        // Invitations not accepted (src/dav/invites.rs): one that is becomes
+        // a row of dav_acl. `hidden`: removed by its receiver unanswered.
+        s("CREATE TABLE IF NOT EXISTS dav_invites (id {id}, node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
+            grantee_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, access TEXT NOT NULL, declined {int} NOT NULL DEFAULT 0,
+            hidden {int} NOT NULL DEFAULT 0, comment TEXT NOT NULL DEFAULT '', created_at {int} NOT NULL, UNIQUE (node_id, grantee_id))"),
+        s("CREATE INDEX IF NOT EXISTS dav_invites_grantee ON dav_invites (grantee_id)"),
         // ---- what each person chose for a collection they see (JMAP
         // isSubscribed/isVisible): read a principal at a time, by the key.
         s("CREATE TABLE IF NOT EXISTS dav_user_props (principal_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE,

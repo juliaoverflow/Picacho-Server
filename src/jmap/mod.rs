@@ -1,7 +1,8 @@
 //! JMAP (RFC 8620 core, RFC 8621 mail, RFC 9425 quota).
 //!
 //! Endpoints: `/.well-known/jmap` (session), `/jmap/api`, `/jmap/upload/{account}`,
-//! `/jmap/download/{account}/{blob}/{name}`, `/jmap/eventsource`.
+//! `/jmap/download/{account}/{blob}/{name}`, `/jmap/eventsource`,
+//! `/jmap/rest/{method}` (one call a request, call.rs).
 //! Authentication: HTTP Basic (account password or app token) or
 //! `Authorization: Bearer` with a token holding the `jmap` scope. GETs also
 //! accept a console session cookie (EventSource can't send headers); POSTs
@@ -10,6 +11,7 @@
 //! (without an `Authorization` header, or with Basic and an empty password
 //! naming the account), except on requests other sites make.
 mod blob;
+mod call;
 mod compose;
 mod copy;
 mod dav;
@@ -75,8 +77,14 @@ pub const MASKED_EMAIL: &str = "https://www.fastmail.com/dev/maskedemail";
 pub const FILENODE: &str = "urn:ietf:params:jmap:filenode";
 /// Mail the server brings back later (src/snooze.rs).
 pub const SNOOZE: &str = "urn:ietf:params:jmap:mail:snooze";
+/// RFC 9670 §1.5.2: whose account it is, as a principal.
+pub const PRINCIPALS_OWNER: &str = "urn:ietf:params:jmap:principals:owner";
+pub const REST: &str = "urn:ietf:params:jmap:rest";
+pub const BACKEND_INFO: &str = "urn:ietf:params:jmap:backendinfo";
+pub const DEBUG: &str = "urn:ietf:params:jmap:debug";
 /// Capabilities a request may name in `using`.
-const KNOWN: [&str; 19] = [
+const KNOWN: [&str; 23] = [
+    PRINCIPALS_OWNER, REST, BACKEND_INFO, DEBUG,
     SNOOZE,
     FILENODE,
     CORE, MAIL, SUBMISSION, QUOTA, VACATION, SIEVE, BLOB, MDN, WEBSOCKET, CALENDARS, CONTACTS, PRINCIPALS, PRINCIPALS_AVAILABILITY, SMIME_VERIFY, TASKS, MASKED_EMAIL,
@@ -92,6 +100,7 @@ pub fn routes(state: State) -> Router {
         .route("/.well-known/jmap", get(session))
         .route("/jmap/session", get(session))
         .route("/jmap/api", post(api).layer(DefaultBodyLimit::max(MAX_REQUEST)))
+        .route("/jmap/rest/{*method}", post(call::post).layer(DefaultBodyLimit::max(MAX_REQUEST)))
         .route("/jmap/upload/{account}", post(upload).layer(DefaultBodyLimit::max(upload_limit)))
         .route("/jmap/upload/{account}/", post(upload).layer(DefaultBodyLimit::max(upload_limit)))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
@@ -274,6 +283,9 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
             TASKS: {},
             MASKED_EMAIL: {},
             SNOOZE: {},
+            REST: {},
+            BACKEND_INFO: {"product": {"name": "Picacho Server", "version": env!("CARGO_PKG_VERSION")}, "backend": null, "environment": null, "capabilityOverrides": null},
+            DEBUG: {},
     });
     if let Some(k) = push::application_server_key(&state).await {
         caps[push::VAPID_CAP] = json!({"applicationServerKey": k});
@@ -329,7 +341,10 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                     SMIME_VERIFY: {},
                     TASKS: {"minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00", "mayCreateTaskList": true},
                     MASKED_EMAIL: {},
+                    PRINCIPALS_OWNER: shared::owner_capability(&a, &a),
                     SNOOZE: {},
+                    REST: {},
+                    DEBUG: {},
                     SIEVE: {
                         "maxSizeScriptName": 128,
                         "maxSizeScript": crate::sieve::MAX_SCRIPT_BYTES,
@@ -345,6 +360,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         "primaryAccounts": {MAIL: id, SUBMISSION: id, QUOTA: id, CORE: id, VACATION: id, SIEVE: id, BLOB: id, MDN: id, CALENDARS: id, CONTACTS: id, PRINCIPALS: id, PRINCIPALS_AVAILABILITY: id, SMIME_VERIFY: id, TASKS: id, MASKED_EMAIL: id, SNOOZE: id},
         "username": a.email,
         "apiUrl": format!("{base}/jmap/api"),
+        "apiUrlRest": call::url(&base),
         "downloadUrl": format!("{base}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
         "uploadUrl": format!("{base}/jmap/upload/{{accountId}}/"),
         "eventSourceUrl": format!("{base}/jmap/eventsource?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"),
@@ -375,7 +391,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         if !view.has_mail() && kinds == Default::default() && reach != Reach::ALL {
             continue;
         }
-        session["accounts"][account_id(owner)] = shared::session_account(owner, view, &kinds, max_upload as i64);
+        session["accounts"][account_id(owner)] = shared::session_account(&a, owner, view, &kinds, max_upload as i64);
     }
     Json(session).into_response()
 }
@@ -516,7 +532,7 @@ async fn api(
         Ok(v) => v,
         Err(e) => return problem(StatusCode::BAD_REQUEST, "urn:ietf:params:jmap:error:notJSON", &e.to_string()),
     };
-    match process(&state, account, level, reach, &req).await {
+    match call::run(&state, account, level, reach, &req).await {
         Ok(out) => Json(out).into_response(),
         Err((kind, detail)) => problem(StatusCode::BAD_REQUEST, kind, &detail),
     }

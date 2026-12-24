@@ -5,6 +5,7 @@
 //! state-changing request must carry `X-Picacho: 1`, which cross-site forms
 //! can't send; strict CSP and frame denial on every response.
 mod api;
+mod pacc;
 pub mod wellknown;
 
 use crate::state::State;
@@ -30,7 +31,7 @@ pub fn router(state: State) -> Router {
         .merge(crate::relay::routes(state.clone()))
         .merge(crate::cloudflare::routes(state.clone()))
         .merge(wellknown::routes(state.clone()))
-        .merge(wellknown::oauth_metadata_routes(state.clone()))
+        .merge(wellknown::https_routes(state.clone()))
         .merge(crate::dav::routes(state.clone()))
         .fallback(static_file)
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))

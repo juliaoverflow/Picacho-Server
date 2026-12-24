@@ -37,7 +37,7 @@
 # answered on http_listen (port 80) and on the console listeners.
 # accept_terms = true             # required: you agree to the CA's terms
 # contact = ["hostmaster@example.com"]
-# domains = ["mail.example.com", "mta-sts.example.com", "autoconfig.example.com"]  # default: the host name
+# domains = ["mail.example.com", "mta-sts.example.com", "autoconfig.example.com", "ua-auto-config.example.com"]  # default: the host name
 # http_listen = ["0.0.0.0:80"]
 # renew_days = 30
 # directory = "https://acme-v02.api.letsencrypt.org/directory"

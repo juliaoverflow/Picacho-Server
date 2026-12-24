@@ -7,6 +7,7 @@
 //!   direct on <domain>, advanced on openpgpkey.<domain>.
 //! - Thunderbird autoconfig, Outlook Autodiscover, Apple configuration
 //!   profiles (.mobileconfig) with IMAP, SMTP, CalDAV and CardDAV.
+//! - `/.well-known/user-agent-configuration.json`: PACC (pacc.rs), HTTPS only.
 //! - `/healthz` (liveness), `/readyz` (database reachable, not shutting down).
 //! - `/metrics` (Prometheus), for allowed addresses or a bearer token.
 //! - `/.well-known/oauth-protected-resource` (RFC 9728) and, on the HTTPS
@@ -44,13 +45,14 @@ pub fn routes(state: State) -> Router {
         .with_state(state)
 }
 
-/// The identity provider's authorization server metadata, served on the
-/// HTTPS listener only: OAuth metadata over plain HTTP could be altered on
-/// the way, so on port 80 these paths redirect to HTTPS like any other.
-pub fn oauth_metadata_routes(state: State) -> Router {
+/// The identity provider's authorization server metadata and the domain's
+/// configuration (pacc.rs), served on the HTTPS listener only: over plain
+/// HTTP they could be altered on the way, so on port 80 these paths redirect to HTTPS like any other.
+pub fn https_routes(state: State) -> Router {
     Router::new()
         .route("/.well-known/oauth-authorization-server", get(authorization_server))
         .route("/.well-known/openid-configuration", get(authorization_server))
+        .route("/.well-known/user-agent-configuration.json", get(super::pacc::get))
         .with_state(state)
 }
 
@@ -89,7 +91,7 @@ async fn acme_challenge(AxState(state): AxState<State>, Path(token): Path<String
     }
 }
 
-fn host_of(headers: &HeaderMap) -> String {
+pub(super) fn host_of(headers: &HeaderMap) -> String {
     headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
@@ -353,7 +355,7 @@ fn authentication(indent: &str, password: &str, password_login: bool, oauth: boo
 
 /// Whether mail, calendar and contacts apps can sign in with a password:
 /// the account's own or its directory password (as `auth::login_service`).
-fn password_login(state: &State) -> bool {
+pub(super) fn password_login(state: &State) -> bool {
     let a = &state.settings().auth;
     a.mail_password_login || a.ldap_mail()
 }

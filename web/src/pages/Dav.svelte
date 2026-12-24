@@ -197,6 +197,7 @@
       <h3>Contact directory</h3>
       <p class="sub">A read-only “Directory” address book in each person’s contacts app, listing the people they may see. Groups and contact details come from single sign-on or the LDAP directory at each sign-in (see Sign-in &amp; access), or are set per account. Administrators see everyone with every field.</p>
       <Toggle bind:checked={dir.enabled} label="Show the contact directory" hint="Off: nobody gets the directory book." disabled={!dav?.enabled} />
+      <Toggle bind:checked={dir.search_only} label="Search only" hint="For many people: apps that can, search the directory instead of downloading it." disabled={!dir.enabled} />
       <label class="field" style="margin-top:10px"><span>Groups that see everyone</span>
         <input class="input" value={list(dir.full_access_groups)} onchange={(e) => (dir.full_access_groups = parse(e.target.value))} placeholder="staff, helpdesk" disabled={!dir.enabled} />
         <span class="hint">Comma-separated. Members see every person and every field, like administrators.</span></label>

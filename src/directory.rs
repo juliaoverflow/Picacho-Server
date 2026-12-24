@@ -642,7 +642,7 @@ mod tests {
     }
 
     fn settings(rules: Vec<DirectoryRule>) -> DirectorySettings {
-        DirectorySettings { enabled: true, full_access_groups: vec!["Staff".into()], rules }
+        DirectorySettings { enabled: true, search_only: false, full_access_groups: vec!["Staff".into()], rules }
     }
 
     fn ids(v: &[(&Entry, BTreeSet<String>)]) -> Vec<i64> {

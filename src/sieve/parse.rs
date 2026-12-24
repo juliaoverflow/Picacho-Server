@@ -421,7 +421,46 @@ pub const EXTENSIONS: &[&str] = &[
     "redirect-dsn",
     "processcalendar",
     "snooze",
+    "ihave",
+    "editheader",
+    "duplicate",
+    "mboxmetadata",
+    "servermetadata",
 ];
+
+/// Extensions that change how a script is read, which `ihave` can't turn on
+/// (RFC 5463 §4).
+pub const NOT_BY_IHAVE: [&str; 2] = ["variables", "encoded-character"];
+
+impl Script {
+    /// Whether the script requires `ext`, or may turn it on with `ihave`.
+    pub fn uses(&self, ext: &str) -> bool {
+        self.requires.iter().any(|r| r == ext) || self.maybe().iter().any(|m| m == ext)
+    }
+
+    /// What its `ihave` tests name.
+    fn maybe(&self) -> Vec<String> {
+        fn tests(ts: &[Test], out: &mut Vec<String>) {
+            for t in ts {
+                if t.name == "ihave" {
+                    out.extend(t.args.iter().filter_map(Arg::strings).flatten());
+                }
+                tests(&t.tests, out);
+            }
+        }
+        fn commands(cs: &[Command], out: &mut Vec<String>) {
+            for c in cs {
+                tests(&c.tests, out);
+                commands(c.block.as_deref().unwrap_or_default(), out);
+            }
+        }
+        let mut out = vec![];
+        if self.requires.iter().any(|r| r == "ihave") {
+            commands(&self.commands, &mut out);
+        }
+        out
+    }
+}
 
 /// The string after tag `tag` among `args`.
 fn tag_string<'a>(args: &'a [Arg], tag: &str) -> Option<&'a str> {
@@ -473,138 +512,211 @@ pub fn parse(src: &str) -> Result<Script, Error> {
         }
     }
     let script = Script { requires, commands };
-    validate(&script, &script.commands)?;
+    let maybe = script.maybe();
+    let known = Known {
+        has: &|ext| script.requires.iter().any(|r| r == ext) || maybe.iter().any(|m| m == ext && !NOT_BY_IHAVE.contains(&ext)),
+        // What an extension we don't have adds can stand where `ihave`
+        // guards it: it never runs.
+        foreign: maybe.iter().any(|m| !EXTENSIONS.contains(&m.as_str())),
+    };
+    validate(&known, &script.commands)?;
     Ok(script)
 }
 
-fn validate(s: &Script, cmds: &[Command]) -> Result<(), Error> {
+/// What a script may use, where it's checked: `has` says which extensions
+/// are on, `foreign` lets commands and tests nobody here knows pass.
+pub struct Known<'a> {
+    pub has: &'a dyn Fn(&str) -> bool,
+    pub foreign: bool,
+}
+
+fn validate(known: &Known, cmds: &[Command]) -> Result<(), Error> {
+    for c in cmds {
+        check_command(known, c)?;
+        validate_tests(known, &c.tests)?;
+        validate(known, c.block.as_deref().unwrap_or_default())?;
+    }
+    Ok(())
+}
+
+fn validate_tests(known: &Known, tests: &[Test]) -> Result<(), Error> {
+    for t in tests {
+        check_test(known, t)?;
+        validate_tests(known, &t.tests)?;
+    }
+    Ok(())
+}
+
+/// Checks `c` alone, not the tests and commands inside it.
+pub fn check_command(known: &Known, c: &Command) -> Result<(), Error> {
     let need = |c: &Command, ext: &str| -> Result<(), Error> {
-        if s.requires.iter().any(|r| r == ext) {
+        if (known.has)(ext) {
             Ok(())
         } else {
             Err(Error { line: c.line, msg: format!("{} requires \"{ext}\"", c.name) })
         }
     };
-    for c in cmds {
-        match c.name.as_str() {
-            "require" | "if" | "elsif" | "else" | "keep" | "discard" | "stop" | "redirect" => {}
-            "fileinto" => need(c, "fileinto")?,
-            "reject" => need(c, "reject")?,
-            "ereject" => need(c, "ereject")?,
-            "setflag" | "addflag" | "removeflag" => need(c, "imap4flags")?,
-            "set" => need(c, "variables")?,
-            "vacation" => need(c, "vacation")?,
-            "include" | "return" | "global" => need(c, "include")?,
-            // RFC 5703 3: `foreverypart [:name n] { ... }` and `break [:name n];`.
-            "foreverypart" => {
-                need(c, "foreverypart")?;
-                if c.block.is_none() {
-                    return Err(Error { line: c.line, msg: "foreverypart needs a block".into() });
-                }
+    match c.name.as_str() {
+        "require" | "if" | "elsif" | "else" | "keep" | "discard" | "stop" | "redirect" => {}
+        // RFC 5463 §5.
+        "error" => {
+            need(c, "ihave")?;
+            if !matches!(c.args[..], [Arg::Str(_)]) {
+                return Err(Error { line: c.line, msg: "error needs a message".into() });
             }
-            "break" => need(c, "foreverypart")?,
-            // RFC 5435 §3.
-            "notify" => {
-                need(c, "enotify")?;
-                match c.args.last() {
-                    Some(Arg::Str(m)) if m.contains("${") || super::notify::mailto(m).is_some() => {}
-                    _ => return Err(Error { line: c.line, msg: "notify needs a mailto: address".into() }),
-                }
-                if tag_string(&c.args, "importance").is_some_and(|i| !i.contains("${") && !["1", "2", "3"].contains(&i)) {
-                    return Err(Error { line: c.line, msg: ":importance is \"1\", \"2\" or \"3\"".into() });
-                }
-            }
-            // RFC 9671 §4.
-            "processcalendar" => {
-                need(c, "processcalendar")?;
-                let has = |t: &str| c.args.iter().any(|a| a == &Arg::Tag(t.into()));
-                if has("updatesonly") && has("calendarid") {
-                    return Err(Error { line: c.line, msg: ":updatesonly and :calendarid don't go together".into() });
-                }
-                if has("organizers") {
-                    need(c, "extlists")?;
-                }
-                if has("outcome") || has("reason") {
-                    need(c, "variables")?;
-                }
-            }
-            "snooze" => {
-                need(c, "snooze")?;
-                super::snooze::check(c, |ext| need(c, ext))?;
-            }
-            other => return Err(Error { line: c.line, msg: format!("unknown command \"{other}\"") }),
         }
-        let has_tag = |t: &str| c.args.iter().any(|a| a == &Arg::Tag(t.into()));
-        if has_tag("copy") {
-            need(c, "copy")?;
+        "addheader" | "deleteheader" => {
+            need(c, "editheader")?;
+            check_edit(c)?;
         }
-        if c.name == "redirect" {
-            if has_tag("notify") || has_tag("ret") {
-                need(c, "redirect-dsn")?;
+        "fileinto" => need(c, "fileinto")?,
+        "reject" => need(c, "reject")?,
+        "ereject" => need(c, "ereject")?,
+        "setflag" | "addflag" | "removeflag" => need(c, "imap4flags")?,
+        "set" => need(c, "variables")?,
+        "vacation" => need(c, "vacation")?,
+        "include" | "return" | "global" => need(c, "include")?,
+        // RFC 5703 3: `foreverypart [:name n] { ... }` and `break [:name n];`.
+        "foreverypart" => {
+            need(c, "foreverypart")?;
+            if c.block.is_none() {
+                return Err(Error { line: c.line, msg: "foreverypart needs a block".into() });
             }
-            let bad = |tag: &str, ok: &dyn Fn(&str) -> bool| has_tag(tag) && !tag_string(&c.args, tag).is_some_and(|v| v.contains("${") || ok(v));
-            if bad("notify", &valid_notify) || bad("ret", &|v| ["FULL", "HDRS"].iter().any(|r| r.eq_ignore_ascii_case(v))) {
-                return Err(Error { line: c.line, msg: "redirect :notify or :ret has a value it can't".into() });
+        }
+        "break" => need(c, "foreverypart")?,
+        // RFC 5435 §3.
+        "notify" => {
+            need(c, "enotify")?;
+            match c.args.last() {
+                Some(Arg::Str(m)) if m.contains("${") || super::notify::mailto(m).is_some() => {}
+                _ => return Err(Error { line: c.line, msg: "notify needs a mailto: address".into() }),
             }
-            if has_tag("list") {
+            if tag_string(&c.args, "importance").is_some_and(|i| !i.contains("${") && !["1", "2", "3"].contains(&i)) {
+                return Err(Error { line: c.line, msg: ":importance is \"1\", \"2\" or \"3\"".into() });
+            }
+        }
+        // RFC 9671 §4.
+        "processcalendar" => {
+            need(c, "processcalendar")?;
+            let has = |t: &str| c.args.iter().any(|a| a == &Arg::Tag(t.into()));
+            if has("updatesonly") && has("calendarid") {
+                return Err(Error { line: c.line, msg: ":updatesonly and :calendarid don't go together".into() });
+            }
+            if has("organizers") {
                 need(c, "extlists")?;
             }
-        }
-        if has_tag("encodeurl") {
-            need(c, "enotify")?;
-        }
-        // RFC 9042 §4 and §5.
-        if has_tag("mailboxid") {
-            if !matches!(c.name.as_str(), "fileinto" | "vacation" | "snooze") {
-                return Err(Error { line: c.line, msg: format!("{} has no :mailboxid", c.name) });
-            }
-            need(c, "mailboxid")?;
-            if has_tag("specialuse") {
-                return Err(Error { line: c.line, msg: ":mailboxid and :specialuse don't go together".into() });
+            if has("outcome") || has("reason") {
+                need(c, "variables")?;
             }
         }
-        if has_tag("flags") && matches!(c.name.as_str(), "fileinto" | "vacation") {
-            need(c, "imap4flags")?;
+        "snooze" => {
+            need(c, "snooze")?;
+            super::snooze::check(c, |ext| need(c, ext))?;
         }
-        if has_tag("create") {
-            need(c, "mailbox")?;
+        _ if known.foreign => return Ok(()),
+        other => return Err(Error { line: c.line, msg: format!("unknown command \"{other}\"") }),
+    }
+    let has_tag = |t: &str| c.args.iter().any(|a| a == &Arg::Tag(t.into()));
+    if has_tag("copy") {
+        need(c, "copy")?;
+    }
+    if c.name == "redirect" {
+        if has_tag("notify") || has_tag("ret") {
+            need(c, "redirect-dsn")?;
         }
-        // RFC 8580: :fcc keeps a copy of what vacation sends; :create,
-        // :flags and :specialuse then apply to that copy.
-        if has_tag("fcc") {
-            if c.name != "vacation" {
-                return Err(Error { line: c.line, msg: format!("{} has no :fcc", c.name) });
-            }
-            need(c, "fcc")?;
-        } else if c.name == "vacation" && ["create", "flags", "specialuse", "mailboxid"].iter().any(|t| has_tag(t)) {
-            return Err(Error { line: c.line, msg: "vacation :create, :flags, :specialuse and :mailboxid need :fcc".into() });
+        let bad = |tag: &str, ok: &dyn Fn(&str) -> bool| has_tag(tag) && !tag_string(&c.args, tag).is_some_and(|v| v.contains("${") || ok(v));
+        if bad("notify", &valid_notify) || bad("ret", &|v| ["FULL", "HDRS"].iter().any(|r| r.eq_ignore_ascii_case(v))) {
+            return Err(Error { line: c.line, msg: "redirect :notify or :ret has a value it can't".into() });
         }
-        // RFC 8579: `fileinto :specialuse "\\Junk" "Junk"`.
+        if has_tag("list") {
+            need(c, "extlists")?;
+        }
+    }
+    if has_tag("encodeurl") {
+        need(c, "enotify")?;
+    }
+    // RFC 9042 §4 and §5.
+    if has_tag("mailboxid") {
+        if !matches!(c.name.as_str(), "fileinto" | "vacation" | "snooze") {
+            return Err(Error { line: c.line, msg: format!("{} has no :mailboxid", c.name) });
+        }
+        need(c, "mailboxid")?;
         if has_tag("specialuse") {
-            if !matches!(c.name.as_str(), "fileinto" | "vacation" | "snooze") {
-                return Err(Error { line: c.line, msg: format!("{} has no :specialuse", c.name) });
-            }
-            need(c, "special-use")?;
-            let pos = c.args.iter().position(|a| a == &Arg::Tag("specialuse".into()));
-            match pos.and_then(|p| c.args.get(p + 1)) {
-                Some(Arg::Str(u)) if u.contains("${") || valid_special_use(u) => {}
-                Some(Arg::Str(u)) => return Err(Error { line: c.line, msg: format!("\"{u}\" isn't a special-use attribute") }),
-                _ => return Err(Error { line: c.line, msg: ":specialuse needs a string".into() }),
-            }
+            return Err(Error { line: c.line, msg: ":mailboxid and :specialuse don't go together".into() });
         }
-        for t in &c.tests {
-            validate_test(s, t)?;
+    }
+    if has_tag("flags") && matches!(c.name.as_str(), "fileinto" | "vacation") {
+        need(c, "imap4flags")?;
+    }
+    if has_tag("create") {
+        need(c, "mailbox")?;
+    }
+    // RFC 8580: :fcc keeps a copy of what vacation sends; :create,
+    // :flags and :specialuse then apply to that copy.
+    if has_tag("fcc") {
+        if c.name != "vacation" {
+            return Err(Error { line: c.line, msg: format!("{} has no :fcc", c.name) });
         }
-        if let Some(b) = &c.block {
-            validate(s, b)?;
+        need(c, "fcc")?;
+    } else if c.name == "vacation" && ["create", "flags", "specialuse", "mailboxid"].iter().any(|t| has_tag(t)) {
+        return Err(Error { line: c.line, msg: "vacation :create, :flags, :specialuse and :mailboxid need :fcc".into() });
+    }
+    // RFC 8579: `fileinto :specialuse "\\Junk" "Junk"`.
+    if has_tag("specialuse") {
+        if !matches!(c.name.as_str(), "fileinto" | "vacation" | "snooze") {
+            return Err(Error { line: c.line, msg: format!("{} has no :specialuse", c.name) });
+        }
+        need(c, "special-use")?;
+        let pos = c.args.iter().position(|a| a == &Arg::Tag("specialuse".into()));
+        match pos.and_then(|p| c.args.get(p + 1)) {
+            Some(Arg::Str(u)) if u.contains("${") || valid_special_use(u) => {}
+            Some(Arg::Str(u)) => return Err(Error { line: c.line, msg: format!("\"{u}\" isn't a special-use attribute") }),
+            _ => return Err(Error { line: c.line, msg: ":specialuse needs a string".into() }),
+        }
+    }
+    if c.name == "deleteheader" {
+        if has_tag("regex") {
+            need(c, "regex")?;
+        }
+        if has_tag("value") || has_tag("count") {
+            need(c, "relational")?;
         }
     }
     Ok(())
 }
 
-fn validate_test(s: &Script, t: &Test) -> Result<(), Error> {
+/// The arguments of `addheader` and `deleteheader` (RFC 5293 §4, §5).
+fn check_edit(c: &Command) -> Result<(), Error> {
+    let bad = |msg: String| Err(Error { line: c.line, msg });
+    let tag = |t: &str| c.args.iter().position(|a| a == &Arg::Tag(t.into()));
+    let o = super::interp::opts(&c.args, &["index"]);
+    let name = match (c.name.as_str(), &o.positional[..]) {
+        ("addheader", [Arg::Str(name), Arg::Str(_)]) | ("deleteheader", [Arg::Str(name)] | [Arg::Str(name), Arg::Str(_) | Arg::List(_)]) => name,
+        ("addheader", _) => return bad("addheader needs a field name and a value".into()),
+        _ => return bad("deleteheader needs a field name, and maybe values".into()),
+    };
+    if !name.contains("${") && !super::interp::is_field_name(name) {
+        return bad(format!("\"{name}\" isn't a header field name"));
+    }
+    if c.name == "deleteheader" {
+        match tag("index").map(|i| c.args.get(i + 1)) {
+            Some(Some(Arg::Num(1..))) => {}
+            Some(_) => return bad(":index needs a number from 1".into()),
+            None if tag("last").is_some() => return bad(":last needs :index".into()),
+            None => {}
+        }
+        if tag("list").is_some() {
+            return bad("deleteheader has no :list".into());
+        }
+    }
+    Ok(())
+}
+
+/// Checks `t` alone, not the tests inside it.
+pub fn check_test(known: &Known, t: &Test) -> Result<(), Error> {
+    let bad = |msg: &str| Err(Error { line: t.line, msg: msg.into() });
     let need = |ext: &str| -> Result<(), Error> {
-        if s.requires.iter().any(|r| r == ext) {
+        if (known.has)(ext) {
             Ok(())
         } else {
             Err(Error { line: t.line, msg: format!("{} requires \"{ext}\"", t.name) })
@@ -625,6 +737,29 @@ fn validate_test(s: &Script, t: &Test) -> Result<(), Error> {
         "mailboxidexists" => need("mailboxid")?,
         "valid_notify_method" | "notify_method_capability" => need("enotify")?,
         "valid_ext_list" => need("extlists")?,
+        "ihave" => {
+            need("ihave")?;
+            match t.args[..].first().and_then(Arg::strings).filter(|_| t.args.len() == 1) {
+                None => return bad("ihave needs a list of extensions"),
+                Some(l) if (known.has)("variables") && l.iter().any(|e| e.contains("${")) => return bad("ihave takes no variables"),
+                Some(_) => {}
+            }
+        }
+        // RFC 7352 §3.
+        "duplicate" => {
+            need("duplicate")?;
+            let o = super::interp::opts(&t.args, super::interp::DUPLICATE_TAGS);
+            if o.tag_values.contains_key("header") && o.tag_values.contains_key("uniqueid") {
+                return bad(":header and :uniqueid don't go together");
+            }
+            let text = |k: &str| matches!(o.tag_values.get(k), None | Some(Arg::Str(_)));
+            if !o.positional.is_empty() || !["header", "uniqueid", "handle"].into_iter().all(text) || !matches!(o.tag_values.get("seconds"), None | Some(Arg::Num(_))) {
+                return bad("duplicate has an argument it can't");
+            }
+        }
+        "metadata" | "metadataexists" => need("mboxmetadata")?,
+        "servermetadata" | "servermetadataexists" => need("servermetadata")?,
+        _ if known.foreign => return Ok(()),
         other => return Err(Error { line: t.line, msg: format!("unknown test \"{other}\"") }),
     }
     for a in &t.args {
@@ -633,12 +768,11 @@ fn validate_test(s: &Script, t: &Test) -> Result<(), Error> {
                 "regex" => need("regex")?,
                 "value" | "count" => need("relational")?,
                 "user" | "detail" => need("subaddress")?,
-                "index" | "last" => need("index")?,
+                "index" | "last" if t.name != "duplicate" => need("index")?,
                 // RFC 6134 §2.2: in these tests, without a comparator, and
                 // for lists there are.
                 "list" => {
                     need("extlists")?;
-                    let bad = |msg: &str| Err(Error { line: t.line, msg: msg.into() });
                     if !matches!(t.name.as_str(), "address" | "envelope" | "header" | "string") {
                         return bad(&format!("{} has no :list", t.name));
                     }
@@ -658,9 +792,6 @@ fn validate_test(s: &Script, t: &Test) -> Result<(), Error> {
                 need("comparator-i;ascii-numeric")?;
             }
         }
-    }
-    for x in &t.tests {
-        validate_test(s, x)?;
     }
     Ok(())
 }
