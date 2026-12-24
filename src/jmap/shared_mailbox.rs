@@ -41,12 +41,12 @@ fn leaf(name: Option<&Value>) -> Result<String, Value> {
     Ok(utf7::encode(name))
 }
 
-fn fits(full: &str) -> bool {
+pub(crate) fn fits(full: &str) -> bool {
     full.len() <= MAX_NAME && full.split('/').count() <= MAX_DEPTH
 }
 
 /// How names are compared: as shown, whatever the case.
-fn folded(name: &str) -> String {
+pub(crate) fn folded(name: &str) -> String {
     utf7::decode(name).unwrap_or_else(|| name.to_string()).to_ascii_lowercase()
 }
 

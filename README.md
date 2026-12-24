@@ -438,7 +438,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 
 - The protected-resource metadata names the whole server unless `auth.oidc.endpoint_resources` is on. Then `/dav/`, `/dav/files/`, `/.well-known/jmap` and `/jmap/session` name themselves; a client that wants the exact address (RFC 9728 §3.3, read strictly) has to start at one of these, not below them.
 - The Picacho app doesn't take this server's OAuth metadata for JMAP sign-in, because the issuer is the identity provider's.
-- IMAP RENAME can't move a folder to another account (from `Shared/` to one's own folders, back, or between owners).
+- IMAP RENAME moves a folder to another account (from `Shared/` to one's own folders, back, or between owners) only with `imap.move_between_accounts` on. Never the inbox, special-use folders, folders with OpenPGP-encrypted mail, or anything to or from a zero-access account.
 - Zero-access accounts are told what this server saw of the mail they send (`GET /v1/mail/za/submissions/{id}`), not what bounces and read receipts say: those are in their mailbox, sealed, for the app to read. For other accounts, mail sent before reports were linked gets them only if its message is still here or it was sent with an ENVID.
 - On a vCard 3.0 card another app made, a JSContact address in parts that vCard 3.0 has no fields for (street number, floor, district) comes back with one street, without its order and separators. New cards that need those parts in order are written as 4.0.
 - `CalendarEvent/queryChanges` doesn't take `expandRecurrences`: run the query again. An expanded query that finds more than 50,000 occurrences is refused (`cannotCalculateOccurrences`).
@@ -567,6 +567,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/dav/manage.rs` | delegates who make, delete and share the owner's calendars |
 | `src/imap/objectid.rs`, `src/imap/quota.rs` | IMAP OBJECTID+, SETQUOTA |
 | `src/imap/folders.rs`, `src/imap/lang_catalog.rs` | IMAP CREATE, RENAME and DELETE under `Shared/`; reply texts in German, French and Spanish |
+| `src/imap/folder_move.rs` | IMAP RENAME between accounts |
 | `src/jmap/call.rs` | JMAP REST calls and `logs` |
 | `src/sieve/edit.rs`, `src/sieve/stored.rs` | Sieve editheader; annotations and duplicates |
 | `src/sieve/interp/body.rs`, `src/sieve/compose.rs` | Sieve extracttext, replace, enclose and convert; the messages they make |

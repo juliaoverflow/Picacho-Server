@@ -142,6 +142,12 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ),
     ("Empty fetch attribute list", "Leere Liste von Abrufattributen", "Liste d'attributs de récupération vide", "Lista de atributos de obtención vacía"),
     ("Empty header field list", "Leere Liste von Kopffeldern", "Liste de champs d'en-tête vide", "Lista de campos de cabecera vacía"),
+    (
+        "Encrypted mail can't move to another account.",
+        "Verschlüsselte Nachrichten können nicht in ein anderes Konto verschoben werden.",
+        "Les messages chiffrés ne peuvent pas être déplacés vers un autre compte.",
+        "Los mensajes cifrados no se pueden mover a otra cuenta.",
+    ),
     ("Enabled.", "Aktiviert.", "Activé.", "Activado."),
     (
         "Entries and values must come in pairs.",
@@ -569,6 +575,7 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("TLS is already active.", "TLS ist bereits aktiv.", "TLS est déjà actif.", "TLS ya está activo."),
     ("Tag reuse.", "Tag wird schon verwendet.", "Étiquette déjà utilisée.", "Etiqueta ya usada."),
     ("Target mailbox already exists.", "Zielpostfach existiert bereits.", "La boîte aux lettres cible existe déjà.", "El buzón de destino ya existe."),
+    ("That folder is too large to move.", "Dieser Ordner ist zu groß zum Verschieben.", "Ce dossier est trop volumineux pour être déplacé.", "Esa carpeta es demasiado grande para moverla."),
     ("That message was removed.", "Diese Nachricht wurde entfernt.", "Ce message a été supprimé.", "Ese mensaje se ha eliminado."),
     ("The URL is already authorized", "Die URL ist bereits autorisiert", "L'URL est déjà autorisée", "La URL ya está autorizada"),
     (
@@ -582,6 +589,12 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
         "Die Vorschau des Dokuments ist nicht lesbar.",
         "L'aperçu du document est illisible.",
         "La vista previa del documento no se puede leer.",
+    ),
+    (
+        "The inbox and special folders can't move to another account.",
+        "Der Posteingang und besondere Ordner können nicht in ein anderes Konto verschoben werden.",
+        "La boîte de réception et les dossiers spéciaux ne peuvent pas être déplacés vers un autre compte.",
+        "La bandeja de entrada y las carpetas especiales no se pueden mover a otra cuenta.",
     ),
     (
         "The mailbox owner's rights can't be revoked.",

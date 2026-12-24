@@ -21,6 +21,7 @@ mod lang_catalog;
 mod objectid;
 mod quota;
 pub mod fetch;
+mod folder_move;
 mod folders;
 pub mod proto;
 pub mod search;
@@ -477,6 +478,14 @@ impl Session {
                 || (name == "UID" && matches!(sub.as_str(), "STORE" | "EXPUNGE" | "COPY" | "MOVE" | "REPLACE" | "SNOOZE"));
             if writes {
                 return Ok(Resp::No("[NOPERM] This sign-in has read-only access.".into()));
+            }
+        }
+        // A folder moved to another account keeps its id, but this session's
+        // rights on it are gone: found out before the command, not after.
+        if let Some(sel) = self.sel.as_ref().filter(|_| name != "LOGOUT" && self.state.settings().imap.move_between_accounts) {
+            if self.state.db.mailbox_modseq_in(sel.mb.id, sel.mb.account_id).await?.is_none() {
+                self.sync(false).await?;
+                return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
             }
         }
         let authed = self.account.is_some();
@@ -1471,15 +1480,21 @@ impl Session {
         let target = self.place(&to).await?;
         let from = match self.place(&from).await? {
             Place::Own(n) => n,
-            Place::Theirs(t) if t.sees() => return self.rename_theirs(&t, target).await,
+            Place::Theirs(t) if t.sees() => {
+                return match target {
+                    Place::Theirs(to) if to.owner.id == t.owner.id => self.rename_theirs(&t, &to).await,
+                    elsewhere => self.rename_across(t.owner.id, &t.name, elsewhere).await,
+                }
+            }
             Place::Theirs(_) | Place::Nowhere => from,
         };
         let acc = self.account_id();
         let Some(src) = self.state.db.mailbox(acc, &from).await? else {
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
         };
-        let Place::Own(to) = target else {
-            return Ok(Resp::No("[CANNOT] Folders can't move to another account.".into()));
+        let to = match target {
+            Place::Own(n) => n,
+            elsewhere => return self.rename_across(acc, &from, elsewhere).await,
         };
         if self.state.db.mailbox(acc, &to).await?.is_some() {
             return Ok(Resp::No("[ALREADYEXISTS] Target mailbox already exists.".into()));
@@ -2562,7 +2577,7 @@ impl Session {
         let (condstore, qresync, uidonly) = (self.condstore, self.qresync, self.uidonly);
         let Some(sel) = self.sel.as_mut() else { return Ok(()) };
         while sel.rx.try_recv().is_ok() {}
-        let modseq = match self.state.db.mailbox_modseq(sel.mb.id).await? {
+        let modseq = match self.state.db.mailbox_modseq_in(sel.mb.id, sel.mb.account_id).await? {
             Some(m) => m,
             None => {
                 self.conn.say("* BYE", "Selected mailbox was deleted.");
