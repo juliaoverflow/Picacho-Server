@@ -31,7 +31,11 @@ pub async fn address_book(state: &State, account: i64) -> Result<Option<Arc<Hash
     if !state.settings().dav.enabled || crate::za::is_zero_access(state, account).await {
         return Ok(None);
     }
-    let Some(p) = state.db.dav_principal_for_account(account).await? else { return Ok(None) };
+    let Some(p) = state.db.dav_principal_for_account(account).await? else {
+        // Address books are made on first use: until then nobody is in
+        // them, which is no reason to fail the script.
+        return Ok(state.settings().dav.mail_accounts.then(Default::default));
+    };
     let books: Vec<_> = state.db.dav_children(p.id, "addressbooks").await?.into_iter().filter(|b| b.is_addressbook()).collect();
     let mut at = vec![];
     for b in &books {

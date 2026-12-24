@@ -527,6 +527,77 @@ pub fn parse(src: &str) -> Result<Script, Error> {
     Ok(script)
 }
 
+const MATCHES: &[&str] = &["is", "contains", "matches", "regex", "value", "count", "list", "comparator"];
+const PARTS: &[&str] = &["all", "localpart", "domain", "user", "detail"];
+const MIME: &[&str] = &["mime", "anychild", "type", "subtype", "contenttype", "param"];
+const INDEX: &[&str] = &["index", "last"];
+
+/// Tags a command or test doesn't have, most likely mistyped. For scripts
+/// as they're saved: one kept from before these were looked for still runs.
+pub fn check_tags(script: &Script) -> Result<(), Error> {
+    fn known(name: &str, args: &[Arg], line: usize, tags: &[&[&str]]) -> Result<(), Error> {
+        for a in args {
+            if let Arg::Tag(t) = a {
+                if !tags.iter().any(|l| l.contains(&t.as_str())) {
+                    return Err(Error { line, msg: format!("{name} has no :{t}") });
+                }
+            }
+        }
+        Ok(())
+    }
+    fn tests(ts: &[Test]) -> Result<(), Error> {
+        for t in ts {
+            let tags: &[&[&str]] = match t.name.as_str() {
+                "address" => &[MATCHES, PARTS, MIME, INDEX],
+                "envelope" => &[MATCHES, PARTS],
+                "header" => &[MATCHES, MIME, INDEX],
+                "exists" => &[MIME],
+                "body" => &[MATCHES, &["raw", "content", "text"]],
+                "size" => &[&["over", "under"]],
+                "date" => &[MATCHES, INDEX, &["zone", "originalzone"]],
+                "currentdate" => &[MATCHES, &["zone"]],
+                "string" | "hasflag" | "spamtest" | "virustest" | "environment" | "notify_method_capability" | "metadata" | "servermetadata" => &[MATCHES],
+                "duplicate" => &[super::interp::DUPLICATE_TAGS, &["last"]],
+                _ => &[],
+            };
+            known(&t.name, &t.args, t.line, tags)?;
+            tests(&t.tests)?;
+        }
+        Ok(())
+    }
+    fn commands(cs: &[Command]) -> Result<(), Error> {
+        for c in cs {
+            let tags: &[&[&str]] = match c.name.as_str() {
+                "keep" => &[&["flags"]],
+                "fileinto" => &[&["copy", "create", "flags", "specialuse", "mailboxid"]],
+                "redirect" => &[&["copy", "notify", "ret", "list"]],
+                "set" => &[&["lower", "upper", "lowerfirst", "upperfirst", "quotewildcard", "encodeurl", "length"]],
+                "vacation" => &[&["days", "seconds", "subject", "from", "addresses", "mime", "handle", "fcc", "create", "flags", "specialuse", "mailboxid"]],
+                "include" => &[&["personal", "global", "once", "optional"]],
+                "foreverypart" | "break" => &[&["name"]],
+                "notify" => &[&["from", "importance", "options", "message"]],
+                "processcalendar" => &[&["allowpublic", "addresses", "updatesonly", "calendarid", "deletecancelled", "organizers", "outcome", "reason"]],
+                "addheader" => &[&["last"]],
+                "deleteheader" => &[MATCHES, INDEX],
+                // Checked with their other arguments (`check_command`).
+                "snooze" | "extracttext" | "replace" | "enclose" => {
+                    continue;
+                }
+                _ => &[],
+            };
+            known(&c.name, &c.args, c.line, tags)?;
+            tests(&c.tests)?;
+            commands(c.block.as_deref().unwrap_or_default())?;
+        }
+        Ok(())
+    }
+    // An extension not here may add its own, where `ihave` guards them.
+    if script.maybe().iter().any(|m| !EXTENSIONS.contains(&m.as_str())) {
+        return Ok(());
+    }
+    commands(&script.commands)
+}
+
 /// What a script may use, where it's checked: `has` says which extensions
 /// are on, `foreign` lets commands and tests nobody here knows pass.
 pub struct Known<'a> {
@@ -905,6 +976,29 @@ comment */
         assert!(parse("require \"nonsense\";").is_err());
         assert!(parse("if true keep;").is_err());
         assert!(parse("else { keep; }").is_err());
+    }
+    #[test]
+    fn mistyped_tags_are_told_of() {
+        let check = |s: &str| check_tags(&parse(s).unwrap()).map_err(|e| e.to_string());
+        for (script, tag) in [
+            ("require [\"fileinto\", \"mailbox\"];\nfileinto :creat \"x\";", "fileinto has no :creat"),
+            ("if header :contain \"subject\" \"x\" { keep; }", "header has no :contain"),
+            ("if not anyof (true, size :ovr 1M) { discard; }", "size has no :ovr"),
+            ("require \"vacation\";\nif true { vacation :day 3 \"Away\"; }", "vacation has no :day"),
+            ("discard :now;", "discard has no :now"),
+        ] {
+            let e = check(script).unwrap_err();
+            assert!(e.contains(tag), "{e}");
+        }
+        for script in [
+            "if address :all :comparator \"i;octet\" :is \"from\" \"a@b.c\" { keep; }",
+            "require [\"date\", \"relational\"];\nif currentdate :zone \"+0100\" :value \"ge\" \"date\" \"2026-01-01\" { keep; }",
+            "require [\"include\", \"foreverypart\", \"mime\"];\ninclude :personal :optional \"other\";\nforeverypart :name \"p\" { if header :mime :anychild :param \"filename\" :contains \"content-type\" \"x\" { break :name \"p\"; } }",
+            // What this server doesn't know stands behind `ihave`.
+            "require \"ihave\";\nif ihave \"vnd.example\" { keep :vnd; }",
+        ] {
+            check(script).unwrap();
+        }
     }
     #[test]
     fn multiline() {

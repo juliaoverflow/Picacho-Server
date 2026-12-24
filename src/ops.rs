@@ -435,7 +435,7 @@ pub async fn import_account(state: &State, account_id: i64, data: Vec<u8>, defau
                 }
                 let n = s.trim_end_matches(".sieve");
                 let text = String::from_utf8_lossy(body).to_string();
-                if crate::sieve::valid_name(n) && crate::sieve::check(&text).is_ok() {
+                if crate::sieve::valid_name(n) && crate::sieve::runs(&text) {
                     state.db.sieve_put(account_id, n, &text).await?;
                     stats.scripts += 1;
                 }

@@ -53,7 +53,13 @@ pub fn check(content: &str) -> Result<(), String> {
     if content.len() > MAX_SCRIPT_BYTES {
         return Err(format!("Script is larger than {MAX_SCRIPT_BYTES} bytes."));
     }
-    parse::parse(content).map(|_| ()).map_err(|e| e.to_string())
+    parse::parse(content).and_then(|s| parse::check_tags(&s)).map_err(|e| e.to_string())
+}
+
+/// Whether a script kept earlier, here or on another server, can run: older
+/// versions took tags `check` refuses.
+pub fn runs(content: &str) -> bool {
+    content.len() <= MAX_SCRIPT_BYTES && parse::parse(content).is_ok()
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
