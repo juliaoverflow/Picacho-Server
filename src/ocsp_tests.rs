@@ -2,8 +2,8 @@
 //! from `openssl ocsp`) to agree with another implementation.
 use super::*;
 use crate::revocation::preload;
-use crate::revocation::tests::{Authority, LEAF};
-use rcgen::{CertificateParams, CustomExtension, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, SerialNumber, SigningKey};
+use crate::revocation::tests::{Authority, INTERMEDIATE, LEAF};
+use rcgen::{CertificateParams, CrlScope, CustomExtension, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, SerialNumber, SigningKey};
 
 /// Responses by address, in place of a responder, and how often each was
 /// asked.
@@ -297,12 +297,9 @@ async fn answers_and_lists_together_cover_the_chain() {
     say(&a, GOOD);
     a.publish(&[], &[]);
     assert_eq!(status().await, Status::Good);
-    a.publish(&[crate::revocation::tests::INTERMEDIATE], &[]);
+    a.publish(&[INTERMEDIATE], &[]);
     assert_eq!(status().await, Status::Revoked);
     preload("http://mixed.example.com/root.crl", vec![]);
-    assert_eq!(status().await, Status::Unknown);
-    // An authority's list that may be for others only.
-    a.publish_scoped("http://mixed.example.com/root.crl");
     assert_eq!(status().await, Status::Unknown);
     // Another authority's list, under this one's name.
     preload("http://mixed.example.com/root.crl", Authority::new("mixed").root_list());
@@ -330,6 +327,75 @@ async fn answers_and_lists_together_cover_the_chain() {
     b.publish(&[], &[]);
     root(REVOKED);
     assert_eq!(status().await, Status::Revoked);
+}
+
+/// Which lists count for an authority is worked out in `covered_by`, as
+/// webpki doesn't say. The signer's own list has webpki judge the same one.
+#[tokio::test]
+async fn an_authoritys_list_counts_where_webpki_takes_it() {
+    let a = Authority::issuing_with("scoped", |p| p.crl_distribution_points[0].uris.insert(0, "ldap://example.com/root".into()));
+    let own = "http://scoped.example.com/root.crl";
+    a.publish(&[], &[]);
+    say(&a, GOOD);
+    for (uri, kind, covered) in [
+        (own, None, true),
+        ("ldap://example.com/root", None, true),
+        ("http://scoped.example.com/other.crl", None, false),
+        (own, Some(CrlScope::CaCertsOnly), true),
+        (own, Some(CrlScope::UserCertsOnly), false),
+    ] {
+        for (revoked, status) in [(&[][..], Status::Good), (&[INTERMEDIATE][..], Status::Revoked)] {
+            a.publish_scoped(revoked, uri, kind);
+            let status = if covered { status } else { Status::Unknown };
+            assert_eq!(check(a.chain(a.params()), false).await, status, "webpki: {uri} {kind:?} {revoked:?}");
+            assert_eq!(check(a.chain(params(&a)), true).await, status, "{uri} {kind:?} {revoked:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn its_asked_where_the_list_cant_be_had() {
+    let a = Authority::new("fallback");
+    let both = || {
+        let mut p = params(&a);
+        p.crl_distribution_points = a.params().crl_distribution_points;
+        a.chain(p)
+    };
+    a.publish(&[], &[LEAF]);
+    say(&a, GOOD);
+    assert_eq!(check(both(), true).await, Status::Revoked, "by its list");
+    assert_eq!(times_asked(&a), 0);
+    for list in [vec![], b"<html>".to_vec(), a.root_list()] {
+        preload(&a.address(), list);
+        for (said, status) in [(GOOD, Status::Good), (REVOKED, Status::Revoked), (UNKNOWN, Status::Unknown)] {
+            say(&a, said);
+            assert_eq!(check(both(), false).await, Status::Unknown);
+            assert_eq!(times_asked(&a), 0, "only where allowed");
+            assert_eq!(check(both(), true).await, status);
+            assert_eq!(times_asked(&a), 1);
+        }
+    }
+    // An authority still needs a list or an answer of its own.
+    say(&a, GOOD);
+    preload("http://fallback.example.com/root.crl", vec![]);
+    assert_eq!(check(both(), true).await, Status::Unknown);
+    // Nor does an answer hide what a list says.
+    a.publish(&[INTERMEDIATE], &[]);
+    preload(&a.address(), vec![]);
+    assert_eq!(check(both(), true).await, Status::Revoked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_that_never_comes_leaves_time_to_ask() {
+    let a = Authority::new("slow");
+    a.publish(&[], &[]);
+    say(&a, REVOKED);
+    let _held = crate::revocation::hold(&a.address()).await;
+    let mut p = params(&a);
+    p.crl_distribution_points = a.params().crl_distribution_points;
+    let start = tokio::time::Instant::now();
+    assert_eq!(check(a.chain(p), true).await, Status::Revoked);
+    assert_eq!(start.elapsed().as_secs(), 10);
 }
 
 #[tokio::test]

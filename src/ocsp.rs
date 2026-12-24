@@ -1,5 +1,6 @@
 //! Certificate status by OCSP (RFC 6960), for the certificates of S/MIME
-//! signers that name no CRL src/revocation.rs can fetch.
+//! signers where src/revocation.rs has no CRL: they name none it can fetch,
+//! or none could be had.
 //!
 //! A request names the very certificate it asks about, so this runs only
 //! with `security.smime_ocsp`. An answer counts when it's about that
@@ -37,7 +38,7 @@ const NOCHECK: &str = "1.3.6.1.5.5.7.48.1.5";
 /// id-kp-OCSPSigning, 1.3.6.1.5.5.7.3.9.
 const OCSP_SIGNING: KeyUsage = KeyUsage::required(&[0x2b, 6, 1, 5, 5, 7, 3, 9]);
 
-fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     let body = parts.concat();
     let mut out = vec![tag];
     if body.len() < 0x80 {

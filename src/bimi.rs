@@ -21,7 +21,8 @@
 //! only when the certificate (a VMC or CMC) chains to one of the Mark
 //! Verifying Authorities' roots in `assets/bimi/roots.pem`, is current, is
 //! for BIMI (extended key usage 1.3.6.1.5.5.7.3.31), names the domain,
-//! carries an SVG logo and hasn't been revoked (src/revocation.rs).
+//! carries an SVG logo, was logged publicly (src/ct.rs) and hasn't been
+//! revoked (src/revocation.rs).
 //! Self-asserted records (no `a=`) pass with `policy.authority=none`, as the
 //! draft has it, so clients can tell them apart. The logo at `l=` is never
 //! fetched.
@@ -30,6 +31,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::ct::{self, Log};
 use mail_auth::hickory_resolver::TokioResolver;
 use mail_auth::{DkimOutput, DkimResult, DmarcOutput, DmarcResult};
 use rustls::pki_types::pem::PemObject;
@@ -303,10 +305,10 @@ fn trust_anchors() -> &'static [rustls::pki_types::TrustAnchor<'static>] {
 /// `domains` (the author domain and where the record was found) at `now`
 /// (Unix seconds), against the authorities' roots.
 pub fn verify_chain(pem: &[u8], domains: &[&str], now: u64) -> Result<Mark, String> {
-    verify_chain_with(pem, domains, now, trust_anchors())
+    verify_chain_with(pem, domains, now, trust_anchors(), ct::logs())
 }
 
-fn verify_chain_with(pem: &[u8], domains: &[&str], now: u64, anchors: &[rustls::pki_types::TrustAnchor<'_>]) -> Result<Mark, String> {
+fn verify_chain_with(pem: &[u8], domains: &[&str], now: u64, anchors: &[rustls::pki_types::TrustAnchor<'_>], logs: &[Log]) -> Result<Mark, String> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem).take(MAX_CHAIN + 1).collect::<Result<_, _>>().map_err(|_| "the certificate can't be read")?;
     if certs.len() > MAX_CHAIN {
         return Err("the certificate chain is too long".into());
@@ -315,7 +317,7 @@ fn verify_chain_with(pem: &[u8], domains: &[&str], now: u64, anchors: &[rustls::
     let ee = webpki::EndEntityCert::try_from(leaf).map_err(|e| format!("the certificate can't be read ({e})"))?;
     // The chain, at `now`. Intermediates may carry no extended key usage;
     // the certificate itself must name BIMI (checked below).
-    ee.verify_for_usage(
+    let path = ee.verify_for_usage(
         webpki::ALL_VERIFICATION_ALGS,
         anchors,
         &certs[1..],
@@ -355,6 +357,9 @@ fn verify_chain_with(pem: &[u8], domains: &[&str], now: u64, anchors: &[rustls::
     let logo = parsed.extensions().iter().find(|e| e.oid.to_id_string() == LOGOTYPE).is_some_and(|e| contains_ci(e.value, b"data:image/svg+xml"));
     if !logo {
         return Err("the certificate carries no logo".into());
+    }
+    if !ct::proven(leaf, &path.issuer_spki(), logs, now) {
+        return Err("no transparency log this server knows vouches for the certificate".into());
     }
     let mut holder = String::new();
     let mut mark_type = String::new();
@@ -522,7 +527,7 @@ pub async fn certificate(uri: &str, domains: &[&str]) -> CertCheck {
         match fetch(&uri).await {
             Ok(pem) => {
                 let d: Vec<&str> = domains.iter().map(String::as_str).collect();
-                check_chain(&pem, &d, trust_anchors()).await
+                check_chain(&pem, &d, trust_anchors(), ct::logs()).await
             }
             Err((true, e)) => CertCheck::Unavailable(e),
             Err((false, e)) => CertCheck::Invalid(e),
@@ -535,10 +540,10 @@ pub async fn certificate(uri: &str, domains: &[&str]) -> CertCheck {
 /// rules have every certificate name its list, and receivers must check it
 /// (draft-fetch-validation-vmc-wchuang §5.1), so a list out of reach is no
 /// pass, but no failure of the sender's either.
-async fn check_chain(pem: &[u8], domains: &[&str], anchors: &[rustls::pki_types::TrustAnchor<'static>]) -> CertCheck {
+async fn check_chain(pem: &[u8], domains: &[&str], anchors: &[rustls::pki_types::TrustAnchor<'static>], logs: &[Log]) -> CertCheck {
     use crate::revocation::{check, Chain, Status};
     let at = now();
-    let mark = match verify_chain_with(pem, domains, at, anchors) {
+    let mark = match verify_chain_with(pem, domains, at, anchors, logs) {
         Ok(m) => m,
         Err(e) => return CertCheck::Invalid(e),
     };
