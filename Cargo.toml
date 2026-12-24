@@ -37,11 +37,12 @@ async-compression = { version = "0.4", features = ["tokio", "deflate"] }
 flate2 = { version = "1", features = ["zlib-rs"] }
 # Pictures for CONVERT (src/imap/picture.rs): only what mail carries.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff", "bmp"] }
-# SVG and AVIF, read in a process of their own (src/imap/apart.rs). No text,
-# so no fonts; AV1 without assembly, so no nasm.
-resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
+# Animated PNG, which image doesn't write (already built for it).
+png = "0.18"
+# SVG and AVIF, read in a process of their own (src/imap/apart.rs). Text in
+# the fonts of assets/fonts, not the host's; AV1 without assembly, so no nasm.
+resvg = { version = "0.51", default-features = false, features = ["raster-images", "text"] }
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
-mp4parse = "0.17"
 # Color profiles for AVIF (already built for image).
 moxcms = "0.8"
 libc = "0.2"

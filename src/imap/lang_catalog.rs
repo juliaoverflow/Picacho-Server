@@ -670,12 +670,6 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
         "Esta parte es demasiado grande para convertirla.",
     ),
     (
-        "HDR pictures can't be converted.",
-        "HDR-Bilder können nicht umgewandelt werden.",
-        "Les images HDR ne peuvent pas être converties.",
-        "Las imágenes HDR no se pueden convertir.",
-    ),
-    (
         "The picture's colors aren't known.",
         "Die Farben des Bildes sind nicht bekannt.",
         "Les couleurs de l'image ne sont pas connues.",
@@ -688,10 +682,10 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
         "Esta animación es demasiado larga para convertirla.",
     ),
     (
-        "This drawing has text, which the server can't draw.",
+        "This drawing has text the server can't draw.",
         "Diese Zeichnung enthält Text, den der Server nicht zeichnen kann.",
-        "Ce dessin contient du texte, que le serveur ne peut pas dessiner.",
-        "Este dibujo tiene texto, que el servidor no puede dibujar.",
+        "Ce dessin contient du texte que le serveur ne peut pas dessiner.",
+        "Este dibujo tiene texto que el servidor no puede dibujar.",
     ),
     (
         "This drawing needs files that aren't in it.",
@@ -700,16 +694,16 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
         "Este dibujo necesita archivos que no contiene.",
     ),
     (
-        "This picture is made of tiles, which the server can't join.",
-        "Dieses Bild besteht aus Kacheln, die der Server nicht zusammensetzen kann.",
-        "Cette image est faite de tuiles, que le serveur ne peut pas assembler.",
-        "Esta imagen está hecha de mosaicos, que el servidor no puede unir.",
-    ),
-    (
         "This picture takes too long to convert.",
         "Das Umwandeln dieses Bildes dauert zu lange.",
         "La conversion de cette image prend trop de temps.",
         "Convertir esta imagen lleva demasiado tiempo.",
+    ),
+    (
+        "This picture's tiles don't fit together.",
+        "Die Kacheln dieses Bildes passen nicht zusammen.",
+        "Les tuiles de cette image ne s'assemblent pas.",
+        "Los mosaicos de esta imagen no encajan.",
     ),
     ("This picture can't be read.", "Dieses Bild ist nicht lesbar.", "Cette image est illisible.", "Esta imagen no se puede leer."),
     ("This picture can't be written.", "Dieses Bild kann nicht geschrieben werden.", "Cette image ne peut pas être écrite.", "Esta imagen no se puede escribir."),
