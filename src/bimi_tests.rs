@@ -256,7 +256,7 @@ fn the_certificate_cache_is_bounded() {
 
 /// A DNS server on 127.0.0.1 answering TXT queries from `zone` (names
 /// without the trailing dot) and NXDOMAIN for everything else.
-async fn fake_dns(zone: HashMap<String, Vec<String>>) -> u16 {
+pub(crate) async fn fake_dns(zone: HashMap<String, Vec<String>>) -> u16 {
     let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = sock.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -306,7 +306,7 @@ async fn fake_dns(zone: HashMap<String, Vec<String>>) -> u16 {
     port
 }
 
-fn authenticator(port: u16) -> mail_auth::MessageAuthenticator {
+pub(crate) fn authenticator(port: u16) -> mail_auth::MessageAuthenticator {
     use mail_auth::hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
     let mut conn = ConnectionConfig::udp();
     conn.port = port;

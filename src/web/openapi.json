@@ -190,6 +190,17 @@
      "dkim_public": {
       "type": "string"
      },
+     "dkim_ed25519_selector": {
+      "type": "string",
+      "description": "Selector of the second key, Ed25519 (RFC 8463); empty without one."
+     },
+     "dkim_ed25519_public": {
+      "type": "string"
+     },
+     "dkim_ed25519_allowed": {
+      "type": "boolean",
+      "description": "Whether the domain may have an Ed25519 key (not under `[crypto] cnsa`). Only when one domain is read or changed."
+     },
      "active": {
       "type": "boolean"
      },
@@ -961,7 +972,8 @@
   },
   "/domains/{id}/dkim": {
    "post": {
-    "summary": "Generate a new DKIM key",
+    "summary": "Generate new DKIM keys",
+    "description": "Makes a new RSA and a new Ed25519 key (RSA only under `[crypto] cnsa`); mail is signed with them right away. `algorithm` replaces or adds one of them and leaves the other as it is. Returns the domain with its DNS records.",
     "tags": [
      "Domains"
     ],
@@ -998,6 +1010,18 @@
        "type": "string"
       },
       "description": "Domain id or name"
+     },
+     {
+      "name": "algorithm",
+      "in": "query",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "rsa",
+        "ed25519"
+       ]
+      },
+      "description": "Only this key. Default: both."
      }
     ]
    }
@@ -1043,7 +1067,7 @@
       "description": "Domain id or name"
      }
     ],
-    "description": "Looks up the domain's MX, SPF, DKIM, DMARC and BIMI records in public DNS. `bimi` (optional; `optional: true`) reports what is published at `default._bimi.<domain>` or its organizational domain (`found`, `found_at`, `location`, `authority`), whether DMARC is enforcing (`dmarc_enforced`), the mark certificate check (`certificate`: `ok`, `kind` verified|common, `holder`, `not_after`, or `error`), whether it matches the configured `bimi_logo`/`bimi_certificate` (`matches`), and `issues` to fix."
+    "description": "Looks up the domain's MX, SPF, DKIM, DMARC and BIMI records in public DNS. `dkim` is the RSA key's record, `dkim_ed25519` the Ed25519 key's. `bimi` (optional; `optional: true`) reports what is published at `default._bimi.<domain>` or its organizational domain (`found`, `found_at`, `location`, `authority`), whether DMARC is enforcing (`dmarc_enforced`), the mark certificate check (`certificate`: `ok`, `kind` verified|common, `holder`, `not_after`, or `error`), whether it matches the configured `bimi_logo`/`bimi_certificate` (`matches`), and `issues` to fix."
    }
   },
   "/aliases": {

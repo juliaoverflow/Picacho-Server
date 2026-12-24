@@ -67,7 +67,7 @@
     if (!check?.available) return null;
     const t = rec.type;
     if (t === 'MX') return check.mx;
-    if (rec.name.includes('._domainkey.')) return check.dkim;
+    if (rec.name.includes('._domainkey.')) return rec.value.includes('k=ed25519') ? check.dkim_ed25519 : check.dkim;
     if (rec.name.startsWith('_dmarc.')) return check.dmarc;
     if (rec.name.includes('._bimi.')) return check.bimi;
     if (t === 'TXT') return check.spf;
@@ -98,16 +98,20 @@
     }
   }
 
-  async function rotate() {
-    if (!confirm('Generate a new DKIM key? Publish the new DNS record before relying on it; mail is signed with the new key right away.')) return;
+  async function newKeys(query, question, done) {
+    if (!confirm(question)) return;
     try {
-      detail = await post(`/admin/domains/${detail.id}/dkim`);
-      toast.ok('New DKIM key generated. Update your DNS.');
+      detail = await post(`/admin/domains/${detail.id}/dkim${query}`);
+      toast.ok(done);
+      load();
       runCheck(detail.id);
     } catch (e) {
       toast.error(e);
     }
   }
+
+  const rotate = () => newKeys('', 'Generate new DKIM keys? Mail is signed with them right away: publish the new DNS records now.', 'New DKIM keys generated. Update your DNS.');
+  const addEd25519 = () => newKeys('?algorithm=ed25519', 'Add an Ed25519 DKIM key? Mail gets a second signature right away: publish its DNS record now. The RSA key stays.', 'Ed25519 key added. Update your DNS.');
 
   async function create(e) {
     e?.preventDefault();
@@ -166,7 +170,7 @@
           <div class="main">
             <div class="top"><span class="name">{d.name}</span><span class="meta">{date(d.created_at)}</span></div>
             <div class="line2">{d.mode === 'local' ? `${d.accounts} account${d.accounts === 1 ? '' : 's'}` : LINE2[d.mode] ?? d.mode}</div>
-            <div class="line3">{d.has_dkim ? `DKIM · ${d.dkim_selector}` : 'No DKIM key'}{d.catch_all ? ' · catch-all' : ''}</div>
+            <div class="line3">{d.has_dkim ? `DKIM · ${[d.dkim_selector, d.dkim_ed25519_selector].filter(Boolean).join(', ')}` : 'No DKIM key'}{d.catch_all ? ' · catch-all' : ''}</div>
           </div>
         </button>
       {:else}
@@ -180,7 +184,10 @@
       <div class="toolbar">
         <button class="btn ghost only-narrow" onclick={() => router.go('/domains')}><Icon name="back" /> Domains</button>
         <button class="btn ghost" onclick={() => runCheck(detail.id)} disabled={checking}><Icon name="refresh" /><span class="label-text">{checking ? 'Checking…' : 'Check DNS'}</span></button>
-        <button class="btn ghost" onclick={rotate}><Icon name="key" /><span class="label-text">New DKIM key</span></button>
+        <button class="btn ghost" onclick={rotate}><Icon name="key" /><span class="label-text">New DKIM keys</span></button>
+        {#if detail.dkim_ed25519_allowed && !detail.dkim_ed25519_public}
+          <button class="btn ghost" onclick={addEd25519}><Icon name="plus" /><span class="label-text">Add Ed25519 key</span></button>
+        {/if}
         <span class="spacer"></span>
         <button class="icon-btn" onclick={() => (confirmDelete = true)} title="Delete domain" aria-label="Delete domain"><Icon name="trash" /></button>
       </div>
@@ -254,7 +261,7 @@
                     {:else if st.ok}<span class="chip accent"><Icon name="check" size={12} stroke={2.6} /> Found</span>
                     {:else if st.found && (Array.isArray(st.found) ? st.found.length : true)}<span class="chip warning">Different</span>
                     {:else}<span class="chip danger">Missing</span>{/if}
-                  {/if}
+                  {:else if r.optional}<span class="chip">Optional</span>{/if}
                 </div>
                 <div class="rec-val"><code>{r.value}</code><Copy value={r.zone_value ?? r.value} /></div>
                 <div class="hint">{r.purpose}</div>
@@ -287,7 +294,7 @@
         {#if !transports.length}<span class="error-text">Create an SMTP or webhook transport under Delivery first.</span>{/if}
       </label>
     {/if}
-    <Toggle bind:checked={draft.dkim} label="Generate a DKIM key" hint="Signs outgoing mail so receivers can verify it." />
+    <Toggle bind:checked={draft.dkim} label="Generate DKIM keys" hint="Signs outgoing mail so receivers can verify it." />
   </form>
   {#snippet footer()}
     <button class="btn" onclick={() => (creating = false)}>Cancel</button>
@@ -314,5 +321,5 @@
   .rec-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .rec-head .name { word-break: break-all; }
   .rec-val { display: flex; align-items: flex-start; gap: 6px; }
-  .rec-val code { flex: 1; word-break: break-all; background: var(--paper); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font-size: 12.5px; }
+  .rec-val code { flex: 1; max-height: 160px; overflow: auto; word-break: break-all; background: var(--paper); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font-size: 12.5px; }
 </style>

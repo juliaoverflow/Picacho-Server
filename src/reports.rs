@@ -1,64 +1,20 @@
-//! DMARC aggregate reports (RFC 7489 section 7) and SMTP TLS reports
-//! (RFC 8460): what we send to other domains once a day, and the reports
-//! other providers send us (kept for the console).
+//! DMARC aggregate reports (RFC 9990) and SMTP TLS reports (RFC 8460): what
+//! we send to other domains once a day, and the reports other providers send
+//! us (kept for the console).
+pub mod dmarc;
+
 use crate::state::State;
 use crate::util::now;
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::io::{Read, Write};
-use std::net::IpAddr;
 use std::time::Duration;
+
+/// How long results wait for a report that can't be sent yet.
+const KEEP_DAYS: i64 = 7;
 
 fn today() -> String {
     crate::time::Utc::now().strftime("%Y-%m-%d").to_string()
-}
-
-/// Count one DMARC evaluation for tomorrow's aggregate report.
-#[allow(clippy::too_many_arguments)]
-pub async fn record_dmarc(
-    state: &State,
-    domain: &str,
-    ip: IpAddr,
-    header_from: &str,
-    disposition: &str,
-    dkim: &[mail_auth::DkimOutput<'_>],
-    spf: &mail_auth::SpfOutput,
-    spf_domain: &str,
-) {
-    if !state.settings().reports.send_dmarc || domain.is_empty() {
-        return;
-    }
-    let pass = dkim.iter().find(|d| d.result() == &mail_auth::DkimResult::Pass);
-    let dkim_res = if pass.is_some() { "pass" } else if dkim.is_empty() { "none" } else { "fail" };
-    let dkim_domain = pass.or(dkim.first()).and_then(|d| d.signature()).map(|s| s.d.clone()).unwrap_or_default();
-    let spf_res = match spf.result() {
-        mail_auth::SpfResult::Pass => "pass",
-        mail_auth::SpfResult::Fail => "fail",
-        mail_auth::SpfResult::SoftFail => "softfail",
-        mail_auth::SpfResult::Neutral => "neutral",
-        mail_auth::SpfResult::None => "none",
-        mail_auth::SpfResult::TempError => "temperror",
-        _ => "permerror",
-    };
-    let hf = crate::util::domain_of(header_from).to_ascii_lowercase();
-    let _g = state.db.wl().await;
-    let _ = sqlx::query(
-        "INSERT INTO dmarc_records (day, domain, source_ip, header_from, disposition, dkim, spf, dkim_domain, spf_domain, count)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1)
-         ON CONFLICT (day, domain, source_ip, header_from, disposition, dkim, spf, dkim_domain, spf_domain)
-         DO UPDATE SET count = dmarc_records.count + 1",
-    )
-    .bind(today())
-    .bind(domain.to_ascii_lowercase())
-    .bind(ip.to_string())
-    .bind(if hf.is_empty() { domain.to_ascii_lowercase() } else { hf })
-    .bind(disposition)
-    .bind(dkim_res)
-    .bind(spf_res)
-    .bind(dkim_domain)
-    .bind(spf_domain.to_ascii_lowercase())
-    .execute(&state.db.pool)
-    .await;
 }
 
 fn gzip(data: &[u8]) -> Vec<u8> {
@@ -105,41 +61,6 @@ fn day_bounds(day: &str) -> (i64, i64) {
     (start, start + 86399)
 }
 
-/// RFC 7489 7.1: a report address outside the policy domain must agree to
-/// receive reports with `<domain>._report._dmarc.<dest>`.
-async fn external_ok(state: &State, policy_domain: &str, dest: &str) -> bool {
-    let dd = crate::util::domain_of(dest).to_ascii_lowercase();
-    if dd == policy_domain || dd.ends_with(&format!(".{policy_domain}")) || policy_domain.ends_with(&format!(".{dd}")) {
-        return true;
-    }
-    let Some(r) = &state.resolver else { return false };
-    let q = format!("{policy_domain}._report._dmarc.{dd}.");
-    match tokio::time::timeout(Duration::from_secs(10), r.resolver().txt_lookup(q)).await {
-        Ok(Ok(txt)) => txt.answers().iter().any(|rec| match &rec.data {
-            mail_auth::hickory_resolver::proto::rr::RData::TXT(t) => {
-                t.txt_data.iter().map(|d| String::from_utf8_lossy(d).to_string()).collect::<String>().starts_with("v=DMARC1")
-            }
-            _ => false,
-        }),
-        _ => false,
-    }
-}
-
-async fn dmarc_rua(state: &State, domain: &str) -> Vec<String> {
-    let Some(r) = &state.resolver else { return vec![] };
-    match r.txt_lookup::<mail_auth::dmarc::DmarcRecord>(format!("_dmarc.{domain}."), None::<&mail_auth::dns::NoCache>).await {
-        Ok(rec) => rec
-            .rua()
-            .iter()
-            .filter_map(|u| {
-                let u = u.uri();
-                u.strip_prefix("mailto:").map(|s| s.split('!').next().unwrap_or(s).to_string()).or_else(|| (!u.contains(':')).then(|| u.to_string()))
-            })
-            .collect(),
-        Err(_) => vec![],
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn report_mail(state: &State, to: &str, subject: &str, report_type: &str, text: &str, ctype: &str, filename: &str, data: &[u8]) -> Vec<u8> {
     use base64::Engine;
@@ -165,110 +86,6 @@ async fn send_mail_report(state: &State, from_domain: &str, to: &str, mail: Vec<
     if let Err(e) = crate::queue::enqueue(state, &contact, &[to.to_string()], &signed, "").await {
         tracing::warn!("report to {to}: {e:#}");
     }
-}
-
-async fn send_dmarc_reports(state: &State) {
-    let rows = match sqlx::query("SELECT DISTINCT day, domain FROM dmarc_records WHERE day < $1").bind(today()).fetch_all(&state.db.pool).await {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    let (org_name, contact) = org(state);
-    for r in rows {
-        let day: String = r.get(0);
-        let domain: String = r.get(1);
-        if already_sent(state, "dmarc", &domain, &day).await {
-            continue;
-        }
-        let rua = dmarc_rua(state, &domain).await;
-        let mut dests = vec![];
-        for d in rua {
-            if external_ok(state, &domain, &d).await {
-                dests.push(d);
-            }
-        }
-        if dests.is_empty() {
-            mark_sent(state, "dmarc", &domain, &day).await;
-            continue;
-        }
-        let recs = sqlx::query("SELECT source_ip, header_from, disposition, dkim, spf, dkim_domain, spf_domain, count FROM dmarc_records WHERE day = $1 AND domain = $2")
-            .bind(&day)
-            .bind(&domain)
-            .fetch_all(&state.db.pool)
-            .await
-            .unwrap_or_default();
-        let (begin, end) = day_bounds(&day);
-        let report_id = format!("{}.{}.{}", day.replace('-', ""), domain, uuid::Uuid::new_v4().simple().to_string().get(..8).unwrap_or(""));
-        let mut w = crate::xml::Writer::new();
-        w.open("", "feedback");
-        w.text_el("", "version", "1.0");
-        w.open("", "report_metadata");
-        w.text_el("", "org_name", &org_name);
-        w.text_el("", "email", &contact);
-        w.text_el("", "report_id", &report_id);
-        w.open("", "date_range");
-        w.text_el("", "begin", &begin.to_string());
-        w.text_el("", "end", &end.to_string());
-        w.close("", "date_range");
-        w.close("", "report_metadata");
-        w.open("", "policy_published");
-        w.text_el("", "domain", &domain);
-        w.close("", "policy_published");
-        for rec in &recs {
-            let g = |i: usize| rec.get::<String, _>(i);
-            let dkim_aligned = if g(3) == "pass" { "pass" } else { "fail" };
-            let spf_aligned = if g(4) == "pass" { "pass" } else { "fail" };
-            w.open("", "record");
-            w.open("", "row");
-            w.text_el("", "source_ip", &g(0));
-            w.text_el("", "count", &rec.get::<i64, _>(7).to_string());
-            w.open("", "policy_evaluated");
-            w.text_el("", "disposition", &g(2));
-            w.text_el("", "dkim", dkim_aligned);
-            w.text_el("", "spf", spf_aligned);
-            w.close("", "policy_evaluated");
-            w.close("", "row");
-            w.open("", "identifiers");
-            w.text_el("", "header_from", &g(1));
-            w.close("", "identifiers");
-            w.open("", "auth_results");
-            if !g(5).is_empty() {
-                w.open("", "dkim");
-                w.text_el("", "domain", &g(5));
-                w.text_el("", "result", &g(3));
-                w.close("", "dkim");
-            }
-            w.open("", "spf");
-            w.text_el("", "domain", &g(6));
-            w.text_el("", "result", &g(4));
-            w.close("", "spf");
-            w.close("", "auth_results");
-            w.close("", "record");
-        }
-        w.close("", "feedback");
-        let xml = w.finish();
-        let host = state.hostname();
-        let filename = format!("{host}!{domain}!{begin}!{end}.xml.gz");
-        let gz = gzip(xml.as_bytes());
-        for d in &dests {
-            let mail = report_mail(
-                state,
-                d,
-                &format!("Report Domain: {domain} Submitter: {org_name} Report-ID: <{report_id}>"),
-                "",
-                &format!("DMARC aggregate report for {domain} ({day}) from {org_name}."),
-                "application/gzip",
-                &filename,
-                &gz,
-            );
-            send_mail_report(state, &domain, d, mail).await;
-        }
-        state.event("info", "reports", &format!("sent DMARC report for {domain} ({day}) to {}", dests.join(", ")));
-        mark_sent(state, "dmarc", &domain, &day).await;
-    }
-    let _g = state.db.wl().await;
-    let cutoff = (crate::time::Utc::now() - crate::time::days(7)).strftime("%Y-%m-%d").to_string();
-    let _ = sqlx::query("DELETE FROM dmarc_records WHERE day < $1").bind(&cutoff).execute(&state.db.pool).await;
-    let _ = sqlx::query("DELETE FROM reports_sent WHERE day < $1").bind(&cutoff).execute(&state.db.pool).await;
 }
 
 async fn tlsrpt_rua(state: &State, domain: &str) -> Vec<mail_auth::mta_sts::ReportUri> {
@@ -380,7 +197,7 @@ async fn send_tls_reports(state: &State) {
         mark_sent(state, "tls", &domain, &day).await;
     }
     let _g = state.db.wl().await;
-    let cutoff = (crate::time::Utc::now() - crate::time::days(7)).strftime("%Y-%m-%d").to_string();
+    let cutoff = (crate::time::Utc::now() - crate::time::days(KEEP_DAYS)).strftime("%Y-%m-%d").to_string();
     let _ = sqlx::query("DELETE FROM tls_results WHERE day < $1").bind(&cutoff).execute(&state.db.pool).await;
 }
 
@@ -388,11 +205,15 @@ async fn send_tls_reports(state: &State) {
 pub async fn run(state: &State) {
     let s = state.settings();
     if s.reports.send_dmarc {
-        send_dmarc_reports(state).await;
+        dmarc::send(state).await;
     }
     if s.reports.send_tls {
         send_tls_reports(state).await;
     }
+    let _g = state.db.wl().await;
+    let cutoff = (crate::time::Utc::now() - crate::time::days(KEEP_DAYS)).strftime("%Y-%m-%d").to_string();
+    let _ = sqlx::query("DELETE FROM reports_sent WHERE day < $1").bind(&cutoff).execute(&state.db.pool).await;
+    let _ = sqlx::query("DELETE FROM dmarc_rows WHERE day < $1").bind(&cutoff).execute(&state.db.pool).await;
 }
 
 // ------------------------------------------------------------------ ingest

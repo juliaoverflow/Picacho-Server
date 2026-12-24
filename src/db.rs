@@ -73,6 +73,11 @@ pub struct Domain {
     #[serde(skip)]
     pub dkim_private: String,
     pub dkim_public: String,
+    /// The second key, Ed25519 (RFC 8463), under a selector of its own.
+    pub dkim_ed25519_selector: String,
+    #[serde(skip)]
+    pub dkim_ed25519_private: String,
+    pub dkim_ed25519_public: String,
     pub active: bool,
     pub created_at: i64,
     /// BIMI logo address (`l=`, an https SVG); empty when not set up.
@@ -297,6 +302,9 @@ fn domain_from(r: &AnyRow) -> Result<Domain> {
         dkim_selector: r.try_get("dkim_selector")?,
         dkim_private: r.try_get("dkim_private")?,
         dkim_public: r.try_get("dkim_public")?,
+        dkim_ed25519_selector: r.try_get("dkim_ed25519_selector")?,
+        dkim_ed25519_private: r.try_get("dkim_ed25519_private")?,
+        dkim_ed25519_public: r.try_get("dkim_ed25519_public")?,
         active: b(r.try_get("active")?),
         created_at: r.try_get("created_at")?,
         bimi_logo: r.try_get("bimi_logo")?,
@@ -378,7 +386,7 @@ fn queue_from(r: &AnyRow) -> Result<QueueItem> {
 }
 
 const ACCOUNT_COLS: &str = "id, email, domain_id, password_hash, display_name, role, quota_bytes, used_bytes, active, can_send_external, forward_to, keep_copy, created_at, last_login, oidc_sub";
-const DOMAIN_COLS: &str = "id, name, mode, transport, catch_all, dkim_selector, dkim_private, dkim_public, active, created_at, bimi_logo, bimi_certificate";
+const DOMAIN_COLS: &str = "id, name, mode, transport, catch_all, dkim_selector, dkim_private, dkim_public, active, created_at, bimi_logo, bimi_certificate, dkim_ed25519_selector, dkim_ed25519_private, dkim_ed25519_public";
 const MAILBOX_COLS: &str = "id, account_id, name, uidvalidity, uidnext, modseq, recent_uid, special_use, keywords";
 const MESSAGE_COLS: &str = "id, uid, blob, size, internal_date, flags, envelope, bodystructure, body, modseq, meta, msgid, thread_id, mailbox_id, saved_at";
 const QUEUE_COLS: &str = "id, sender, recipients, blob, size, attempts, next_attempt, last_error, status, route, created_at, dsn, requiretls, delay_notified, peer, submission_id";
@@ -432,7 +440,8 @@ fn schema(kind: &DatabaseKind) -> Vec<String> {
             dkim_selector TEXT NOT NULL DEFAULT '', dkim_private TEXT NOT NULL DEFAULT '',
             dkim_public TEXT NOT NULL DEFAULT '', active {int} NOT NULL DEFAULT 1,
             created_at {int} NOT NULL, bimi_logo TEXT NOT NULL DEFAULT '',
-            bimi_certificate TEXT NOT NULL DEFAULT '')"),
+            bimi_certificate TEXT NOT NULL DEFAULT '', dkim_ed25519_selector TEXT NOT NULL DEFAULT '',
+            dkim_ed25519_private TEXT NOT NULL DEFAULT '', dkim_ed25519_public TEXT NOT NULL DEFAULT '')"),
         s("CREATE TABLE IF NOT EXISTS accounts (
             id {id}, email TEXT NOT NULL UNIQUE, domain_id {int} NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
             password_hash TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
@@ -581,7 +590,7 @@ impl Db {
             let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE messages ADD COLUMN {col}"))).execute(&self.pool).await;
         }
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE queue ADD COLUMN submission_id {int} NOT NULL DEFAULT 0"))).execute(&self.pool).await;
-        for col in ["bimi_logo", "bimi_certificate"] {
+        for col in ["bimi_logo", "bimi_certificate", "dkim_ed25519_selector", "dkim_ed25519_private", "dkim_ed25519_public"] {
             let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE domains ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))).execute(&self.pool).await;
         }
         for idx in [
@@ -679,7 +688,8 @@ impl Db {
         let _g = self.wl().await;
         sqlx::query(
             "UPDATE domains SET mode=$1, transport=$2, catch_all=$3, dkim_selector=$4,
-             dkim_private=$5, dkim_public=$6, active=$7, bimi_logo=$8, bimi_certificate=$9 WHERE id=$10",
+             dkim_private=$5, dkim_public=$6, active=$7, bimi_logo=$8, bimi_certificate=$9,
+             dkim_ed25519_selector=$10, dkim_ed25519_private=$11, dkim_ed25519_public=$12 WHERE id=$13",
         )
         .bind(&d.mode)
         .bind(&d.transport)
@@ -690,6 +700,9 @@ impl Db {
         .bind(d.active as i64)
         .bind(&d.bimi_logo)
         .bind(&d.bimi_certificate)
+        .bind(&d.dkim_ed25519_selector)
+        .bind(&d.dkim_ed25519_private)
+        .bind(&d.dkim_ed25519_public)
         .bind(d.id)
         .execute(&self.pool)
         .await?;
@@ -2306,6 +2319,12 @@ impl Db {
     pub async fn encryption_key(&self, account_id: i64) -> Result<Option<String>> {
         let r = sqlx::query("SELECT public_key FROM account_keys WHERE account_id = $1").bind(account_id).fetch_optional(&self.pool).await?;
         Ok(r.map(|r| r.get(0)))
+    }
+
+    /// Addresses of the active accounts with a key.
+    pub async fn emails_with_encryption_key(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT a.email FROM account_keys k JOIN accounts a ON a.id = k.account_id WHERE a.active = 1 ORDER BY a.email").fetch_all(&self.pool).await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
     }
 
     /// (fingerprint, updated_at) of the account's key.

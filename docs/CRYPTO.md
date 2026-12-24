@@ -14,7 +14,7 @@ Status: ✓ approved, ✗ not approved, ~ depends on the other party.
 | Setting | What it does |
 |---|---|
 | Default | TLS offers post-quantum key exchange first, keeps classical algorithms for interoperability, and makes P-384 certificate keys. |
-| `[crypto] cnsa = true` | The server's listeners accept only CNSA's TLS choices. It also makes RSA-3072 DKIM keys, accepts only ES384 or RSA-3072+ (SHA-384/512) access tokens, and turns Web Push off. Connections this server makes to others keep the default policy, because the remote side decides what it supports. |
+| `[crypto] cnsa = true` | The server's listeners accept only CNSA's TLS choices. It also makes RSA-3072 DKIM keys and neither makes nor signs with Ed25519 ones, accepts only ES384 or RSA-3072+ (SHA-384/512) access tokens, and turns Web Push off. Connections this server makes to others keep the default policy, because the remote side decides what it supports. |
 
 The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/config.rs` (`Crypto`).
 
@@ -35,7 +35,8 @@ The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/confi
 |---|---|---|---|
 | Server certificate key (ACME, self-signed: `src/acme.rs`, `src/tls.rs`) | ECDSA P-384 | ✓ | An existing P-256 or RSA ACME key is replaced at a renewal once DNS allows it (see below). Self-signed files that already exist are kept, because clients may have accepted them. |
 | Configured certificates (`[tls] cert/key`) | whatever is configured | warning if not P-384, P-521 or RSA-3072+ | Checked at startup and at every reload. |
-| DKIM signing (`src/smtp/delivery.rs`) | RSA-2048, SHA-256 | RSA-3072 for new keys | Existing keys are kept; regenerate them in the console to change. DKIM has no post-quantum algorithm yet. |
+| DKIM signing (`src/smtp/delivery.rs`) | RSA-2048 and Ed25519 (RFC 8463), SHA-256: two signatures | RSA-3072 for new keys, no Ed25519 | Existing RSA keys are kept; regenerate them in the console to change. Receivers that don't know Ed25519 use the RSA signature. Domains from before have RSA alone until an Ed25519 key is added in the console. DKIM has no post-quantum algorithm yet. |
+| ARC sealing (`src/smtp/mod.rs`) | the primary domain's RSA DKIM key | same | Stays RSA, which every receiver can check. |
 | Access tokens from the identity provider (`src/resource.rs`) | RS/PS 256–512 (RSA-2048+), ES256, ES384, EdDSA | ES384, or RS/PS 384/512 with RSA-3072+ | The provider chooses. With `cnsa`, check that Pinal Accounts signs with one of these. |
 | VAPID for Web Push | ES256 (RFC 8292) | off | |
 | Checking others' signatures (certificate chains, S/MIME incl. legacy SHA-1, inbound DKIM/ARC, DNSSEC for DANE) | ~ | ~ | Refusing the other party's algorithms would refuse their mail or connection. |

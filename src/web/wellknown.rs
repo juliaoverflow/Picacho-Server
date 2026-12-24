@@ -145,7 +145,7 @@ fn wkd_hash(local: &str) -> String {
 }
 
 /// A domain the Web Key Directory answers for: a local, active domain here.
-async fn wkd_domain(state: &State, domain: &str) -> bool {
+pub(super) async fn wkd_domain(state: &State, domain: &str) -> bool {
     state.config.web.wkd && state.db.domain_by_name(domain).await.ok().flatten().is_some_and(|d| d.active && d.mode == "local")
 }
 
@@ -164,8 +164,8 @@ async fn wkd_address(state: &State, domain: &str, hash: &str, local: Option<&str
 
 /// The keys published for `email`: its account's key, or for an alias the
 /// keys of the accounts it delivers to, each only where a User ID names
-/// `email` (see `encryption::wkd_key`). Concatenated, binary.
-async fn wkd_keys(state: &State, email: &str) -> Vec<u8> {
+/// `email` (see `encryption::wkd_key`). Binary.
+pub(super) async fn wkd_keys(state: &State, email: &str) -> Vec<Vec<u8>> {
     let accounts = match state.db.account_by_email(email).await.ok().flatten() {
         Some(a) => vec![a],
         None => {
@@ -186,7 +186,7 @@ async fn wkd_keys(state: &State, email: &str) -> Vec<u8> {
         let Some(armored) = state.db.encryption_key(a.id).await.ok().flatten() else { continue };
         let email = email.to_string();
         if let Ok(Some(key)) = tokio::task::spawn_blocking(move || crate::encryption::wkd_key(&armored, &email)).await {
-            out.extend_from_slice(&key);
+            out.push(key);
         }
     }
     out
@@ -207,7 +207,7 @@ async fn wkd_key(state: &State, domain: &str, hash: &str, q: &HashMap<String, St
     let Some(email) = wkd_address(state, domain, hash, q.get("l").map(String::as_str)).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let keys = wkd_keys(state, &email).await;
+    let keys = wkd_keys(state, &email).await.concat();
     if keys.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }

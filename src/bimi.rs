@@ -140,7 +140,7 @@ pub fn authority_valid(uri: &str) -> bool {
 
 /// A domain name as it may appear in a lookup or a header: lowercase LDH
 /// (and `_`) labels.
-fn domain_ok(d: &str) -> bool {
+pub(crate) fn domain_ok(d: &str) -> bool {
     !d.is_empty()
         && d.len() <= 253
         && d.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
@@ -159,7 +159,7 @@ pub fn org_domain(domain: &str) -> Option<String> {
     (org != domain).then(|| org.to_string())
 }
 
-fn same_org(a: &str, b: &str) -> bool {
+pub(crate) fn same_org(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || {
         let a = a.to_ascii_lowercase();
         let b = b.to_ascii_lowercase();
@@ -1076,4 +1076,4 @@ pub async fn health(resolver: &TokioResolver, domain: &str, dmarc: Option<&str>,
 
 #[cfg(test)]
 #[path = "bimi_tests.rs"]
-mod tests;
+pub(crate) mod tests;

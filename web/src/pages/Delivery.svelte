@@ -154,7 +154,11 @@
         <label class="field"><span>Parallel deliveries</span><input class="input" type="number" min="1" max="256" bind:value={d.concurrency} /><span class="hint">Applies after a restart.</span></label>
       </div>
       <Toggle bind:checked={d.send_bounces} label="Send bounce messages" hint="Tell senders when their mail can’t be delivered." />
-      <Toggle bind:checked={d.dkim_sign} label="DKIM-sign outgoing mail" hint="Uses each domain’s key (see Domains)." />
+      <Toggle bind:checked={d.dkim_sign} label="DKIM-sign outgoing mail" hint="Uses each domain’s keys (see Domains)." />
+      <label class="field"><span>Complaint address</span>
+        <input class="input mono" bind:value={d.cfbl_local_part} placeholder="Off" disabled={!d.dkim_sign} style="max-width:320px" />
+        <span class="hint">The part before the @, at each sending domain. Signed mail names it for spam complaints (CFBL-Address) where it takes mail. Leave empty to turn it off.</span>
+      </label>
       <Toggle bind:checked={d.require_tls} label="Require TLS for direct delivery" hint="Refuse to send to servers without valid STARTTLS. Stricter, but some servers will be unreachable." />
     </div>
 

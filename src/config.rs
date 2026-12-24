@@ -35,9 +35,9 @@ pub struct Crypto {
     /// Only what NSA's CNSA 2.0 and 1.0 suites approve, where this server
     /// chooses: TLS 1.3 with TLS_AES_256_GCM_SHA384 and ML-KEM-1024 or P-384
     /// key exchange on its listeners, a warning for a certificate key that
-    /// isn't P-384, P-521 or RSA-3072+, RSA-3072 for new DKIM keys, access
-    /// tokens signed with ES384 or RSA-3072+ with SHA-384/512 only, and no
-    /// Web Push (RFC 8291 and 8292 require P-256 and AES-128). Connections
+    /// isn't P-384, P-521 or RSA-3072+, RSA-3072 for new DKIM keys
+    /// and no Ed25519 ones, access tokens signed with ES384 or RSA-3072+
+    /// with SHA-384/512 only, and no Web Push (RFC 8291 and 8292 require P-256 and AES-128). Connections
     /// this server makes to others (mail delivery, directories, identity
     /// providers) keep the standard, post-quantum-first policy, since their
     /// peers decide what they support. Read at startup.

@@ -798,6 +798,9 @@ pub struct DeliverySettings {
     pub concurrency: usize,
     /// DKIM-sign outbound mail for domains with keys.
     pub dkim_sign: bool,
+    /// Where complaints about our mail go: `<this>@<From domain>`, added to
+    /// signed mail as CFBL-Address (RFC 9477). Empty: not added.
+    pub cfbl_local_part: String,
     /// Honor recipient domains' MTA-STS policies (RFC 8461).
     pub mta_sts: bool,
     /// Authenticate MX hosts with DNSSEC-signed TLSA records (RFC 7672).
@@ -817,6 +820,7 @@ impl Default for DeliverySettings {
             require_tls: false,
             concurrency: 16,
             dkim_sign: true,
+            cfbl_local_part: "abuse".into(),
             mta_sts: true,
             dane: true,
             arc_seal: true,
@@ -1051,6 +1055,10 @@ impl LiveSettings {
             if url::Url::parse(o.resource.trim()).is_err() {
                 return Err("Set this server's resource identifier (an absolute URL) to accept access tokens.".into());
             }
+        }
+        let local = self.delivery.cfbl_local_part.trim();
+        if !local.is_empty() && !(local.len() <= 64 && local.split('.').all(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_+".contains(&b)))) {
+            return Err("The complaint address is the part before the @, in letters, digits and . - _ +".into());
         }
         if self.delivery.retry_minutes.is_empty() {
             return Err("retry schedule needs at least one value".into());

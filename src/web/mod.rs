@@ -5,6 +5,7 @@
 //! state-changing request must carry `X-Picacho: 1`, which cross-site forms
 //! can't send; strict CSP and frame denial on every response.
 mod api;
+mod dns_suggestions;
 mod pacc;
 mod webfinger;
 pub mod wellknown;

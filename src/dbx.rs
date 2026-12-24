@@ -21,11 +21,11 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         s("CREATE TABLE IF NOT EXISTS tls_results (day TEXT NOT NULL, domain TEXT NOT NULL, policy_type TEXT NOT NULL,
             policy TEXT NOT NULL DEFAULT '', mx TEXT NOT NULL, result TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
             count {int} NOT NULL DEFAULT 0, PRIMARY KEY (day, domain, policy_type, mx, result))"),
-        s("CREATE TABLE IF NOT EXISTS dmarc_records (day TEXT NOT NULL, domain TEXT NOT NULL, source_ip TEXT NOT NULL,
-            header_from TEXT NOT NULL, disposition TEXT NOT NULL, dkim TEXT NOT NULL, spf TEXT NOT NULL,
-            dkim_domain TEXT NOT NULL DEFAULT '', spf_domain TEXT NOT NULL DEFAULT '', policy TEXT NOT NULL DEFAULT '',
-            rua TEXT NOT NULL DEFAULT '', count {int} NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, domain, source_ip, header_from, disposition, dkim, spf, dkim_domain, spf_domain))"),
+        // What mail claiming to be from a DMARC Policy Domain went through on a
+        // day (src/reports/dmarc.rs); hash is of data.
+        s("CREATE TABLE IF NOT EXISTS dmarc_rows (day TEXT NOT NULL, domain TEXT NOT NULL, hash TEXT NOT NULL,
+            data TEXT NOT NULL, policy TEXT NOT NULL, count {int} NOT NULL, last_seen {int} NOT NULL,
+            PRIMARY KEY (day, domain, hash))"),
         s("CREATE TABLE IF NOT EXISTS reports_in (id {id}, kind TEXT NOT NULL, org TEXT NOT NULL, report_id TEXT NOT NULL,
             domain TEXT NOT NULL, begin_ts {int} NOT NULL, end_ts {int} NOT NULL, summary TEXT NOT NULL, data TEXT NOT NULL,
             received_at {int} NOT NULL, UNIQUE (kind, org, report_id))"),
@@ -281,6 +281,9 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
     // Zero-access accounts' calendar objects don't say whether they're events,
     // tasks or notes (src/za_collections.rs `hidden_comp`).
     crate::za_collections::hide_comps(db, None).await?;
+    // Counts for RFC 7489 reports, by From domain: without the policy domain,
+    // selectors and alignment RFC 9990 asks for, they can't be reported.
+    sqlx::query("DROP TABLE IF EXISTS dmarc_records").execute(&db.pool).await?;
     if full_text {
         if let Err(e) = full_text_index(db).await {
             tracing::warn!("full-text index unavailable, searches will scan: {e:#}");

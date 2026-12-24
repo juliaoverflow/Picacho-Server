@@ -1532,8 +1532,9 @@ async fn check_inbound(
         },
     };
     let mut quarantine = false;
-    let mut disposition = "none";
     if let Ok(dmarc) = &dmarc {
+        use mail_auth::dmarc::Policy;
+        let mut applied = Policy::None;
         ar = ar.with_dmarc_result(dmarc);
         let failed = dmarc.dkim_result() != &DmarcResult::Pass && dmarc.spf_result() != &DmarcResult::Pass;
         summary.dmarc = if failed { if matches!(dmarc.result(), DmarcResult::None) { "none" } else { "fail" } } else { "pass" }.into();
@@ -1542,21 +1543,20 @@ async fn check_inbound(
         if failed {
             let sec = state.settings().security.clone();
             match dmarc.policy() {
-                mail_auth::dmarc::Policy::Reject if sec.honor_dmarc_reject => {
-                    crate::reports::record_dmarc(state, dmarc.domain(), ip, header_from, "reject", &dkim, &spf, &mail_from_domain).await;
-                    return Verdict::Reject("Message rejected due to DMARC policy".into());
-                }
-                mail_auth::dmarc::Policy::Reject | mail_auth::dmarc::Policy::Quarantine => {
+                Policy::Reject if sec.honor_dmarc_reject => applied = Policy::Reject,
+                Policy::Reject | Policy::Quarantine => {
                     quarantine = sec.quarantine_to_junk;
                     if quarantine {
-                        disposition = "quarantine";
+                        applied = Policy::Quarantine;
                     }
                 }
                 _ => {}
             }
         }
-        if !dmarc.domain().is_empty() && !matches!(dmarc.result(), DmarcResult::None) {
-            crate::reports::record_dmarc(state, dmarc.domain(), ip, header_from, disposition, &dkim, &spf, &mail_from_domain).await;
+        let seen = crate::reports::dmarc::Seen { ip, dmarc, dkim: &dkim, spf: &spf, envelope_from: crate::util::domain_of(sender), spf_domain: &mail_from_domain, applied };
+        crate::reports::dmarc::record(state, auth, seen).await;
+        if applied == Policy::Reject {
+            return Verdict::Reject("Message rejected due to DMARC policy".into());
         }
     }
     let _ = spf.result() == SpfResult::Pass;

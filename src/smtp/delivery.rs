@@ -220,12 +220,32 @@ pub fn generate_dkim(bits: usize) -> anyhow::Result<(String, String)> {
     Ok((b.encode(pair.private_key()), b.encode(pair.public_key())))
 }
 
-/// The DKIM key for a domain (or the primary domain): (key, domain, selector).
-pub async fn signing_key(
-    state: &State,
-    domain: Option<&str>,
-) -> Option<(mail_auth::crypto::RsaKey<mail_auth::crypto::Sha256>, String, String)> {
+/// Generate an Ed25519 DKIM key (RFC 8463): (private PKCS#8 DER base64, public
+/// base64, the raw key).
+pub fn generate_dkim_ed25519() -> anyhow::Result<(String, String)> {
     use base64::Engine;
+    let pair = mail_auth::dkim::generate::DkimKeyPair::generate_ed25519().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let b = base64::engine::general_purpose::STANDARD;
+    Ok((b.encode(pair.private_key()), b.encode(pair.public_key())))
+}
+
+type RsaKey = mail_auth::crypto::RsaKey<mail_auth::crypto::Sha256>;
+
+fn rsa_key(d: &Domain) -> anyhow::Result<RsaKey> {
+    use base64::Engine;
+    let der = base64::engine::general_purpose::STANDARD.decode(&d.dkim_private)?;
+    RsaKey::from_key_der(rustls::pki_types::PrivateKeyDer::Pkcs1(der.into())).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn ed25519_key(d: &Domain) -> anyhow::Result<mail_auth::crypto::Ed25519Key> {
+    use base64::Engine;
+    let der = base64::engine::general_purpose::STANDARD.decode(&d.dkim_ed25519_private)?;
+    mail_auth::crypto::Ed25519Key::from_pkcs8_der(&der).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The RSA key ARC seals are made with, for a domain (or the primary
+/// domain): (key, domain, selector).
+pub async fn signing_key(state: &State, domain: Option<&str>) -> Option<(RsaKey, String, String)> {
     let name = match domain {
         Some(d) => d.to_string(),
         None => state.settings().server.primary_domain.clone()?,
@@ -234,45 +254,84 @@ pub async fn signing_key(
     if d.dkim_private.is_empty() || d.dkim_selector.is_empty() {
         return None;
     }
-    let der = base64::engine::general_purpose::STANDARD.decode(&d.dkim_private).ok()?;
-    let key = mail_auth::crypto::RsaKey::<mail_auth::crypto::Sha256>::from_key_der(rustls::pki_types::PrivateKeyDer::Pkcs1(der.into())).ok()?;
-    Some((key, d.name, d.dkim_selector))
+    Some((rsa_key(&d).ok()?, d.name, d.dkim_selector))
 }
 
-/// Prepend a DKIM-Signature when the sender's domain has a key.
+/// The keys `d` signs with and their selectors, RSA first: verifiers that
+/// look at one signature only mostly know just RSA. A key that can't be read
+/// doesn't keep the other from signing. Ed25519 isn't one of CNSA's.
+fn dkim_keys(d: &Domain, cnsa: bool) -> Vec<(mail_auth::crypto::DkimKey, &str)> {
+    let mut out: Vec<(mail_auth::crypto::DkimKey, &str)> = vec![];
+    if !d.dkim_private.is_empty() && !d.dkim_selector.is_empty() {
+        match rsa_key(d) {
+            Ok(k) => out.push((k.into(), &d.dkim_selector)),
+            Err(e) => tracing::warn!("RSA DKIM key for {}: {e}", d.name),
+        }
+    }
+    if !cnsa && !d.dkim_ed25519_private.is_empty() && !d.dkim_ed25519_selector.is_empty() {
+        match ed25519_key(d) {
+            Ok(k) => out.push((k.into(), &d.dkim_ed25519_selector)),
+            Err(e) => tracing::warn!("Ed25519 DKIM key for {}: {e}", d.name),
+        }
+    }
+    out
+}
+
+/// Signed whether present or not, so none can be added later.
+const SIGNED: &[&str] = &["From", "To", "Cc", "Subject", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References", "MIME-Version", "Content-Type"];
+/// Signed when present only (RFC 8058 §4, RFC 9477 §3.1.4): mailing lists add
+/// the first two to mail that passes through them.
+const SIGNED_IF_PRESENT: &[&str] = &["List-Unsubscribe", "List-Unsubscribe-Post", "CFBL-Address", "CFBL-Feedback-ID"];
+
+/// Where complaints about a message from `d` go (RFC 9477): an address here
+/// that takes mail, and only for the domain's own From (§3.1.1). `None` when
+/// the message names one, or has nothing a report could name it by (§3.5).
+async fn complaint_address(state: &State, d: &Domain, head: &[u8], has: impl Fn(&str) -> bool) -> Option<String> {
+    let local = state.settings().delivery.cfbl_local_part.trim().to_ascii_lowercase();
+    // Mail for relayed domains is accepted unseen, and may bounce later.
+    if local.is_empty() || d.mode != "local" || !d.name.is_ascii() || has("CFBL-Address") || !(has("Message-ID") || has("CFBL-Feedback-ID")) {
+        return None;
+    }
+    if domain_of(&crate::dav::imip::author_of(head)?) != d.name {
+        return None;
+    }
+    let addr = format!("{local}@{}", d.name);
+    resolve(state, &addr, false).await.ok()?;
+    Some(addr)
+}
+
+/// Prepend a DKIM-Signature for each of the sender's domain's keys, and
+/// before that the address for complaints.
 pub async fn dkim_sign(state: &State, sender_domain: &str, raw: Vec<u8>) -> Vec<u8> {
-    use base64::Engine;
     if !state.settings().delivery.dkim_sign {
         return raw;
     }
     let Ok(Some(d)) = state.db.domain_by_name(sender_domain).await else { return raw };
-    if d.dkim_private.is_empty() || d.dkim_selector.is_empty() {
+    let keys = dkim_keys(&d, state.config.crypto.cnsa);
+    if keys.is_empty() {
         return raw;
     }
-    let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&d.dkim_private) else { return raw };
-    let key = match mail_auth::crypto::RsaKey::<mail_auth::crypto::Sha256>::from_key_der(
-        rustls::pki_types::PrivateKeyDer::Pkcs1(der.into()),
-    ) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::warn!("dkim key for {sender_domain}: {e}");
-            return raw;
-        }
-    };
-    let sig = mail_auth::dkim::DkimSigner::from_key(key)
-        .domain(&d.name)
-        .selector(&d.dkim_selector)
-        .headers(["From", "To", "Cc", "Subject", "Date", "Message-ID", "Reply-To", "In-Reply-To", "References", "MIME-Version", "Content-Type"])
-        .sign(&raw);
-    match sig {
-        Ok(s) => {
-            let mut out = mail_auth::headers::HeaderWriter::to_header(&s).into_bytes();
-            out.extend_from_slice(&raw);
-            out
-        }
-        Err(e) => {
-            tracing::warn!("dkim signing for {sender_domain} failed: {e}");
-            raw
+    let head = &raw[..crate::submit::header_end(&raw)];
+    let fields = crate::mime::parse(head).fields;
+    let has = |name: &str| fields.iter().any(|f| f.name.eq_ignore_ascii_case(name));
+    let cfbl = complaint_address(state, &d, head, has).await;
+    let names: Vec<&str> = SIGNED.iter().chain(SIGNED_IF_PRESENT.iter().filter(|n| has(n) || (cfbl.is_some() && **n == "CFBL-Address"))).copied().collect();
+    let mut message = cfbl.map(|a| format!("CFBL-Address: {a}; report=arf\r\n")).unwrap_or_default().into_bytes();
+    message.extend_from_slice(&raw);
+    let mut signatures = Vec::new();
+    for (key, selector) in keys {
+        match mail_auth::dkim::DkimSigner::from_key(key).domain(&d.name).selector(selector).headers(names.iter().copied()).sign(&message) {
+            Ok(s) => signatures.extend_from_slice(mail_auth::headers::HeaderWriter::to_header(&s).as_bytes()),
+            Err(e) => tracing::warn!("dkim signing for {sender_domain} with {selector} failed: {e}"),
         }
     }
+    if signatures.is_empty() {
+        return raw;
+    }
+    signatures.append(&mut message);
+    signatures
 }
+
+#[cfg(test)]
+#[path = "delivery_tests.rs"]
+mod tests;

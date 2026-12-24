@@ -372,14 +372,9 @@ async fn perform_setup(state: &State, b: &SetupBody, oidc_key: Option<&str>) -> 
         None => state.db.create_domain(&domain, "local", "").await?,
     };
     if let Some(mut d) = state.db.get_domain(domain_id).await? {
-        if d.dkim_private.is_empty() {
-            let bits = crate::smtp::delivery::dkim_bits(state.config.crypto.cnsa);
-            let (private, public) = tokio::task::spawn_blocking(move || crate::smtp::delivery::generate_dkim(bits))
-                .await
-                .map_err(|e| anyhow::anyhow!(e))??;
-            d.dkim_private = private;
-            d.dkim_public = public;
-            d.dkim_selector = format!("picacho{}", crate::time::Utc::now().strftime("%Y%m"));
+        let (rsa, ed25519) = (d.dkim_private.is_empty(), d.dkim_ed25519_private.is_empty());
+        if rsa || ed25519 {
+            new_dkim_keys(state, &mut d, rsa, ed25519, "%Y%m").await?;
             state.db.update_domain(&d).await?;
         }
     }
@@ -752,7 +747,7 @@ async fn list_domains(AxState(state): AxState<State>, headers: HeaderMap) -> R {
         .map(|d| {
             let mut v = serde_json::to_value(d).unwrap();
             v["accounts"] = json!(accounts.iter().filter(|a| a.domain_id == d.id).count());
-            v["has_dkim"] = json!(!d.dkim_private.is_empty());
+            v["has_dkim"] = json!(!d.dkim_private.is_empty() || !d.dkim_ed25519_private.is_empty());
             v
         })
         .collect();
@@ -804,32 +799,51 @@ async fn create_domain(AxState(state): AxState<State>, headers: HeaderMap, Json(
     check_mode(&state, &mode, &transport)?;
     let id = state.db.create_domain(&name, &mode, &transport).await?;
     if b.dkim.unwrap_or(true) {
-        set_dkim(&state, id).await?;
+        set_dkim(&state, id, true, true).await?;
     }
     state.event("info", "admin", &format!("{} added domain {name}", who.email));
     let d = state.db.get_domain(id).await?.ok_or_else(not_found)?;
     Ok(Json(serde_json::to_value(d).unwrap()))
 }
 
-async fn set_dkim(state: &State, id: i64) -> Result<Domain, ApiError> {
+/// New DKIM keys for `d` (not saved), with selectors dated by `stamp`. No
+/// Ed25519 key under `[crypto] cnsa`.
+async fn new_dkim_keys(state: &State, d: &mut Domain, rsa: bool, ed25519: bool, stamp: &str) -> Result<(), ApiError> {
+    let selector = format!("picacho{}", crate::time::Utc::now().strftime(stamp));
+    if rsa {
+        let bits = crate::smtp::delivery::dkim_bits(state.config.crypto.cnsa);
+        (d.dkim_private, d.dkim_public) =
+            tokio::task::spawn_blocking(move || crate::smtp::delivery::generate_dkim(bits)).await.map_err(|e| anyhow::anyhow!(e))??;
+        d.dkim_selector = selector.clone();
+    }
+    if ed25519 && !state.config.crypto.cnsa {
+        (d.dkim_ed25519_private, d.dkim_ed25519_public) = crate::smtp::delivery::generate_dkim_ed25519()?;
+        d.dkim_ed25519_selector = format!("{selector}-ed25519");
+    }
+    Ok(())
+}
+
+async fn set_dkim(state: &State, id: i64, rsa: bool, ed25519: bool) -> Result<Domain, ApiError> {
     let mut d = state.db.get_domain(id).await?.ok_or_else(not_found)?;
-    let bits = crate::smtp::delivery::dkim_bits(state.config.crypto.cnsa);
-    let (private, public) =
-        tokio::task::spawn_blocking(move || crate::smtp::delivery::generate_dkim(bits)).await.map_err(|e| anyhow::anyhow!(e))??;
-    d.dkim_private = private;
-    d.dkim_public = public;
-    d.dkim_selector = format!("picacho{}", crate::time::Utc::now().strftime("%Y%m%d"));
+    new_dkim_keys(state, &mut d, rsa, ed25519, "%Y%m%d").await?;
     state.db.update_domain(&d).await?;
     Ok(d)
+}
+
+/// A domain as its page shows it: with the DNS records to publish, and
+/// whether it may have an Ed25519 key.
+async fn domain_detail(state: &State, d: &Domain) -> Value {
+    let mut v = serde_json::to_value(d).unwrap();
+    v["dkim_ed25519_allowed"] = json!(!state.config.crypto.cnsa);
+    v["dns"] = dns_records(state, d).await;
+    v
 }
 
 async fn get_domain(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>) -> R {
     admin(&state, &headers).await?;
     let id = resolve_domain(&state, &key).await?.id;
     let d = state.db.get_domain(id).await?.ok_or_else(not_found)?;
-    let mut v = serde_json::to_value(&d).unwrap();
-    v["dns"] = dns_records(&state, &d);
-    Ok(Json(v))
+    Ok(Json(domain_detail(&state, &d).await))
 }
 
 #[derive(Deserialize)]
@@ -890,9 +904,7 @@ async fn update_domain(AxState(state): AxState<State>, headers: HeaderMap, Path(
     }
     state.db.update_domain(&d).await?;
     state.event("info", "admin", &format!("{} updated domain {}", who.email, d.name));
-    let mut v = serde_json::to_value(&d).unwrap();
-    v["dns"] = dns_records(&state, &d);
-    Ok(Json(v))
+    Ok(Json(domain_detail(&state, &d).await))
 }
 
 async fn delete_domain(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>) -> R {
@@ -911,21 +923,32 @@ async fn delete_domain(AxState(state): AxState<State>, headers: HeaderMap, Path(
     Ok(Json(json!({"ok": true})))
 }
 
-async fn rotate_dkim(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>) -> R {
+#[derive(Deserialize)]
+struct NewDkim {
+    /// `rsa` or `ed25519`, leaving the other key as it is. Default: both.
+    algorithm: Option<String>,
+}
+
+async fn rotate_dkim(AxState(state): AxState<State>, headers: HeaderMap, Path(key): Path<String>, Query(q): Query<NewDkim>) -> R {
     let who = admin(&state, &headers).await?;
+    let (rsa, ed25519, what) = match q.algorithm.as_deref() {
+        None => (true, true, "new DKIM keys"),
+        Some("rsa") => (true, false, "a new RSA DKIM key"),
+        Some("ed25519") if state.config.crypto.cnsa => return Err(bad("[crypto] cnsa doesn't allow Ed25519 keys.")),
+        Some("ed25519") => (false, true, "a new Ed25519 DKIM key"),
+        Some(_) => return Err(bad("The algorithm must be rsa or ed25519.")),
+    };
     let id = resolve_domain(&state, &key).await?.id;
-    let d = set_dkim(&state, id).await?;
-    state.event("info", "admin", &format!("{} generated a new DKIM key for {}", who.email, d.name));
-    let mut v = serde_json::to_value(&d).unwrap();
-    v["dns"] = dns_records(&state, &d);
-    Ok(Json(v))
+    let d = set_dkim(&state, id, rsa, ed25519).await?;
+    state.event("info", "admin", &format!("{} generated {what} for {}", who.email, d.name));
+    Ok(Json(domain_detail(&state, &d).await))
 }
 
 fn chunk_txt(s: &str) -> String {
     s.as_bytes().chunks(250).map(|c| format!("\"{}\"", String::from_utf8_lossy(c))).collect::<Vec<_>>().join(" ")
 }
 
-fn dns_records(state: &State, d: &Domain) -> Value {
+async fn dns_records(state: &State, d: &Domain) -> Value {
     let host = state.hostname();
     let mut recs = vec![];
     if d.mode == "local" || d.mode == "relay" || d.mode == "webhook" || d.mode == "odmr" {
@@ -944,6 +967,14 @@ fn dns_records(state: &State, d: &Domain) -> Value {
             "value": v,
             "zone_value": chunk_txt(&v),
             "purpose": "DKIM: signs outgoing mail",
+        }));
+    }
+    if !d.dkim_ed25519_public.is_empty() && !state.config.crypto.cnsa {
+        recs.push(json!({
+            "type": "TXT",
+            "name": format!("{}._domainkey.{}", d.dkim_ed25519_selector, d.name),
+            "value": format!("v=DKIM1; k=ed25519; p={}", d.dkim_ed25519_public),
+            "purpose": "DKIM: the second signature, for receivers that know Ed25519",
         }));
     }
     recs.push(json!({
@@ -998,6 +1029,8 @@ fn dns_records(state: &State, d: &Domain) -> Value {
             }
         }
     }
+    recs.extend(super::dns_suggestions::caa(state, d));
+    recs.extend(super::dns_suggestions::openpgpkeys(state, d).await);
     json!(recs)
 }
 
@@ -1049,19 +1082,26 @@ async fn domain_dns(AxState(state): AxState<State>, headers: HeaderMap, Path(key
     };
     let mx = crate::queue::mx_hosts(&state, &d.name).await.unwrap_or_default();
     let spf = txt(d.name.clone()).await.into_iter().find(|t| t.starts_with("v=spf1"));
-    let dkim = if d.dkim_selector.is_empty() {
-        None
-    } else {
-        txt(format!("{}._domainkey.{}", d.dkim_selector, d.name)).await.into_iter().find(|t| t.contains("p="))
+    let dkim = |selector: String| {
+        let found = txt(format!("{selector}._domainkey.{}", d.name));
+        async move {
+            if selector.is_empty() {
+                return None;
+            }
+            found.await.into_iter().find(|t| t.contains("p="))
+        }
     };
+    let rsa = dkim(d.dkim_selector.clone()).await;
+    let ed25519 = if state.config.crypto.cnsa { None } else { dkim(d.dkim_ed25519_selector.clone()).await };
+    let dkim_ok = |found: &Option<String>, public: &str| found.as_ref().is_some_and(|t| t.replace(' ', "").contains(&format!("p={public}")));
     let dmarc = txt(format!("_dmarc.{}", d.name)).await.into_iter().find(|t| t.starts_with("v=DMARC1"));
-    let dkim_ok = dkim.as_ref().map(|t| t.replace(' ', "").contains(&format!("p={}", d.dkim_public))).unwrap_or(false);
     let bimi = crate::bimi::health(r, &d.name, dmarc.as_deref(), &d.bimi_logo, &d.bimi_certificate).await;
     Ok(Json(json!({
         "available": true,
         "mx": {"found": mx, "ok": mx.iter().any(|m| m.eq_ignore_ascii_case(&host))},
         "spf": {"found": spf, "ok": spf.is_some()},
-        "dkim": {"found": dkim, "ok": dkim_ok},
+        "dkim": {"found": rsa, "ok": dkim_ok(&rsa, &d.dkim_public)},
+        "dkim_ed25519": {"found": ed25519, "ok": dkim_ok(&ed25519, &d.dkim_ed25519_public)},
         "dmarc": {"found": dmarc, "ok": dmarc.is_some()},
         "bimi": bimi,
     })))

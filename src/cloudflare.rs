@@ -328,9 +328,11 @@ mod tests {
 
     #[test]
     fn trims_to_what_cloudflare_takes() {
-        let raw = b"DKIM-Signature: v=1; a=rsa-sha256;\r\n\tb=abc\r\nFrom: Bob <bob@example.test>\r\nTo: amy@elsewhere.test\r\nBcc: secret@x.test\r\nMessage-ID: <1@x>\r\nDate: Mon, 1 Dec 2026 10:00:00 +0000\r\nSubject: Hi\r\nUser-Agent: Picacho\r\nX-Custom: yes\r\nReceived: from x\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nBody\r\nDate: in the body stays\r\n";
+        let raw = b"DKIM-Signature: v=1; a=rsa-sha256;\r\n\tb=abc\r\nFrom: Bob <bob@example.test>\r\nTo: amy@elsewhere.test\r\nBcc: secret@x.test\r\nMessage-ID: <1@x>\r\nDate: Mon, 1 Dec 2026 10:00:00 +0000\r\nSubject: Hi\r\nUser-Agent: Picacho\r\nX-Custom: yes\r\nCFBL-Address: abuse@example.test; report=arf\r\nReceived: from x\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nBody\r\nDate: in the body stays\r\n";
         let out = String::from_utf8(for_sending(raw)).unwrap();
         assert!(!out.contains("DKIM-Signature") && !out.contains("b=abc") && !out.contains("Bcc") && !out.contains("Message-ID") && !out.contains("Received"));
+        // Its signature may not cover the field, as RFC 9477 §3.1.4 asks.
+        assert!(!out.contains("CFBL-Address"), "{out}");
         assert!(out.starts_with("From: Bob <bob@example.test>\r\nTo: amy@elsewhere.test\r\n"), "{out}");
         assert!(out.contains("Subject: Hi\r\n") && out.contains("X-Custom: yes\r\n") && out.contains("X-Original-User-Agent: Picacho\r\n"));
         assert!(out.ends_with("\r\n\r\nBody\r\nDate: in the body stays\r\n"), "{out}");

@@ -25,6 +25,10 @@ struct Srv {
 }
 
 async fn server() -> Srv {
+    server_with(|_| {}, None).await
+}
+
+async fn server_with(tweak: impl FnOnce(&mut Config), resolver: Option<mail_auth::MessageAuthenticator>) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config { hostname: Some("mx.example.test".into()), ..Default::default() };
     cfg.storage.data_dir = dir.path().to_path_buf();
@@ -40,7 +44,11 @@ async fn server() -> Srv {
         cfg.storage.database.url = Some(format!("{admin}/{name}"));
         cfg.storage.database.max_connections = 4;
     }
-    let state = AppState::new(cfg).await.unwrap();
+    tweak(&mut cfg);
+    let mut state = AppState::new(cfg).await.unwrap();
+    if resolver.is_some() {
+        std::sync::Arc::get_mut(&mut state).unwrap().resolver = resolver;
+    }
     let mut s = (*state.settings()).clone();
     s.server.setup_complete = true;
     s.server.primary_domain = Some("example.test".into());
@@ -89,6 +97,11 @@ impl Srv {
         String::from_utf8_lossy(&self.state.blobs.get(&row.blob).await.unwrap()).into_owned()
     }
     async fn send(&self, login: Option<&str>, from: &str, to: &str, msg: &str) {
+        let a = self.submit(login, from, to, msg).await;
+        assert!(a.starts_with('2'), "{a}");
+    }
+    /// The answer to the message, once everything before was accepted.
+    async fn submit(&self, login: Option<&str>, from: &str, to: &str, msg: &str) -> String {
         let addr = if login.is_some() { self.submission } else { self.smtp };
         let (r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
         let mut r = BufReader::new(r);
@@ -96,13 +109,32 @@ impl Srv {
         if let Some(u) = login {
             lines.push(format!("AUTH PLAIN {}", base64::engine::general_purpose::STANDARD.encode(format!("\0{u}\0{PASSWORD}"))));
         }
-        lines.extend([format!("MAIL FROM:<{from}>"), format!("RCPT TO:<{to}>"), "DATA".into(), format!("{msg}\r\n.")]);
+        lines.extend([format!("MAIL FROM:<{from}>"), format!("RCPT TO:<{to}>"), "DATA".into()]);
         assert!(reply(&mut r).await.starts_with("220"));
         for l in lines {
             w.write_all(format!("{l}\r\n").as_bytes()).await.unwrap();
             let a = reply(&mut r).await;
             assert!(a.starts_with('2') || a.starts_with("354"), "{l}: {a}");
         }
+        w.write_all(format!("{msg}\r\n.\r\n").as_bytes()).await.unwrap();
+        reply(&mut r).await
+    }
+    /// The queued messages, as they'd go out, by recipient.
+    async fn queued(&self) -> Vec<(String, String)> {
+        let mut out = vec![];
+        for q in self.state.db.list_queue().await.unwrap() {
+            out.push((q.recipients.join(","), String::from_utf8_lossy(&self.state.blobs.get(&q.blob).await.unwrap()).into_owned()));
+        }
+        out
+    }
+    /// An API token for a new administrator.
+    async fn admin_token(&self) -> String {
+        let d = self.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+        let hash = picacho_server::auth::hash_password(PASSWORD).unwrap();
+        let admin = self.state.db.create_account("admin@example.test", d.id, &hash, "Admin", "admin", 0).await.unwrap();
+        let (token, h, p) = picacho_server::auth::generate_token();
+        self.state.db.create_token(admin, "t", &h, &p, "admin", None).await.unwrap();
+        token
     }
 }
 
@@ -507,12 +539,8 @@ async fn searching_folders_includes_shared_ones() {
 #[tokio::test]
 async fn dns_suggestions_name_the_jmap_server() {
     let s = server().await;
-    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
-    let hash = picacho_server::auth::hash_password(PASSWORD).unwrap();
-    let admin = s.state.db.create_account("admin@example.test", d.id, &hash, "Admin", "admin", 0).await.unwrap();
-    let (token, h, p) = picacho_server::auth::generate_token();
-    s.state.db.create_token(admin, "t", &h, &p, "admin", None).await.unwrap();
-    let r: Value = s.http.get(format!("{}/api/v1/domains/{}", s.base, d.id)).bearer_auth(token).send().await.unwrap().json().await.unwrap();
+    let token = s.admin_token().await;
+    let r: Value = s.http.get(format!("{}/api/v1/domains/example.test", s.base)).bearer_auth(token).send().await.unwrap().json().await.unwrap();
     let text = r.to_string();
     assert!(text.contains("_jmap._tcp.example.test"), "{text}");
 }
@@ -975,4 +1003,224 @@ async fn filters_know_the_address_book_and_notify() {
     assert_eq!(sent_on.len(), 2);
     let dsn: String = sqlx::query_scalar("SELECT dsn FROM queue WHERE id = $1").bind(sent_on[0].id).fetch_one(&s.state.db.pool).await.unwrap();
     assert!(dsn.contains("NEVER"), "{dsn}");
+}
+
+#[tokio::test]
+async fn an_ed25519_key_joins_the_rsa_key() {
+    let s = server().await;
+    let token = s.admin_token().await;
+    let url = format!("{}/api/v1/domains", s.base);
+    let post = async |path: &str, body: Value| s.http.post(format!("{url}{path}")).bearer_auth(&token).json(&body).send().await.unwrap();
+    let names = |d: &Value, what: &str| d["dns"].as_array().unwrap().iter().filter(|r| r["value"].as_str().unwrap().starts_with(what)).map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (rsa, ed25519) = ("v=DKIM1; k=rsa; p=", "v=DKIM1; k=ed25519; p=");
+
+    // An older domain: RSA alone.
+    let d: Value = post("/example.test/dkim?algorithm=rsa", json!({})).await.json().await.unwrap();
+    assert_eq!((names(&d, rsa).len(), names(&d, ed25519).len()), (1, 0), "{d}");
+    assert_eq!(d["dkim_ed25519_allowed"], true);
+    let public = d["dkim_public"].clone();
+    let d: Value = post("/example.test/dkim?algorithm=ed25519", json!({})).await.json().await.unwrap();
+    assert_eq!(d["dkim_public"], public, "the RSA key stays");
+    assert_eq!((names(&d, rsa).len(), names(&d, ed25519).len()), (1, 1), "{d}");
+    assert_ne!(names(&d, rsa), names(&d, ed25519), "a selector each");
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(d["dkim_ed25519_public"].as_str().unwrap()).unwrap().len(), 32);
+    assert_eq!(post("/example.test/dkim?algorithm=dsa", json!({})).await.status(), 400);
+    // A new domain and a plain "new key" get both.
+    let d: Value = post("", json!({"name": "new.test"})).await.json().await.unwrap();
+    assert!(!d["dkim_public"].as_str().unwrap().is_empty() && !d["dkim_ed25519_public"].as_str().unwrap().is_empty(), "{d}");
+    let r: Value = post("/new.test/dkim", json!({})).await.json().await.unwrap();
+    assert!(r["dkim_public"] != d["dkim_public"] && r["dkim_ed25519_public"] != d["dkim_ed25519_public"], "{r}");
+    // The private keys stay inside.
+    let stored = s.state.db.domain_by_name("new.test").await.unwrap().unwrap();
+    let all = s.http.get(&url).bearer_auth(&token).send().await.unwrap().text().await.unwrap() + &r.to_string();
+    assert!(!all.contains("private") && !all.contains(&stored.dkim_ed25519_private) && !all.contains(&stored.dkim_private), "{all}");
+
+    // Submitted mail has both signatures and says where complaints go.
+    s.send(Some(BOB), BOB, "cy@elsewhere.test", &format!("From: {BOB}\r\nTo: cy@elsewhere.test\r\nSubject: Hi\r\nMessage-ID: <both@example.test>\r\nList-Unsubscribe: <https://example.test/u>\r\n\r\nhi")).await;
+    let (_, m) = s.queued().await.remove(0);
+    assert_eq!((m.matches("DKIM-Signature:").count(), m.matches("a=ed25519-sha256").count()), (2, 1), "{m}");
+    assert!(m.contains("\r\nCFBL-Address: abuse@example.test; report=arf\r\n"), "{m}");
+    assert!(!picacho_server::cloudflare::for_sending(m.as_bytes()).windows(13).any(|w| w == b"CFBL-Address:"), "Cloudflare signs for itself");
+}
+
+#[tokio::test]
+async fn older_databases_gain_the_second_key() {
+    let s = server().await;
+    let pool = &s.state.db.pool;
+    for sql in [
+        "ALTER TABLE domains DROP COLUMN dkim_ed25519_selector",
+        "ALTER TABLE domains DROP COLUMN dkim_ed25519_private",
+        "ALTER TABLE domains DROP COLUMN dkim_ed25519_public",
+        "UPDATE domains SET dkim_selector = 'old', dkim_public = 'kept'",
+        "CREATE TABLE dmarc_records (day TEXT NOT NULL)",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    let again = AppState::new(s.state.config.clone()).await.unwrap();
+    let d = again.db.domain_by_name("example.test").await.unwrap().unwrap();
+    assert_eq!((d.dkim_selector.as_str(), d.dkim_public.as_str(), d.dkim_ed25519_public.as_str()), ("old", "kept", ""));
+    assert!(sqlx::query("SELECT day FROM dmarc_records").fetch_optional(&again.db.pool).await.is_err(), "RFC 7489's counts are gone");
+}
+
+#[tokio::test]
+async fn cnsa_makes_no_ed25519_keys() {
+    let s = server_with(|c| c.crypto.cnsa = true, None).await;
+    let token = s.admin_token().await;
+    let post = async |q: &str| s.http.post(format!("{}/api/v1/domains/example.test/dkim{q}", s.base)).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(post("?algorithm=ed25519").await.status(), 400);
+    let d: Value = post("").await.json().await.unwrap();
+    assert!(!d["dkim_public"].as_str().unwrap().is_empty() && d["dkim_ed25519_public"] == "" && d["dkim_ed25519_allowed"] == false, "{d}");
+    assert!(!d["dns"].to_string().contains("ed25519"), "{d}");
+}
+
+#[tokio::test]
+async fn dns_suggestions_name_the_authority_and_published_keys() {
+    let s = server_with(|c| c.tls.acme = Some(Default::default()), None).await;
+    let token = s.admin_token().await;
+    let records = async |domain: &str| -> Vec<(String, String, String)> {
+        let d: Value = s.http.get(format!("{}/api/v1/domains/{domain}", s.base)).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        let text = |r: &Value, k: &str| r[k].as_str().unwrap().to_string();
+        d["dns"].as_array().unwrap().iter().filter(|r| r["type"] == "CAA" || r["type"] == "OPENPGPKEY").map(|r| (text(r, "type"), text(r, "name"), text(r, "value"))).collect()
+    };
+    let caa = |r: &[(String, String, String)]| r.iter().filter(|r| r.0 == "CAA").map(|r| format!("{} {}", r.1, r.2)).collect::<Vec<_>>();
+    let r = records("example.test").await;
+    assert_eq!(caa(&r), ["mx.example.test 0 issue \"letsencrypt.org\"", "example.test 0 issuemail \";\""]);
+    assert_eq!(r.len(), 2, "no keys yet: {r:?}");
+
+    // Bob's key, under his address only: the alias has no User ID in it.
+    let (armored, fingerprint) = openpgp_key("Bob <bob@example.test>");
+    s.state.db.set_encryption_key(s.id(BOB).await, Some((&armored, &fingerprint))).await.unwrap();
+    s.state.db.create_alias("sales@example.test", BOB).await.unwrap();
+    let r = records("example.test").await;
+    let keys: Vec<_> = r.iter().filter(|r| r.0 == "OPENPGPKEY").collect();
+    assert_eq!(keys.len(), 1, "{r:?}");
+    // SHA-256 of "bob", 28 octets of it.
+    assert_eq!(keys[0].1, "81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd._openpgpkey.example.test");
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(&keys[0].2).unwrap(), picacho_server::encryption::wkd_key(&armored, BOB).unwrap());
+    // Not for accounts turned off.
+    sqlx::query("UPDATE accounts SET active = 0 WHERE email = $1").bind(BOB).execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(records("example.test").await.len(), 2);
+    // The first addresses only.
+    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    for i in 0..22 {
+        let email = format!("p{i}@example.test");
+        let id = s.state.db.create_account(&email, d.id, "!", "P", "user", 0).await.unwrap();
+        let (armored, fingerprint) = openpgp_key(&format!("P <{email}>"));
+        s.state.db.set_encryption_key(id, Some((&armored, &fingerprint))).await.unwrap();
+    }
+    assert_eq!(records("example.test").await.iter().filter(|r| r.0 == "OPENPGPKEY").count(), 20);
+}
+
+/// An OpenPGP key for `user`, armored, and its fingerprint.
+fn openpgp_key(user: &str) -> (String, String) {
+    use pgp::composed::{ArmorOptions, EncryptionCaps, KeyType, SecretKeyParamsBuilder, SignedPublicKey, SubkeyParamsBuilder};
+    let mut encrypt = SubkeyParamsBuilder::default();
+    encrypt.key_type(KeyType::X25519).can_encrypt(EncryptionCaps::All);
+    let mut params = SecretKeyParamsBuilder::default();
+    params.key_type(KeyType::Ed25519).can_certify(true).can_sign(true).primary_user_id(user.into()).subkeys(vec![encrypt.build().unwrap()]);
+    let armored = SignedPublicKey::from(params.build().unwrap().generate(&mut rand::rng()).unwrap()).to_armored_string(ArmorOptions::default()).unwrap();
+    let (_, fingerprint) = picacho_server::encryption::parse_key(&armored).unwrap();
+    (armored, fingerprint)
+}
+
+/// A resolver answering TXT queries from `zone`, SERVFAIL for names whose
+/// record is "SERVFAIL", and NXDOMAIN for everything else.
+async fn resolver(zone: &[(&str, &str)]) -> mail_auth::MessageAuthenticator {
+    use mail_auth::hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let zone: std::collections::HashMap<String, String> = zone.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let q = &buf[..n];
+            let (mut i, mut labels) = (12, vec![]);
+            while q[i] != 0 {
+                let l = q[i] as usize;
+                labels.push(String::from_utf8_lossy(&q[i + 1..i + 1 + l]).to_ascii_lowercase());
+                i += 1 + l;
+            }
+            let found = zone.get(&labels.join("."));
+            let txt = found.filter(|t| q[i + 2] == 16 && *t != "SERVFAIL");
+            let rcode = match found {
+                Some(t) if t == "SERVFAIL" => 2,
+                Some(_) => 0,
+                None => 3,
+            };
+            let mut r = [&q[..2], &[0x81, 0x80 | rcode, 0, 1, 0, u8::from(txt.is_some()), 0, 0, 0, 0], &q[12..i + 5]].concat();
+            if let Some(t) = txt {
+                r.extend([0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 0, 0, 0, t.len() as u8 + 1, t.len() as u8]);
+                r.extend(t.as_bytes());
+            }
+            let _ = sock.send_to(&r, peer).await;
+        }
+    });
+    let mut conn = ConnectionConfig::udp();
+    conn.port = port;
+    let mut ns = NameServerConfig::udp("127.0.0.1".parse().unwrap());
+    ns.connections = vec![conn];
+    let mut opts = ResolverOpts::default();
+    opts.timeout = std::time::Duration::from_secs(2);
+    opts.attempts = 1;
+    opts.edns0 = false;
+    mail_auth::MessageAuthenticator::new(ResolverConfig::from_name_servers(vec![ns]), opts).unwrap()
+}
+
+#[tokio::test]
+async fn dmarc_reports_go_to_the_policy_domain() {
+    let dns = resolver(&[
+        ("_dmarc.sender.test", "v=DMARC1; p=reject; rua=mailto:dmarc@sender.test,mailto:victim@elsewhere.test"),
+        ("news.sender.test", "v=spf1 ip4:127.0.0.1 -all"),
+        ("spoof.sender.test", "v=spf1 -all"),
+        ("_dmarc.quiet.test", "v=DMARC1; p=none"),
+        ("_dmarc.broken.test", "SERVFAIL"),
+    ])
+    .await;
+    let s = server_with(|_| {}, Some(dns)).await;
+    let mut set = (*s.state.settings()).clone();
+    set.security.verify_inbound = true;
+    set.reports.send_dmarc = true;
+    set.reports.org_name = Some("Example Mail, Inc.".into());
+    s.state.save_settings(set).await.unwrap();
+    let msg = |from: &str| format!("From: <{from}>\r\nTo: {BOB}\r\nSubject: Hi\r\n\r\nhi");
+    for from in ["a@news.sender.test", "b@news.sender.test", "a@quiet.test"] {
+        s.send(None, from, BOB, &msg(from)).await;
+    }
+    let refused = s.submit(None, "a@spoof.sender.test", BOB, &msg("a@spoof.sender.test")).await;
+    assert!(refused.starts_with("550"), "{refused}");
+    let pool = &s.state.db.pool;
+    let count = async |sql: &'static str| -> i64 { sqlx::Row::get(&sqlx::query(sql).fetch_one(pool).await.unwrap(), 0) };
+    assert_eq!(count("SELECT COUNT(*) FROM dmarc_rows WHERE domain = 'sender.test'").await, 2, "two rows");
+    assert_eq!(count("SELECT COUNT(*) FROM dmarc_rows").await, 2, "none for a domain that asked for no reports");
+
+    // Today's wait for the day to end.
+    picacho_server::reports::run(&s.state).await;
+    assert!(s.queued().await.is_empty());
+    let yesterday = (picacho_server::time::Utc::now() - picacho_server::time::days(1)).strftime("%Y-%m-%d").to_string();
+    sqlx::query("UPDATE dmarc_rows SET day = $1").bind(&yesterday).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO dmarc_rows (day, domain, hash, data, policy, count, last_seen) SELECT day, 'broken.test', hash, data, policy, count, last_seen FROM dmarc_rows").execute(pool).await.unwrap();
+    picacho_server::reports::run(&s.state).await;
+    let mut q = s.queued().await;
+    assert_eq!(q.iter().map(|q| q.0.as_str()).collect::<Vec<_>>(), ["dmarc@sender.test"], "the stranger never agreed");
+    let mail = q.remove(0).1;
+    assert!(mail.contains("Subject: Report Domain: sender.test\r\n Submitter: mx.example.test\r\n Report-ID: <"), "{mail}");
+    let b64: String = mail.split("filename=\"mx.example.test!sender.test!").nth(1).unwrap().split("\r\n\r\n").nth(1).unwrap().split("--").next().unwrap().split_whitespace().collect();
+    let gz = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gz[..]), &mut xml).unwrap();
+    let report = picacho_server::xml::parse(xml.as_bytes()).unwrap();
+    assert_eq!(report.ns, "urn:ietf:params:xml:ns:dmarc-2.0");
+    assert_eq!(report.find_text("report_metadata/org_name"), "Example Mail, Inc.");
+    assert_eq!((report.find_text("policy_published/domain"), report.find_text("policy_published/p")), ("sender.test".into(), "reject".into()));
+    let records: Vec<_> = report
+        .elements()
+        .filter(|e| e.name == "record")
+        .map(|r| ["row/count", "row/policy_evaluated/disposition", "row/policy_evaluated/spf", "identifiers/header_from", "identifiers/envelope_from", "auth_results/spf/result"].map(|p| r.find_text(p)))
+        .collect();
+    assert_eq!(records, [["2", "pass", "pass", "news.sender.test", "news.sender.test", "pass"], ["1", "reject", "fail", "spoof.sender.test", "spoof.sender.test", "fail"]]);
+
+    // Sent once; what DNS didn't answer for waits.
+    picacho_server::reports::run(&s.state).await;
+    assert_eq!(s.queued().await.len(), 1);
+    assert_eq!((count("SELECT COUNT(*) FROM dmarc_rows").await, count("SELECT COUNT(*) FROM dmarc_rows WHERE domain = 'broken.test'").await), (2, 2));
 }
