@@ -4490,19 +4490,26 @@ async fn calendar_event_query_expands_recurrences() {
     assert_eq!(refused(json!({"filter": {"after": "2026-10-01T00:00:00", "before": "2026-12-01T00:00:00", "uid": "team"}})).await, Value::Null, "nothing to do with the question");
 }
 
-/// An expanded query a client follows with /queryChanges.
+/// A query a client follows with /queryChanges.
 struct Followed {
+    kind: &'static str,
     args: Value,
     state: Value,
     ids: Vec<Value>,
 }
 
 impl Followed {
+    /// An expanded query in one's own account.
     async fn new(j: &Jmap, mut args: Value) -> Followed {
         args["expandRecurrences"] = json!(true);
-        let q = j.one("CalendarEvent/query", args.clone()).await;
+        Followed::of(j, "CalendarEvent", &j.account, args).await
+    }
+
+    async fn of(j: &Jmap, kind: &'static str, acc: &str, mut args: Value) -> Followed {
+        args["accountId"] = json!(acc);
+        let q = in_account(j, &format!("{kind}/query"), acc, args.clone()).await[1].clone();
         assert_eq!(q["canCalculateChanges"], true, "{q}");
-        Followed { args, state: q["queryState"].clone(), ids: q["ids"].as_array().unwrap().clone() }
+        Followed { kind, args, state: q["queryState"].clone(), ids: q["ids"].as_array().unwrap().clone() }
     }
 
     /// Take the changes as RFC 8620 5.6 says to, which has to give what the
@@ -4511,13 +4518,14 @@ impl Followed {
         let mut args = self.args.clone();
         args["sinceQueryState"] = self.state.clone();
         args["calculateTotal"] = json!(true);
-        let c = j.one("CalendarEvent/queryChanges", args).await;
+        let acc = args["accountId"].as_str().unwrap().to_string();
+        let c = in_account(j, &format!("{}/queryChanges", self.kind), &acc, args).await[1].clone();
         assert_eq!(c["oldQueryState"], self.state, "{c}");
         self.ids.retain(|id| !c["removed"].as_array().unwrap().contains(id));
         for a in c["added"].as_array().unwrap() {
             self.ids.insert(a["index"].as_u64().unwrap() as usize, a["id"].clone());
         }
-        let q = j.one("CalendarEvent/query", self.args.clone()).await;
+        let q = in_account(j, &format!("{}/query", self.kind), &acc, self.args.clone()).await[1].clone();
         assert_eq!((json!(self.ids), c["total"].clone(), c["newQueryState"].clone()), (q["ids"].clone(), json!(self.ids.len()), q["queryState"].clone()), "{c}");
         self.state = c["newQueryState"].clone();
         c
@@ -4618,6 +4626,158 @@ async fn expanded_queries_are_followed() {
     assert_eq!(refused(&j, json!({})).await, "cannotCalculateChanges", "more than can be listed");
 }
 
+/// Results the server no longer remembers are still followed while they're
+/// the same, and refused once they aren't.
+#[tokio::test]
+async fn query_states_after_a_restart() {
+    let s = server().await;
+    let (j, _) = Jmap::new(&s, "bob@example.test").await;
+    let event = |uid: &str, start: &str| json!({"@type": "Event", "uid": uid, "title": uid, "start": start, "timeZone": "Etc/UTC", "duration": "PT1H", "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 2}]});
+    let r = j.one("CalendarEvent/set", json!({"create": {"a": event("a", "2026-10-12T08:00:00"), "b": event("b", "2026-10-12T09:00:00"), "far": event("far", "2027-10-12T09:00:00")}})).await;
+    let id = |k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let range = json!({"after": "2026-10-01T00:00:00", "before": "2026-11-01T00:00:00"});
+    let mut f = Followed::new(&j, json!({"filter": range})).await;
+    assert_eq!(f.ids.len(), 4);
+    let first = f.state.clone();
+    let restart = async || {
+        let state = AppState::new(s.state.config.clone()).await.unwrap();
+        let web = picacho_server::web::serve(state, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        Jmap { base: format!("http://{web}"), user: j.user.clone(), c: reqwest::Client::new(), account: j.account.clone() }
+    };
+    let ask = async |j: &Jmap, since: &Value| j.call(json!([["CalendarEvent/queryChanges", {"accountId": j.account, "expandRecurrences": true, "filter": range, "sinceQueryState": since}, "0"]])).await[0][1].clone();
+
+    // Nothing changed, then only what these results don't have.
+    let again = restart().await;
+    let c = f.follow(&again).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone(), f.state.clone()), (json!([]), json!([]), first.clone()), "{c}");
+    j.one("CalendarEvent/set", json!({"update": {id("far"): {"title": "Later"}}})).await;
+    let c = f.follow(&restart().await).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone()), (json!([]), json!([])), "{c}");
+    // An event in them changed and stayed where it was (RFC 8620 5.6).
+    j.one("CalendarEvent/set", json!({"update": {id("b"): {"title": "Bee"}}})).await;
+    let c = f.follow(&restart().await).await;
+    let b = [json!(format!("{}-20261012T090000", id("b"))), json!(format!("{}-20261013T090000", id("b")))];
+    assert_eq!(c["removed"], json!(b), "{c}");
+    // A state with those results, but of a change there wasn't, or one the
+    // change log no longer has.
+    let again = restart().await;
+    let hash = f.state.as_str().unwrap().split_once('-').unwrap().1.to_string();
+    assert_eq!(ask(&again, &json!(format!("e999999-{hash}"))).await["type"], "cannotCalculateChanges");
+    let newest = f.state.as_str().unwrap()[1..].split_once('-').unwrap().0.to_string();
+    s.state.db.set_setting("changes_pruned_below", &newest).await.unwrap();
+    assert_eq!(ask(&again, &first).await["type"], "cannotCalculateChanges");
+    f.follow(&restart().await).await;
+    // The results changed: only the server that gave the state can tell how.
+    let mut f = Followed::new(&j, json!({"filter": range})).await;
+    j.one("CalendarEvent/set", json!({"destroy": [&b[0]]})).await;
+    assert_eq!(ask(&restart().await, &f.state).await["type"], "cannotCalculateChanges");
+    f.follow(&j).await;
+    assert_eq!(f.ids.len(), 3);
+}
+
+/// Queries in another's account are followed through changes and grants
+/// alike, and nobody hears of what wasn't shared with them.
+#[tokio::test]
+async fn shared_queries_are_followed() {
+    let s = server().await;
+    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    s.state.db.create_account("cy@example.test", d.id, &picacho_server::auth::hash_password(PW).unwrap(), "Cy", "user", 0).await.unwrap();
+    let (amy, _) = Jmap::new(&s, "amy@example.test").await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let (cy, _) = Jmap::new(&s, "cy@example.test").await;
+    let (pb, pc) = (bob.account.replacen('a', "P", 1), cy.account.replacen('a', "P", 1));
+    let read = json!({"mayReadFreeBusy": true, "mayReadItems": true});
+    let made = |r: &Value, k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let r = amy.one("Calendar/set", json!({"create": {"team": {"name": "Team", "shareWith": {&pb: read, &pc: read}}, "rota": {"name": "Rota", "shareWith": {&pb: read}}, "own": {"name": "Private"}}})).await;
+    let (team, rota, own) = (made(&r, "team"), made(&r, "rota"), made(&r, "own"));
+    let r = amy.one("AddressBook/set", json!({"create": {"b": {"name": "Office", "shareWith": {&pb: {"mayRead": true}}}, "o": {"name": "Private"}}})).await;
+    let (office, private) = (made(&r, "b"), made(&r, "o"));
+    let event = |uid: &str, cal: &str, hour: u8| json!({"@type": "Event", "uid": uid, "title": uid, "start": format!("2026-12-01T{hour:02}:00:00"), "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {cal: true}, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 3}]});
+    let r = amy.one("CalendarEvent/set", json!({"create": {"t": event("t", &team, 9), "r": event("r", &rota, 10), "p": event("p", &own, 11), "q": event("q", &own, 12)}})).await;
+    let (t, rr, p, q) = (made(&r, "t"), made(&r, "r"), made(&r, "p"), made(&r, "q"));
+    let list = |c: &str| c.replacen('c', "l", 1);
+    let task = |title: &str, cal: &str| json!({"@type": "Task", "title": title, "taskListIds": {list(cal): true}});
+    let r = amy.one("Task/set", json!({"create": {"t": task("t", &team), "p": task("p", &own)}})).await;
+    let (tt, tp) = (made(&r, "t"), made(&r, "p"));
+    let card = |name: &str, book: &str| json!({"@type": "Card", "name": {"full": name}, "addressBookIds": {book: true}});
+    let r = amy.one("ContactCard/set", json!({"create": {"k": card("Kim", &office), "p": card("Pat", &private)}})).await;
+    let (kim, pat) = (made(&r, "k"), made(&r, "p"));
+    let acc = amy.account.clone();
+    let days = json!({"expandRecurrences": true, "filter": {"after": "2026-12-01T00:00:00", "before": "2026-12-05T00:00:00"}});
+
+    let mut plain = Followed::of(&bob, "CalendarEvent", &acc, json!({})).await;
+    let mut expanded = Followed::of(&bob, "CalendarEvent", &acc, days.clone()).await;
+    let mut tasks = Followed::of(&bob, "Task", &acc, json!({"sort": [{"property": "title"}]})).await;
+    let mut cards = Followed::of(&bob, "ContactCard", &acc, json!({})).await;
+    let mut cys = Followed::of(&cy, "CalendarEvent", &acc, json!({})).await;
+    assert_eq!((plain.ids.clone(), expanded.ids.len(), tasks.ids.clone(), cards.ids.clone(), cys.ids.clone()), (vec![json!(t), json!(rr)], 6, vec![json!(tt)], vec![json!(kim)], vec![json!(t)]));
+
+    // A state is its sign-in's, and of one kind of query.
+    let refused = async |j: &Jmap, method: &str, more: Value, since: &Value| {
+        let mut args = more;
+        args["sinceQueryState"] = since.clone();
+        in_account(j, method, &acc, args).await[1]["type"].clone()
+    };
+    for (j, method, more, since) in [
+        (&cy, "CalendarEvent/queryChanges", json!({}), &plain.state),
+        (&cy, "CalendarEvent/queryChanges", days.clone(), &expanded.state),
+        (&amy, "CalendarEvent/queryChanges", days.clone(), &expanded.state),
+        (&bob, "CalendarEvent/queryChanges", json!({}), &expanded.state),
+        (&bob, "CalendarEvent/queryChanges", days.clone(), &plain.state),
+        (&bob, "Task/queryChanges", json!({}), &plain.state),
+        (&bob, "CalendarEvent/queryChanges", json!({}), &json!("0")),
+        (&bob, "CalendarEvent/queryChanges", json!({}), &json!("0.0")),
+    ] {
+        assert_eq!(refused(j, method, more, since).await, "cannotCalculateChanges", "{} {method} {since}", j.user);
+    }
+    assert_eq!(refused(&bob, "Task/queryChanges", json!({"maxChanges": 0}), &tasks.state).await, "invalidArguments");
+
+    // What happens to things that aren't shared isn't told, not even by id.
+    amy.one("CalendarEvent/set", json!({"update": {&p: {"title": "Secret"}}, "destroy": [&q], "create": {"n": event("n", &own, 13)}})).await;
+    amy.one("Task/set", json!({"destroy": [&tp]})).await;
+    amy.one("ContactCard/set", json!({"destroy": [&pat]})).await;
+    for f in [&mut plain, &mut expanded, &mut tasks, &mut cards] {
+        let c = f.follow(&bob).await;
+        assert_eq!((c["removed"].clone(), c["added"].clone()), (json!([]), json!([])), "{c}");
+    }
+    // What happens to those that are is.
+    let r = amy.one("CalendarEvent/set", json!({"update": {&t: {"start": "2026-12-01T15:00:00"}}, "create": {"n": event("early", &team, 7)}})).await;
+    let early = made(&r, "n");
+    let r = amy.one("Task/set", json!({"update": {&tt: {"title": "z"}}, "create": {"n": task("a", &team)}})).await;
+    let first = made(&r, "n");
+    amy.one("ContactCard/set", json!({"destroy": [&kim]})).await;
+    for f in [&mut plain, &mut expanded, &mut tasks, &mut cards] {
+        f.follow(&bob).await;
+    }
+    assert_eq!((plain.ids.clone(), expanded.ids.len(), tasks.ids.clone(), cards.ids.len()), (vec![json!(early), json!(rr), json!(t)], 9, vec![json!(first), json!(tt)], 0));
+
+    // An event moves out of sight, a calendar stops being shared and
+    // another starts to be: gone, gone and there.
+    amy.one("CalendarEvent/set", json!({"update": {&early: {"calendarIds": {&own: true}}}})).await;
+    let c = plain.follow(&bob).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone()), (json!([early]), json!([])), "{c}");
+    amy.one("Calendar/set", json!({"update": {&rota: {"shareWith": null}}})).await;
+    let c = plain.follow(&bob).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone()), (json!([rr]), json!([])), "{c}");
+    // `expanded` missed the first of them. What changed out of sight since
+    // is told as gone and no more.
+    amy.one("CalendarEvent/set", json!({"update": {&rr: {"start": "2026-12-02T10:00:00"}}})).await;
+    let c = expanded.follow(&bob).await;
+    assert!(c["added"] == json!([]) && !c.to_string().contains("20261204T100000"), "{c}");
+    assert_eq!(expanded.ids.len(), 3);
+    amy.one("Calendar/set", json!({"update": {&own: {"shareWith": {&pb: read}}}})).await;
+    let c = plain.follow(&bob).await;
+    assert!(c["removed"].as_array().unwrap().iter().all(|id| *id != json!(q)) && plain.ids.contains(&json!(p)) && plain.ids.contains(&json!(early)), "{c}");
+    expanded.follow(&bob).await;
+    // Cy, who sees only Team, hears only of that.
+    let c = cys.follow(&cy).await.to_string();
+    assert!([&rr, &p, &q, &early].iter().all(|id| !c.contains(&format!("\"{id}\""))), "{c}");
+
+    // Nothing shared any more: no account, whatever the state.
+    amy.one("Calendar/set", json!({"update": {&team: {"shareWith": null}}})).await;
+    assert_eq!(refused(&cy, "CalendarEvent/queryChanges", json!({}), &cys.state).await, "accountNotFound");
+}
+
 /// Occurrences in another's calendar: what the grant allows.
 #[tokio::test]
 async fn occurrences_in_a_shared_calendar() {
@@ -4634,9 +4794,9 @@ async fn occurrences_in_a_shared_calendar() {
     let second = |k: &str| format!("{}-20261202T090000", made["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{made}")));
     let acc = amy.account.clone();
     let q = in_account(&bob, "CalendarEvent/query", &acc, json!({"expandRecurrences": true, "filter": {"after": "2026-12-02T00:00:00", "before": "2026-12-03T00:00:00"}, "sort": [{"property": "uid"}]})).await;
-    assert_eq!((q[1]["ids"].clone(), q[1]["canCalculateChanges"].clone()), (json!([second("r"), second("w")]), json!(false)), "{q}");
+    assert_eq!((q[1]["ids"].clone(), q[1]["canCalculateChanges"].clone()), (json!([second("r"), second("w")]), json!(true)), "{q}");
     let c = in_account(&bob, "CalendarEvent/queryChanges", &acc, json!({"expandRecurrences": true, "filter": {"after": "2026-12-02T00:00:00", "before": "2026-12-03T00:00:00"}, "sinceQueryState": q[1]["queryState"]})).await;
-    assert_eq!(c[1]["type"], "cannotCalculateChanges", "{c}");
+    assert_eq!((c[1]["removed"].clone(), c[1]["added"].clone()), (json!([]), json!([])), "{c}");
     let g = in_account(&bob, "CalendarEvent/get", &acc, json!({"ids": [second("r"), second("p")]})).await;
     assert_eq!((g[1]["list"][0]["title"].clone(), g[1]["notFound"].clone()), (json!("r"), json!([second("p")])), "{g}");
     let r = in_account(&bob, "CalendarEvent/set", &acc, json!({"update": {second("r"): {"title": "x"}, second("w"): {"title": "Bob's"}, second("p"): {"title": "x"}}})).await;

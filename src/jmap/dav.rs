@@ -18,10 +18,10 @@ use crate::dav::{ical, store, Node, Principal};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
-mod expanded_changes;
 mod occurrences;
+mod remembered_queries;
 
-pub(crate) use expanded_changes::ExpandedQueries;
+pub(crate) use remembered_queries::RememberedQueries;
 
 type R = Result<Vec<(String, Value)>, MethodError>;
 
@@ -1223,8 +1223,12 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
 }
 
 async fn query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodError> {
-    let expanded = occurrences::wanted(kind, args);
-    let (ids, followed) = if expanded { expanded_changes::query(ctx, args).await? } else { (run_query(ctx, kind, args).await?, None) };
+    let (ids, remembered) = if remembered_queries::wanted(ctx, kind, args) {
+        let (ids, state, kept) = remembered_queries::query(ctx, kind, args).await?;
+        (ids, Some((state, kept)))
+    } else {
+        (run_query(ctx, kind, args).await?, None)
+    };
     let total = ids.len();
     let mut position = args.get("position").and_then(|v| v.as_i64()).unwrap_or(0);
     if position < 0 {
@@ -1237,11 +1241,10 @@ async fn query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodE
     }
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10_000).min(10_000) as usize;
     let page: Vec<String> = ids.into_iter().skip(position as usize).take(limit).collect();
-    let can_follow = !expanded || followed.is_some();
-    let qs = match followed {
-        Some(state) => state,
-        None if kind == Kind::Card => contacts_state(ctx).await?,
-        None => base_state(ctx).await?,
+    let (qs, can_follow) = match remembered {
+        Some(r) => r,
+        None if kind == Kind::Card => (contacts_state(ctx).await?, true),
+        None => (base_state(ctx).await?, true),
     };
     let mut out = json!({"accountId": account_id(&ctx.account), "queryState": qs, "canCalculateChanges": can_follow, "position": position, "ids": page});
     if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1253,12 +1256,8 @@ async fn query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodE
 /// Like Email/queryChanges: what changed since then is removed and, if it
 /// still matches, added at its current index (RFC 8620 5.6 allows it).
 async fn query_changes(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodError> {
-    // As for shared mail: what left the sign-in's sight isn't logged.
-    if ctx.view.is_some() {
-        return Err(MethodError("cannotCalculateChanges", "Run the query again in a shared account.".into()));
-    }
-    if occurrences::wanted(kind, args) {
-        return expanded_changes::query_changes(ctx, args).await;
+    if remembered_queries::wanted(ctx, kind, args) {
+        return remembered_queries::query_changes(ctx, kind, args).await;
     }
     let since_s = args.get("sinceQueryState").and_then(|v| v.as_str()).ok_or_else(|| MethodError::invalid("sinceQueryState is required"))?;
     let (since, dir_since) = split_state(since_s).ok_or_else(|| MethodError("cannotCalculateChanges", "Unknown state.".into()))?;

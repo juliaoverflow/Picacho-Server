@@ -36,8 +36,8 @@
 //! may (src/jmap/dav.rs):
 //!
 //! - with Read: read the collection and its events, tasks or cards
-//!   (/get, /query, /changes; queryChanges asks for the query again) and
-//!   copy them into its own account (/copy with this `fromAccountId`);
+//!   (/get, /query, /changes, /queryChanges) and copy them into its own
+//!   account (/copy with this `fromAccountId`);
 //! - with Read-Write: also create, change and destroy them, as over CalDAV
 //!   (the owner hears of it through CalendarEventNotification or
 //!   TaskNotification; no scheduling messages are sent for the owner);
