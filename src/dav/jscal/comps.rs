@@ -4,7 +4,8 @@
 //! `N;JSCOMPS=";1;0":Doe;Jane;;;` is "Jane Doe".
 //!
 //! vCard 3.0 has no such parameter, so there it's X-JSCOMPS, as with the
-//! other parameters 3.0 lacks. Where another app changed the value so that
+//! other parameters 3.0 lacks, on N and ADR or on the lines with what
+//! those have no fields for (src/dav/jscal/parts.rs). Where another app changed the value so that
 //! the order no longer fits it, the parameter means nothing.
 use super::*;
 
@@ -12,9 +13,9 @@ use super::*;
 /// their JSContact kinds.
 const N_KINDS: [&str; 7] = ["surname", "given", "given2", "title", "credential", "surname2", "generation"];
 /// The address components vCard 3.0's ADR has fields for.
-const ADR_3_KINDS: [&str; 6] = ["postOfficeBox", "name", "locality", "region", "postcode", "country"];
+pub(super) const ADR_3_KINDS: [&str; 6] = ["postOfficeBox", "name", "locality", "region", "postcode", "country"];
 /// The new street fields, in the order the old street field has them.
-const STREET: [usize; 11] = [10, 11, 12, 13, 7, 8, 9, 14, 15, 16, 17];
+pub(super) const STREET: [usize; 11] = [10, 11, 12, 13, 7, 8, 9, 14, 15, 16, 17];
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Of {
@@ -34,7 +35,9 @@ pub(super) struct Order {
 }
 
 /// A structured value's fields, each a list of values.
-pub(super) fn field_lists(v: &str) -> Vec<Vec<String>> {
+type Fields = Vec<Vec<String>>;
+
+pub(super) fn field_lists(v: &str) -> Fields {
     split_escaped(v, ';').into_iter().map(|f| split_escaped(f, ',').into_iter().map(|x| unescape(x).trim().to_string()).collect()).collect()
 }
 
@@ -155,7 +158,7 @@ fn kind_at(of: Of, i: usize) -> Option<&'static str> {
     .copied()
 }
 
-fn is_separator(c: &Value) -> bool {
+pub(super) fn is_separator(c: &Value) -> bool {
     c["kind"] == "separator"
 }
 
@@ -175,7 +178,7 @@ fn one_separator(components: impl Iterator<Item = Value>) -> Vec<Value> {
 
 /// The components of a Name or an Address in order, where it has one and
 /// each can be written.
-fn ordered(x: &Value) -> Option<Vec<Value>> {
+pub(super) fn ordered(x: &Value) -> Option<Vec<Value>> {
     let c = x["components"].as_array().filter(|_| x["isOrdered"] == true)?;
     c.iter().all(|c| c["value"].as_str().is_some_and(|v| is_separator(c) || !v.trim().is_empty())).then(|| one_separator(c.iter().cloned()))
 }
@@ -190,7 +193,7 @@ fn order_of(x: &Value, components: &[Value], mut at: impl FnMut(&Value) -> Optio
 }
 
 /// `line` with its order, if that reads back.
-fn with_order(line: &Prop, order: &Order, of: Of, v4: bool) -> Option<Prop> {
+pub(super) fn with_order(line: &Prop, order: &Order, of: Of, v4: bool) -> Option<Prop> {
     let mut line = line.clone();
     line.params.push(order.param(v4));
     Order::of(&line, of).is_some().then_some(line)
@@ -227,14 +230,12 @@ pub(super) fn needs_vcard4(x: &Value) -> bool {
     ordered(x).is_some_and(|c| c.iter().any(|c| !is_separator(c) && !c["kind"].as_str().is_some_and(|k| ADR_3_KINDS.contains(&k))))
 }
 
-/// The ADR line's value, the pronunciation's and the order's parameter for
-/// an Address with an order. Values of a kind are a list, not one text, so
-/// each can be put in its place.
-pub(super) fn ordered_address(x: &Value, v4: bool) -> Option<(String, String, (String, String))> {
-    let components = ordered(x).filter(|_| v4 || !needs_vcard4(x))?;
-    let mut values: Vec<Vec<String>> = vec![vec![]; if v4 { 18 } else { 7 }];
+/// The first `n` of an address's fields with `components` in them, how
+/// they're said at the same places, and their order.
+pub(super) fn in_fields(x: &Value, components: &[Value], n: usize) -> Option<(Fields, Fields, Order)> {
+    let mut values: Fields = vec![vec![]; n];
     let mut said = values.clone();
-    let order = order_of(x, &components, |c| {
+    let order = order_of(x, components, |c| {
         let kind = c["kind"].as_str()?;
         // The new fields go before the old ones of the same kind.
         let i = ADR_ORDER.iter().copied().find(|&i| ADR_KINDS[i] == kind && i < values.len())?;
@@ -242,16 +243,28 @@ pub(super) fn ordered_address(x: &Value, v4: bool) -> Option<(String, String, (S
         said[i].push(phonetic_text(c).unwrap_or("").to_string());
         Some((i, values[i].len() - 1))
     })?;
+    Some((values, said, order))
+}
+
+/// A structured value of `fields`, each a list.
+pub(super) fn list_text(fields: &[Vec<String>]) -> String {
+    let list = |l: &Vec<String>| if l.iter().all(String::is_empty) { String::new() } else { l.iter().map(|v| escape(v)).collect::<Vec<_>>().join(",") };
+    fields.iter().map(list).collect::<Vec<_>>().join(";")
+}
+
+/// The ADR line's value, the pronunciation's and the order's parameter for
+/// an Address with an order. Values of a kind are a list, not one text, so
+/// each can be put in its place.
+pub(super) fn ordered_address(x: &Value, v4: bool) -> Option<(String, String, (String, String))> {
+    let components = ordered(x).filter(|_| v4 || !needs_vcard4(x))?;
+    let (mut values, mut said, order) = in_fields(x, &components, if v4 { 18 } else { 7 })?;
     if v4 {
         for f in [&mut values, &mut said] {
             f[2] = vec![STREET.iter().flat_map(|&i| &f[i]).filter(|v| !v.is_empty()).cloned().collect::<Vec<_>>().join(" ")];
         }
     }
     let n = if in_parts(&values) { 18 } else { 7 };
-    let text = |f: &[Vec<String>]| {
-        let list = |l: &Vec<String>| if l.iter().all(String::is_empty) { String::new() } else { l.iter().map(|v| escape(v)).collect::<Vec<_>>().join(",") };
-        f[..n].iter().map(list).collect::<Vec<_>>().join(";")
-    };
+    let text = |f: &[Vec<String>]| list_text(&f[..n]);
     let line = with_order(&p("ADR", text(&values)), &order, Of::Address, v4)?;
     let param = line.params.into_iter().next()?;
     Some((line.value, text(&said), param))

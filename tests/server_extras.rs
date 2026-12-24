@@ -4546,6 +4546,48 @@ async fn contact_component_order_over_carddav() {
     assert!(got.get("isOrdered").is_none() && got.get("defaultSeparator").is_none() && got["components"].as_array().unwrap().len() == 4, "{got}");
 }
 
+/// An address in parts on a vCard 3.0 card another app made, which stays
+/// one and may change it again.
+#[tokio::test]
+async fn contact_address_parts_on_a_vcard3_card() {
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let path = format!("/dav/addressbooks/{bob}/contacts/ana.vcf");
+    let theirs = "BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//Other//App//EN\r\nUID:ana\r\nFN:Ana Ek\r\nN:Ek;Ana;;;\r\nX-THEIRS:1\r\nEND:VCARD\r\n";
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", theirs).await.0, 201);
+    let id = j.one("ContactCard/query", json!({"filter": {"uid": "ana"}})).await["ids"][0].as_str().unwrap().to_string();
+    let read = async || j.one("ContactCard/get", json!({"ids": [&id]})).await["list"][0]["addresses"]["a1"].clone();
+    let state = async || j.one("ContactCard/get", json!({"ids": []})).await["state"].as_str().unwrap().to_string();
+    let a = json!({"components": [{"kind": "name", "value": "Storgatan"}, {"kind": "separator", "value": " "}, {"kind": "number", "value": "5"}, {"kind": "floor", "value": "2"}, {"kind": "locality", "value": "Lund"}], "defaultSeparator": ", ", "isOrdered": true});
+    let same = |got: &Value| ["components", "defaultSeparator", "isOrdered"].iter().all(|k| got[k] == a[k]) && got["full"] == "Storgatan 5, 2, Lund";
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": a}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert!(same(&read().await), "{}", read().await);
+    let (st, vcf) = http(&s, bob, "GET", &path, "", "", "").await;
+    let flat = vcf.replace("\r\n ", "");
+    assert!(st == 200 && flat.contains("VERSION:3.0") && flat.contains("X-THEIRS:1") && flat.contains("ADR;X-ALTID=1:;;5 Storgatan 2;Lund;;;\r\n"), "{vcf}");
+    // Saved again as it was, or with another phone number: still in parts.
+    let more = flat.replace("X-THEIRS:1", "TEL:+46 1");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &more).await.0, 204);
+    assert!(same(&read().await), "{}", read().await);
+    // Moved house in the other app, which keeps lines it doesn't know: what
+    // it wrote is given back as it is, and read as the address.
+    let before = state().await;
+    let moved = more.replace(":;;5 Storgatan 2;Lund;", ":;;Kungsgatan 1;Malmö;");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &moved).await.0, 204);
+    assert_eq!(http(&s, bob, "GET", &path, "", "", "").await.1, moved);
+    let r = j.one("ContactCard/changes", json!({"sinceState": before})).await;
+    // Within the second a card was made, a change is told as `created`.
+    assert!(["created", "updated"].iter().any(|k| r[k] == json!([&id])), "{r}");
+    let got = read().await;
+    assert!(got.get("isOrdered").is_none() && got["full"] == "Kungsgatan 1, Malmö", "{got}");
+    // The old parts go with the next change here.
+    j.one("ContactCard/set", json!({"update": {&id: {"keywords": {"friends": true}}}})).await;
+    let vcf = http(&s, bob, "GET", &path, "", "", "").await.1;
+    assert!(!vcf.contains("X-JSCONTACT") && vcf.contains("Kungsgatan 1;Malmö"), "{vcf}");
+}
+
 #[tokio::test]
 async fn shared_calendars_and_address_books_are_other_accounts() {
     let s = server().await;

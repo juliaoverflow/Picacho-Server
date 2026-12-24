@@ -36,7 +36,8 @@
 //! vCard group (`item1.EMAIL`) is read as its property, and Apple's
 //! X-ABLabel in it as the entry's `label`. The order of a name's and an
 //! address's components, and what goes between them, is JSCOMPS
-//! (src/dav/jscal/comps.rs). A full name derived from the name (FN;DERIVED=TRUE)
+//! (src/dav/jscal/comps.rs), and what vCard 3.0 has no fields for is in
+//! lines beside them (src/dav/jscal/parts.rs). A full name derived from the name (FN;DERIVED=TRUE)
 //! is left out of JSContact and derived again, marked so, when a change
 //! leaves `full` out; other derived lines carry `vCardParams` `derived`.
 //! A JMAP change updates the stored iCalendar/vCard property
@@ -51,8 +52,10 @@ use std::collections::{HashMap, HashSet};
 
 mod card_fields;
 mod comps;
+mod parts;
 pub mod occurrences;
 use comps::{field_lists, Of, Order};
+use parts::Parts;
 use card_fields::{entry_ids, Places, Unsaid, Was};
 
 fn p(name: &str, value: impl Into<String>) -> Prop {
@@ -1925,7 +1928,7 @@ fn localized_view(c: &Comp, lang: &str) -> Comp {
 /// Whether a line is one a localization can change, or one reading those
 /// needs (pronunciations, the version).
 fn is_localizable(x: &Prop) -> bool {
-    x.is("VERSION") || says_how(x) || LOCALIZABLE.iter().any(|(_, ps)| ps.iter().any(|p| x.is(p)))
+    x.is("VERSION") || says_how(x) || parts::is_parts(x) || LOCALIZABLE.iter().any(|(_, ps)| ps.iter().any(|p| x.is(p)))
 }
 /// `c` with only the lines localizations are about.
 fn localizable_only(c: &Comp) -> Comp {
@@ -2413,6 +2416,7 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
         let only = c.props_named("N").filter(|x| !is_phonetic(x)).count() == 1;
         let phon_line = phonetic_for(c, "N", n, only);
         let said = phon_line.map(|x| x.value.as_str());
+        let n = Parts::of(c, parts::N, &[n]).get(n).unwrap_or(n);
         match Order::of(n, Of::Name) {
             Some(order) => {
                 order.read(n, said, Of::Name, &mut name);
@@ -2494,6 +2498,7 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
     // Addresses, each with its pronunciation (RFC 9554 4.6) if it has one.
     let main_adrs: Vec<&Prop> = c.props_named("ADR").filter(|a| !is_phonetic(a)).collect();
     let adr_ids = entry_ids(&main_adrs, |i| format!("a{}", i + 1));
+    let in_parts = Parts::of(c, parts::ADR, &main_adrs);
     let mut adrs: Map<String, Value> = main_adrs
         .iter()
         .zip(adr_ids)
@@ -2516,16 +2521,22 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
                 components.push(comp);
             }
             let mut x = json!({"@type": "Address"});
-            if let Some(order) = Order::of(a, Of::Address) {
-                order.read(a, phon_line.map(|l| l.value.as_str()), Of::Address, &mut x);
+            let joined = components.iter().filter_map(|c| c["value"].as_str()).collect::<Vec<_>>().join(", ");
+            let parts_line = in_parts.get(a);
+            if let Some(l) = parts_line {
+                components = parts::components(l, phon_line.map(|l| l.value.as_str()));
+            }
+            let line = parts_line.unwrap_or(a);
+            if let Some(order) = Order::of(line, Of::Address) {
+                order.read(line, phon_line.map(|l| l.value.as_str()), Of::Address, &mut x);
                 components = x["components"].as_array().cloned().unwrap_or_default();
             }
             let has_phonetic = components.iter().any(|x| x.get("phonetic").is_some());
-            let label = a.param("LABEL").map(param_untext).filter(|l| !l.trim().is_empty());
+            let label = a.param("LABEL").or(parts_line.and_then(|l| l.param("X-LABEL"))).map(param_untext).filter(|l| !l.trim().is_empty());
             if components.is_empty() && label.is_none() {
                 return None;
             }
-            let full = label.or_else(|| comps::ordered_text(&x)).unwrap_or_else(|| components.iter().filter_map(|c| c["value"].as_str()).collect::<Vec<_>>().join(", "));
+            let full = label.or_else(|| comps::ordered_text(&x)).unwrap_or(joined);
             x["full"] = json!(full);
             if !components.is_empty() {
                 x["components"] = Value::Array(components);
@@ -2550,8 +2561,8 @@ fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
             }
             mark_derived(a, &mut x);
             places.note(c, "addresses", &id, a);
-            if let Some(pl) = phon_line {
-                places.note(c, "addresses", &id, pl);
+            for l in phon_line.into_iter().chain(parts_line) {
+                places.note(c, "addresses", &id, l);
             }
             Some((id, x))
         })
@@ -2871,9 +2882,10 @@ fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) ->
             if v.iter().all(String::is_empty) { String::new() } else { v.join(",") }
         };
         // RFC 9554 2.1: the second surname and the generation have fields of
-        // their own in 4.0, and are in those older apps read as well.
+        // their own in 4.0 (in a line beside N in 3.0), and are in those
+        // older apps read as well.
         let fields: [&[&'static str]; 7] = [&["surname", "surname2"], &["given"], &["given2"], &["title"], &["generation", "credential"], &["surname2"], &["generation"]];
-        let fields = if v4 && fields[5..].iter().any(|f| !field(f).is_empty()) { &fields[..] } else { &fields[..5] };
+        let fields = if fields[5..].iter().any(|f| !field(f).is_empty()) { &fields[..] } else { &fields[..5] };
         unsaid.fields(&["name"], n, &["full", "components", "phoneticSystem", "phoneticScript", "isOrdered", "defaultSeparator"]);
         let given_full = n["full"].as_str().filter(|f| !f.is_empty());
         let full = given_full.map(String::from).or_else(|| comps::ordered_text(n)).unwrap_or_else(|| n_value_of(&comps).1);
@@ -2884,7 +2896,9 @@ fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) ->
                 None => values[1] = escape(full.trim()),
             }
         }
-        let main = comps::order_name(p("N", values.join(";")), n, v4);
+        let main = comps::order_name(p("N", values[..if v4 { values.len() } else { 5 }].join(";")), n, v4);
+        let in_parts = (!v4 && values.len() > 5).then(|| comps::order_name(p(parts::N, values.join(";")), n, false));
+        set_all(&mut c, parts::N, in_parts.into_iter().collect());
         let old_fn_main = card.and_then(|c| c.props_named("FN").find(|f| !is_phonetic(f)));
         let old_fn = old_fn_main.filter(|f| is_derived(f));
         let old_n = card.and_then(|c| c.props_named("N").find(|f| !is_phonetic(f)));
@@ -2988,7 +3002,7 @@ fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) ->
         let mut props = vec![];
         let known = ["full", "components", "countryCode", "coordinates", "timeZone", "contexts", "pref", "phoneticSystem", "phoneticScript", "isOrdered", "defaultSeparator"];
         // Lines that stay keep their pairing.
-        let taken: Vec<&str> = card.filter(|_| was.is_some()).into_iter().flat_map(|c| c.props_named("ADR")).filter_map(|l| l.param("ALTID").or(l.param("X-ALTID"))).collect();
+        let mut taken: Vec<String> = card.filter(|_| was.is_some()).into_iter().flat_map(|c| c.props_named("ADR")).filter_map(|l| l.param("ALTID").or(l.param("X-ALTID"))).map(String::from).collect();
         for (index, (id, x)) in a.as_object().into_iter().flatten().enumerate() {
             if let Some(mut lines) = kept("addresses", id, x).filter(|l| !l.is_empty()) {
                 let main = lines.remove(0);
@@ -3068,20 +3082,35 @@ fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) ->
             }
             let n = if v4 && fields[7..].iter().any(|f| !f.is_empty()) { 18 } else { 7 };
             let text = |f: &[String]| f[..n].iter().map(|f| escape(f)).collect::<Vec<_>>().join(";");
-            let (value, said, order) = match comps::ordered_address(x, v4) {
-                Some((value, said, order)) => (value, said, Some(order)),
-                None => (text(&fields), text(&phon), None),
+            let in_parts = (!v4).then(|| parts::address(x)).flatten();
+            let (value, said, order) = match (&in_parts, comps::ordered_address(x, v4)) {
+                (Some(a), _) => (a.value.clone(), a.said.clone(), None),
+                (None, Some((value, said, order))) => (value, said, Some(order)),
+                (None, None) => (text(&fields), text(&phon), None),
             };
             // The pronunciation, paired by ALTID (RFC 9554 4.6); in vCard
-            // 3.0, an X-PHONETIC-ADR paired by X-ALTID.
-            let phonetic = (has_parts && phon.iter().any(|f| !f.is_empty())).then(|| {
-                let altid = (index + 1..).map(|n| n.to_string()).find(|n| !taken.contains(&n.as_str())).unwrap_or_default();
-                let mut params = vec![(altid_name(v4).to_string(), altid)];
+            // 3.0, an X-PHONETIC-ADR paired by X-ALTID, as are the parts.
+            let has_phonetic = has_parts && phon.iter().any(|f| !f.is_empty());
+            let altid = (has_phonetic || in_parts.is_some()).then(|| {
+                let altid = (index + 1..).map(|n| n.to_string()).find(|n| !taken.contains(n)).unwrap_or_default();
+                taken.push(altid.clone());
+                (altid_name(v4).to_string(), altid)
+            });
+            let phonetic = altid.clone().filter(|_| has_phonetic).map(|altid| {
+                let mut params = vec![altid];
                 params.extend(phonetic_params(x, "", v4));
                 let name = if v4 { "ADR" } else { "X-PHONETIC-ADR" };
                 Prop { name: name.into(), params, value: said }
             });
-            let mut params: Vec<(String, String)> = phonetic.as_ref().map(|ph| vec![ph.params[0].clone()]).unwrap_or_default();
+            let in_parts = in_parts.map(|a| {
+                let mut line = a.line;
+                line.params.splice(0..0, altid.clone());
+                if let Some(f) = full.as_ref().filter(|_| !was.is_some_and(|w| w.derived_full(id, x))) {
+                    line.params.push(("X-LABEL".into(), param_text(f)));
+                }
+                line
+            });
+            let mut params: Vec<(String, String)> = altid.into_iter().collect();
             params.extend(order);
             if let Some(f) = full.as_ref().filter(|_| v4 && has_parts) {
                 params.push(("LABEL".into(), param_text(f)));
@@ -3100,12 +3129,15 @@ fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) ->
             params.extend(derived_param(card, v4, "ADR", &value, x));
             props.push(unsaid.tagged(Prop { name: "ADR".into(), params, value }, "addresses", id, x, &known));
             props.extend(phonetic);
+            props.extend(in_parts);
         }
         // Positions and zones read as addresses are in `props` again.
         c.props.retain(|x| !card_fields::is_position(x));
         let (x_adr, props): (Vec<Prop>, Vec<Prop>) = props.into_iter().partition(|x| x.is("X-PHONETIC-ADR"));
+        let (in_parts, props): (Vec<Prop>, Vec<Prop>) = props.into_iter().partition(parts::is_parts);
         set_all(&mut c, "ADR", props);
         set_all(&mut c, "X-PHONETIC-ADR", x_adr);
+        set_all(&mut c, parts::ADR, in_parts);
     }
     if let Some(org) = o.get("organizations") {
         let ph_key = format!("{VENDOR}phonetic");
@@ -3471,6 +3503,7 @@ fn write_card(card: Option<&Comp>, o: &Map<String, Value>, was: Option<&Was>) ->
         }
     }
     card_fields::write(&mut c, was, v4, o, &labels, unsaid)?;
+    parts::drop_stale(&mut c);
     drop_orphan_labels(&mut c);
     set_all(&mut c, "REV", vec![p("REV", ical::fmt_utc(Utc::now()))]);
     Ok(c)

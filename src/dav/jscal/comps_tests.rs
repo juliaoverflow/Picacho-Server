@@ -82,12 +82,15 @@ fn addresses_keep_their_order() {
     let (text, back) = stored(&apply_jscontact(None, &obj(json!({"addresses": {"a1": a}}))).unwrap());
     assert!(text.contains("VERSION:3.0") && text.contains("X-JSCOMPS="), "{text}");
     assert_eq!((&back["addresses"]["a1"]["components"], &back["addresses"]["a1"]["full"]), (&a["components"], &json!("1011, Budapest, Fő utca 1")));
-    // On a 3.0 card already there, a street in parts is one text again.
+    // On a 3.0 card already there, the parts have a line of their own.
     let old = card("VERSION:3.0\r\nUID:u\r\nFN:A\r\nN:A;;;;\r\n");
     let mut o = to_jscontact(&old);
     o.insert("addresses".into(), json!({"a1": oak_st()}));
     let (text, back) = stored(&update_jscontact(&old, &o).unwrap());
-    assert!(text.contains("VERSION:3.0") && !text.contains("JSCOMPS") && back["addresses"]["a1"].get("isOrdered").is_none(), "{text}");
+    assert!(text.contains("VERSION:3.0") && text.contains(":;;54321 Oak St;Reston;VA;20190;\r\n"), "{text}");
+    for k in ["components", "defaultSeparator", "isOrdered", "full"] {
+        assert_eq!(back["addresses"]["a1"][k], oak_st()[k], "{k} {text}");
+    }
 }
 
 #[test]
