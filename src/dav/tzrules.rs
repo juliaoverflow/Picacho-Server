@@ -596,9 +596,26 @@ impl ZoneRef {
 }
 
 /// How the calendar being evaluated reads a TZID its VTIMEZONE overrides.
+#[derive(Clone, Copy)]
 pub enum ContextZone {
     Zone(Tz),
     Rules(ZoneRef),
+}
+
+impl ContextZone {
+    pub fn local(&self, t: Utc) -> DateTime {
+        match self {
+            ContextZone::Zone(z) => z.local(t),
+            ContextZone::Rules(z) => z.local_of(t),
+        }
+    }
+
+    pub fn utc(&self, local: DateTime) -> Utc {
+        match self {
+            ContextZone::Zone(z) => z.utc(local),
+            ContextZone::Rules(z) => z.to_utc(local),
+        }
+    }
 }
 
 /// How the calendar being evaluated reads `tzid`, if its VTIMEZONE

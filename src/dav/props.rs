@@ -887,7 +887,18 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 let text = String::from_utf8_lossy(&data).to_string();
                 let out = match req.filter(|r| r.elements().next().is_some()) {
                     Some(r) => match ical::parse(&text) {
-                        Ok(c) => ical::serialize(&ical::select(r, &c)),
+                        Ok(mut c) => {
+                            if r.child(CALDAV, "expand").is_some() {
+                                let zone = match r.child(CALDAV, "timezone") {
+                                    Some(z) => Some(z.text()),
+                                    None => st.db.dav_node(ctx.principal.id, &n.parent).await.ok().flatten().and_then(|p| super::schedule::zone_of(&p)),
+                                };
+                                if let Some(z) = zone {
+                                    ical::apply_floating(&mut c, &z);
+                                }
+                            }
+                            ical::serialize(&ical::select(r, &c))
+                        }
                         Err(_) => text,
                     },
                     None => text,
@@ -1210,7 +1221,7 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
                     results.push((e.ns.clone(), e.name.clone(), StatusCode::FORBIDDEN));
                     continue;
                 }
-                let failed = apply_set(&n.kind, &mut props, std::slice::from_ref(e));
+                let failed = apply_set(&n.kind, &mut props, &[e.in_lang(&[p, op, &doc])]);
                 results.push((e.ns.clone(), e.name.clone(), if failed.is_empty() { StatusCode::OK } else { StatusCode::FORBIDDEN }));
             } else {
                 if protected(&e.ns, &e.name) {

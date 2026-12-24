@@ -1,6 +1,7 @@
 //! iCalendar (RFC 5545) and vCard (RFC 6350) content: parsing, time ranges
 //! with recurrence expansion, and the CalDAV/CardDAV filter languages.
 use super::recurrence;
+use super::tzrules::ContextZone;
 use crate::xml::Element;
 use crate::time::{self, days, parse_ical, parse_ical_date, Tz, Utc};
 use jiff::civil::{Date, DateTime};
@@ -1243,32 +1244,25 @@ fn in_range_in(cal: &Comp, c: &Comp, rs: Utc, re: Utc) -> bool {
         let (start, end) = availability_bounds(c);
         return rs < end.unwrap_or(Utc::MAX) && re > start.unwrap_or(Utc::MIN);
     }
+    let (rs, re) = range_for(c, rs, re);
     // VTODO special cases (RFC 4791 9.9 table).
     if c.name == "VTODO" && c.prop("DTSTART").is_none() {
-        let due = c.prop("DUE").and_then(prop_when).map(|w| w.utc());
+        if let Some(start) = c.prop("DUE").and_then(prop_when) {
+            return instances_near(cal, c, start, rs, re).iter().map(|o| o.start.utc()).any(|d| rs < d && d <= re || rs <= d && d < re);
+        }
         let completed = c.prop("COMPLETED").and_then(prop_when).map(|w| w.utc());
         let created = c.prop("CREATED").and_then(prop_when).map(|w| w.utc());
-        return match (due, completed, created) {
-            (Some(d), _, _) => rs < d && d <= re || rs <= d && d < re,
-            (None, Some(cp), Some(cr)) => (rs <= cr || rs <= cp) && (re > cr || re > cp),
-            (None, Some(cp), None) => rs <= cp && re >= cp,
-            (None, None, Some(cr)) => re > cr,
-            (None, None, None) => true,
+        return match (completed, created) {
+            (Some(cp), Some(cr)) => (rs <= cr || rs <= cp) && (re > cr || re > cp),
+            (Some(cp), None) => rs <= cp && re >= cp,
+            (None, Some(cr)) => re > cr,
+            (None, None) => true,
         };
     }
     let Some(start) = c.prop("DTSTART").and_then(prop_when) else { return false };
-    let overridden: Vec<Utc> = cal
-        .sub(&c.name)
-        .filter(|o| o.prop("RECURRENCE-ID").is_some() && o.prop("UID").map(|u| &u.value) == c.prop("UID").map(|u| &u.value))
-        .filter_map(|o| o.prop("RECURRENCE-ID").and_then(prop_when).map(|w| w.utc()))
-        .collect();
-    let found = if c.prop("RECURRENCE-ID").is_some() { vec![recurrence::Occurrence { start, length: None }] } else { recurrence::occurrences(c, rs, re, 2000).found };
     let (s0, e0) = span(c, start);
     let len = e0 - s0;
-    for recurrence::Occurrence { start: st, length } in found {
-        if c.prop("RECURRENCE-ID").is_none() && overridden.contains(&st.utc()) && st.utc() != start.utc() {
-            continue;
-        }
+    for recurrence::Occurrence { start: st, length } in instances_near(cal, c, start, rs, re) {
         let s = st.utc();
         let e = match length {
             Some(l) => plus(s, l),
@@ -1280,6 +1274,111 @@ fn in_range_in(cal: &Comp, c: &Comp, rs: Utc, re: Utc) -> bool {
         }
     }
     false
+}
+
+/// The instances of `c` that may overlap [rs, re), as [`range_for`] gives
+/// it: an override's own, or a series' without the overridden ones.
+fn instances_near(cal: &Comp, c: &Comp, start: When, rs: Utc, re: Utc) -> Vec<recurrence::Occurrence> {
+    if c.prop("RECURRENCE-ID").is_some() {
+        return vec![recurrence::Occurrence { start, length: None }];
+    }
+    let uid = c.prop("UID").map(|u| &u.value);
+    let overridden: Vec<Utc> =
+        cal.sub(&c.name).filter(|o| o.prop("UID").map(|u| &u.value) == uid).filter_map(|o| o.prop("RECURRENCE-ID").and_then(prop_when)).map(|w| w.utc()).collect();
+    let mut found = recurrence::occurrences(c, rs, re, 2000).found;
+    found.retain(|o| !overridden.contains(&o.start.utc()));
+    found
+}
+
+/// The zone the days of a DATE value are in, where [`apply_floating`] gave one.
+fn day_zone(p: &Prop) -> Option<ContextZone> {
+    let id = p.param(DAY_ZONE).filter(|_| prop_when(p).is_some_and(|w| w.is_date()))?;
+    super::tzrules::context_resolve(id).or_else(|| zone(id).map(ContextZone::Zone))
+}
+
+fn start_prop(c: &Comp) -> Option<&Prop> {
+    c.prop("DTSTART").or_else(|| c.prop("DUE"))
+}
+
+/// [rs, re) as the component's times compare with it: for an all-day one,
+/// on the clock its days are read by.
+fn range_for(c: &Comp, rs: Utc, re: Utc) -> (Utc, Utc) {
+    match start_prop(c).and_then(day_zone) {
+        Some(z) => (z.local(rs).into(), z.local(re).into()),
+        None => (rs, re),
+    }
+}
+
+/// When an alarm first goes off: at a time, or so long after its
+/// component's start or end.
+enum Trigger {
+    At(Utc),
+    After { end: bool, by: SignedDuration },
+}
+
+struct Alarm {
+    trigger: Trigger,
+    /// More times it goes off, and the seconds between them.
+    repeat: i64,
+    every: i64,
+}
+
+impl Alarm {
+    fn of(a: &Comp) -> Option<Alarm> {
+        let t = a.prop("TRIGGER")?;
+        let trigger = match parse_duration(&t.value) {
+            Some(by) => Trigger::After { end: t.param("RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END")), by },
+            None => Trigger::At(prop_when(t).filter(|w| !w.is_date())?.utc()),
+        };
+        let repeat = a.prop("REPEAT").and_then(|r| r.value.trim().parse::<u32>().ok());
+        let every = a.prop("DURATION").and_then(|d| parse_duration(&d.value)).map(|d| d.as_secs()).filter(|d| *d > 0);
+        let (repeat, every) = repeat.zip(every).map_or((0, 1), |(n, d)| (n.into(), d));
+        Some(Alarm { trigger, repeat, every })
+    }
+
+    /// Whether it goes off in [rs, re) when it first does at `t`.
+    fn rings(&self, t: Utc, rs: Utc, re: Utc) -> bool {
+        let n = if t >= rs { 0 } else { ((rs - t).as_secs() - 1) / self.every + 1 };
+        n <= self.repeat && t.add_secs(n * self.every) < re
+    }
+}
+
+/// Most alarms of one component that a time range is held against.
+const MAX_ALARMS: usize = 256;
+
+/// For each VALARM of `c`, whether it goes off in [rs, re) for any of its
+/// instances (RFC 4791 9.9). The series is expanded once for all of them.
+fn alarms_in_range(cal: &Comp, c: &Comp, rs: Utc, re: Utc) -> Vec<bool> {
+    let alarms: Vec<Option<Alarm>> = c.sub("VALARM").take(MAX_ALARMS).map(Alarm::of).collect();
+    let start = start_prop(c).and_then(prop_when);
+    let zone = start_prop(c).and_then(day_zone);
+    let len = start.map_or(SignedDuration::ZERO, |s| {
+        let (a, b) = span(c, s);
+        b - a
+    });
+    // The starts of instances whose alarms may go off in the range. Days
+    // begin within a day of midnight UTC.
+    let mut reach: Option<(Utc, Utc)> = None;
+    for a in alarms.iter().flatten() {
+        if let Trigger::After { end, by } = a.trigger {
+            let lead = if end { by + len } else { by };
+            let (from, to) = (rs - lead - SignedDuration::from_secs(a.repeat.saturating_mul(a.every)) - days(1), re - lead + days(1));
+            reach = Some(reach.map_or((from, to), |(f, t)| (f.min(from), t.max(to))));
+        }
+    }
+    let found = match (start, reach) {
+        (Some(s), Some((from, to))) => instances_near(cal, c, s, from, to),
+        _ => vec![],
+    };
+    let instant = |t: Utc| zone.map_or(t, |z| z.utc(t.civil()));
+    let rings = |a: &Alarm| match a.trigger {
+        Trigger::At(t) => a.rings(t, rs, re),
+        Trigger::After { end, by } => found.iter().any(|o| {
+            let s = o.start.utc();
+            a.rings(instant(if end { s + o.length.unwrap_or(len) } else { s }) + by, rs, re)
+        }),
+    };
+    alarms.iter().map(|a| a.as_ref().is_some_and(rings)).collect()
 }
 
 /// Bounds stored with a resource for quick prefiltering: (start, end) in
@@ -1518,10 +1617,11 @@ fn prop_filter(f: &Element, props: &[&Prop]) -> bool {
             "text-match" => text_match(c, &p.value),
             "time-range" => {
                 let (rs, re) = time_range(c);
-                prop_when(p).is_some_and(|w| {
-                    let t = w.utc();
-                    rs <= t && t < re
-                })
+                let t = match day_zone(p) {
+                    Some(z) => prop_when(p).map(|w| z.utc(w.utc().civil())),
+                    None => prop_when(p).map(|w| w.utc()),
+                };
+                t.is_some_and(|t| rs <= t && t < re)
             }
             "param-filter" => {
                 let pname = c.attr("name").unwrap_or("");
@@ -1556,6 +1656,7 @@ pub fn comp_filter(f: &Element, cal: &Comp, c: &Comp) -> bool {
                 if c.name == "VCALENDAR" {
                     c.comps.iter().any(|x| in_range(c, x, rs, re))
                 } else if c.name == "VALARM" {
+                    // By its component's instances, below.
                     true
                 } else {
                     in_range(cal, c, rs, re)
@@ -1569,7 +1670,11 @@ pub fn comp_filter(f: &Element, cal: &Comp, c: &Comp) -> bool {
                 } else {
                     // AVAILABLE overrides live in their VAVAILABILITY, not the VCALENDAR.
                     let root = if c.name == "VAVAILABILITY" { c } else { cal };
-                    subs.iter().any(|s| comp_filter(child, root, s))
+                    let ringing = child.child(CALDAV, "time-range").filter(|_| name.eq_ignore_ascii_case("VALARM")).map(|r| {
+                        let (rs, re) = time_range(r);
+                        with_zones(cal, || alarms_in_range(cal, c, rs, re))
+                    });
+                    subs.iter().enumerate().any(|(i, s)| ringing.as_ref().is_none_or(|r| r.get(i) == Some(&true)) && comp_filter(child, root, s))
                 }
             }
             "prop-filter" => {
@@ -1635,6 +1740,9 @@ fn select_in(e: &Element, root: &Comp) -> Comp {
     if let Some(exp) = e.child(CALDAV, "expand") {
         let (rs, re) = time_range(exp);
         c = expand(&c, rs, re);
+        for p in c.comps.iter_mut().flat_map(|x| x.props.iter_mut()) {
+            p.params.retain(|(k, _)| k != DAY_ZONE);
+        }
     }
     if let Some(lim) = e.child(CALDAV, "limit-recurrence-set") {
         let (rs, re) = time_range(lim);
@@ -1658,6 +1766,10 @@ fn select_in(e: &Element, root: &Comp) -> Comp {
 }
 
 fn prune(sel: &Element, c: &Comp) -> Comp {
+    // One that names nothing is all of it (RFC 4791 7.8.1's VTIMEZONE).
+    if sel.elements().next().is_none() {
+        return c.clone();
+    }
     let mut out = Comp { name: c.name.clone(), ..Default::default() };
     if sel.child(CALDAV, "allprop").is_some() {
         out.props = c.props.clone();
@@ -1693,26 +1805,32 @@ fn expand_in(cal: &Comp, rs: Utc, re: Utc) -> Comp {
             continue;
         }
         let Some(start) = c.prop("DTSTART").and_then(prop_when) else {
-            out.comps.push(c.clone());
+            out.comps.push(to_utc(c, None));
             continue;
         };
+        let (cs, ce) = range_for(c, rs, re);
         let recurring = c.prop("RRULE").is_some() || c.prop("RDATE").is_some();
         let overrides: Vec<&Comp> = cal.sub(&c.name).filter(|o| o.prop("RECURRENCE-ID").is_some()).collect();
         let (s0, e0) = span(c, start);
         let len = e0 - s0;
-        let found = if recurring { recurrence::occurrences(c, rs, re, 2000).found } else { vec![recurrence::Occurrence { start, length: None }] };
+        let found = if recurring { recurrence::occurrences(c, cs, ce, 2000).found } else { vec![recurrence::Occurrence { start, length: None }] };
+        let mut sent = vec![false; overrides.len()];
+        let in_reach = |ov: &Comp, start: When| {
+            let ((a, b), (os, oe)) = (span(ov, start), range_for(ov, rs, re));
+            overlaps(a, b, os, oe)
+        };
         for recurrence::Occurrence { start: st, length } in found {
             let su = st.utc();
-            if let Some(ov) = overrides.iter().find(|o| o.prop("RECURRENCE-ID").and_then(prop_when).map(|w| w.utc()) == Some(su)) {
-                let os = ov.prop("DTSTART").and_then(prop_when).unwrap_or(st);
-                let (a, b) = span(ov, os);
-                if overlaps(a, b, rs, re) {
+            if let Some(i) = overrides.iter().position(|o| o.prop("RECURRENCE-ID").and_then(prop_when).map(|w| w.utc()) == Some(su)) {
+                let ov = overrides[i];
+                if in_reach(ov, ov.prop("DTSTART").and_then(prop_when).unwrap_or(st)) {
                     out.comps.push(to_utc(ov, None));
+                    sent[i] = true;
                 }
                 continue;
             }
             let (a, b) = (su, plus(su, length.unwrap_or(len)));
-            if !overlaps(a, b, rs, re) {
+            if !overlaps(a, b, cs, ce) {
                 continue;
             }
             let mut inst = to_utc(c, Some(st));
@@ -1735,15 +1853,9 @@ fn expand_in(cal: &Comp, rs: Utc, re: Utc) -> Comp {
             out.comps.push(inst);
         }
         // Overrides whose instance wasn't produced (moved into range).
-        for ov in overrides {
-            let os = ov.prop("DTSTART").and_then(prop_when);
-            if let Some(os) = os {
-                let (a, b) = span(ov, os);
-                let rid = ov.prop("RECURRENCE-ID").and_then(prop_when).map(|w| w.utc());
-                let already = out.comps.iter().any(|x| x.prop("RECURRENCE-ID").map(|p| p.value.clone()) == rid.map(fmt_utc));
-                if overlaps(a, b, rs, re) && !already {
-                    out.comps.push(to_utc(ov, None));
-                }
+        for (ov, _) in overrides.iter().zip(sent).filter(|(_, sent)| !sent) {
+            if ov.prop("DTSTART").and_then(prop_when).is_some_and(|os| in_reach(ov, os)) {
+                out.comps.push(to_utc(ov, None));
             }
         }
     }
@@ -1760,7 +1872,10 @@ fn to_utc(c: &Comp, start: Option<When>) -> Comp {
             let w = match (p.name.as_str(), start, orig_start, w) {
                 ("DTEND" | "DUE", Some(ns), Some(os), Some(w)) => {
                     let shift = ns.utc() - os.utc();
-                    Some(When::Utc(w.utc() + shift))
+                    match w {
+                        When::Date(_) => Some(When::Date((w.utc() + shift).civil().date())),
+                        _ => Some(When::Utc(w.utc() + shift)),
+                    }
                 }
                 (_, _, _, w) => w,
             };
@@ -1768,7 +1883,7 @@ fn to_utc(c: &Comp, start: Option<When>) -> Comp {
                 if !w.is_date() {
                     p.value = fmt_utc(w.utc());
                     p.params.retain(|(k, _)| k != "TZID");
-                } else if let (When::Date(d), "DTSTART") = (w, p.name.as_str()) {
+                } else if let (When::Date(d), "DTSTART" | "DTEND" | "DUE") = (w, p.name.as_str()) {
                     p.value = d.strftime("%Y%m%d").to_string();
                 }
             }
@@ -1806,6 +1921,10 @@ pub fn keep_attending(cal: &mut Comp, addrs: &[String]) {
 
 /// Busy periods (start, end, FBTYPE) in [rs, re) for free-busy-query.
 pub fn busy(cal: &Comp, rs: Utc, re: Utc) -> Vec<(Utc, Utc, String)> {
+    with_zones(cal, || busy_in(cal, rs, re))
+}
+
+fn busy_in(cal: &Comp, rs: Utc, re: Utc) -> Vec<(Utc, Utc, String)> {
     let mut out = vec![];
     let exp = expand(cal, rs, re);
     for c in exp.sub("VEVENT") {
@@ -1817,7 +1936,10 @@ pub fn busy(cal: &Comp, rs: Utc, re: Utc) -> Vec<(Utc, Utc, String)> {
             continue;
         }
         let Some(st) = c.prop("DTSTART").and_then(prop_when) else { continue };
-        let (a, b) = span(c, st);
+        let (mut a, mut b) = span(c, st);
+        if let Some(z) = c.prop("DTSTART").and_then(day_zone) {
+            (a, b) = (z.utc(a.civil()), z.utc(b.civil()));
+        }
         if a == b {
             continue;
         }
@@ -1865,9 +1987,12 @@ pub fn merge_busy(mut out: Vec<(Utc, Utc, String)>) -> Vec<(Utc, Utc, String)> {
     merged
 }
 
-/// Interpret floating date-times in `tz` (the calendar's time zone,
-/// RFC 4791 7.3): adds TZID to DTSTART/DTEND/DUE/RECURRENCE-ID/EXDATE/RDATE
-/// values that have no zone and aren't dates. `tz` is a zone name, or (from
+/// A parameter, never stored or sent, that names the zone of a DATE's day.
+const DAY_ZONE: &str = "X-PICACHO-DAY-ZONE";
+
+/// Interpret floating date-times and dates in `tz` (the calendar's time
+/// zone, RFC 4791 7.3): adds TZID to DTSTART/DTEND/DUE/RECURRENCE-ID/EXDATE/
+/// RDATE values that have no zone, and [`DAY_ZONE`] to dates. `tz` is a zone name, or (from
 /// [`floating_zone_of`]) a VCALENDAR whose VTIMEZONE no IANA zone matches:
 /// that VTIMEZONE is added to the object and its TZID used.
 pub fn apply_floating(c: &mut Comp, tz: &str) {
@@ -1894,9 +2019,13 @@ pub fn apply_floating(c: &mut Comp, tz: &str) {
 
 fn tag_floating(c: &mut Comp, tz: &str) {
     for p in c.props.iter_mut() {
-        if matches!(p.name.as_str(), "DTSTART" | "DTEND" | "DUE" | "RECURRENCE-ID" | "EXDATE" | "RDATE")
-            && p.param("TZID").is_none()
-            && p.value.contains('T')
+        if !matches!(p.name.as_str(), "DTSTART" | "DTEND" | "DUE" | "RECURRENCE-ID" | "EXDATE" | "RDATE") {
+            continue;
+        }
+        if !p.value.contains('T') {
+            p.params.retain(|(k, _)| k != DAY_ZONE);
+            p.params.push((DAY_ZONE.into(), tz.into()));
+        } else if p.param("TZID").is_none()
             && !p.value.contains('Z')
             && (p.name == "RDATE" || !p.value.contains('/'))
         {

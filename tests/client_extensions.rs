@@ -1380,6 +1380,47 @@ async fn caldav_free_busy_query_working_hours_floating_and_transparent() {
     assert_eq!(st, 403);
 }
 
+/// All-day events are days where the calendar (or the query) is, alarms
+/// match by when they go off, and a property keeps its language.
+#[tokio::test]
+async fn caldav_queries_read_days_alarms_and_languages() {
+    let s = server().await;
+    let amy = "amy@example.test";
+    let cal = format!("/dav/calendars/{amy}/default/");
+    let (st, _) = dav(&s, amy, "PROPFIND", "/dav/", "application/xml", "<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>").await;
+    assert_eq!(st, 207);
+    let pp = "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop xml:lang=\"fr\"><C:calendar-timezone-id>America/New_York</C:calendar-timezone-id><X:motto xmlns:X=\"urn:x\">Bonjour</X:motto></D:prop></D:set></D:propertyupdate>";
+    let (st, b) = dav(&s, amy, "PROPPATCH", &cal, "application/xml", pp).await;
+    assert!(st == 207 && !b.contains("403"), "{b}");
+    let (_, b) = dav(&s, amy, "PROPFIND", &cal, "application/xml", "<D:propfind xmlns:D=\"DAV:\"><D:prop><X:motto xmlns:X=\"urn:x\"/></D:prop></D:propfind>").await;
+    assert!(b.contains(" xml:lang=\"fr\">Bonjour<"), "{b}");
+
+    let day = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:day\r\nDTSTAMP:20261101T000000Z\r\nDTSTART;VALUE=DATE:20261202\r\nSUMMARY:Holiday\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\nTRIGGER:PT9H\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    assert_eq!(dav(&s, amy, "PUT", &format!("{cal}day.ics"), "text/calendar", day).await.0, 201);
+    let query = |from: &str, to: &str, zone: &str, alarm: bool| {
+        let range = format!("<C:time-range start=\"{from}\" end=\"{to}\"/>");
+        let range = if alarm { format!("<C:comp-filter name=\"VALARM\">{range}</C:comp-filter>") } else { range };
+        let zone = if zone.is_empty() { String::new() } else { format!("<C:timezone>BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VTIMEZONE\r\nTZID:{zone}\r\nX-LIC-LOCATION:{zone}\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0900\r\nTZOFFSETTO:+0900\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n</C:timezone>") };
+        format!("<C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><C:calendar-data><C:comp name=\"VCALENDAR\"/><C:expand start=\"{from}\" end=\"{to}\"/></C:calendar-data></D:prop><C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">{range}</C:comp-filter></C:comp-filter></C:filter>{zone}</C:calendar-query>")
+    };
+    // 2 December is 05:00 to 05:00 UTC in New York, from 15:00 UTC the day before in Tokyo.
+    for (from, to, zone, alarm, found) in [
+        ("20261202T000000Z", "20261202T050000Z", "", false, false),
+        ("20261203T040000Z", "20261203T050000Z", "", false, true),
+        ("20261201T140000Z", "20261201T150000Z", "Asia/Tokyo", false, false),
+        ("20261201T150000Z", "20261201T160000Z", "Asia/Tokyo", false, true),
+        ("20261202T140000Z", "20261202T140100Z", "", true, true),
+        ("20261202T090000Z", "20261202T140000Z", "", true, false),
+    ] {
+        let (st, b) = dav(&s, amy, "REPORT", &cal, "application/xml", &query(from, to, zone, alarm)).await;
+        assert_eq!((st, b.contains("day.ics"), b.contains("DTSTART;VALUE=DATE:20261202")), (207, found, found), "{from} {zone}: {b}");
+        assert!(!b.contains("X-PICACHO"), "{b}");
+    }
+    let fbq = "<C:free-busy-query xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range start=\"20261201T000000Z\" end=\"20261205T000000Z\"/></C:free-busy-query>";
+    let (_, b) = dav(&s, amy, "REPORT", &cal, "application/xml", fbq).await;
+    assert!(b.contains("FREEBUSY:20261202T050000Z/20261203T050000Z"), "{b}");
+}
+
 /// VAVAILABILITY as the app writes it (RFC 7953): weekly hours in the
 /// person's own zone, and a trip with a stronger PRIORITY and BUSYTYPE:BUSY
 /// that overrides them (§4). The free-busy-query REPORT, the scheduling

@@ -71,6 +71,15 @@ impl Element {
         self.find(path).map(|e| e.text().trim().to_string()).unwrap_or_default()
     }
 
+    /// The element with the `xml:lang` in scope where it stood (RFC 4918 4.3).
+    pub fn in_lang(&self, scope: &[&Element]) -> Element {
+        let mut e = self.clone();
+        if e.attr("xml:lang").is_none() {
+            e.attrs.extend(scope.iter().find_map(|x| x.attr("xml:lang")).map(|l| ("xml:lang".to_string(), l.to_string())));
+        }
+        e
+    }
+
     /// Serialize back to XML (used to store dead properties verbatim).
     pub fn to_xml(&self) -> String {
         let mut w = Writer::new();
@@ -115,7 +124,8 @@ pub fn parse(input: &[u8]) -> Result<Element, String> {
                 let name = s.local_name().as_ref().to_string();
                 let mut attrs = vec![];
                 for a in s.attributes().flatten() {
-                    let k = a.key.local_name().as_ref().to_string();
+                    // `xml:lang` keeps its prefix, or it'd be written back as another attribute.
+                    let k = if a.key.as_ref().starts_with("xml:") { a.key.as_ref().to_string() } else { a.key.local_name().as_ref().to_string() };
                     if a.key.as_ref().starts_with("xmlns:") && a.value.is_empty() {
                         // Namespaces in XML 1.0: a prefix can't be bound to "".
                         return Err("empty namespace for a prefix".into());
@@ -193,6 +203,7 @@ pub fn escape(s: &str) -> String {
             '"' => o.push_str("&quot;"),
             '\'' => o.push_str("&apos;"),
             c if (c as u32) < 0x20 && c != '\n' && c != '\r' && c != '\t' => {}
+            '\u{fffe}' | '\u{ffff}' => {}
             c => o.push(c),
         }
     }
@@ -323,6 +334,16 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn language_and_characters() {
+        // RFC 4918 4.3: the language in scope stays with the property.
+        let doc = parse(br#"<D:set xmlns:D="DAV:" xml:lang="fr"><D:prop><D:a>Un</D:a><D:b xml:lang="en" lang="x">One</D:b></D:prop></D:set>"#).unwrap();
+        let of = |n: &str| doc.child("DAV:", "prop").unwrap().child("DAV:", n).unwrap().in_lang(&[&doc]).to_fragment();
+        assert_eq!(of("a"), r#"<x0:a xmlns:x0="DAV:" xml:lang="fr">Un</x0:a>"#);
+        assert_eq!(of("b"), r#"<x0:b xmlns:x0="DAV:" xml:lang="en" lang="x">One</x0:b>"#);
+        // What XML 1.0 has no place for would make the document unreadable.
+        assert_eq!(escape("a\u{7}\u{ffff}\u{fffe}\tb"), "a\tb");
+    }
     #[test]
     fn roundtrip() {
         let doc = br#"<?xml version="1.0"?><D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:displayname/><C:calendar-data>x &amp; y</C:calendar-data></D:prop></D:propfind>"#;

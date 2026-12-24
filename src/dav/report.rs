@@ -135,11 +135,19 @@ async fn query(ctx: &Ctx, t: &Target, doc: &Element, depth: &str, calendar: bool
         }
     }
     let limit: Option<usize> = doc.child(CARDDAV, "limit").and_then(|l| l.child(CARDDAV, "nresults")).and_then(|n| n.text().trim().parse().ok());
-    let want = want_of(doc);
+    let mut want = want_of(doc);
     let mut w = multistatus();
     let mut count = 0;
     let mut truncated = false;
     let query_tz = doc.child(CALDAV, "timezone").and_then(|t| ical::floating_zone_of(&t.text()));
+    // Expansion reads floating times as the filter does (RFC 4791 7.3): the
+    // zone goes along with the calendar-data asked for.
+    if let (Want::Props(asked), Some(tz)) = (&mut want, &query_tz) {
+        for e in asked.iter_mut().filter(|e| e.is(CALDAV, "calendar-data") && e.child(CALDAV, "expand").is_some()) {
+            e.children.retain(|c| !matches!(c, crate::xml::Node::Element(x) if x.is(CALDAV, "timezone")));
+            e.children.push(crate::xml::Node::Element(Element { ns: CALDAV.into(), name: "timezone".into(), attrs: vec![], children: vec![crate::xml::Node::Text(tz.clone())] }));
+        }
+    }
     for n in items {
         let Some(obj) = load_object(ctx, &n, query_tz.as_deref()).await else { continue };
         let ok = match filter {

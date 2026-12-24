@@ -2558,7 +2558,7 @@ async fn mkcol(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8], calendar: bool
                             return Ok(precondition(StatusCode::FORBIDDEN, DAV, "valid-resourcetype"));
                         }
                     } else {
-                        set_props.push(e.clone());
+                        set_props.push(e.in_lang(&[p, set, &doc]));
                     }
                 }
             }

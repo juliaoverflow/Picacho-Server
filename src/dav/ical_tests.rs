@@ -460,3 +460,125 @@ fn translated_display_names_resolve_by_city() {
     assert_eq!(display_offset("(UTC) x"), Some(0));
     assert_eq!(display_offset("UTC+01:00 x"), None);
 }
+
+fn events(body: &str) -> Comp {
+    parse(&format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n{body}END:VCALENDAR\r\n")).unwrap()
+}
+
+fn between(name: &str, start: &str, end: &str) -> Element {
+    filter(&format!(r#"<C:comp-filter name="{name}"><C:time-range start="{start}" end="{end}"/></C:comp-filter>"#))
+}
+
+fn alarm_between(name: &str, start: &str, end: &str) -> Element {
+    filter(&format!(r#"<C:comp-filter name="{name}"><C:comp-filter name="VALARM"><C:time-range start="{start}" end="{end}"/></C:comp-filter></C:comp-filter>"#))
+}
+
+#[test]
+fn all_day_events_are_days_of_the_calendar_zone() {
+    // RFC 4791 7.3: 2 January in New York is 05:00 to 05:00 UTC.
+    let mut cal = events("BEGIN:VEVENT\r\nUID:d\r\nDTSTART;VALUE=DATE:20270102\r\nEND:VEVENT\r\n");
+    assert!(calendar_filter(&between("VEVENT", "20270102T000000Z", "20270102T050000Z"), &cal), "as UTC without a zone");
+    apply_floating(&mut cal, "America/New_York");
+    assert!(!calendar_filter(&between("VEVENT", "20270101T050000Z", "20270102T050000Z"), &cal));
+    assert!(calendar_filter(&between("VEVENT", "20270103T040000Z", "20270104T000000Z"), &cal));
+    assert!(!calendar_filter(&between("VEVENT", "20270103T050000Z", "20270104T000000Z"), &cal));
+    let at = |s: &str| parse_utc(s).unwrap();
+    let busy = |a: &str, b: &str| busy(&cal, at(a), at(b)).into_iter().map(|(a, b, t)| (fmt_utc(a), fmt_utc(b), t)).collect::<Vec<_>>();
+    assert_eq!(busy("20270101T000000Z", "20270110T000000Z"), [period("20270102T050000Z", "20270103T050000Z", "BUSY")]);
+    assert_eq!(busy("20270102T120000Z", "20270102T130000Z"), [period("20270102T120000Z", "20270102T130000Z", "BUSY")]);
+    let on = |start: &str, end: &str| filter(&format!(r#"<C:comp-filter name="VEVENT"><C:prop-filter name="DTSTART"><C:time-range start="{start}" end="{end}"/></C:prop-filter></C:comp-filter>"#));
+    assert!(calendar_filter(&on("20270102T050000Z", "20270102T050001Z"), &cal) && !calendar_filter(&on("20270102T000000Z", "20270102T010000Z"), &cal));
+    // A range open at one end.
+    let open = filter(r#"<C:comp-filter name="VEVENT"><C:time-range start="20270103T050000Z"/></C:comp-filter>"#);
+    assert!(!calendar_filter(&open, &cal));
+}
+
+#[test]
+fn all_day_series_expand_as_days() {
+    let mut cal = events(
+        "BEGIN:VEVENT\r\nUID:d\r\nDTSTART;VALUE=DATE:20271015\r\nDTEND;VALUE=DATE:20271016\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:d\r\nRECURRENCE-ID;VALUE=DATE:20271017\r\nDTSTART;VALUE=DATE:20271017\r\nSUMMARY:Changed\r\nEND:VEVENT\r\n",
+    );
+    apply_floating(&mut cal, "America/Los_Angeles");
+    let expanded = |start: &str, end: &str| {
+        let e = crate::xml::parse(format!(r#"<C:calendar-data xmlns:C="{CALDAV}"><C:comp name="VCALENDAR"/><C:expand start="{start}" end="{end}"/></C:calendar-data>"#).as_bytes()).unwrap();
+        serialize(&select(&e, &cal))
+    };
+    // 23:00 to 24:00 on the 16th in Los Angeles.
+    let one = expanded("20271017T060000Z", "20271017T070000Z");
+    assert!(one.contains("DTSTART;VALUE=DATE:20271016") && one.contains("DTEND;VALUE=DATE:20271017") && !one.contains("DTSTART;VALUE=DATE:20271017"), "{one}");
+    assert!(!one.contains(DAY_ZONE), "{one}");
+    // The changed day comes once.
+    let all = expanded("20271001T000000Z", "20271101T000000Z");
+    assert_eq!((all.matches("BEGIN:VEVENT").count(), all.matches("SUMMARY:Changed").count()), (5, 1), "{all}");
+}
+
+#[test]
+fn alarms_match_time_ranges_by_when_they_go_off() {
+    let alarm = |t: &str| format!("BEGIN:VALARM\r\nACTION:AUDIO\r\n{t}END:VALARM\r\n");
+    let hit = |cal: &Comp, start: &str, end: &str| calendar_filter(&alarm_between("VEVENT", start, end), cal);
+    let once = events(&format!("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270101T230000Z\r\nDURATION:PT1H\r\n{}END:VEVENT\r\n", alarm("TRIGGER;RELATED=START:-PT1H\r\nREPEAT:5\r\nDURATION:PT10M\r\n")));
+    assert!(hit(&once, "20270101T220000Z", "20270101T220001Z"));
+    assert!(hit(&once, "20270101T224500Z", "20270101T225001Z"), "its fifth time");
+    assert!(!hit(&once, "20270101T224500Z", "20270101T225000Z") && !hit(&once, "20270101T225001Z", "20270102T000000Z"));
+    let end = events(&format!("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270101T230000Z\r\nDURATION:PT1H\r\n{}END:VEVENT\r\n", alarm("TRIGGER;RELATED=END:PT5M\r\n")));
+    assert!(hit(&end, "20270102T000500Z", "20270102T000501Z") && !hit(&end, "20270101T230000Z", "20270102T000500Z"));
+    let fixed = events(&format!("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270101T230000Z\r\n{}END:VEVENT\r\n", alarm("TRIGGER;VALUE=DATE-TIME:20261224T080000Z\r\n")));
+    assert!(hit(&fixed, "20261224T080000Z", "20261224T090000Z") && !hit(&fixed, "20270101T000000Z", "20270102T000000Z"));
+
+    // Of a series, only the instance changed on the 4th has one, or all but it.
+    let series = |master: &str, changed: &str| {
+        events(&format!(
+            "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270102T190000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;COUNT=5\r\n{master}END:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID:20270104T190000Z\r\nDTSTART:20270104T210000Z\r\nDURATION:PT1H\r\n{changed}END:VEVENT\r\n"
+        ))
+    };
+    let ten = alarm("TRIGGER:-PT10M\r\n");
+    let only = series("", &ten);
+    assert!(hit(&only, "20270104T000000Z", "20270105T000000Z") && !hit(&only, "20270103T000000Z", "20270104T000000Z"));
+    let others = series(&ten, "");
+    assert!(hit(&others, "20270103T000000Z", "20270104T000000Z") && !hit(&others, "20270104T000000Z", "20270105T000000Z"));
+
+    // An all-day event's goes by midnight where the calendar is.
+    let mut day = events(&format!("BEGIN:VEVENT\r\nUID:a\r\nDTSTART;VALUE=DATE:20270102\r\n{}END:VEVENT\r\n", alarm("TRIGGER:PT9H\r\n")));
+    apply_floating(&mut day, "America/New_York");
+    assert!(hit(&day, "20270102T140000Z", "20270102T140001Z") && !hit(&day, "20270102T090000Z", "20270102T100000Z"));
+
+    // Ones that never go off, and more than are looked at.
+    for t in ["", "TRIGGER:soon\r\n", "TRIGGER;VALUE=DATE:20270102\r\n"] {
+        let cal = events(&format!("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270102T000000Z\r\n{}END:VEVENT\r\n", alarm(t)));
+        assert!(!hit(&cal, "20260101T000000Z", "20280101T000000Z"), "{t}");
+    }
+    let huge = alarm("TRIGGER:-P99999999D\r\nREPEAT:4294967295\r\nDURATION:P99999999D\r\n").repeat(MAX_ALARMS * 40);
+    let many = events(&format!("BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270102T000000Z\r\nRRULE:FREQ=SECONDLY\r\n{huge}END:VEVENT\r\n"));
+    let t = std::time::Instant::now();
+    hit(&many, "20270101T000000Z", "20280101T000000Z");
+    assert!(t.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn time_ranges_follow_changed_instances_and_repeating_tasks() {
+    // The first of a series, moved, isn't found where it was.
+    let moved = events(
+        "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20270102T100000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID:20270102T100000Z\r\nDTSTART:20270105T100000Z\r\nDURATION:PT1H\r\nEND:VEVENT\r\n",
+    );
+    assert!(!calendar_filter(&between("VEVENT", "20270102T000000Z", "20270103T000000Z"), &moved));
+    assert!(calendar_filter(&between("VEVENT", "20270105T000000Z", "20270106T000000Z"), &moved));
+    // A task with only a DUE repeats by it.
+    let task = events("BEGIN:VTODO\r\nUID:t\r\nDUE:20270102T160000Z\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEND:VTODO\r\n");
+    assert!(calendar_filter(&between("VTODO", "20270105T000000Z", "20270106T000000Z"), &task));
+    assert!(!calendar_filter(&between("VTODO", "20270107T000000Z", "20270108T000000Z"), &task));
+}
+
+#[test]
+fn a_component_asked_for_by_name_alone_comes_whole() {
+    let cal = events("BEGIN:VTIMEZONE\r\nTZID:X\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=X:20270102T100000\r\nSUMMARY:Left out\r\nEND:VEVENT\r\n");
+    let data = |inner: &str| crate::xml::parse(format!(r#"<C:calendar-data xmlns:C="{CALDAV}">{inner}</C:calendar-data>"#).as_bytes()).unwrap();
+    // RFC 4791 7.8.1.
+    let some = select(&data(r#"<C:comp name="VCALENDAR"><C:prop name="VERSION"/><C:comp name="VEVENT"><C:prop name="UID"/></C:comp><C:comp name="VTIMEZONE"/></C:comp>"#), &cal);
+    assert_eq!(some.sub("VTIMEZONE").next(), cal.sub("VTIMEZONE").next());
+    let ev = some.sub("VEVENT").next().unwrap();
+    assert!(ev.prop("UID").is_some() && ev.prop("SUMMARY").is_none());
+    assert_eq!(select(&data(r#"<C:comp name="VCALENDAR"/>"#), &cal), cal);
+}
