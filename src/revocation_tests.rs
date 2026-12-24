@@ -1,6 +1,6 @@
 use super::*;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer, CrlDistributionPoint, CrlIssuingDistributionPoint, DnType, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams,
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer, CrlDistributionPoint, CrlIssuingDistributionPoint, CrlScope, DnType, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams,
     SerialNumber,
 };
 
@@ -68,19 +68,24 @@ impl Authority {
         crl(&self.root, &[], 2099, None)
     }
 
-    /// Has the root's list in memory, naming its own address as its scope.
-    pub(crate) fn publish_scoped(&self, address: &str) {
-        preload(address, crl(&self.root, &[], 2099, Some(address)));
+    /// Has the root's list in memory, for the certificates that name `uri`,
+    /// and of those for one kind only.
+    pub(crate) fn publish_scoped(&self, revoked: &[u64], uri: &str, kind: Option<CrlScope>) {
+        preload(&format!("http://{}.example.com/root.crl", self.name), scoped(&self.root, revoked, 2099, Some((uri, kind))));
     }
 }
 
 fn crl(by: &CertifiedIssuer<'static, KeyPair>, revoked: &[u64], until: i32, scope: Option<&str>) -> Vec<u8> {
+    scoped(by, revoked, until, scope.map(|u| (u, None)))
+}
+
+fn scoped(by: &CertifiedIssuer<'static, KeyPair>, revoked: &[u64], until: i32, scope: Option<(&str, Option<CrlScope>)>) -> Vec<u8> {
     let day = rcgen::date_time_ymd(2025, 1, 1);
     CertificateRevocationListParams {
         this_update: day,
         next_update: rcgen::date_time_ymd(until, 1, 1),
         crl_number: SerialNumber::from(1u64),
-        issuing_distribution_point: scope.map(|u| CrlIssuingDistributionPoint { distribution_point: CrlDistributionPoint { uris: vec![u.into()] }, scope: None }),
+        issuing_distribution_point: scope.map(|(u, scope)| CrlIssuingDistributionPoint { distribution_point: CrlDistributionPoint { uris: vec![u.into()] }, scope }),
         revoked_certs: revoked.iter().map(|s| RevokedCertParams { serial_number: SerialNumber::from(*s), revocation_time: day, reason_code: None, invalidity_date: None }).collect(),
         key_identifier_method: KeyIdMethod::Sha256,
     }

@@ -466,7 +466,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - `security.no_soliciting` over a relay link: when only the `Solicitation:` field names the class and the message's other recipients take it, the upstream accepts it, and the sender is told by a bounce. The same goes for mail that arrives before the upstream has heard of a class (up to a minute), for mail sent through the console, JMAP or another peer there, and for upstreams from before this.
 - DMARC failure reports (`reports.send_dmarc_failures`) cover only mail that failed DMARC altogether, also under `fo=1`, and leave out the content and hide all addresses. Mail received through Cloudflare or for people on other servers, relay peers' included, isn't reported.
 - An aggregate DMARC report tells apart 5,000 kinds of mail a day for a domain (50,000 for all); past that, only mail like what was already seen is counted.
-- S/MIME checks trust the system certificate bundle plus `[smime] trust_anchors`. Revocation is checked only with `security.smime_revocation`, by CRLs of up to 10 MiB on public addresses (no delta or indirect CRLs), and where a certificate names none of those by OCSP, only with `security.smime_ocsp`.
+- S/MIME checks trust the system certificate bundle plus `[smime] trust_anchors`. Revocation is checked only with `security.smime_revocation`, by CRLs of up to 10 MiB on public addresses (no delta or indirect CRLs), and where a certificate names none of those, or none can be had, by OCSP, only with `security.smime_ocsp`.
 - Public file links (`dav.public_links`) are read-only, and their URLs can't be shown again after they're made, because only the token's hash is kept. A folder's zip holds at most 10,000 files and folders and 4 GB.
 
 ## Security
@@ -543,7 +543,8 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/mtrk.rs`, `src/odmr.rs` | SMTP message tracking (MTRK, MTQP server); On-Demand Mail Relay (ATRN) |
 | `src/smime.rs` | S/MIME signature checks for JMAP |
 | `src/revocation.rs` | Certificate revocation by CRL, for S/MIME signers and BIMI mark certificates |
-| `src/ocsp.rs` | Certificate status by OCSP, for S/MIME signers' certificates that name no CRL |
+| `src/ocsp.rs` | Certificate status by OCSP, for S/MIME signers' certificates without a CRL to be had |
+| `src/ct.rs` | Certificate Transparency proofs of BIMI mark certificates (logs in `assets/bimi/ct-logs.pem`) |
 | `src/jmap/push.rs`, `src/jmap/tasks.rs`, `src/jmap/notify.rs`, `src/jmap/masked.rs` | JMAP Web Push, Tasks, notifications, masked email |
 | `src/jmap/za_rest.rs` | ciphertext API for Pinal's apps (`/v1/mail/za`) |
 | `src/dav/share.rs`, `src/dav/jcal.rs`, `src/dav/tzdist.rs`, `src/dav/rscale.rs` | DAV sharing (ACL); jCal/xCal/jCard/xCard; time-zone service; calendar systems of recurrence rules (RSCALE) |

@@ -17,6 +17,7 @@ pub mod blob;
 pub mod client_cert;
 pub mod cloudflare;
 pub mod config;
+pub mod ct;
 pub mod dav;
 pub mod db;
 pub mod dbx;

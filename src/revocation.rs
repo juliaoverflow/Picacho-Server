@@ -9,10 +9,10 @@
 //! Lists past their nextUpdate aren't used. Indirect and delta CRLs, and
 //! ones split by reason, aren't read.
 //!
-//! For S/MIME, certificates that name no list to fetch can be asked about by
-//! OCSP instead (src/ocsp.rs).
+//! For S/MIME, certificates that name no list to fetch, or none that could be
+//! had, can be asked about by OCSP instead (src/ocsp.rs).
 use crate::ocsp::Question;
-use crate::smime::{asn1_time, ber, children};
+use crate::smime::{asn1_time, ber, children, Tlv};
 use parking_lot::Mutex;
 use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use std::collections::HashMap;
@@ -35,7 +35,7 @@ pub(crate) const REFRESH: Duration = Duration::from_secs(3600);
 /// How long an address that failed is left alone.
 pub(crate) const RETRY: Duration = Duration::from_secs(120);
 const FETCH: Duration = Duration::from_secs(8);
-/// How long one certificate's list is waited for.
+/// How long one certificate's list is waited for, and then an answer by OCSP.
 const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,20 +64,17 @@ struct List {
     der: Vec<u8>,
     issuer: Vec<u8>,
     next_update: i64,
-    /// It has an issuing distribution point, so may not cover every
-    /// certificate of the issuer's (RFC 5280 §5.2.5).
-    scoped: bool,
 }
 
 impl List {
     fn read(der: Vec<u8>) -> Option<List> {
         let list = BorrowedCertRevocationList::from_der(&der).ok().map(CertRevocationList::from)?;
-        let (issuer, scoped) = (list.issuer().to_vec(), list.issuing_distribution_point().is_some());
+        let issuer = list.issuer().to_vec();
         // TBSCertList (RFC 5280 §5.1): version, signature, issuer,
         // thisUpdate, nextUpdate. webpki keeps nextUpdate to itself.
         let tbs = children(&ber(&der)?.0).into_iter().next()?;
         let next_update = children(&tbs).get(4).and_then(asn1_time)?.timestamp();
-        Some(List { der, issuer, next_update, scoped })
+        Some(List { der, issuer, next_update })
     }
 
     fn current(&self) -> bool {
@@ -214,8 +211,10 @@ impl webpki::ExtendedKeyUsageValidator for AnyUsage {
 /// What's asked of a certificate in the chain.
 struct Link {
     issuer: Vec<u8>,
+    /// Every URI its lists go by, and those of them to fetch.
+    names: Vec<String>,
     addresses: Vec<String>,
-    /// Asked where there are no addresses, if OCSP may be used.
+    /// Asked where no list can be had, if OCSP may be used.
     question: Option<Question>,
     not_after: i64,
 }
@@ -223,7 +222,7 @@ struct Link {
 /// What was learned of a certificate in the chain.
 enum Found {
     List(Arc<List>),
-    /// By OCSP, and until when (Unix seconds) it holds.
+    /// By OCSP, good or revoked, and until when (Unix seconds) it holds.
     Answer(Status, i64),
     Nothing,
 }
@@ -232,32 +231,54 @@ impl Link {
     fn of(cert: &webpki::Cert<'_>) -> Option<Link> {
         let der = cert.der();
         let (_, c) = x509_parser::parse_x509_certificate(&der).ok()?;
-        let mut addresses = vec![];
+        let mut names = vec![];
         for e in c.extensions() {
             let ParsedExtension::CRLDistributionPoints(points) = e.parsed_extension() else { continue };
             for p in points.iter().filter(|p| p.reasons.is_none() && p.crl_issuer.is_none()) {
-                let Some(DistributionPointName::FullName(names)) = &p.distribution_point else { continue };
-                addresses.extend(names.iter().filter_map(|n| match n {
-                    GeneralName::URI(u) if u.len() <= MAX_ADDRESS && url::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) => Some(u.to_string()),
-                    _ => None,
-                }));
+                let Some(DistributionPointName::FullName(full)) = &p.distribution_point else { continue };
+                names.extend(full.iter().filter_map(|n| if let GeneralName::URI(u) = n { Some(u.to_string()) } else { None }));
             }
         }
-        addresses.truncate(MAX_ADDRESSES);
-        Some(Link { issuer: cert.issuer().to_vec(), addresses, question: None, not_after: c.validity().not_after.timestamp() })
+        let fetched = |u: &&String| u.len() <= MAX_ADDRESS && url::Url::parse(u).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+        let addresses = names.iter().filter(fetched).take(MAX_ADDRESSES).cloned().collect();
+        Some(Link { issuer: cert.issuer().to_vec(), names, addresses, question: None, not_after: c.validity().not_after.timestamp() })
     }
 
     async fn find(&self) -> Found {
-        if let Some(q) = &self.question {
-            let (status, until) = q.ask().await;
-            return Found::Answer(status, until);
-        }
-        for a in &self.addresses {
-            if let Some(l) = list(a).await.filter(|l| l.issuer == self.issuer) {
-                return Found::List(l);
+        let listed = async {
+            for a in &self.addresses {
+                if let Some(l) = list(a).await.filter(|l| l.issuer == self.issuer) {
+                    return Some(l);
+                }
             }
+            None
+        };
+        if let Ok(Some(l)) = tokio::time::timeout(WAIT, listed).await {
+            return Found::List(l);
         }
-        Found::Nothing
+        let Some(q) = &self.question else { return Found::Nothing };
+        // With time of its own: a list out of reach can use up all of the first.
+        match tokio::time::timeout(WAIT, q.ask()).await {
+            Ok((status, until)) if status != Status::Unknown => Found::Answer(status, until),
+            _ => Found::Nothing,
+        }
+    }
+
+    /// Whether `list`, of the issuer of this authority's certificate, is for
+    /// the certificate (RFC 5280 §6.3.3 (b)(2)). webpki uses the same rule,
+    /// and has refused lists split by reason, indirect ones and ones for
+    /// attribute certificates by now.
+    fn covered_by(&self, list: &CertRevocationList<'_>) -> bool {
+        let Some(point) = list.issuing_distribution_point() else { return true };
+        let Some((point, _)) = ber(point) else { return false };
+        let fields = children(&point);
+        // onlyContainsUserCerts
+        if fields.iter().any(|f| f.tag == 0x81 && f.content != [0]) {
+            return false;
+        }
+        let full = fields.iter().filter(|f| f.tag == 0xa0).flat_map(children).filter(|n| n.tag == 0xa0);
+        let uris: Vec<Tlv<'_>> = full.flat_map(|n| children(&n)).filter(|n| n.tag == 0x86).collect();
+        self.names.iter().any(|n| uris.iter().any(|u| u.content == n.as_bytes()))
     }
 }
 
@@ -287,7 +308,7 @@ impl Chain {
         let mut links = certs.iter().map(|c| Link::of(c)).collect::<Option<Vec<_>>>()?;
         let certs: Vec<CertificateDer<'static>> = certs.iter().map(|c| c.der().into_owned()).collect();
         let anchor = path.anchor().to_owned();
-        for (i, link) in links.iter_mut().enumerate().filter(|(_, l)| ocsp && l.addresses.is_empty()) {
+        for (i, link) in links.iter_mut().enumerate().filter(|_| ocsp) {
             let issuer = match certs.get(i + 1) {
                 Some(c) => webpki::anchor_from_trusted_cert(c).ok()?.to_owned(),
                 None => anchor.clone(),
@@ -300,9 +321,9 @@ impl Chain {
     /// What `found`, one for each of `links`, says of a chain `path` gave.
     fn judge(&self, links: &[Link], found: &[Found]) -> Status {
         let Some(leaf) = self.certs.first().and_then(|c| EndEntityCert::try_from(c).ok()) else { return Status::Unknown };
-        let lists = found.iter().filter_map(|f| if let Found::List(l) = f { Some(l) } else { None });
-        let lists: Vec<CertRevocationList<'_>> = lists.filter_map(|l| BorrowedCertRevocationList::from_der(&l.der).ok().map(Into::into)).collect();
-        let lists: Vec<&CertRevocationList<'_>> = lists.iter().collect();
+        let read = found.iter().map(|f| if let Found::List(l) = f { BorrowedCertRevocationList::from_der(&l.der).ok().map(CertRevocationList::from) } else { None });
+        let read: Vec<Option<CertRevocationList<'_>>> = read.collect();
+        let lists: Vec<&CertRevocationList<'_>> = read.iter().flatten().collect();
         let ask = |lists: &[&CertRevocationList<'_>], depth, unknown| {
             let options = RevocationOptionsBuilder::new(lists).ok()?.with_depth(depth).with_status_policy(unknown).build();
             Some(leaf.verify_for_usage(webpki::ALL_VERIFICATION_ALGS, &self.anchors, &self.certs[1..], self.time(), AnyUsage, Some(options), None).map(|_| ()))
@@ -317,21 +338,19 @@ impl Chain {
         if links.iter().any(|l| l.not_after < crate::util::now()) {
             return Status::Unknown;
         }
-        let good = if links.iter().all(|l| l.question.is_none()) {
+        let good = if !found.iter().any(|f| matches!(f, Found::Answer(..))) {
             ask(&lists, RevocationCheckDepth::Chain, UnknownStatusPolicy::Deny) == Some(Ok(()))
         } else {
             // webpki knows only of lists, and can want one for the leaf alone
             // or for the whole chain, not for just the authorities. So theirs
-            // are judged with unknown ones allowed, and mustn't be scoped:
-            // webpki takes any other for all of the issuer's certificates,
-            // which leaves none unknown.
-            (lists.is_empty() || ask(&lists, RevocationCheckDepth::Chain, UnknownStatusPolicy::Allow) == Some(Ok(())))
-                && found.iter().enumerate().all(|(i, f)| match f {
-                    Found::Answer(status, _) => *status == Status::Good,
-                    Found::List(_) if i == 0 => ask(&lists, RevocationCheckDepth::EndEntity, UnknownStatusPolicy::Deny) == Some(Ok(())),
-                    Found::List(l) => !l.scoped,
-                    Found::Nothing => false,
-                })
+            // are judged with unknown ones allowed, which also passes a list
+            // for other certificates: `covered_by` tells.
+            found.iter().zip(&read).zip(links).enumerate().all(|(i, ((f, list), link))| match (f, list) {
+                (Found::Answer(status, _), _) => *status == Status::Good,
+                (_, Some(l)) if i == 0 => ask(&[l], RevocationCheckDepth::EndEntity, UnknownStatusPolicy::Deny) == Some(Ok(())),
+                (_, Some(l)) => link.covered_by(l) && ask(&[l], RevocationCheckDepth::Chain, UnknownStatusPolicy::Allow) == Some(Ok(())),
+                _ => false,
+            })
         };
         if good {
             Status::Good
@@ -349,8 +368,8 @@ fn verdicts() -> &'static Verdicts {
     VERDICTS.get_or_init(Default::default)
 }
 
-/// Whether a certificate in `chain` has been revoked. With `ocsp`, those that
-/// name no list are asked about.
+/// Whether a certificate in `chain` has been revoked. With `ocsp`, those
+/// without a list to be had are asked about.
 pub async fn check(chain: Chain, ocsp: bool) -> Status {
     if chain.certs.is_empty() {
         return Status::Good;
@@ -361,7 +380,7 @@ pub async fn check(chain: Chain, ocsp: bool) -> Status {
         return *status;
     }
     let Ok(Some((path, links))) = tokio::task::spawn_blocking(move || chain.path(ocsp)).await else { return Status::Unknown };
-    let found: Vec<Found> = futures::future::join_all(links.iter().map(|l| tokio::time::timeout(WAIT, l.find()))).await.into_iter().map(|f| f.unwrap_or(Found::Nothing)).collect();
+    let found: Vec<Found> = futures::future::join_all(links.iter().map(Link::find)).await;
     let until = found.iter().filter_map(|f| match f {
         Found::List(l) => Some(l.next_update),
         Found::Answer(_, until) => Some(*until),
@@ -386,6 +405,13 @@ pub async fn check(chain: Chain, ocsp: bool) -> Status {
 pub(crate) fn preload(address: &str, der: Vec<u8>) {
     let slot = Slot { list: List::read(der).map(|l| (Arc::new(l), Instant::now())), failed: Some(Instant::now()) };
     slots().lock().insert(address.to_string(), Arc::new(tokio::sync::Mutex::new(slot)));
+}
+
+/// Keeps `address` busy, as a fetch that doesn't end would.
+#[cfg(test)]
+pub(crate) async fn hold(address: &str) -> impl Sized {
+    let slot = slots().lock().entry(address.to_string()).or_default().clone();
+    slot.lock_owned().await
 }
 
 #[cfg(test)]

@@ -94,7 +94,7 @@
     <div class="card">
       <h3>S/MIME signatures</h3>
       <Toggle bind:checked={sec.smime_revocation} label="Check signers' certificates for revocation" hint="Downloads revocation lists from the authorities that issued them, which shows them this server got mail from their customers." />
-      <Toggle bind:checked={sec.smime_ocsp} label="Ask the authority where there's no list (OCSP)" hint="Shows it which of its customers sent mail here." disabled={!sec.smime_revocation} />
+      <Toggle bind:checked={sec.smime_ocsp} label="Ask the authority when there's no list to use (OCSP)" hint="Shows it which of its customers sent mail here." disabled={!sec.smime_revocation} />
       <Toggle bind:checked={sec.smime_revocation_required} label="Fail signatures that can't be checked" hint="Includes old mail whose certificate has expired." disabled={!sec.smime_revocation} />
     </div>
     <SaveBar {s} />
