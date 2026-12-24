@@ -437,7 +437,6 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 ## Known limits
 
 - The protected-resource metadata names the whole server unless `auth.oidc.endpoint_resources` is on. Then `/dav/`, `/dav/files/`, `/.well-known/jmap` and `/jmap/session` name themselves; a client that wants the exact address (RFC 9728 §3.3, read strictly) has to start at one of these, not below them.
-- The Picacho app doesn't take this server's OAuth metadata for JMAP sign-in, because the issuer is the identity provider's.
 - IMAP RENAME moves a folder to another account (from `Shared/` to one's own folders, back, or between owners) only with `imap.move_between_accounts` on. Never the inbox, special-use folders, folders with OpenPGP-encrypted mail, or anything to or from a zero-access account.
 - Zero-access accounts are told what this server saw of the mail they send (`GET /v1/mail/za/submissions/{id}`), not what bounces and read receipts say: those are in their mailbox, sealed, for the app to read. For other accounts, mail sent before reports were linked gets them only if its message is still here or it was sent with an ENVID.
 - On a vCard 3.0 card, what 3.0 has no fields for (an address's street number, floor or district, a second surname) is in lines of the server's own beside ADR and N (`X-JSCONTACT-ADR`, `X-JSCONTACT-N`). An app that saves the card without lines it doesn't know leaves the address with one street, and the second surname as one of the surnames.
