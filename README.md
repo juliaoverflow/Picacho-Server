@@ -441,7 +441,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - IMAP RENAME can't move a folder to another account (from `Shared/` to one's own folders, back, or between owners).
 - Zero-access accounts are told what this server saw of the mail they send (`GET /v1/mail/za/submissions/{id}`), not what bounces and read receipts say: those are in their mailbox, sealed, for the app to read. For other accounts, mail sent before reports were linked gets them only if its message is still here or it was sent with an ENVID.
 - On a vCard 3.0 card another app made, a JSContact address in parts that vCard 3.0 has no fields for (street number, floor, district) comes back with one street, without its order and separators. New cards that need those parts in order are written as 4.0.
-- `CalendarEvent/queryChanges` doesn't take `expandRecurrences`: run the query again. An expanded query that finds more than 50,000 occurrences is refused (`cannotCalculateOccurrences`).
+- `CalendarEvent/queryChanges` with `expandRecurrences` works from the query states the server remembers: those of the last day, until it restarts, up to 16 queries or 4 MiB of ids for an account and 64 MiB for all. Older ones, and those of shared accounts, are `cannotCalculateChanges`: run the query again. An expanded query that finds more than 50,000 occurrences is refused (`cannotCalculateOccurrences`).
 - Delegates can't rename the owner's calendars or change their settings, even with `dav.delegates_manage_calendars` on.
 - Zero-access calendars can't be delegated: each needs its key sealed to the other person by the owner's app. Sharing them one by one works.
 - DAV invitations: what's shared stays at its owner's address, and people can't be invited from other servers. Invitations and answers are WebDAV notifications only, so apps that use JMAP alone don't show them.
@@ -551,6 +551,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/dav/jscal/card_fields.rs` | contacts' further fields, `vCardProps` and JSPROP |
 | `src/dav/jscal/comps.rs` | order and separators of name and address components (JSCOMPS) |
 | `src/dav/jscal/occurrences.rs`, `src/jmap/dav/occurrences.rs` | single occurrences of a repeating event; `expandRecurrences` and their ids in JMAP |
+| `src/jmap/dav/expanded_changes.rs` | `CalendarEvent/queryChanges` with `expandRecurrences`: the results it remembers |
 | `src/dav/recurrence.rs`, `src/dav/rrule.rs`, `src/dav/proxy.rs` | recurrence expansion; recurrence rules; calendar delegates |
 | `src/time.rs` | dates and time zones (jiff), with the IANA database built in |
 | `src/dav/participant.rs`, `src/jmap/participants.rs` | who a person is in events |

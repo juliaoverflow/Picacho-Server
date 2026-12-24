@@ -40,6 +40,7 @@ mod submission;
 mod ws;
 pub(crate) mod rest;
 
+pub(crate) use dav::ExpandedQueries;
 pub(crate) use mail::{flag_to_keyword, keyword_to_flag};
 
 use crate::db::Account;

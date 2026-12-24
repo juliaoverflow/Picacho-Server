@@ -18,7 +18,10 @@ use crate::dav::{ical, store, Node, Principal};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+mod expanded_changes;
 mod occurrences;
+
+pub(crate) use expanded_changes::ExpandedQueries;
 
 type R = Result<Vec<(String, Value)>, MethodError>;
 
@@ -1201,7 +1204,7 @@ async fn run_query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Vec<String
 
 async fn query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodError> {
     let expanded = occurrences::wanted(kind, args);
-    let ids = if expanded { occurrences::run_query(ctx, args).await? } else { run_query(ctx, kind, args).await? };
+    let (ids, followed) = if expanded { expanded_changes::query(ctx, args).await? } else { (run_query(ctx, kind, args).await?, None) };
     let total = ids.len();
     let mut position = args.get("position").and_then(|v| v.as_i64()).unwrap_or(0);
     if position < 0 {
@@ -1214,8 +1217,13 @@ async fn query(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodE
     }
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10_000).min(10_000) as usize;
     let page: Vec<String> = ids.into_iter().skip(position as usize).take(limit).collect();
-    let qs = if kind == Kind::Card { contacts_state(ctx).await? } else { base_state(ctx).await? };
-    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": qs, "canCalculateChanges": !expanded, "position": position, "ids": page});
+    let can_follow = !expanded || followed.is_some();
+    let qs = match followed {
+        Some(state) => state,
+        None if kind == Kind::Card => contacts_state(ctx).await?,
+        None => base_state(ctx).await?,
+    };
+    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": qs, "canCalculateChanges": can_follow, "position": position, "ids": page});
     if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
         out["total"] = json!(total);
     }
@@ -1229,9 +1237,8 @@ async fn query_changes(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value,
     if ctx.view.is_some() {
         return Err(MethodError("cannotCalculateChanges", "Run the query again in a shared account.".into()));
     }
-    // Which occurrences a changed series had before isn't kept.
     if occurrences::wanted(kind, args) {
-        return Err(MethodError("cannotCalculateChanges", "Run the query again to expand recurrences.".into()));
+        return expanded_changes::query_changes(ctx, args).await;
     }
     let since_s = args.get("sinceQueryState").and_then(|v| v.as_str()).ok_or_else(|| MethodError::invalid("sinceQueryState is required"))?;
     let (since, dir_since) = split_state(since_s).ok_or_else(|| MethodError("cannotCalculateChanges", "Unknown state.".into()))?;
