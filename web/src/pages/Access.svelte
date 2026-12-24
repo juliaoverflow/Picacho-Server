@@ -19,6 +19,7 @@
   let lists = $state({ admin_groups: '', allowed_domains: '', required_groups: '', ldap_admin_groups: '', ldap_required_groups: '', token_groups_clients: '' });
   let testResult = $state(null);
   let testing = $state(false);
+  let openClients = $state({ busy: false, missing: null, error: '' });
   let ldapMode = $state('search');
   let ldapTest = $state({ user: '', password: '', busy: false, result: null });
 
@@ -46,6 +47,16 @@
       testResult = { ok: false, error: e.message };
     } finally {
       testing = false;
+    }
+  }
+
+  async function checkOpenClients() {
+    openClients = { busy: true, missing: null, error: '' };
+    try {
+      const r = await post('/oidc/open-clients', { issuer: auth.oidc.issuer, resource: auth.oidc.resource });
+      openClients = { busy: false, missing: r.missing, error: '' };
+    } catch (e) {
+      openClients = { busy: false, missing: null, error: e.message };
     }
   }
 
@@ -275,9 +286,29 @@
             </ul>
           </div>
         </div>
-        <Toggle bind:checked={auth.oidc.endpoint_resources} label="Name each address in its own metadata" hint="For apps that refuse metadata for the whole server. Register the addresses below at the provider first, or their sign-in fails." />
+        <Toggle bind:checked={auth.oidc.endpoint_resources} onchange={() => !auth.oidc.endpoint_resources && (auth.oidc.open_clients = false)} label="Name each address in its own metadata" hint="For apps that refuse metadata for the whole server. Register the addresses below at the provider first, or their sign-in fails." />
         {#if auth.oidc.endpoint_resources}
           <div class="redirect"><span class="small muted">Resources to register</span>{#each endpointResources as r}<div class="row"><code>{r}</code><Copy value={r} /></div>{/each}</div>
+        {/if}
+        <Toggle bind:checked={auth.oidc.open_clients} disabled={!auth.oidc.endpoint_resources && !auth.oidc.open_clients} label="Let apps nobody registered sign in at the provider" hint="Names the provider in your domains' app setup (PACC). Needs the setting above." />
+        {#if auth.oidc.open_clients}
+          <div class="redirect">
+            <span class="small">Apps then prefer the provider to passwords. This server can't tell whether the provider is ready. It needs:</span>
+            <ul class="scopes small">
+              <li>open app registration (RFC 7591), PKCE, and <code>iss</code> in its answers</li>
+              <li>the scopes <code>urn:ietf:params:oauth:scope:mail</code>, <code>…:contacts</code> and <code>…:calendars</code></li>
+              <li>tokens for the resource identifier, or for the addresses above and this server's host name</li>
+            </ul>
+            <span class="small muted">Zero-access accounts can't sign in this way. WebDAV files leave the app setup, because no such scope covers them. Update the domains' PACC records after saving.</span>
+            <div class="row"><button class="btn small" onclick={checkOpenClients} disabled={openClients.busy}>{openClients.busy ? 'Checking…' : 'Check the provider'}</button></div>
+            {#if openClients.error}
+              <div class="notice warning"><Icon name="alert" size={18} /><span>{openClients.error}</span></div>
+            {:else if openClients.missing?.length}
+              <div class="notice warning"><Icon name="alert" size={18} /><span>Its metadata lacks:{#each openClients.missing as m}<br /><code>{m}</code>{/each}</span></div>
+            {:else if openClients.missing}
+              <div class="notice"><Icon name="check" size={18} /><span>Its metadata has all of this. Try a sign-in too.</span></div>
+            {/if}
+          </div>
         {/if}
         <Toggle bind:checked={auth.oidc.dpop_nonce} label="Require this server's nonce in DPoP proofs" hint="Proofs made ahead of time stop working. Apps without nonce support can't connect." />
         <div class="redirect"><span class="small muted">Protected resource metadata (RFC 9728)</span><div class="row"><code>{metadataUrl}</code><Copy value={metadataUrl} /></div></div>

@@ -108,8 +108,8 @@ pub fn access(scopes: &str, svc: Service) -> Access {
     let has = |x: &str| scopes.split([',', ' ']).any(|s| s == x);
     let external = has(crate::resource::EXTERNAL);
     // A token for one endpoint (its audience) opens no other.
-    use crate::resource::endpoints::{limited, DAV, FILES, JMAP};
-    if limited(scopes) && !(svc == Service::Dav && (has(DAV) || has(FILES)) || svc == Service::Jmap && has(JMAP)) {
+    use crate::resource::endpoints::{limited, DAV, FILES, HOST, JMAP};
+    if limited(scopes) && !(svc == Service::Dav && (has(DAV) || has(FILES)) || svc == Service::Jmap && has(JMAP) || matches!(svc, Service::Imap | Service::Smtp | Service::Sieve) && has(HOST)) {
         return Access::None;
     }
     match svc {
@@ -310,6 +310,11 @@ async fn login_service_inner(state: &State, email: &str, password: &str, ip: IpA
         }
         return Err(AuthError::Invalid);
     }
+    // A token that names nobody (`resource::open_clients::credentials`).
+    if email.trim().is_empty() {
+        let sec = state.settings().security.clone();
+        return Err(record_failure(state, ip, crate::util::ip_in_list(ip, &sec.allowlist), &sec));
+    }
     let s = state.settings();
     let (local, ldap) = (s.auth.mail_password_login, s.auth.ldap_mail());
     if !local && !ldap {
@@ -380,7 +385,8 @@ async fn zero_access_login(state: &State, account: Account, password: &str, ip: 
 }
 
 /// Parse a SASL XOAUTH2 or OAUTHBEARER (RFC 7628) client response into (user, token).
-pub fn parse_oauth_sasl(mech: &str, raw: &[u8]) -> Option<(String, String)> {
+/// Whether the user may be left out is `resource::open_clients::credentials`'s to say.
+pub fn parse_oauth_sasl(mech: &str, raw: &[u8]) -> Option<(Option<String>, String)> {
     let s = String::from_utf8_lossy(raw);
     let mut user = None;
     let mut token = None;
@@ -402,7 +408,7 @@ pub fn parse_oauth_sasl(mech: &str, raw: &[u8]) -> Option<(String, String)> {
             token = a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer ")).map(|t| t.trim().to_string());
         }
     }
-    Some((user?, token?))
+    Some((user, token?))
 }
 
 /// Whether email + password may sign in to the web console.

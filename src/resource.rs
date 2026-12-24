@@ -11,6 +11,7 @@
 //! Provider scopes are capability-based (`mail.read`, `mail.send`, …); they
 //! are translated into this server's per-protocol scopes by [`map_scopes`].
 pub mod endpoints;
+pub mod open_clients;
 
 use crate::auth::Principal;
 use crate::settings::OidcSettings;
@@ -284,8 +285,8 @@ pub async fn verify(cfg: &OidcSettings, token: &str) -> Result<Claims, String> {
 }
 
 /// `verify`; `cnsa`: only signatures CNSA approves (`cnsa_signature`).
-/// `origin`: where endpoints are taken as audiences too (`endpoints`).
-pub async fn verify_with(cfg: &OidcSettings, token: &str, cnsa: bool, origin: Option<&str>) -> Result<Claims, String> {
+/// `own`: the endpoints taken as audiences too (`endpoints`).
+pub async fn verify_with(cfg: &OidcSettings, token: &str, cnsa: bool, own: Option<&endpoints::Own>) -> Result<Claims, String> {
     let issuer = cfg.issuer.trim().trim_end_matches('/');
     let resource = cfg.resource.trim();
     if issuer.is_empty() || resource.is_empty() {
@@ -332,7 +333,7 @@ pub async fn verify_with(cfg: &OidcSettings, token: &str, cnsa: bool, origin: Op
         _ => vec![],
     };
     let whole = audiences.iter().any(|a| a.trim_end_matches('/') == resource.trim_end_matches('/'));
-    let endpoints = origin.filter(|_| !whole).map(|o| endpoints::named(o, &audiences)).unwrap_or_default();
+    let endpoints = own.filter(|_| !whole).map(|o| endpoints::named(o, &audiences)).unwrap_or_default();
     if !whole && endpoints.is_empty() {
         return Err("Token is for another resource.".into());
     }
@@ -380,15 +381,17 @@ pub async fn principal(state: &State, token: &str) -> Option<Principal> {
     if !cfg.access_tokens || !looks_like_jwt(token) {
         return None;
     }
-    // With what decides the audience, so a change there counts at once.
-    let origin = endpoints::origin(state);
-    let key = crate::util::sha256_hex(format!("{token}\n{}\n{}", cfg.resource, origin.as_deref().unwrap_or("")).as_bytes());
+    // With what decides the audience and the scopes, so a change there counts
+    // at once.
+    let own = endpoints::own(state);
+    let (origin, host) = own.as_ref().map_or(("", ""), |o| (o.origin.as_str(), o.host.as_deref().unwrap_or("")));
+    let key = crate::util::sha256_hex(format!("{token}\n{}\n{origin}\n{host}", cfg.resource).as_bytes());
     let t = now();
     let cached = token_cache().get(&key).map(|c| c.clone());
     let (account_id, scopes, jkt) = match cached {
         Some((id, scopes, exp, jkt)) if exp + 30 >= t => (id, scopes, jkt),
         _ => {
-            let claims = match verify_with(&cfg, token, state.config.crypto.cnsa, origin.as_deref()).await {
+            let claims = match verify_with(&cfg, token, state.config.crypto.cnsa, own.as_ref()).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::debug!("access token refused: {e}");
@@ -397,7 +400,7 @@ pub async fn principal(state: &State, token: &str) -> Option<Principal> {
             };
             let link = format!("{}|{}", cfg.issuer.trim().trim_end_matches('/'), claims.sub);
             let account = state.db.account_by_oidc(&link).await.ok()??;
-            let mut scopes = map_scopes(&claims.scope);
+            let mut scopes = if open_clients::on(state) { open_clients::map_scopes(&claims.scope) } else { map_scopes(&claims.scope) };
             for mark in &claims.endpoints {
                 scopes.push_str(&format!(" {mark}"));
             }

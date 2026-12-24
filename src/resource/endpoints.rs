@@ -7,6 +7,9 @@
 //! configured resource's origin, never at a request's `Host`: with that, a
 //! token for someone else's `/dav/` could be replayed here. A token for one
 //! of them alone opens that endpoint and nothing else (RFC 8707 §2).
+//!
+//! For open public clients (`open_clients`) the server's bare host name is one
+//! too, for IMAP, POP3, submission and ManageSieve.
 use super::{metadata_url, FILE_SCOPES, SCOPES, WELL_KNOWN};
 use crate::state::State;
 use axum::body::Body;
@@ -19,6 +22,8 @@ use axum::response::Response;
 pub const DAV: &str = "@dav";
 pub const FILES: &str = "@files";
 pub const JMAP: &str = "@jmap";
+pub const HOST: &str = "@host";
+const MARKS: [&str; 4] = [DAV, FILES, JMAP, HOST];
 
 /// Path without a trailing slash, and what a token for it opens.
 const ENDPOINTS: [(&str, &str); 4] = [("/dav", DAV), ("/dav/files", FILES), ("/.well-known/jmap", JMAP), ("/jmap/session", JMAP)];
@@ -41,7 +46,7 @@ pub(super) fn origin(state: &State) -> Option<String> {
 }
 
 /// Whether `base` is `origin` itself, with no path after it.
-fn is_at(base: &str, origin: &str) -> bool {
+pub(super) fn is_at(base: &str, origin: &str) -> bool {
     origin_of(base).as_deref() == Some(origin) && url::Url::parse(base.trim()).is_ok_and(|u| u.path() == "/")
 }
 
@@ -50,9 +55,25 @@ fn at_path(path: &str) -> Option<&'static str> {
     ENDPOINTS.iter().find(|(p, _)| *p == path).map(|(_, mark)| *mark)
 }
 
-/// The endpoints at `origin` that a token's audiences name.
-pub(super) fn named(origin: &str, audiences: &[&str]) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = audiences.iter().filter_map(|a| a.strip_prefix(origin)).filter_map(at_path).collect();
+/// What tokens may be for besides the whole server.
+pub struct Own {
+    /// Where the endpoints are.
+    pub origin: String,
+    /// The name of the mail protocols' host, where that's taken.
+    pub host: Option<String>,
+}
+
+pub(super) fn own(state: &State) -> Option<Own> {
+    let origin = origin(state)?;
+    Some(Own { origin, host: super::open_clients::on(state).then(|| state.hostname()) })
+}
+
+/// The endpoints of `own` that a token's audiences name.
+pub(super) fn named(own: &Own, audiences: &[&str]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = audiences.iter().filter_map(|a| a.strip_prefix(own.origin.as_str())).filter_map(at_path).collect();
+    if own.host.as_ref().is_some_and(|h| audiences.iter().any(|a| a.eq_ignore_ascii_case(h))) {
+        out.push(HOST);
+    }
     out.sort_unstable();
     out.dedup();
     out
@@ -60,12 +81,12 @@ pub(super) fn named(origin: &str, audiences: &[&str]) -> Vec<&'static str> {
 
 /// Whether a token with `scopes` is for some endpoints alone.
 pub fn limited(scopes: &str) -> bool {
-    scopes.split([',', ' ']).any(|s| [DAV, FILES, JMAP].contains(&s))
+    scopes.split([',', ' ']).any(|s| MARKS.contains(&s))
 }
 
 /// `scopes` as they count at an endpoint the token was let in at.
 pub fn unmarked(scopes: &str) -> String {
-    scopes.split([',', ' ']).filter(|s| ![DAV, FILES, JMAP].contains(s)).collect::<Vec<_>>().join(" ")
+    scopes.split([',', ' ']).filter(|s| !MARKS.contains(s)).collect::<Vec<_>>().join(" ")
 }
 
 /// The identifier and scopes for the metadata of the endpoint at `path`, on

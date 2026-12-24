@@ -931,13 +931,14 @@ impl Session {
                 let Ok(raw) = b64.decode(data.trim()) else {
                     return Ok(Resp::Bad("Invalid base64.".into()));
                 };
-                let Some((user, token)) = crate::auth::parse_oauth_sasl(&mech, &raw) else {
+                let Some((user, token)) = crate::resource::open_clients::credentials(&self.state, &mech, &raw).await else {
                     return Ok(Resp::Bad("Invalid OAuth response.".into()));
                 };
                 let r = self.check_login(&user, &token).await?;
                 if matches!(r, Resp::No(_)) {
                     // RFC 7628: send the error as a challenge; the client answers with an empty line.
-                    let err = base64::engine::general_purpose::STANDARD.encode(br#"{"status":"invalid_token","scope":"imap"}"#);
+                    let err = crate::resource::open_clients::failure(&self.state, &mech)
+                        .unwrap_or_else(|| base64::engine::general_purpose::STANDARD.encode(br#"{"status":"invalid_token","scope":"imap"}"#));
                     let _ = self.continuation(&err).await?;
                 }
                 Ok(r)

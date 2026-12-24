@@ -5,7 +5,8 @@ const ORIGIN: &str = "https://mail.example.com";
 
 #[test]
 fn audiences_are_exact() {
-    let of = |a: &[&str]| named(ORIGIN, a);
+    let own = |host: Option<&str>| Own { origin: ORIGIN.into(), host: host.map(String::from) };
+    let of = |a: &[&str]| named(&own(None), a);
     assert_eq!(of(&["https://mail.example.com/dav/"]), [DAV]);
     assert_eq!(of(&["https://mail.example.com/dav"]), [DAV]);
     assert_eq!(of(&["https://mail.example.com/dav/files/"]), [FILES]);
@@ -27,6 +28,14 @@ fn audiences_are_exact() {
         "",
     ] {
         assert!(of(&[other]).is_empty(), "{other}");
+    }
+    // The host name, only where it's taken, and only whole.
+    let with_host = |a: &[&str]| named(&own(Some("mx.example.com")), a);
+    assert!(of(&["mx.example.com"]).is_empty());
+    assert_eq!(with_host(&["MX.example.com"]), [HOST]);
+    assert_eq!(with_host(&["mx.example.com", "https://mail.example.com/dav/"]), [DAV, HOST]);
+    for other in ["https://mx.example.com", "mx.example.com:993", "example.com", "a.mx.example.com", "mx.example.com.evil.example", ""] {
+        assert!(with_host(&[other]).is_empty(), "{other}");
     }
 }
 
@@ -50,6 +59,8 @@ fn a_token_for_an_endpoint_opens_it_alone() {
     assert_eq!(opens(&with(&[FILES])), [Service::Dav]);
     assert_eq!(opens(&with(&[JMAP])), [Service::Jmap]);
     assert_eq!(opens(&with(&[DAV, JMAP])), [Service::Jmap, Service::Dav]);
+    assert_eq!(opens(&with(&[HOST])), [Service::Imap, Service::Smtp, Service::Sieve]);
+    assert_eq!(opens(&with(&[HOST, JMAP])), [Service::Imap, Service::Smtp, Service::Jmap, Service::Sieve]);
     // The files endpoint isn't the calendars'.
     let sections = |scopes: &str| ["files", "calendars", "addressbooks"].map(|s| dav_access(scopes, s));
     assert_eq!(sections(&with(&[FILES])), [Access::Write, Access::None, Access::None]);

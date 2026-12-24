@@ -667,6 +667,10 @@ pub struct OidcSettings {
     /// them are taken there. For apps that want the exact address (RFC 9728
     /// §3.3); the provider has to know these resources too.
     pub endpoint_resources: bool,
+    /// The OAuth profile for open public clients (src/resource/open_clients.rs):
+    /// names the provider in domains' configuration for apps. Apps then prefer
+    /// it to passwords, so the provider has to meet the profile too.
+    pub open_clients: bool,
     /// DPoP proofs must carry this server's nonce (RFC 9449 §9), so one made
     /// ahead of time is no use later. Apps that can't would be locked out.
     pub dpop_nonce: bool,
@@ -695,6 +699,7 @@ impl Default for OidcSettings {
             access_tokens: false,
             resource: String::new(),
             endpoint_resources: false,
+            open_clients: false,
             dpop_nonce: false,
         }
     }
@@ -1163,6 +1168,9 @@ impl LiveSettings {
             let resource = o.resource.trim();
             if o.endpoint_resources && !(resource.starts_with("https://") || is_local_http(resource)) {
                 return Err("Metadata for each address needs an https:// resource identifier.".into());
+            }
+            if o.open_clients && !o.endpoint_resources {
+                return Err("Signing in apps nobody registered needs each address named in its own metadata.".into());
             }
         }
         let local = self.delivery.cfbl_local_part.trim();

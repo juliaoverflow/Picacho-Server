@@ -169,6 +169,15 @@ pub async fn published_metadata(issuer: &str) -> Result<bytes::Bytes, String> {
     r
 }
 
+/// The provider's discovery document as it is now.
+pub async fn current_metadata(issuer: &str) -> Result<Value, String> {
+    let issuer = issuer.trim().trim_end_matches('/');
+    if !allowed_url(issuer) {
+        return Err("The issuer must be an https:// URL.".into());
+    }
+    serde_json::from_slice(&fetch_metadata(issuer).await?).map_err(|e| e.to_string())
+}
+
 async fn fetch_metadata(issuer: &str) -> Result<bytes::Bytes, String> {
     let url = format!("{issuer}/.well-known/openid-configuration");
     let mut r = http()

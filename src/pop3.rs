@@ -376,7 +376,7 @@ impl Session {
                     return Ok(());
                 };
                 let user = self.known_name(user).await;
-                self.login(&user, arg).await?;
+                self.login(&user, arg, None).await?;
             }
             "AUTH" => {
                 if arg.is_empty() {
@@ -454,10 +454,10 @@ impl Session {
                         Some((user, String::from_utf8_lossy(parts[2]).to_string()))
                     }
                 } else {
-                    crate::auth::parse_oauth_sasl(&mech, &raw)
+                    crate::resource::open_clients::credentials(&self.state, &mech, &raw).await
                 };
                 match creds {
-                    Some((u, p)) => self.login(&u, &p).await?,
+                    Some((u, p)) => self.login(&u, &p, crate::resource::open_clients::failure(&self.state, &mech)).await?,
                     None => self.err("Invalid authentication data."),
                 }
             }
@@ -623,12 +623,17 @@ impl Session {
         user.nfc().collect::<String>().to_lowercase()
     }
 
-    async fn login(&mut self, user: &str, pass: &str) -> anyhow::Result<()> {
+    /// `why`: what the client is told before a failure (it answers).
+    async fn login(&mut self, user: &str, pass: &str, why: Option<String>) -> anyhow::Result<()> {
         if !self.auth_ok() {
             self.err("[AUTH] Use STLS first.");
             return Ok(());
         }
-        match crate::auth::login_service(&self.state, user, pass, self.peer, Service::Imap).await {
+        let signed_in = crate::auth::login_service(&self.state, user, pass, self.peer, Service::Imap).await;
+        if let Some(why) = why.filter(|_| signed_in.is_err()) {
+            self.sasl_step(&why).await?;
+        }
+        match signed_in {
             Ok((a, access)) => self.open_mailbox(a, access).await?,
             Err(crate::auth::AuthError::Banned) => {
                 self.err("[SYS/TEMP] Too many failed logins.");

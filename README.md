@@ -436,7 +436,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 
 ## Known limits
 
-- The protected-resource metadata names the whole server unless `auth.oidc.endpoint_resources` is on. Then `/dav/`, `/dav/files/`, `/.well-known/jmap` and `/jmap/session` name themselves; a client that wants the exact address (RFC 9728 §3.3, read strictly) has to start at one of these, not below them.
+- The protected-resource metadata names the whole server unless `auth.oidc.endpoint_resources` is on. Then `/dav/`, `/dav/files/`, `/.well-known/jmap` and `/jmap/session` name themselves; a client that wants the exact address (RFC 9728 §3.3, read strictly) has to start at one of these, not below them: a token for one calendar's address alone couldn't open its events, which have addresses of their own.
 - IMAP RENAME moves a folder to another account (from `Shared/` to one's own folders, back, or between owners) only with `imap.move_between_accounts` on. Never the inbox, special-use folders, folders with OpenPGP-encrypted mail, or anything to or from a zero-access account.
 - Zero-access accounts are told what this server saw of the mail they send (`GET /v1/mail/za/submissions/{id}`), not what bounces and read receipts say: those are in their mailbox, sealed, for the app to read. For other accounts, mail sent before reports were linked gets them only if its message is still here or it was sent with an ENVID.
 - On a vCard 3.0 card, what 3.0 has no fields for (an address's street number, floor or district, a second surname) is in lines of the server's own beside ADR and N (`X-JSCONTACT-ADR`, `X-JSCONTACT-N`). An app that saves the card without lines it doesn't know leaves the address with one street, and the second surname as one of the surnames.
@@ -444,7 +444,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - With `dav.delegates_manage_calendars`, delegates rename the owner's calendars and set their time zone over CalDAV only: JMAP Calendars makes both each person's own, which this server doesn't keep yet (`forbidden`). Default alarms and whether a calendar counts as busy stay the owner's.
 - Zero-access calendars can't be delegated: each needs its key sealed to the other person by the owner's app. Sharing them one by one works.
 - DAV invitations: what's shared stays at its owner's address, and people can't be invited from other servers. JMAP has no standard for invitations, so apps that use JMAP alone show them only if they know this server's own capability for them (`docs/JMAP-INVITATIONS.md`).
-- PACC doesn't name the identity provider (that promises the OAuth profile for open public clients, whose calendar or contacts scope alone opens JMAP; here JMAP needs `mail.read`) or ManageSieve (it has no port with TLS from the start), and lists only servers on their usual ports (the draft has no way to name others).
+- PACC names the identity provider only with `auth.oidc.open_clients`, because the provider has to meet the OAuth profile for open public clients too, which this server can't vouch for. WebDAV files are left out then: the profile has no scope for them. ManageSieve is never named (it has no port with TLS from the start), nor are servers on unusual ports (the draft has no way to name them).
 - WebSocket clients that ask for a 256-byte deflate window (`server_max_window_bits=8`) go uncompressed.
 - JMAP `logs` name an error inside the server by a reference only; its text is in the server's log beside the same reference.
 - FileNode: PATCH at the write URL takes unified diffs (`text/x-diff`, named in `Accept-Patch`) on files up to 64 MiB; other formats answer 415. Folders are shared (`dav.file_sharing`) to read or to read and write, and never from zero-access accounts, whose files WebDAV doesn't copy or move to anyone else's either. Folders can be shared with groups set on accounts here (`dav.file_sharing_groups`), not with groups from single sign-on or LDAP: the server only learns that someone left one at their next sign-in. Searching in files reads text files up to 1 MiB, and is refused past 5000 files or 64 MiB.
@@ -583,6 +583,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/web/dns_suggestions.rs` | CAA and OPENPGPKEY records suggested for a domain |
 | `src/resource.rs`, `src/dpop.rs` | OAuth resource server: verifies the identity provider's access tokens, and DPoP proofs and nonces |
 | `src/resource/endpoints.rs` | endpoints as OAuth resources of their own |
+| `src/resource/open_clients.rs` | the OAuth profile for open public clients: its scopes, OAUTHBEARER failures, what the provider lacks |
 | `src/jmap/rest.rs` | Pinal Mail REST API (`/v1/mail`) on the JMAP engine |
 | `src/outbound/` | direct MX client: MTA-STS, DANE, TLS-RPT counters, DSN, CHUNKING, REQUIRETLS; `solicited.rs`: `SOLICIT=` to SMTP relays |
 | `src/filter/` | content filter, Bayes, rspamd and ClamAV clients, greylisting |

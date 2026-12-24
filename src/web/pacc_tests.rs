@@ -1,7 +1,7 @@
 use super::*;
 
 fn input() -> Input<'static> {
-    Input { host: "mx.example.com", web: Some("https://mail.example.com".into()), imap: true, pop3: false, submit: true, dav: true, password: true, name: "Example", help: None }
+    Input { host: "mx.example.com", web: Some("https://mail.example.com".into()), imap: true, pop3: false, submit: true, dav: true, password: true, name: "Example", help: None, oauth: None }
 }
 
 #[test]
@@ -14,6 +14,16 @@ fn it_names_what_is_offered() {
     assert!(p.get("pop3").is_none() && doc["info"].get("help").is_none());
     assert_eq!((&doc["authentication"]["password"], &doc["info"]["provider"]["name"]), (&json!(true), &json!("Example")));
     assert!(render(&Input { web: None, imap: false, submit: false, ..input() }).is_none());
+}
+
+#[test]
+fn the_provider_is_named_without_files() {
+    let oauth = json!({"issuer": "https://id.example.com", "usernameEndpoint": "https://mail.example.com/jmap/session"});
+    let doc: Value = serde_json::from_str(&render(&Input { oauth: Some(oauth.clone()), ..input() }).unwrap()).unwrap();
+    assert_eq!(doc["authentication"], json!({"password": true, "oauth-public": oauth}));
+    assert!(doc["protocols"].get("webdav").is_none() && doc["protocols"].get("caldav").is_some());
+    let doc: Value = serde_json::from_str(&render(&input()).unwrap()).unwrap();
+    assert!(doc["authentication"].get("oauth-public").is_none() && doc["protocols"].get("webdav").is_some());
 }
 
 #[test]
