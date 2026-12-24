@@ -141,7 +141,8 @@ impl Was {
     /// given when read, which none of them says.
     pub(super) fn derived_full(&self, id: &str, x: &Value) -> bool {
         let lines = self.places.0.get(&format!("addresses/{id}")).into_iter().flatten().filter_map(|i| self.base.props.get(*i));
-        self.json.get("addresses").and_then(|a| a.get(id)).is_some_and(|was| was.get("full") == x.get("full")) && !lines.into_iter().any(|l| l.param("LABEL").or(l.param("X-LABEL")).is_some())
+        let given = |l: &Prop| l.param("LABEL").or(l.param("X-LABEL")).is_some_and(|t| x["full"] == param_untext(t));
+        self.json.get("addresses").and_then(|a| a.get(id)).is_some_and(|was| was.get("full") == x.get("full")) && !lines.into_iter().any(given)
     }
 
     /// The lines entry `id` of `key` was, where it's still `x`.

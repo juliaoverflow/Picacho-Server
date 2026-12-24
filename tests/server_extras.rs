@@ -4876,6 +4876,148 @@ async fn contact_address_parts_on_a_vcard3_card() {
     assert!(!vcf.contains("X-JSCONTACT") && vcf.contains("Kungsgatan 1;Malmö"), "{vcf}");
 }
 
+/// The card Ana has in the other app, `more` lines added.
+fn other_apps_card(more: &str) -> String {
+    format!("BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//Other//App//EN\r\nUID:ana\r\nFN:Ana Ek\r\n{more}END:VCARD\r\n")
+}
+
+/// A card made in parts over JMAP: its id, and its address and name there.
+async fn card_in_parts(s: &Srv, j: &Jmap, path: &str) -> (String, Value, Value) {
+    let a = json!({"components": [{"kind": "name", "value": "Storgatan"}, {"kind": "separator", "value": " "}, {"kind": "number", "value": "5"}, {"kind": "floor", "value": "2"}, {"kind": "locality", "value": "Lund"}, {"kind": "postcode", "value": "22101"}], "defaultSeparator": ", ", "isOrdered": true});
+    let name = json!([{"kind": "given", "value": "Ana"}, {"kind": "surname", "value": "Ek"}, {"kind": "surname2", "value": "Ruiz"}]);
+    assert_eq!(http(s, "bob@example.test", "PUT", path, "", "text/vcard", &other_apps_card("N:Ek;Ana;;;\r\n")).await.0, 201);
+    let id = j.one("ContactCard/query", json!({"filter": {"uid": "ana"}})).await["ids"][0].as_str().unwrap().to_string();
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": a}, "name": {"components": name}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    (id, a["components"].clone(), name)
+}
+
+/// What the database has beside every card and file.
+async fn node_props(s: &Srv) -> String {
+    use sqlx::Row;
+    let rows = sqlx::query("SELECT props FROM dav_nodes WHERE collection = 0").fetch_all(&s.state.db.pool).await.unwrap();
+    rows.iter().map(|r| r.get::<String, _>(0)).collect()
+}
+
+/// An app that saves a vCard 3.0 card without the lines it doesn't know:
+/// what it stored is given back as it is, and the parts are still there
+/// over JMAP where it left the text alone.
+#[tokio::test]
+async fn contact_parts_stay_when_an_app_leaves_our_lines_out() {
+    let s = server_with(|c| c.storage.encrypt = true).await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let path = format!("/dav/addressbooks/{bob}/contacts/ana.vcf");
+    let (id, a, name) = card_in_parts(&s, &j, &path).await;
+    let read = async |id: &str| {
+        let c = j.one("ContactCard/get", json!({"ids": [id]})).await["list"][0].clone();
+        (c["addresses"]["a1"]["components"].clone(), c["name"]["components"].clone())
+    };
+    let save = async |lines: &str| {
+        let card = other_apps_card(lines);
+        let (st, h, _) = http_h(&s, bob, "PUT", &path, &[("content-type", "text/vcard")], &card).await;
+        assert_eq!(st, 204);
+        // The strong ETag is the stored bytes' (RFC 6352 6.3.2.3).
+        let (_, got, body) = http_h(&s, bob, "GET", &path, &[], "").await;
+        assert_eq!((&body, &got["etag"]), (&card, &h["etag"]));
+    };
+    assert_eq!(read(&id).await, (a.clone(), name.clone()));
+    let left = "N:Ek,Ruiz;Ana;;;\r\nADR;TYPE=HOME:;;5 Storgatan 2;Lund;;22101;\r\n";
+    save(left).await;
+    assert_eq!(read(&id).await, (a.clone(), name.clone()));
+    // Nothing of it readable in the database, nor in WebDAV properties.
+    let props = node_props(&s).await;
+    assert!(props.contains("card_parts") && !props.contains("Storgatan"), "{props}");
+    use base64::Engine;
+    let kept = props.split("\"lines\":\"").nth(1).and_then(|p| p.split('"').next()).unwrap();
+    assert!(!String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(kept).unwrap()).contains("JSCONTACT"));
+    for want in ["<D:allprop/>", "<D:propname/>", "<D:prop><card_parts xmlns=\"\"/></D:prop>"] {
+        let (st, _, x) = http_h(&s, bob, "PROPFIND", &path, &[("depth", "0")], &format!("<D:propfind xmlns:D=\"DAV:\">{want}</D:propfind>")).await;
+        assert!(st == 207 && !x.contains("JSCONTACT") && !x.contains(kept), "{x}");
+    }
+    // A copy and a move have them, and a dead property changes nothing.
+    let to = |name: &str| format!("http://{}/dav/addressbooks/{bob}/{name}", s.web);
+    assert_eq!(http(&s, bob, "MKCOL", &format!("/dav/addressbooks/{bob}/other/"), "", "application/xml", "<D:mkcol xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\"><D:set><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype></D:prop></D:set></D:mkcol>").await.0, 201);
+    assert_eq!(http_h(&s, bob, "COPY", &path, &[("destination", &to("other/copy.vcf"))], "").await.0, 201);
+    let copy = j.one("ContactCard/query", json!({"filter": {"uid": "ana"}})).await["ids"].as_array().unwrap().iter().find(|i| **i != json!(id)).unwrap().as_str().unwrap().to_string();
+    assert_eq!(read(&copy).await, (a.clone(), name.clone()));
+    let moved = format!("/dav/addressbooks/{bob}/contacts/moved.vcf");
+    assert_eq!(http_h(&s, bob, "MOVE", &path, &[("destination", &to("contacts/moved.vcf"))], "").await.0, 201);
+    assert_eq!(http(&s, bob, "PROPPATCH", &moved, "", "application/xml", "<D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop><x xmlns=\"urn:x\">1</x></D:prop></D:set></D:propertyupdate>").await.0, 207);
+    assert_eq!(read(&id).await, (a.clone(), name.clone()));
+    assert_eq!(http_h(&s, bob, "MOVE", &moved, &[("destination", &to("contacts/ana.vcf"))], "").await.0, 201);
+    // Saved once more, now with a new postcode: its field only.
+    save(&left.replace("22101", "22102")).await;
+    let (got, _) = read(&id).await;
+    assert_eq!((got[5]["value"].clone(), got.as_array().unwrap().len(), got[3].clone()), (json!("22102"), 6, a[3].clone()), "{got}");
+    // A change over JMAP puts the lines on the card again.
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"keywords": {"friends": true}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    let vcf = http(&s, bob, "GET", &path, "", "", "").await.1;
+    assert!(vcf.contains("X-JSCONTACT-ADR") && vcf.contains("X-JSCONTACT-N"), "{vcf}");
+    // Left out again, and then another street and name: the app's are what
+    // counts, also once the old ones are back.
+    save(left).await;
+    assert_eq!(read(&id).await.0, a);
+    save("N:Ruiz;Ana;;;\r\nADR:;;Nygatan 1;Lund;;22101;\r\n").await;
+    let plain = |street: &str| json!([{"kind": "name", "value": street}, {"kind": "locality", "value": "Lund"}, {"kind": "postcode", "value": "22101"}]);
+    assert_eq!(read(&id).await, (plain("Nygatan 1"), json!([{"kind": "given", "value": "Ana"}, {"kind": "surname", "value": "Ruiz"}])));
+    save(left).await;
+    assert_eq!(read(&id).await.0, plain("5 Storgatan 2"));
+}
+
+/// Someone who says over JMAP that an address has no parts is believed.
+#[tokio::test]
+async fn contact_parts_taken_off_over_jmap_stay_off() {
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let path = format!("/dav/addressbooks/{bob}/contacts/ana.vcf");
+    let (id, ..) = card_in_parts(&s, &j, &path).await;
+    let left = other_apps_card("N:Ek,Ruiz;Ana;;;\r\nADR:;;5 Storgatan 2;Lund;;22101;\r\n");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &left).await.0, 204);
+    assert!(node_props(&s).await.contains("card_parts"));
+    let plain = json!([{"kind": "name", "value": "5 Storgatan 2"}, {"kind": "locality", "value": "Lund"}, {"kind": "postcode", "value": "22101"}]);
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": {"components": plain}}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert!(!node_props(&s).await.contains("card_parts"));
+    let read = async || j.one("ContactCard/get", json!({"ids": [&id]})).await["list"][0]["addresses"]["a1"]["components"].clone();
+    assert_eq!(read().await, plain);
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &left).await.0, 204);
+    assert_eq!(read().await, plain);
+    // More than is kept beside a card: the write counts, the parts go.
+    let long = "x".repeat(9000);
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": {"components": [{"kind": "number", "value": "5"}, {"kind": "name", "value": long}]}}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &other_apps_card(&format!("N:Ek,Ruiz;Ana;;;\r\nADR:;;5 {long};;;;\r\n"))).await.0, 204);
+    assert!(!node_props(&s).await.contains("card_parts"));
+    assert_eq!(read().await, json!([{"kind": "name", "value": format!("5 {long}")}]));
+    // A card put in the place of a deleted one is another card.
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": {"components": [{"kind": "number", "value": "5"}, {"kind": "name", "value": "Storgatan 2"}]}}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert_eq!(http(&s, bob, "DELETE", &path, "", "", "").await.0, 204);
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &left).await.0, 201);
+    assert!(!node_props(&s).await.contains("card_parts"));
+}
+
+/// What is kept beside a card is taken off when its account becomes
+/// zero-access (what one of those writes: tests/za_sharing.rs).
+#[tokio::test]
+async fn zero_access_migration_takes_off_kept_contact_parts() {
+    let _za = ZA_SERIAL.lock().await;
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let path = format!("/dav/addressbooks/{bob}/contacts/ana.vcf");
+    card_in_parts(&s, &j, &path).await;
+    let left = other_apps_card("N:Ek,Ruiz;Ana;;;\r\nADR:;;5 Storgatan 2;Lund;;22101;\r\n");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &left).await.0, 204);
+    assert!(node_props(&s).await.contains("card_parts"));
+    let (acc, _, _) = zero_access_bob(&s).await;
+    picacho_server::za::migrate_dav(&s.state, &acc).await.unwrap();
+    assert!(!node_props(&s).await.contains("card_parts"));
+}
+
 #[tokio::test]
 async fn shared_calendars_and_address_books_are_other_accounts() {
     let s = server().await;

@@ -11,10 +11,13 @@
 //! ```
 //!
 //! N and ADR are what counts: another app may change them and leave our
-//! line as it was, or put it on another card. So the parts are read only
-//! while putting them together gives the very text N or ADR has.
+//! line as it was, or put it on another card. So the parts of a field are
+//! read only while putting them together gives the very text it has in N or
+//! ADR. Where an app leaves our lines out, those still true are kept beside
+//! the card (src/dav/card_parts.rs).
 use super::comps::{in_fields, is_separator, list_text, ordered, repeated, with_order, Of, ADR_3_KINDS, STREET};
 use super::*;
+use std::borrow::Cow;
 
 pub(super) const N: &str = "X-JSCONTACT-N";
 pub(super) const ADR: &str = "X-JSCONTACT-ADR";
@@ -60,62 +63,219 @@ fn put_together(line: &Prop) -> Option<Vec<String>> {
     Some(trimmed(out))
 }
 
-/// The lines with the parts of a card's N or ADR lines, by what they make.
-pub(super) struct Parts<'a> {
-    /// Those paired with a line by X-ALTID.
-    paired: HashMap<(&'a str, Vec<String>), &'a Prop>,
-    /// The others (an app may keep our line and drop ADR's parameter); None
-    /// where two say different things.
-    loose: HashMap<Vec<String>, Option<&'a Prop>>,
+/// The parts a line has of an N or ADR.
+pub(super) struct Found<'a> {
+    /// The line on the card.
+    pub(super) own: &'a Prop,
+    /// What of it N or ADR still says, with what they say instead of the rest.
+    pub(super) line: Cow<'a, Prop>,
+    /// The fields another app changed.
+    changed: Vec<usize>,
 }
 
-impl<'a> Parts<'a> {
-    /// The parts of the lines `main` of `c`, which are in lines called `name`.
-    pub(super) fn of(c: &'a Comp, name: &str, main: &[&'a Prop]) -> Parts<'a> {
-        let mut out = Parts { paired: HashMap::new(), loose: HashMap::new() };
-        let mut lines = c.props.iter().filter(|x| x.is(name)).peekable();
-        if lines.peek().is_none() {
-            return out;
+impl<'a> Found<'a> {
+    fn whole(line: &'a Prop) -> Found<'a> {
+        Found { own: line, line: Cow::Borrowed(line), changed: vec![] }
+    }
+
+    /// How it's said, given a line that may be about what it was before.
+    pub(super) fn said<'b>(&self, phonetic: &'b str) -> Cow<'b, str> {
+        if self.changed.is_empty() {
+            return Cow::Borrowed(phonetic);
         }
-        let ids: HashSet<&str> = main.iter().filter_map(|m| m.param("X-ALTID")).collect();
-        for line in lines {
-            let Some(made) = put_together(line) else { continue };
-            match line.param("X-ALTID").filter(|id| ids.contains(id)) {
-                Some(id) => {
-                    out.paired.entry((id, made)).or_insert(line);
-                }
-                None => {
-                    let same = |l: &Prop| l.value == line.value && l.params == line.params;
-                    out.loose.entry(made).and_modify(|l| *l = l.filter(|l| same(l))).or_insert(Some(line));
-                }
+        let mut said = field_lists(phonetic);
+        for &i in &self.changed {
+            if let Some(f) = said.get_mut(i) {
+                f.clear();
             }
         }
-        out
-    }
-
-    /// The parts of `main`, where they're still what it says.
-    pub(super) fn get(&self, main: &Prop) -> Option<&'a Prop> {
-        if self.paired.is_empty() && self.loose.is_empty() {
-            return None;
-        }
-        let key = (main.param("X-ALTID").unwrap_or(""), trimmed(value_fields(&main.value)));
-        self.paired.get(&key).copied().or_else(|| self.loose.get(&key.1).copied().flatten())
+        Cow::Owned(list_text(&said))
     }
 }
 
-/// Takes off the lines whose N or ADR another app changed or removed.
+/// What `line`, which makes `made`, still says of `main` after another app
+/// changed some of its fields: each says something of its own (RFC 2426
+/// 3.1.2, 3.2.1), so the parts of one with the same text are as true as
+/// before, and the others are what the app wrote. None where no parts 3.0
+/// has no fields for are left, or where it can't be told.
+fn still_said<'a>(line: &'a Prop, made: &[String], main: &Prop, now: &[String]) -> Option<Found<'a>> {
+    let name = line.is(N);
+    let (old, all) = if name { (5, 7) } else { (7, 18) };
+    if now.len() > old {
+        return None;
+    }
+    let mut fields = field_lists(&line.value);
+    fields.resize(all, vec![]);
+    let there = |f: &Vec<String>| f.iter().any(|v| !v.is_empty());
+    let city = there(&fields[3]);
+    let district = !name && (there(&fields[14]) || there(&fields[15]));
+    let same = |i: usize| made.get(i).map_or("", String::as_str) == now.get(i).map_or("", String::as_str);
+    if city && district && now.get(3).is_none_or(String::is_empty) {
+        // The district is in the street as there was a city.
+        return None;
+    }
+    let mut changed: Vec<usize> = vec![];
+    for i in (0..old).filter(|&i| !same(i)) {
+        let parts: Vec<usize> = match i {
+            0 if name => vec![0, 5],
+            4 if name => vec![4, 6],
+            2 if !name => STREET.into_iter().filter(|n| city || !matches!(n, 14 | 15)).chain([2]).collect(),
+            3 if !name && !city => vec![3, 14, 15],
+            _ => vec![i],
+        };
+        parts.iter().for_each(|&n| fields[n].clear());
+        changed.extend(parts);
+        // Beside parts, field 2 is only the street once more for older apps.
+        let at = if !name && i == 2 { 11 } else { i };
+        fields[at] = if name { field_lists(&main.value).into_iter().nth(i).unwrap_or_default() } else { now.get(i).cloned().into_iter().collect() };
+    }
+    // A street name alone is what ADR says too.
+    let left = (old..all).any(|i| !changed.contains(&i) && there(&fields[i]) && (name || i != 11 || fields[i].len() > 1));
+    left.then(|| {
+        let mut merged = p(&line.name, list_text(&fields));
+        // The full text was that of the whole address.
+        merged.params = line.params.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("X-LABEL")).cloned().collect();
+        Found { own: line, line: Cow::Owned(merged), changed }
+    })
+}
+
+/// A line and what it makes.
+type Made<'a> = (&'a Prop, Vec<String>);
+
+/// The one line for a key, and how many are left with it: None where two
+/// say different things.
+type Only<'a> = (Option<&'a Prop>, usize);
+
+fn count_in<'a, K: std::hash::Hash + Eq>(map: &mut HashMap<K, Only<'a>>, key: K, line: &'a Prop) {
+    let same = |l: &&Prop| l.value == line.value && l.params == line.params;
+    map.entry(key).and_modify(|(l, n)| (*l, *n) = (l.filter(same), *n + 1)).or_insert((Some(line), 1));
+}
+
+/// The parts of a card's N or ADR lines, by the line they're of.
+pub(super) struct Parts<'a>(HashMap<*const Prop, Found<'a>>);
+
+impl<'a> Parts<'a> {
+    /// The parts of the lines `main` of `c`, which are in lines called
+    /// `name`. By X-ALTID and what the lines make; an app may drop ADR's
+    /// parameter, so then by what they make alone, where nothing else on
+    /// the card could be meant.
+    pub(super) fn of(c: &'a Comp, name: &str, main: &[&'a Prop]) -> Parts<'a> {
+        let mut out = HashMap::new();
+        let lines: Vec<Made> = c.props.iter().filter(|x| x.is(name)).filter_map(|l| Some((l, put_together(l)?))).collect();
+        if lines.is_empty() {
+            return Parts(out);
+        }
+        let main: Vec<Made> = main.iter().map(|&m| (m, trimmed(value_fields(&m.value)))).collect();
+        let ids: HashSet<&str> = main.iter().filter_map(|(m, _)| m.param("X-ALTID")).collect();
+        let id_of = |l: &'a Prop| l.param("X-ALTID").filter(|id| ids.contains(id));
+
+        let mut paired: HashMap<(&str, &[String]), &Prop> = HashMap::new();
+        let mut loose: HashMap<&[String], Only> = HashMap::new();
+        for (line, made) in &lines {
+            match id_of(line) {
+                Some(id) => {
+                    paired.entry((id, made)).or_insert(line);
+                }
+                None => count_in(&mut loose, made, line),
+            }
+        }
+        let mut used: HashSet<*const Prop> = HashSet::new();
+        for (m, text) in &main {
+            if let Some(&line) = m.param("X-ALTID").and_then(|id| paired.get(&(id, text))) {
+                used.insert(line);
+                out.insert(std::ptr::from_ref(*m), Found::whole(line));
+            }
+        }
+        let mut left: HashMap<&[String], usize> = HashMap::new();
+        for (_, text) in main.iter().filter(|(m, _)| !out.contains_key(&std::ptr::from_ref(*m))) {
+            *left.entry(text).or_default() += 1;
+        }
+        let mut taken: HashSet<&[String]> = HashSet::new();
+        for (m, text) in &main {
+            if out.contains_key(&std::ptr::from_ref(*m)) {
+                continue;
+            }
+            // Fewer lines than addresses with that text: whose they are
+            // can't be told.
+            if let Some((Some(line), _)) = loose.get(&text[..]).filter(|(_, n)| left.get(&text[..]).is_some_and(|m| m <= n)) {
+                taken.insert(text);
+                out.insert(std::ptr::from_ref(*m), Found::whole(line));
+            }
+        }
+
+        // Those another app changed in part, one line for one address: by
+        // X-ALTID, else by the street.
+        let key = |id: Option<&'a str>, text: &[String]| match id {
+            Some(id) => (id, String::new()),
+            None => ("", if name == ADR { text.get(2).cloned().unwrap_or_default() } else { String::new() }),
+        };
+        let mut lines_left: HashMap<(&str, String), Only> = HashMap::new();
+        let mut made_by: HashMap<*const Prop, &[String]> = HashMap::new();
+        for (line, made) in &lines {
+            let id = id_of(line);
+            if !used.contains(&std::ptr::from_ref(*line)) && !(id.is_none() && taken.contains(&made[..])) {
+                count_in(&mut lines_left, key(id, made), line);
+                made_by.insert(*line, made);
+            }
+        }
+        let with_line: HashSet<&str> = lines.iter().filter_map(|(l, _)| id_of(l)).collect();
+        let mut main_left: HashMap<(&str, String), Vec<&Made>> = HashMap::new();
+        for m in main.iter().filter(|(m, _)| !out.contains_key(&std::ptr::from_ref(*m))) {
+            main_left.entry(key(m.0.param("X-ALTID").filter(|id| with_line.contains(id)), &m.1)).or_default().push(m);
+        }
+        for (key, m) in main_left {
+            let (&[(m, now)], Some((Some(line), _))) = (&m[..], lines_left.get(&key)) else { continue };
+            // An address without a street is told from others by nothing.
+            if name == ADR && key.0.is_empty() && key.1.is_empty() {
+                continue;
+            }
+            let made = made_by.get(&std::ptr::from_ref(*line)).copied().unwrap_or_default();
+            if let Some(found) = still_said(line, made, m, now) {
+                out.insert(std::ptr::from_ref(*m), found);
+            }
+        }
+        Parts(out)
+    }
+
+    /// The parts of `main`, one of those given to `of`.
+    pub(super) fn get(&self, main: &Prop) -> Option<&Found<'a>> {
+        self.0.get(&std::ptr::from_ref(main))
+    }
+}
+
+/// Takes off the lines whose N or ADR another app changed or removed, so
+/// that none of their parts is true.
 pub(super) fn drop_stale(c: &mut Comp) {
     if !c.props.iter().any(is_parts) {
         return;
     }
     let mut live: HashSet<*const Prop> = HashSet::new();
-    for (of, name) in [("N", N), ("ADR", ADR)] {
-        let main: Vec<&Prop> = c.props_named(of).filter(|x| !is_phonetic(x)).collect();
+    for (of, name, count) in [("N", N, 1), ("ADR", ADR, usize::MAX)] {
+        let main: Vec<&Prop> = c.props_named(of).filter(|x| !is_phonetic(x)).take(count).collect();
         let parts = Parts::of(c, name, &main);
-        live.extend(main.iter().filter_map(|m| parts.get(m)).map(std::ptr::from_ref));
+        // Lines saying the same are one another's stand-ins.
+        let own: HashSet<(&str, &Vec<(String, String)>)> = parts.0.values().map(|f| (f.own.value.as_str(), &f.own.params)).collect();
+        live.extend(c.props_named(name).filter(|l| own.contains(&(l.value.as_str(), &l.params))).map(std::ptr::from_ref));
     }
     let mut keep = c.props.iter().map(|x| !is_parts(x) || live.contains(&std::ptr::from_ref(x))).collect::<Vec<_>>().into_iter();
     c.props.retain(|_| keep.next().unwrap_or(true));
+}
+
+/// The lines of `old` that `new`, the same card saved by an app that left
+/// them out, doesn't contradict. None where it has any: an app that keeps
+/// lines it doesn't know left out what it meant to.
+pub(super) fn left_out(old: &Comp, new: &Comp) -> Vec<Prop> {
+    let v3 = |c: &Comp| c.prop("VERSION").is_some_and(|v| v.value.trim() == "3.0");
+    if !v3(old) || !v3(new) || new.props.iter().any(is_parts) {
+        return vec![];
+    }
+    let only = |c: &Comp| Comp { props: c.props.iter().filter(|x| is_parts(x) || x.is("N") || x.is("ADR")).cloned().collect(), ..Comp::default() };
+    let (mut old, mut new) = (only(old), only(new));
+    drop_stale(&mut old);
+    new.props.extend(old.props.into_iter().filter(is_parts));
+    drop_stale(&mut new);
+    new.props.retain(is_parts);
+    new.props
 }
 
 /// An address written in vCard 3.0 with its parts.

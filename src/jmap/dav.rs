@@ -812,7 +812,7 @@ async fn object_json(ctx: &Ctx, kind: Kind, colls: &[i64], n: &Node) -> Option<M
     let mut o = match kind {
         Kind::Event => jscal::to_jscalendar(&comp)?,
         Kind::Task => super::tasks::to_jstask(&comp)?,
-        _ => jscal::to_jscontact(&comp),
+        _ => jscal::to_jscontact(&crate::dav::card_parts::with(&ctx.state, n, comp)),
     };
     o.insert("id".into(), json!(format!("{}{}", kind.prefix(), n.resource_id)));
     let (key, prefix) = kind.membership();
@@ -1449,7 +1449,7 @@ async fn write_object(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node, existin
     }
     let o = o.as_ref();
     let current = match existing {
-        Some(n) => ical::parse(&store::read(&ctx.state, n).await?).ok(),
+        Some(n) => ical::parse(&store::read(&ctx.state, n).await?).ok().map(|c| crate::dav::card_parts::with(&ctx.state, n, c)),
         None => None,
     };
     let comp = match kind {

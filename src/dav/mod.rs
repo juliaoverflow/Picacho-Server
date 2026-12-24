@@ -25,6 +25,7 @@
 //! write updates in all of them.
 pub mod attach;
 mod bind;
+pub(crate) mod card_parts;
 mod copy_across;
 mod destination;
 pub mod ical;
@@ -490,6 +491,9 @@ impl crate::db::Db {
         };
         let t = now();
         let mut props = n.props.clone();
+        if za.is_some() {
+            props.remove(card_parts::KEPT);
+        }
         if n.collection {
             let existing: Option<i64> = sqlx::query("SELECT id FROM dav_nodes WHERE principal_id = $1 AND path = $2").bind(principal).bind(n.path).fetch_optional(&self.pool).await?.map(|r| r.get(0));
             crate::za_collections::seal_props(self, principal, existing, &mut props).await?;
@@ -1494,7 +1498,8 @@ pub mod store {
         let section = path.split('/').next().unwrap_or("calendars").to_string();
         let key = write_blob(state, p.id, &section, path, body).await?;
         let etag = etag_of(body);
-        let props = existing.as_ref().map(|n| n.props.clone()).unwrap_or_default();
+        let mut props = existing.as_ref().map(|n| n.props.clone()).unwrap_or_default();
+        props.remove(card_parts::KEPT);
         let ContentMeta { uid, comp, dtstart, dtend, ctype } = meta;
         state.db.dav_put(p.id, &NewNode { path, collection: false, kind: "", blob: &key, size: body.len() as i64, etag: &etag, ctype: &ctype, props: &props, uid: &uid, comp: &comp, dtstart, dtend }).await?;
         if let Some(old) = &existing {
@@ -1738,6 +1743,7 @@ pub async fn seal_existing(state: &State, p: &Principal, key: &crate::za::MailKe
         if !done.insert(node.resource_id) {
             continue;
         }
+        card_parts::forget(state, &node).await?;
         let raw = state.dav.for_section(node.section()).get_raw(&node.blob).await?;
         let data = state.blobs.open_bytes(raw)?;
         if crate::za::is_sealed_dav(&data) {
@@ -2284,6 +2290,9 @@ async fn put(ctx: &Ctx, t: &Target, h: &HeaderMap, body: Bytes) -> Result<Respon
     let key = write_blob(st, pid, &section, path, &body).await?;
     let etag = etag_of(&body);
     let mut props = existing.as_ref().map(|n| n.props.clone()).unwrap_or_default();
+    if let Some(old) = existing.as_ref().filter(|_| parent.is_addressbook()) {
+        card_parts::note(st, old, &body, &etag, &mut props).await;
+    }
     // RFC 6638 3.2.10: a client's write gives the object a new Schedule-Tag;
     // the server's own updates (answers merged in) keep it.
     let schedule_tag = if parent.is_calendar() {
