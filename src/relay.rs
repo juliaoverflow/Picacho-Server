@@ -257,7 +257,9 @@ async fn send(AxState(state): AxState<State>, headers: HeaderMap, Json(m): Json<
     }
     let mut id = 0;
     if !remote.is_empty() {
-        match crate::queue::enqueue_ext(&state, &m.from, &remote, &raw, "", &m.dsn.unwrap_or_default(), m.requiretls).await {
+        // Who signed in there isn't known here.
+        let dsn = Dsn { own_sender: false, ..m.dsn.unwrap_or_default() };
+        match crate::queue::enqueue_ext(&state, &m.from, &remote, &raw, "", &dsn, m.requiretls).await {
             Ok(i) => id = i,
             Err(e) => {
                 tracing::error!("relay enqueue: {e:#}");
@@ -517,7 +519,7 @@ async fn ingest(state: &State, sender: &str, rcpts: &[String], raw: &[u8]) -> Re
             .map(|r| crate::queue::Notice { rcpt: r.clone(), action: "failed", status: "5.1.1".into(), diag: "550 5.1.1 user unknown".into() })
             .collect();
         let dsn = crate::queue::build_dsn(state, sender, &raw, &Dsn::default(), &notes);
-        crate::queue::send_bounce(state, sender, &dsn).await?;
+        crate::queue::send_report(state, sender, &dsn).await?;
     }
     state.event("info", "relay", &format!("received <{sender}> for {} recipient(s) via upstream", rcpts.len()));
     Ok(())

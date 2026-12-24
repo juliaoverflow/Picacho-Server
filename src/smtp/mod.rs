@@ -801,6 +801,10 @@ impl Session {
                 }
             }
         }
+        self.dsn.own_sender = match &self.account {
+            Some(a) if !sender.is_empty() => self.owns_address(a, &sender).await,
+            _ => false,
+        };
         self.from = Some(sender);
         self.rcpts.clear();
         self.reply(250, "2.1.0 OK");
@@ -1471,7 +1475,7 @@ impl Session {
                 .collect();
             if !notes.is_empty() {
                 let d = crate::queue::build_dsn(&self.state, &sender, &body, &self.dsn, &notes);
-                let _ = crate::queue::send_bounce(&self.state, &sender, &d).await;
+                let _ = crate::queue::send_bounce(&self.state, &sender, &self.dsn, &d).await;
             }
         }
         let who = self.account.as_ref().map(|a| a.email.clone()).unwrap_or_else(|| self.peer.to_string());

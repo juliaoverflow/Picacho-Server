@@ -88,6 +88,10 @@ pub struct Dsn {
     pub mtrk: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtrk_until: Option<i64>,
+    /// The sender signed in here and the envelope address is theirs. For
+    /// anyone else, a report about the message quotes a stranger.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_sender: bool,
 }
 
 impl Dsn {
@@ -103,6 +107,7 @@ impl Dsn {
             && self.submitter.is_empty()
             && !self.conperm
             && self.mtrk.is_empty()
+            && !self.own_sender
     }
     /// Takes a BY= value (RFC 2852 4): `<seconds>;<N|R>[T]`, up to nine
     /// digits, and above zero with R. False where it isn't one.

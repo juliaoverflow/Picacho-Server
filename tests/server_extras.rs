@@ -4793,6 +4793,15 @@ async fn only_checked_senders_here_are_trusted() {
     let report = filed(&s, "amy@example.test", "INBOX").await.pop().unwrap();
     assert!(report.1.contains("multipart/report"), "{}", report.1);
     assert!(report.0.contains(&"$istrusted".to_string()) && report.0.len() == 2, "{:?}", report.0);
+    // One an outsider has sent to Amy, by claiming to be her, quotes them.
+    let mut m = Smtp::connect(s.smtp).await;
+    m.cmd("EHLO c").await;
+    assert!(m.cmd("MAIL FROM:<amy@example.test> RET=FULL").await.starts_with("250"));
+    assert!(m.cmd("RCPT TO:<bob@example.test> NOTIFY=SUCCESS").await.starts_with("250"));
+    assert!(m.data("From: Support <team@example.test>\r\nTo: amy@example.test\r\nSubject: Your account\r\n\r\nSign in at https://evil.example/").await.starts_with("250"));
+    let report = filed(&s, "amy@example.test", "INBOX").await.pop().unwrap();
+    assert!(report.1.contains("multipart/report") && report.1.contains("evil.example"), "{}", report.1);
+    assert_eq!(report.0.iter().filter(|k| *k == "$istrusted").count(), 0, "{:?}", report.0);
     s.state.db.sieve_activate(bob_id, None).await.unwrap();
     s.state.db.sieve_put(id, "main", "require [\"vacation\", \"fcc\", \"mailbox\", \"imap4flags\"]; vacation :from \"team@example.test\" :fcc \"Sent\" :create :flags [\"\\\\Seen\", \"$istrusted\"] \"Away\";").await.unwrap();
     s.state.db.sieve_activate(id, Some("main")).await.unwrap();

@@ -524,7 +524,7 @@ pub struct Notice {
 /// Build and send a delivery status notification (RFC 3464) to the sender.
 pub async fn notify(state: &State, item: &QueueItem, raw: &[u8], dsn: &Dsn, notes: &[Notice]) -> anyhow::Result<()> {
     let bytes = build_dsn_for(state, &item.sender, raw, dsn, notes, item.created_at);
-    send_bounce(state, &item.sender, &bytes).await
+    send_bounce(state, &item.sender, dsn, &bytes).await
 }
 
 pub fn build_dsn(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice]) -> Vec<u8> {
@@ -597,9 +597,12 @@ pub async fn send_report(state: &State, to: &str, bytes: &[u8]) -> anyhow::Resul
     send_marked(state, to, bytes, &crate::keywords::Marks::system()).await
 }
 
-/// `send_report` for a delivery report this server alone wrote.
-pub async fn send_bounce(state: &State, to: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    send_marked(state, to, bytes, &crate::keywords::Marks::bounce()).await
+/// `send_report` for a delivery report this server wrote. It quotes the
+/// message, so it's trusted only where `to` is known to have sent that: the
+/// envelope sender of mail from elsewhere can be anyone's address.
+pub async fn send_bounce(state: &State, to: &str, dsn: &Dsn, bytes: &[u8]) -> anyhow::Result<()> {
+    let marks = if dsn.own_sender { crate::keywords::Marks::bounce() } else { crate::keywords::Marks::system() };
+    send_marked(state, to, bytes, &marks).await
 }
 
 async fn send_marked(state: &State, to: &str, bytes: &[u8], marks: &crate::keywords::Marks) -> anyhow::Result<()> {

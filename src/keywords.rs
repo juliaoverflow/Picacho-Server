@@ -65,8 +65,8 @@ impl Marks {
     pub fn system() -> Self {
         Marks { attachments: true, keywords: vec![] }
     }
-    /// For a bounce this server wrote: nobody else's words but those of the
-    /// server that refused the mail.
+    /// For a bounce this server wrote about its reader's own mail
+    /// (`queue::send_bounce`).
     pub fn bounce() -> Self {
         Marks { attachments: true, keywords: vec![IS_TRUSTED] }
     }

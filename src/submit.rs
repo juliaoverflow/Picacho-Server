@@ -500,7 +500,8 @@ async fn deliver(state: &State, account: &Account, s: &Submission, message: Vec<
     file_delegated_copy(state, account, &message).await;
     let arrival = crate::smtp::sent_by(state, account, &message).await;
     let signed = crate::smtp::delivery::dkim_sign(state, crate::util::domain_of(&s.sender), message).await;
-    let dsn = Dsn::from_json(&s.dsn);
+    let mut dsn = Dsn::from_json(&s.dsn);
+    dsn.own_sender = !s.sender.is_empty() && owns_address(state, account, &s.sender).await;
     for r in &s.recipients {
         // Handed to a relay peer, nothing here follows it further.
         let mut known = true;
