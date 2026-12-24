@@ -148,7 +148,7 @@ pub fn parse(input: &[u8]) -> Result<Element, String> {
                     if attrs.iter().any(|(other, _)| *other == k) {
                         continue;
                     }
-                    if !is_name(&k) || attrs.len() >= MAX_ATTRIBUTES {
+                    if !is_name(k.strip_prefix("xml:").unwrap_or(&k)) || attrs.len() >= MAX_ATTRIBUTES {
                         return Err("invalid XML: attributes".into());
                     }
                     let v = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.to_string()).unwrap_or_default();
@@ -224,7 +224,6 @@ pub fn escape(s: &str) -> String {
             // XML 1.0 §2.2 has no way to write these.
             '\u{fffe}' | '\u{ffff}' => {}
             c if (c as u32) < 0x20 && c != '\n' && c != '\r' && c != '\t' => {}
-            '\u{fffe}' | '\u{ffff}' => {}
             c => o.push(c),
         }
     }
@@ -386,7 +385,7 @@ mod tests {
 
     #[test]
     fn what_is_read_can_be_written() {
-        for bad in ["<a x\"y=\"1\"/>", "<a\"b/>", "<a><1/></a>", "<a 'b=\"\"/>"] {
+        for bad in ["<a x\"y=\"1\"/>", "<a\"b/>", "<a><1/></a>", "<a 'b=\"\"/>", "<a xml:=\"\"/>", "<a xml:b:c=\"\"/>"] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
         assert!(parse(format!("<a {}/>", (0..300).map(|i| format!("b{i}=\"\" ")).collect::<String>()).as_bytes()).is_err());
