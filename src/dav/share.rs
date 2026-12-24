@@ -393,6 +393,11 @@ pub async fn acl_method(ctx: &Ctx, t: &Target, body: &[u8]) -> Result<Response> 
     if raises_own(ctx.me(), &ctx.principal, &old, &want) {
         return Ok(precondition(StatusCode::FORBIDDEN, DAV, "allowed-principal"));
     }
+    // Only files get here read-only (`shares_files`): what a sign-in can't
+    // change, it can't let others change.
+    if ctx.read_only && want.iter().any(|(g, a)| *a == Some(Access::ReadWrite) && !old.contains(&(*g, Access::ReadWrite))) {
+        return Ok(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges"));
+    }
     if want.iter().all(|(_, a)| a.is_none()) {
         withdraw_all(&ctx.state, &n).await?;
     }

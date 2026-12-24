@@ -1319,7 +1319,7 @@ async fn sign_in_hints() {
             let r = r.send().await.unwrap();
             assert_eq!(r.status(), 401, "{path}");
             let c = challenges(&r);
-            assert_eq!(c[..2], [basic.to_string(), format!("Bearer {metadata}{error}, scope=\"files.read files.write\"")], "{path}");
+            assert_eq!(c[..2], [basic.to_string(), format!("Bearer {metadata}{error}, scope=\"files.read files.write files.share\"")], "{path}");
             assert!(c.len() == 3 && c[2].starts_with("DPoP algs="), "{path}: {c:?}");
         }
     }
@@ -1414,7 +1414,7 @@ async fn endpoints_as_resources_of_their_own() {
     }
     let scopes = async |path: &str| http.get(format!("{}/.well-known/oauth-protected-resource{path}", s.base)).send().await.unwrap().json::<Value>().await.unwrap()["scopes_supported"].clone();
     assert_eq!(scopes("/dav/").await, json!(["contacts.read", "contacts.write", "calendar.read", "calendar.write"]));
-    assert_eq!(scopes("/dav/files/").await, json!(["files.read", "files.write"]));
+    assert_eq!(scopes("/dav/files/").await, json!(["files.read", "files.write", "files.share"]));
 
     // Each opens its own endpoint, whatever its scopes.
     let (dav, files, jmap) = (token(json!(format!("{}/dav/", s.base))), token(json!([format!("{}/dav/files/", s.base)])), token(json!(format!("{}/jmap/session", s.base))));
@@ -1476,6 +1476,211 @@ async fn endpoints_as_resources_of_their_own() {
     let to = |aud: String| http.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), format!("{}/dav/", s.base)).header("depth", "0").bearer_auth(token(json!(aud))).send();
     assert_eq!(to(format!("{RESOURCE}/dav/")).await.unwrap().status(), 401);
     assert_eq!(to(RESOURCE.into()).await.unwrap().status(), 207);
+}
+
+/// The `ocs.meta.statuscode` of an answer, and its HTTP status.
+async fn ocs_status(r: reqwest::Response) -> (u16, i64, Value) {
+    let http = r.status().as_u16();
+    let v: Value = r.json().await.unwrap();
+    (http, v["ocs"]["meta"]["statuscode"].as_i64().unwrap(), v["ocs"]["data"].clone())
+}
+
+/// `files.share`: without it an outside token shares no files by any route;
+/// with it, only what the token reaches anyway.
+#[tokio::test]
+async fn sharing_files_takes_a_scope_of_its_own() {
+    const SHARES: &str = "apps/files_sharing/api/v1/shares";
+    const SAM: &str = "sam@sonoran.exchange";
+    const BOSS: &str = "postmaster@sonoran.exchange";
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    let mut set = (*s.state.settings()).clone();
+    set.dav.public_links = true;
+    set.dav.file_sharing = true;
+    s.state.save_settings(set).await.unwrap();
+    let http = reqwest::Client::new();
+    let r = http.post(format!("{}/api/v1/accounts", s.base)).bearer_auth(&s.admin).json(&json!({"email": SAM, "display_name": "Sam", "oidc_subject": "user-sam"})).send().await.unwrap();
+    let aid = format!("a{}", r.json::<Value>().await.unwrap()["id"]);
+    let boss = s.state.db.account_by_email(BOSS).await.unwrap().unwrap().id;
+    let sign = |r: reqwest::RequestBuilder, t: &str, basic: bool| if basic { r.basic_auth(SAM, Some(t)) } else { r.bearer_auth(t) };
+    let dav = async |t: &str, basic: bool, method: &str, path: &str, body: String| {
+        let r = http.request(method.parse().unwrap(), format!("{}{path}", s.base)).header("depth", "0").body(body);
+        let r = sign(r, t, basic).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let ocs = async |t: &str, basic: bool, method: &str, path: &str, form: &[(&str, &str)]| {
+        let r = http.request(method.parse().unwrap(), format!("{}/ocs/{path}", s.base)).header("ocs-apirequest", "true").header("accept", "application/json").form(form);
+        ocs_status(sign(r, t, basic).send().await.unwrap()).await
+    };
+    let jmap = async |t: &str, basic: bool, name: &str, mut args: Value| {
+        args["accountId"] = json!(aid);
+        let r = http.post(format!("{}/jmap/api", s.base)).json(&json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:filenode"], "methodCalls": [[name, args, "0"]]}));
+        sign(r, t, basic).send().await.unwrap().json::<Value>().await.unwrap()["methodResponses"][0].clone()
+    };
+    let as_boss = async |method: &str, path: &str, body: String| {
+        http.request(method.parse().unwrap(), format!("{}{path}", s.base)).header("depth", "0").basic_auth(BOSS, Some("Correct-Horse-9")).body(body).send().await.unwrap().status().as_u16()
+    };
+    let acl = |to: Option<&str>, privileges: &[&str]| {
+        let grant: String = privileges.iter().map(|p| format!("<D:privilege><D:{p}/></D:privilege>")).collect();
+        let ace = to.map(|to| format!("<D:ace><D:principal><D:href>/dav/principals/{to}/</D:href></D:principal><D:grant>{grant}</D:grant></D:ace>"));
+        format!("<D:acl xmlns:D=\"DAV:\">{}</D:acl>", ace.unwrap_or_default())
+    };
+    let docs = format!("/dav/files/{SAM}/docs/");
+
+    let mail = "mail.read mail.labels mail.compose";
+    let whole = idp.token("user-sam", &format!("{mail} files.write files.share calendar.write"));
+    for home in [SAM, BOSS] {
+        let status = if home == SAM { dav(&whole, false, "PROPFIND", &format!("/dav/files/{SAM}/"), String::new()).await.0 } else { as_boss("PROPFIND", &format!("/dav/files/{BOSS}/"), String::new()).await };
+        assert_eq!(status, 207);
+    }
+    assert_eq!(dav(&whole, false, "MKCOL", &docs, String::new()).await.0, 201);
+    assert_eq!(dav(&whole, false, "PUT", &format!("{docs}a.txt"), "hi".into()).await.0, 201);
+    let v = jmap(&whole, false, "FileNode/get", json!({"ids": null})).await;
+    let id = v[1]["list"].as_array().unwrap().iter().find(|n| n["name"] == "docs").unwrap()["id"].as_str().unwrap().to_string();
+    let form = [("path", "/docs/a.txt"), ("shareType", "3")];
+    let (_, _, link) = ocs(&whole, false, "POST", &format!("v2.php/{SHARES}"), &form).await;
+    let link = link["id"].as_str().unwrap().to_string();
+    let to_boss = json!({format!("P{boss}"): {"mayRead": true}});
+    let writes = json!({"mayRead": true, "mayAddChildren": true, "mayRename": true, "mayDelete": true, "mayModifyContent": true});
+
+    for (i, (scopes, read, write, share)) in [
+        ("files.read", true, false, false),
+        ("files.write", true, true, false),
+        ("files.read files.write", true, true, false),
+        ("files.share", false, false, false),
+        ("calendar.write files.share", false, false, false),
+        ("files.read files.share", true, false, true),
+        ("files.write files.share", true, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = idp.token("user-sam", &format!("{mail} {scopes}"));
+        for basic in [false, true] {
+            let why = format!("{scopes}, basic: {basic}");
+            // Public links: v1 says it in the document only.
+            for (v, ok) in [("v1.php", 100), ("v2.php", 200)] {
+                let want = |may: bool| match (may, v) {
+                    (true, _) => (200, ok),
+                    (false, "v1.php") => (200, 403),
+                    (false, _) => (403, 403),
+                };
+                // Without DAV access at all there's no OCS either.
+                if !read && !scopes.contains("calendar") {
+                    let r = http.get(format!("{}/ocs/{v}/{SHARES}", s.base)).header("ocs-apirequest", "true");
+                    let status = sign(r, &t, basic).send().await.unwrap().status().as_u16();
+                    assert_eq!(status, if basic { 401 } else { 403 }, "{why}");
+                    s.state.limiter.success("127.0.0.1".parse().unwrap());
+                    continue;
+                }
+                let all = format!("{v}/{SHARES}");
+                let (a, b, list) = ocs(&t, basic, "GET", &all, &[]).await;
+                assert_eq!((a, b), want(read), "{why}");
+                assert_eq!(list.as_array().unwrap().len(), read as usize, "{why}: {list}");
+                let (a, b, made) = ocs(&t, basic, "POST", &all, &form).await;
+                assert_eq!((a, b), want(share), "{why}: {made}");
+                let one = format!("{all}/{}", if share { made["id"].as_str().unwrap() } else { &link });
+                let (a, b, _) = ocs(&t, basic, "PUT", &one, &[("label", "theirs")]).await;
+                assert_eq!((a, b), want(share), "{why}");
+                let (a, b, _) = ocs(&t, basic, "DELETE", &one, &[]).await;
+                assert_eq!((a, b), want(share), "{why}");
+                let (_, _, left) = ocs(&whole, false, "GET", &format!("v2.php/{SHARES}"), &[]).await;
+                assert_eq!((left.as_array().unwrap().len(), &left[0]["id"], &left[0]["label"]), (1, &json!(link), &json!("")), "{why}: {left}");
+            }
+
+            // Folders, over WebDAV at both its addresses.
+            for path in [docs.clone(), format!("/remote.php{docs}")] {
+                let (status, body) = dav(&t, basic, "ACL", &path, acl(Some(BOSS), &["read"])).await;
+                if !read && !scopes.contains("calendar") && basic {
+                    assert_eq!(status, 401, "{why}");
+                    s.state.limiter.success("127.0.0.1".parse().unwrap());
+                } else {
+                    assert_eq!(status, if share { 200 } else { 403 }, "{why}: {body}");
+                }
+                assert_eq!(as_boss("PROPFIND", &docs, String::new()).await, if share { 207 } else { 403 }, "{why}");
+                // It lets no one do more than it may itself.
+                let (status, _) = dav(&t, basic, "ACL", &path, acl(Some(BOSS), &["read", "write"])).await;
+                assert_eq!(status == 200, share && write, "{why}");
+                assert_eq!(as_boss("PUT", &format!("{docs}b{i}.txt"), "x".into()).await < 300, share && write, "{why}");
+                // Ending a share is sharing, too.
+                assert_eq!(dav(&whole, false, "ACL", &docs, acl(Some(BOSS), &["read"])).await.0, 200);
+                let (status, _) = dav(&t, basic, "ACL", &path, acl(None, &[])).await;
+                assert_eq!(status == 200, share, "{why}");
+                assert_eq!(as_boss("PROPFIND", &docs, String::new()).await, if share { 403 } else { 207 }, "{why}");
+                s.state.limiter.success("127.0.0.1".parse().unwrap());
+                assert_eq!(dav(&whole, false, "ACL", &docs, acl(None, &[])).await.0, 200);
+            }
+            if read {
+                let ask = "<D:propfind xmlns:D=\"DAV:\"><D:prop><D:current-user-privilege-set/></D:prop></D:propfind>";
+                let (_, body) = dav(&t, basic, "PROPFIND", &docs, ask.into()).await;
+                assert_eq!(body.contains("<D:all/>") || body.contains("<D:write-acl/>"), share, "{why}: {body}");
+                assert_eq!(body.contains("<D:write/>"), write, "{why}: {body}");
+            }
+
+            // And over JMAP.
+            let patch = |v: Value| json!({"update": {id.as_str(): v}});
+            let refused = |r: &Value| r[0] == "error" || r[1]["notUpdated"][id.as_str()]["type"] == "forbidden";
+            let r = jmap(&t, basic, "FileNode/set", patch(json!({"shareWith": to_boss}))).await;
+            assert_eq!(!refused(&r), share, "{why}: {r}");
+            assert_eq!(as_boss("PROPFIND", &docs, String::new()).await, if share { 207 } else { 403 }, "{why}");
+            let r = jmap(&t, basic, "FileNode/set", patch(json!({"shareWith": {format!("P{boss}"): writes}}))).await;
+            assert_eq!(!refused(&r), share && write, "{why}: {r}");
+            let r = jmap(&t, basic, "FileNode/set", patch(json!({"shareWith": to_boss, "name": "docs2"}))).await;
+            assert_eq!(!refused(&r), share && write, "{why}: {r}");
+            if share && write {
+                jmap(&t, basic, "FileNode/set", patch(json!({"name": "docs"}))).await;
+            }
+            assert_eq!(dav(&whole, false, "ACL", &docs, acl(Some(BOSS), &["read"])).await.0, 200);
+            let r = jmap(&t, basic, "FileNode/set", patch(json!({format!("shareWith/P{boss}"): null}))).await;
+            assert_eq!(!refused(&r), share, "{why}: {r}");
+            assert_eq!(as_boss("PROPFIND", &docs, String::new()).await, if share { 403 } else { 207 }, "{why}");
+            if !share {
+                jmap(&t, basic, "FileNode/set", patch(json!({"shareWith": null}))).await;
+                assert_eq!(as_boss("PROPFIND", &docs, String::new()).await, 207, "{why}");
+            }
+            assert_eq!(dav(&whole, false, "ACL", &docs, acl(None, &[])).await.0, 200);
+            let r = jmap(&t, basic, "FileNode/set", json!({"create": {"n": {"@type": "Directory", "name": format!("n{i}{basic}"), "shareWith": to_boss}}})).await;
+            assert_eq!(r[1]["created"]["n"].is_object(), share && write, "{why}: {r}");
+            let r = jmap(&t, basic, "FileNode/copy", json!({"fromAccountId": aid, "create": {"c": {"id": id, "name": format!("c{i}{basic}"), "shareWith": to_boss}}})).await;
+            assert_eq!(r[1]["created"]["c"].is_object(), share && write, "{why}: {r}");
+            let r = jmap(&t, basic, "FileNode/get", json!({"ids": [id]})).await;
+            if read {
+                assert_eq!(r[1]["list"][0]["myRights"], json!({"mayRead": true, "mayAddChildren": write, "mayRename": write, "mayDelete": write, "mayModifyContent": write, "mayShare": share}), "{why}: {r}");
+            } else {
+                assert_eq!(r[0], "error", "{why}: {r}");
+            }
+        }
+    }
+
+    // Leaving a folder someone shares ends that share.
+    let theirs = format!("/dav/files/{BOSS}/theirs/");
+    assert_eq!(as_boss("MKCOL", &theirs, String::new()).await, 201);
+    assert_eq!(as_boss("ACL", &theirs, acl(Some(SAM), &["read", "write"])).await, 200);
+    let write = idp.token("user-sam", "files.write");
+    assert_eq!(dav(&write, false, "PUT", &format!("{theirs}s.txt"), "x".into()).await.0, 201);
+    assert_eq!(dav(&write, false, "DELETE", &theirs, String::new()).await.0, 403);
+    assert_eq!(dav(&write, false, "PROPFIND", &theirs, String::new()).await.0, 207);
+    assert_eq!(dav(&whole, false, "DELETE", &theirs, String::new()).await.0, 204);
+    assert_eq!(dav(&whole, false, "PROPFIND", &theirs, String::new()).await.0, 403);
+
+    // Calendars are shared with `calendar.write`, as before.
+    let calendar = idp.token("user-sam", "calendar.write");
+    assert_eq!(dav(&calendar, false, "ACL", &format!("/dav/calendars/{SAM}/default/"), acl(Some(BOSS), &["read"])).await.0, 200);
+
+    // This server's own tokens keep what they had.
+    let sam = s.state.db.account_by_email(SAM).await.unwrap().unwrap().id;
+    for (scope, may) in [("dav", true), ("dav:read", false)] {
+        let (t, h, p) = picacho_server::auth::generate_token();
+        s.state.db.create_token(sam, scope, &h, &p, scope, None).await.unwrap();
+        for basic in [false, true] {
+            assert_eq!(ocs(&t, basic, "POST", &format!("v2.php/{SHARES}"), &form).await.0, if may { 200 } else { 403 }, "{scope}");
+            assert_eq!(dav(&t, basic, "ACL", &docs, acl(Some(BOSS), &["read", "write"])).await.0, if may { 200 } else { 403 }, "{scope}");
+        }
+    }
+    let (t, h, p) = picacho_server::auth::generate_token();
+    s.state.db.create_token(sam, "jmap", &h, &p, "jmap", None).await.unwrap();
+    let r = jmap(&t, false, "FileNode/set", json!({"update": {id.as_str(): {"shareWith": to_boss}}})).await;
+    assert!(r[1]["updated"].is_object(), "{r}");
 }
 
 #[tokio::test]

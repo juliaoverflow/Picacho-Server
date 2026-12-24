@@ -16,8 +16,8 @@
 //!   remembered Basic credentials can't be used to make links).
 //!
 //! Sign-in is the same as for DAV (passwords, app passwords, DAV
-//! passwords, tokens); making, changing or removing links needs write
-//! access to files (`dav` scope, not `dav:read`).
+//! passwords, tokens); making, changing or removing links needs a token
+//! that may share files (`dav`, or `files.share` from the identity provider).
 use super::link_password;
 use super::links::{self, Filter, Listed, Refused};
 use super::Principal;
@@ -199,6 +199,8 @@ struct Asked {
     form: Form,
     principal: Principal,
     /// May make, change and remove links.
+    may_share: bool,
+    /// May change files, whether or not it may share them.
     may_write: bool,
     method: Method,
     base: String,
@@ -231,13 +233,14 @@ async fn open(state: &State, peer: SocketAddr, req: Request<Body>) -> Result<Ask
         return Err(Box::new(form.fail(StatusCode::FORBIDDEN, "This sign-in can't reach files")));
     }
     let may_write = !read_only && files == crate::auth::Access::Write;
+    let may_share = grant.as_deref().map_or(!read_only, crate::auth::shares_files);
     let method = req.method().clone();
     let query = req.uri().query().unwrap_or("").to_string();
     let ctype = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let body = axum::body::to_bytes(req.into_body(), MAX_BODY).await.map_err(|_| Box::new(form.fail(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large")))?;
     let params = params(&query, &ctype, &body).map_err(|m| Box::new(form.fail(StatusCode::BAD_REQUEST, m)))?;
     let base = crate::jmap::base_url(state, &headers);
-    Ok(Asked { form, principal, may_write, method, base, params })
+    Ok(Asked { form, principal, may_share, may_write, method, base, params })
 }
 
 impl Asked {
@@ -245,10 +248,15 @@ impl Asked {
         self.params.get(k).map(String::as_str)
     }
 
+    fn refuse_sign_in(&self) -> Option<Response> {
+        let why = if self.may_write { "This sign-in may not share files" } else { "This sign-in may only read files" };
+        (!self.may_share).then(|| self.form.fail(StatusCode::FORBIDDEN, why))
+    }
+
     /// Why this request can't change links, if it can't.
     fn refuse_change(&self, state: &State) -> Option<Response> {
-        if !self.may_write {
-            return Some(self.form.fail(StatusCode::FORBIDDEN, "This sign-in may only read files"));
+        if let Some(r) = self.refuse_sign_in() {
+            return Some(r);
         }
         if !state.settings().dav.public_links {
             return Some(self.form.fail(StatusCode::FORBIDDEN, "Public link sharing is turned off on this server"));
@@ -403,8 +411,8 @@ async fn share(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<So
             "GET" | "HEAD" => Ok(a.form.ok(json!([share_json(&a, &l, None)]))),
             "PUT" => change(&state, &a, l).await,
             "DELETE" => {
-                if !a.may_write {
-                    return Ok(a.form.fail(StatusCode::FORBIDDEN, "This sign-in may only read files"));
+                if let Some(r) = a.refuse_sign_in() {
+                    return Ok(r);
                 }
                 state.db.dav_link_delete(a.principal.id, id).await?;
                 Ok(a.form.ok(json!([])))

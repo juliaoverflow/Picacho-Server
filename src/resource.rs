@@ -46,7 +46,7 @@ pub const SCOPES: [&str; 10] = [
 /// Scopes for files (WebDAV, JMAP FileNode), of the same kind. Apps ask for
 /// all the metadata lists, and a provider may refuse a sign-in over one it
 /// doesn't know, so these are named only where files are asked for.
-pub const FILE_SCOPES: [&str; 2] = ["files.read", "files.write"];
+pub const FILE_SCOPES: [&str; 3] = ["files.read", "files.write", "files.share"];
 
 const MAX_TOKEN: usize = 8192;
 
@@ -69,6 +69,7 @@ pub fn looks_like_jwt(t: &str) -> bool {
 /// - `mail.send` → SMTP submission
 /// - `mail.settings` → Sieve filters and account settings (forwarding, vacation)
 /// - `calendar.*` → CalDAV, `contacts.*` → CardDAV, `files.*` → WebDAV files
+/// - `files.share` → links to files and sharing folders, next to `files.read` or `files.write`
 pub fn map_scopes(raw: &str) -> String {
     let have: Vec<&str> = raw.split_whitespace().collect();
     let has = |s: &str| have.contains(&s);
@@ -101,6 +102,9 @@ pub fn map_scopes(raw: &str) -> String {
         out.push("files");
     } else if has("files.read") {
         out.push("files:read");
+    }
+    if has("files.share") {
+        out.push("files:share");
     }
     out.join(" ")
 }
@@ -524,7 +528,9 @@ mod tests {
         assert!(!has("files") && !has("files:read"));
         assert!(map_scopes("files.read").ends_with(" files:read") && map_scopes("files.read files.write").ends_with(" files"));
         // They're the provider's to give, not a token's own words.
-        assert!(!map_scopes("files dav").contains("files"));
+        assert!(!map_scopes("files dav files:share").contains("files"));
+        assert!(map_scopes("files.read files.share").ends_with(" files:read files:share"));
+        assert!(!map_scopes("files.read files.write").contains("share"));
         assert!(!looks_like_jwt("pmk_abc"));
         assert!(looks_like_jwt("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"));
     }

@@ -57,7 +57,8 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         if ctx.reach.files == Access::None {
             return Err(MethodError("accountNotSupportedByMethod", "This app wasn't given access to files.".into()));
         }
-        if (ctx.read_only || ctx.reach.files < Access::Write) && matches!(name, "FileNode/set" | "FileNode/copy") {
+        let shares = !ctx.read_only && ctx.reach.share_files && name == "FileNode/set" && super::filenode_share::only_shares(args);
+        if (ctx.read_only || ctx.reach.files < Access::Write) && !shares && matches!(name, "FileNode/set" | "FileNode/copy") {
             return Err(MethodError("forbidden", "This token has read-only access to files.".into()));
         }
         if let Some((owner, view)) = shared {

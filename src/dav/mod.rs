@@ -886,6 +886,8 @@ pub struct Ctx {
     /// something shared with them.
     pub principal: Principal,
     pub read_only: bool,
+    /// The sign-in may share files (`auth::shares_files`).
+    pub shares_files: bool,
     pub base: String,
     /// The signed-in principal when it isn't `principal` (a sharee).
     pub me: Option<Principal>,
@@ -1144,9 +1146,13 @@ async fn answer(state: State, peer: SocketAddr, req: Request<Body>) -> Response 
     }
     let prefer = prefer_of(&headers);
     let no_tz = header_str(&headers, "caldav-timezones").is_some_and(|v| v.trim().eq_ignore_ascii_case("F"));
-    let mut ctx = Ctx { state, principal, read_only, base, me: None, share: None, minimal: prefer.iter().any(|p| p == "return=minimal"), no_tz };
+    let shares_files = grant.as_deref().map_or(!read_only, crate::auth::shares_files);
+    let mut ctx = Ctx { state, principal, read_only, shares_files, base, me: None, share: None, minimal: prefer.iter().any(|p| p == "return=minimal"), no_tz };
     let writes = !matches!(method.as_str(), "GET" | "HEAD" | "PROPFIND" | "REPORT" | "OPTIONS");
-    if writes && ctx.read_only {
+    // Sharing folders isn't writing in them: it has a scope of its own.
+    let shares = method.as_str() == "ACL" && matches!(&t, Target::Node(_, p) if file_share::in_files(p));
+    let may = if shares { ctx.shares_files } else { !(writes && ctx.read_only) };
+    if !may {
         return precondition(StatusCode::FORBIDDEN, DAV, "need-privileges");
     }
     if let Err(e) = ensure_homes(&ctx.state, &ctx.principal).await {
@@ -1157,7 +1163,7 @@ async fn answer(state: State, peer: SocketAddr, req: Request<Body>) -> Response 
     if let Target::Node(u, p) = &t {
         if u != &ctx.principal.username && matches!(method.as_str(), "GET" | "HEAD") && attach::touches(p) && p != attach::COLLECTION {
             let Ok(Some(owner)) = ctx.state.db.dav_principal(u).await else { return empty(StatusCode::NOT_FOUND) };
-            let octx = Ctx { state: ctx.state.clone(), principal: owner, read_only: true, base: ctx.base.clone(), me: Some(ctx.principal.clone()), share: Some(share::Access::Read), minimal: false, no_tz: false };
+            let octx = Ctx { state: ctx.state.clone(), principal: owner, read_only: true, shares_files: false, base: ctx.base.clone(), me: Some(ctx.principal.clone()), share: Some(share::Access::Read), minimal: false, no_tz: false };
             return match get(&octx, &t, &headers, method == Method::HEAD).await {
                 Ok(r) => r,
                 Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1415,7 +1421,7 @@ pub mod store {
     /// when it isn't valid there, is larger than a resource may be
     /// (`TOO_LARGE`), or doesn't fit the quota.
     pub async fn put(state: &State, p: &Principal, path: &str, body: &[u8]) -> Result<std::result::Result<Node, String>> {
-        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
+        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, shares_files: true, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
         let parent_path = parent_of(path);
         let Some(parent) = state.db.dav_node(p.id, &parent_path).await? else { return Ok(Err("No such collection".into())) };
         if !(parent.is_calendar() || parent.is_addressbook()) {
@@ -1492,7 +1498,7 @@ pub mod store {
         if n.is_home() {
             return Ok(false);
         }
-        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
+        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, shares_files: true, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
         remove_tree(&ctx, path).await?;
         if n.section() == "calendars" {
             attach::sweep(&ctx).await?;
@@ -1506,7 +1512,7 @@ pub mod store {
     /// taken; by the rules of that collection. The binding there if it
     /// already has one.
     pub async fn bind(state: &State, p: &Principal, src: &Node, coll: &str) -> Result<std::result::Result<Node, String>> {
-        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
+        let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, shares_files: true, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
         let Some(parent) = state.db.dav_node(p.id, coll).await? else { return Ok(Err("No such collection".into())) };
         if !(parent.is_calendar() || parent.is_addressbook()) || src.collection || parent.section() != src.section() {
             return Ok(Err("Not a calendar or address book for it".into()));

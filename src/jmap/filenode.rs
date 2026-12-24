@@ -1101,7 +1101,7 @@ impl Request<'_> {
 async fn share(ctx: &Ctx, p: &Principal, sight: &Sight, node: Option<i64>, o: &Map<String, Value>, w: &mut Want) -> Result<Option<Value>, MethodError> {
     let patch: Map<String, Value> = o.iter().filter(|(k, _)| *k == "shareWith" || k.starts_with("shareWith/")).map(|(k, v)| (k.clone(), v.clone())).collect();
     let nobody = patch.iter().all(|(k, v)| k == "shareWith" && (v.is_null() || v.as_object().is_some_and(Map::is_empty)));
-    if patch.is_empty() || (nobody && (node.is_none() || !sight.is_owner() || !file_share::on(&ctx.state))) {
+    if patch.is_empty() || (nobody && (node.is_none() || !sight.may_share)) {
         return Ok(None);
     }
     if !sight.is_owner() {
@@ -1109,6 +1109,9 @@ async fn share(ctx: &Ctx, p: &Principal, sight: &Sight, node: Option<i64>, o: &M
     }
     if !file_share::on(&ctx.state) {
         return Ok(Some(set_error("forbidden", "Files aren't shared with other people here")));
+    }
+    if !sight.may_share {
+        return Ok(Some(set_error("forbidden", "This app wasn't given permission to share files")));
     }
     let node = match node {
         Some(id) => ctx.state.db.dav_node_by_id(p.id, id).await?,
