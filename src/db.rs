@@ -2132,9 +2132,10 @@ impl Db {
         self.move_messages_with(src, uids, dst, OnMove::Wake).await
     }
 
-    /// Snoozing what's in `dst` already gives it a new UID there.
+    /// Moving or snoozing what's in `dst` already gives it a new UID there
+    /// (RFC 6851 3.3: as COPY and EXPUNGE would).
     pub async fn move_messages_with(&self, src: i64, uids: &[i64], dst: i64, on_move: OnMove<'_>) -> Result<Vec<(i64, i64)>> {
-        if uids.is_empty() || (src == dst && !matches!(on_move, OnMove::Snooze(_))) {
+        if uids.is_empty() || (src == dst && matches!(on_move, OnMove::Keep)) {
             return Ok(vec![]);
         }
         let mut tx = self.begin().await?;

@@ -28,6 +28,9 @@ pub struct Watch {
     pub selected: bool,
     /// Send STATUS for each matched mailbox right away (`NOTIFY SET STATUS`).
     pub status_now: bool,
+    /// Flag or annotation changes elsewhere are wanted: that first STATUS
+    /// has HIGHESTMODSEQ (RFC 5465 3.1).
+    pub modseq: bool,
 }
 
 const EVENTS: [&str; 8] =
@@ -73,6 +76,7 @@ pub fn parse(args: &[Arg], name: &dyn Fn(&str) -> String) -> Result<Option<Watch
             }
             other => return Err(say!("Unknown NOTIFY filter {}.", other)),
         };
+        let mut changes = false;
         let none = match rest.first() {
             Some(Arg::Atom(a)) if a.eq_ignore_ascii_case("NONE") => true,
             Some(Arg::List(evs)) => {
@@ -82,6 +86,7 @@ pub fn parse(args: &[Arg], name: &dyn Fn(&str) -> String) -> Result<Option<Watch
                         // RFC 5465 3.1: [BADEVENT] lists what we support.
                         return Err(say!("[BADEVENT ({})] Unknown event {}.", EVENTS.join(" "), e));
                     }
+                    changes |= matches!(e.as_str(), "FLAGCHANGE" | "ANNOTATIONCHANGE");
                 }
                 evs.is_empty()
             }
@@ -93,6 +98,7 @@ pub fn parse(args: &[Arg], name: &dyn Fn(&str) -> String) -> Result<Option<Watch
             w.selected = !none;
         } else if !none {
             w.filters.push(filter);
+            w.modseq |= changes;
         }
     }
     if !saw_selected {
@@ -133,10 +139,10 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(w.status_now && w.selected);
+        assert!(w.status_now && w.selected && w.modseq);
         assert!(w.matches("Archive", false));
         let w = parse(&args("SET (SELECTED NONE) (SUBTREE \"Lists\" (MessageNew))"), &|n| n.to_string()).unwrap().unwrap();
-        assert!(!w.selected && w.matches("Lists/rust", false) && !w.matches("Listsx", false));
+        assert!(!w.selected && !w.modseq && w.matches("Lists/rust", false) && !w.matches("Listsx", false));
         assert!(parse(&args("NONE"), &|n| n.to_string()).unwrap().is_none());
         assert!(parse(&args("SET (PERSONAL (Bogus))"), &|n| n.to_string()).unwrap_err().has_code());
     }

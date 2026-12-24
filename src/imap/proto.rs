@@ -410,13 +410,17 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// A command's tag, when it starts with one.
+pub fn command_tag(cmd: &[u8]) -> Option<String> {
+    let tag = &cmd[..cmd.iter().position(|&c| c == b' ')?];
+    let ok = !tag.is_empty() && tag.iter().all(|&c| c > b' ' && c < 0x7f && !b"(){%*\"\\+".contains(&c));
+    ok.then(|| String::from_utf8_lossy(tag).into_owned())
+}
+
 /// Split a command into tag, name and the rest.
 pub fn split_command(cmd: &[u8]) -> Option<(String, String, usize)> {
-    let sp = cmd.iter().position(|&c| c == b' ')?;
-    let tag = &cmd[..sp];
-    if tag.is_empty() || !tag.iter().all(|&c| c > b' ' && c < 0x7f && !b"(){%*\"\\+".contains(&c)) {
-        return None;
-    }
+    let tag = command_tag(cmd)?;
+    let sp = tag.len();
     let rest = &cmd[sp + 1..];
     let end = rest.iter().position(|&c| c == b' ').unwrap_or(rest.len());
     let name = &rest[..end];
@@ -424,7 +428,7 @@ pub fn split_command(cmd: &[u8]) -> Option<(String, String, usize)> {
         return None;
     }
     Some((
-        String::from_utf8_lossy(tag).into_owned(),
+        tag,
         String::from_utf8_lossy(name).to_ascii_uppercase(),
         sp + 1 + end,
     ))
@@ -459,5 +463,8 @@ mod tests {
     fn split() {
         assert_eq!(split_command(b"a1 uid fetch 1"), Some(("a1".into(), "UID".into(), 6)));
         assert!(split_command(b"a+ NOOP").is_none());
+        assert!(split_command(b"a1 [x] 1").is_none());
+        assert_eq!(command_tag(b"a1 [x] 1").as_deref(), Some("a1"));
+        assert_eq!((command_tag(b"a+ NOOP"), command_tag(b"NOOP"), command_tag(b" NOOP")), (None, None, None));
     }
 }

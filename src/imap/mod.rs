@@ -402,7 +402,9 @@ impl Session {
                 Ok(Ok(c)) => c,
             };
             let Some((tag, name, off)) = proto::split_command(&cmd) else {
-                self.conn.say("* BAD", "Error in IMAP command received by server.");
+                // RFC 9051 7.1.3: untagged only when the command can't be told.
+                let tag = proto::command_tag(&cmd).unwrap_or_else(|| "*".into());
+                self.conn.say(&format!("{tag} BAD"), "Error in IMAP command received by server.");
                 continue;
             };
             let mut parser = Parser::new(&cmd[off..]);
@@ -2286,11 +2288,16 @@ impl Session {
             _ => {
                 let mut out: Vec<u8> = b"* URLFETCH".to_vec();
                 for a in args {
-                    // RFC 5524: `(url [BODY | BINARY] [BODYPARTSTRUCTURE])`.
-                    if let Arg::List(items) = a {
-                        let Some(url) = items.first().and_then(|u| u.string()) else { return Ok(Resp::Bad("Invalid URL.".into())) };
+                    // RFC 5524: `(url [BODY | BINARY] [BODYPARTSTRUCTURE])`,
+                    // answered as a plain URL when there's nothing else.
+                    let (a, params) = match a {
+                        Arg::List(items) => items.split_first().unwrap_or((a, &[])),
+                        a => (a, &[][..]),
+                    };
+                    if !params.is_empty() {
+                        let Some(url) = a.string() else { return Ok(Resp::Bad("Invalid URL.".into())) };
                         let (mut body, mut binary, mut structure) = (false, false, false);
-                        for p in &items[1..] {
+                        for p in params {
                             match p.as_atom().map(|s| s.to_ascii_uppercase()).as_deref() {
                                 Some("BODY") => body = true,
                                 Some("BINARY") => binary = true,
@@ -2308,26 +2315,22 @@ impl Session {
                             out.extend_from_slice(b" NIL");
                             continue;
                         };
-                        let mut parts: Vec<Vec<u8>> = Vec::new();
+                        if structure {
+                            let s = f.structure.as_deref().unwrap_or("NIL");
+                            out.extend_from_slice(format!(" (BODYPARTSTRUCTURE {s})").as_bytes());
+                        }
                         if body || binary {
-                            let mut p = if binary { b"BINARY ".to_vec() } else { b"BODY ".to_vec() };
+                            out.extend_from_slice(if binary { b" (BINARY " } else { b" (BODY " });
                             match &f.data {
                                 Some(d) => {
                                     let tilde = if binary && d.contains(&0) { "~" } else { "" };
-                                    p.extend_from_slice(format!("{tilde}{{{}}}\r\n", d.len()).as_bytes());
-                                    p.extend_from_slice(d);
+                                    out.extend_from_slice(format!("{tilde}{{{}}}\r\n", d.len()).as_bytes());
+                                    out.extend_from_slice(d);
                                 }
-                                None => p.extend_from_slice(b"NIL"),
+                                None => out.extend_from_slice(b"NIL"),
                             }
-                            parts.push(p);
+                            out.push(b')');
                         }
-                        if structure {
-                            let s = f.structure.as_deref().unwrap_or("NIL");
-                            parts.push(format!("BODYPARTSTRUCTURE {s}").into_bytes());
-                        }
-                        out.extend_from_slice(b" (");
-                        out.extend_from_slice(&parts.join(&b' '));
-                        out.push(b')');
                         continue;
                     }
                     let Some(url) = a.string() else { return Ok(Resp::Bad("Invalid URL.".into())) };
@@ -2373,7 +2376,7 @@ impl Session {
             let selected = self.sel.as_ref().map(|s| s.mb.id);
             for mb in self.state.db.list_mailboxes(acc).await? {
                 if Some(mb.id) != selected && w.matches(&mb.name, subs.contains(&mb.name)) {
-                    self.push_notify_status(&mb).await?;
+                    self.push_notify_status(&mb, w.modseq).await?;
                 }
             }
         }
@@ -2415,18 +2418,23 @@ impl Session {
                 continue;
             }
             if w.matches(&mb.name, subs.contains(&mb.name)) {
-                self.push_notify_status(&mb).await?;
+                self.push_notify_status(&mb, false).await?;
             }
         }
         Ok(())
     }
 
-    async fn push_notify_status(&mut self, mb: &Mailbox) -> anyhow::Result<()> {
+    /// `modseq`: HIGHESTMODSEQ even if the client hasn't enabled CONDSTORE,
+    /// which it stays without.
+    async fn push_notify_status(&mut self, mb: &Mailbox, modseq: bool) -> anyhow::Result<()> {
+        let condstore = self.condstore;
         let mut items: Vec<String> = ["MESSAGES", "UIDNEXT", "UIDVALIDITY", "UNSEEN"].iter().map(|s| s.to_string()).collect();
-        if self.condstore {
+        if condstore || modseq {
             items.push("HIGHESTMODSEQ".into());
         }
-        if let Ok(line) = self.status_line(mb, &items).await? {
+        let line = self.status_line(mb, &items).await?;
+        self.condstore = condstore;
+        if let Ok(line) = line {
             self.conn.push(&line);
         }
         Ok(())

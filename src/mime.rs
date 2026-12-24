@@ -904,11 +904,19 @@ fn language(out: &mut String, data: &[u8], part: &Part) {
 
 pub fn bodystructure(data: &[u8], part: &Part, extended: bool) -> String {
     let mut out = String::with_capacity(256);
-    write_structure(&mut out, data, part, extended);
+    write_structure(&mut out, data, part, extended, None);
     out
 }
 
-fn write_structure(out: &mut String, data: &[u8], part: &Part, ext: bool) {
+/// The BODYSTRUCTURE of a part sent as `decoded`, without its transfer
+/// encoding.
+pub fn bodystructure_decoded(data: &[u8], part: &Part, decoded: &[u8]) -> String {
+    let mut out = String::with_capacity(256);
+    write_structure(&mut out, data, part, true, Some(decoded));
+    out
+}
+
+fn write_structure(out: &mut String, data: &[u8], part: &Part, ext: bool, decoded: Option<&[u8]>) {
     out.push('(');
     if part.ctype.eq_ignore_ascii_case("multipart") && part.param("boundary").is_some() {
         if part.children.is_empty() {
@@ -920,7 +928,7 @@ fn write_structure(out: &mut String, data: &[u8], part: &Part, ext: bool) {
             out.push(')');
         }
         for c in &part.children {
-            write_structure(out, data, c, ext);
+            write_structure(out, data, c, ext, None);
         }
         out.push(' ');
         imap_string(out, part.csub.as_bytes());
@@ -952,14 +960,21 @@ fn write_structure(out: &mut String, data: &[u8], part: &Part, ext: bool) {
         .filter(|v| !v.is_empty())
         .map(|v| String::from_utf8_lossy(&v).trim().to_string())
         .unwrap_or_else(|| "7bit".into());
+    let enc = match decoded {
+        Some(_) if !part.ctype.eq_ignore_ascii_case("text") => "binary".into(),
+        Some(d) if d.contains(&0) => "binary".into(),
+        Some(d) if !d.is_ascii() => "8bit".into(),
+        Some(_) => "7bit".into(),
+        None => enc,
+    };
     imap_string(out, enc.as_bytes());
-    let body = part.body_bytes(data);
+    let body = decoded.unwrap_or_else(|| part.body_bytes(data));
     let _ = write!(out, " {}", body.len());
     if let Some(m) = &part.message {
         out.push(' ');
         out.push_str(&envelope(data, m));
         out.push(' ');
-        write_structure(out, data, m, ext);
+        write_structure(out, data, m, ext, None);
         let _ = write!(out, " {}", count_lines(body));
     } else if part.ctype.eq_ignore_ascii_case("text") {
         let _ = write!(out, " {}", count_lines(body));

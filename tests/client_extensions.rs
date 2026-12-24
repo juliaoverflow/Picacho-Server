@@ -1921,6 +1921,10 @@ async fn imap_partial_and_notify() {
     let r = c.cmd("NOTIFY SET STATUS (SELECTED (MessageNew MessageExpunge FlagChange)) (PERSONAL (MessageNew MessageExpunge FlagChange))").await;
     assert!(tagged_ok(&r) && r.contains("* STATUS \"Lists\""), "initial STATUS: {r}");
     assert!(c.cmd("NOTIFY SET (PERSONAL (Bogus))").await.contains("BADEVENT"));
+    // RFC 5465 3.1: HIGHESTMODSEQ with flag changes, though CONDSTORE isn't on.
+    assert!(r.contains("HIGHESTMODSEQ"), "{r}");
+    let r = c.cmd("NOTIFY SET STATUS (PERSONAL (MessageNew MessageExpunge))").await;
+    assert!(r.contains("* STATUS \"Lists\"") && !r.contains("HIGHESTMODSEQ"), "{r}");
     c.cmd("NOTIFY SET (SELECTED (MessageNew)) (PERSONAL (MessageNew MessageExpunge FlagChange))").await;
     let mut other = Imap::login(s.imap, "bob@example.test").await;
     c.w.write_all(b"i1 IDLE\r\n").await.unwrap();
@@ -1946,6 +1950,30 @@ async fn imap_partial_and_notify() {
 }
 
 // ------------------------------------------------------------ URLAUTH and BURL
+
+/// RFC 6851 3.3: moved to where it is, a message gets a new UID, as COPY
+/// and EXPUNGE would give it.
+#[tokio::test]
+async fn imap_move_within_a_mailbox_and_unreadable_commands() {
+    let s = server().await;
+    let mut c = Imap::login(s.imap, "bob@example.test").await;
+    c.cmd("CREATE Lists").await;
+    for i in 1..=2 {
+        c.append("APPEND Lists", &msg(&format!("m{i}"), "x")).await;
+    }
+    c.cmd("SELECT Lists").await;
+    let id = |r: &str| r.split("EMAILID (").nth(1).unwrap().split(')').next().unwrap().to_string();
+    let before = id(&c.cmd("UID FETCH 1 (EMAILID)").await);
+    let r = c.cmd("MOVE 1 Lists").await;
+    assert!(tagged_ok(&r) && r.contains(" 1 3] Moved") && r.contains("* 1 EXPUNGE") && r.contains("* 2 EXISTS"), "{r}");
+    let r = c.cmd("FETCH 1:* (UID EMAILID)").await;
+    assert!(r.contains("* 1 FETCH (UID 2 ") && r.contains("* 2 FETCH (UID 3 ") && r.contains(&before), "{r}");
+
+    // A command that can't be read is answered by its tag, or the client waits for it.
+    let r = c.cmd("[x] 100").await;
+    assert!(!tagged_ok(&r) && r.contains(" BAD ") && !r.contains("* BAD"), "{r}");
+    assert!(tagged_ok(&c.cmd("NOOP").await));
+}
 
 #[tokio::test]
 async fn urlauth_and_burl_send_from_the_mailbox() {

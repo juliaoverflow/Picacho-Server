@@ -149,17 +149,17 @@ pub async fn fetch(state: &State, url: &str, reader: Option<&Account>, submissio
 
 /// What URLFETCH returns for one URL (RFC 4467, RFC 5524).
 pub struct Fetched {
-    /// The section's bytes, decoded when BINARY was asked.
+    /// The section's bytes, decoded when BINARY was asked; None when the
+    /// part's encoding is unknown.
     pub data: Option<Vec<u8>>,
-    /// BODYPARTSTRUCTURE of the section (RFC 5524 4.1).
+    /// BODYPARTSTRUCTURE of the section (RFC 5524 3.2).
     pub structure: Option<String>,
     /// The part's content type, with BINARY (for METADATA ...).
     pub ctype: String,
 }
 
 /// `fetch`, with RFC 5524's BINARY (the part without its transfer
-/// encoding) and BODYPARTSTRUCTURE. `binary` refuses parts whose encoding
-/// is unknown.
+/// encoding) and BODYPARTSTRUCTURE, which describes the data as returned.
 pub async fn fetch_ext(state: &State, url: &str, reader: Option<&Account>, submission: bool, binary: bool, structure: bool) -> anyhow::Result<Option<Fetched>> {
     let Some(u) = parse(url) else { return Ok(None) };
     let Some(token) = &u.token else { return Ok(None) };
@@ -203,30 +203,34 @@ pub async fn fetch_ext(state: &State, url: &str, reader: Option<&Account>, submi
     let part = if path.is_empty() { Some(&root) } else { crate::mime::find_part(&root, &path) };
     let Some(part) = part else { return Ok(None) };
     let whole = matches!(spec, crate::imap::fetch::Spec::Full);
-    let structure = if structure && whole { Some(crate::mime::bodystructure(&raw, part, true)) } else { None };
     let ctype = part.header(&raw, "content-type").map(|v| String::from_utf8_lossy(&v).split(';').next().unwrap_or("").trim().to_ascii_lowercase()).unwrap_or_else(|| "text/plain".into());
     let data = if binary && whole {
         match crate::imap::fetch::binary_bytes(&raw, &root, &path) {
-            Some(Ok(d)) => d,
-            _ => return Ok(None),
+            Some(d) => d.ok(),
+            None => return Ok(None),
         }
     } else if whole && path.is_empty() {
-        raw.to_vec()
+        Some(raw.to_vec())
     } else {
         match crate::imap::fetch::section_bytes(&raw, &root, &path, &spec) {
-            Some(d) => d,
+            Some(d) => Some(d),
             None => return Ok(None),
         }
     };
-    let data = match u.partial {
+    let leaf = !path.is_empty() && !part.is_multipart() && part.message.is_none();
+    let structure = (structure && whole).then(|| match &data {
+        Some(d) if binary && leaf => crate::mime::bodystructure_decoded(&raw, part, d),
+        _ => crate::mime::bodystructure(&raw, part, true),
+    });
+    let data = data.map(|data| match u.partial {
         Some((o, l)) => {
             let s = o.min(data.len());
             let e = l.map(|l| o.saturating_add(l).min(data.len())).unwrap_or(data.len());
             data[s..e].to_vec()
         }
         None => data,
-    };
-    Ok(Some(Fetched { data: Some(data), structure, ctype }))
+    });
+    Ok(Some(Fetched { data, structure, ctype }))
 }
 
 #[cfg(test)]

@@ -469,7 +469,18 @@ async fn imap_filters_annotations_urlauth_binary_and_referrals() {
     let r = c.cmd("GENURLAUTH \"imap://bob%40example.test@mx.example.test/INBOX/;UID=2/;SECTION=2;urlauth=user+bob%40example.test\" INTERNAL").await;
     let url = r.split('"').nth(1).unwrap().to_string();
     let r = c.cmd(&format!("URLFETCH (\"{url}\" BINARY BODYPARTSTRUCTURE)")).await;
-    assert!(r.contains("(BINARY {5}\r\nhello") && r.to_ascii_uppercase().contains("BODYPARTSTRUCTURE (\"APPLICATION\" \"OCTET-STREAM\""), "{r}");
+    // The structure is of what's returned, each item in its own parentheses.
+    assert!(r.contains("\" (BODYPARTSTRUCTURE (\"application\" \"octet-stream\" NIL NIL NIL \"binary\" 5 NIL NIL NIL NIL)) (BINARY {5}\r\nhello)\r\n"), "{r}");
+    let r = c.cmd(&format!("URLFETCH (\"{url}\" BODY BODYPARTSTRUCTURE)")).await;
+    assert!(r.contains("\"base64\" 8 NIL NIL NIL NIL)) (BODY {8}\r\naGVsbG8=)\r\n"), "{r}");
+    assert!(c.cmd(&format!("URLFETCH (\"{url}\")")).await.contains("\" {8}\r\naGVsbG8=\r\n"));
+    // One it can't decode is described as it is.
+    c.append("INBOX", "From: x@y\r\nSubject: odd\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Transfer-Encoding: x-odd\r\n\r\nhi\r\n--b--\r\n").await;
+    let odd = c.cmd("GENURLAUTH \"imap://bob%40example.test@mx.example.test/INBOX/;UID=3/;SECTION=1;urlauth=user+bob%40example.test\" INTERNAL").await.split('"').nth(1).unwrap().to_string();
+    let r = c.cmd(&format!("URLFETCH (\"{odd}\" BINARY BODYPARTSTRUCTURE)")).await;
+    assert!(r.contains("\"x-odd\" 2 0 ") && r.contains(" (BINARY NIL)\r\n"), "{r}");
+    let missing = c.cmd(&format!("GENURLAUTH \"{}\" INTERNAL", odd.split(":internal:").next().unwrap().replace("SECTION=1", "SECTION=9"))).await.split('"').nth(1).unwrap().to_string();
+    assert!(c.cmd(&format!("URLFETCH (\"{missing}\" BINARY BODYPARTSTRUCTURE)")).await.contains("\" NIL\r\n"));
     // MAILBOX-REFERRALS (RFC 2193) and LOGIN-REFERRALS (RFC 2221).
     let bob = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap();
     s.state.db.set_account_pref(bob.id, "mailbox_referrals", json!({"Old": "imap://old.example.test/Old"})).await.unwrap();
