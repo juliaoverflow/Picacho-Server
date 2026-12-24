@@ -38,6 +38,10 @@ pub struct ImapSettings {
     /// shared with the same people. Not in zero-access accounts. Folders made
     /// in someone else's account always get it.
     pub create_inherits_acl: bool,
+    /// RENAME moves folders between accounts (src/imap/folder_move.rs):
+    /// whoever may delete someone's shared folder with its mail can take it
+    /// out of their account.
+    pub move_between_accounts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

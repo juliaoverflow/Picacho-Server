@@ -1016,6 +1016,12 @@ impl Db {
         Ok(r.map(|r| r.get::<i64, _>(0)))
     }
 
+    /// As `mailbox_modseq`, where the mailbox is still in that account.
+    pub async fn mailbox_modseq_in(&self, id: i64, account_id: i64) -> Result<Option<i64>> {
+        let r = sqlx::query("SELECT modseq FROM mailboxes WHERE id = $1 AND account_id = $2").bind(id).bind(account_id).fetch_optional(&self.pool).await?;
+        Ok(r.map(|r| r.get(0)))
+    }
+
     pub async fn create_mailbox(&self, account_id: i64, name: &str, special: &str) -> Result<i64> {
         let mut tx = self.begin().await?;
         let id = Self::create_mailbox_tx(&mut tx, account_id, name, special).await?;

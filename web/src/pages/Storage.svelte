@@ -64,6 +64,7 @@
     <div class="card">
       <h3>Shared folders</h3>
       <Toggle bind:checked={s.data.imap.create_inherits_acl} label="Share new IMAP folders like their parent" hint="People who can use a folder can use new ones made in it." />
+      <Toggle bind:checked={s.data.imap.move_between_accounts} label="Let IMAP apps move folders between accounts" hint="People who can delete a shared folder and its mail can then take it out of its owner's account." />
     </div>
     <SaveBar {s} />
   {/if}
