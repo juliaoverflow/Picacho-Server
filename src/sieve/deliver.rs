@@ -370,9 +370,12 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
     }
     if let Some(reason) = &plan.reject {
         if !sender.is_empty() {
+            // One line, as a server's answer would be.
+            let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
             let notes = vec![crate::queue::Notice { rcpt: plan.rcpt.clone(), action: "failed", status: "5.7.1".into(), diag: format!("550 5.7.1 {reason}") }];
-            let dsn = crate::queue::build_dsn(state, sender, raw, &Default::default(), &notes);
-            let _ = crate::queue::send_report(state, sender, &dsn).await;
+            let dsn = Default::default();
+            let mail = crate::queue::build_dsn(state, sender, raw, &dsn, &notes);
+            let _ = crate::queue::send_bounce(state, sender, &dsn, &mail).await;
         }
     }
     if let Some((v, edit)) = &plan.vacation {

@@ -994,7 +994,7 @@ async fn dns_records(state: &State, d: &Domain) -> Value {
     }
     recs.push(json!({"type": "TXT", "name": d.name, "value": "v=spf1 mx -all", "purpose": "SPF: only your MX may send"}));
     if !d.dkim_public.is_empty() {
-        let v = format!("v=DKIM1; k=rsa; p={}", d.dkim_public);
+        let v = format!("v=DKIM1; k=rsa; p={}", crate::smtp::delivery::published_rsa_key(&d.dkim_public));
         recs.push(json!({
             "type": "TXT",
             "name": format!("{}._domainkey.{}", d.dkim_selector, d.name),
@@ -1135,7 +1135,8 @@ async fn domain_dns(AxState(state): AxState<State>, headers: HeaderMap, Path(key
         "available": true,
         "mx": {"found": mx, "ok": mx.iter().any(|m| m.eq_ignore_ascii_case(&host))},
         "spf": {"found": spf, "ok": spf.is_some()},
-        "dkim": {"found": rsa, "ok": dkim_ok(&rsa, &d.dkim_public)},
+        // Older versions suggested the bare key, which some receivers can't read.
+        "dkim": {"found": rsa, "ok": dkim_ok(&rsa, &crate::smtp::delivery::published_rsa_key(&d.dkim_public))},
         "dkim_ed25519": {"found": ed25519, "ok": dkim_ok(&ed25519, &d.dkim_ed25519_public)},
         "dmarc": {"found": dmarc, "ok": dmarc.is_some()},
         "bimi": bimi,

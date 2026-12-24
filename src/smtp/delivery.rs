@@ -220,6 +220,28 @@ pub fn generate_dkim(bits: usize) -> anyhow::Result<(String, String)> {
     Ok((b.encode(pair.private_key()), b.encode(pair.public_key())))
 }
 
+/// An RSA key of `generate_dkim`'s (an RSAPublicKey) as published in `p=`: a
+/// SubjectPublicKeyInfo. RFC 6376 §3.6.1 names the former, but its examples
+/// hold the latter, and it's all OpenSSL's `d2i_PUBKEY` reads, which
+/// verifiers such as OpenDKIM use.
+pub fn published_rsa_key(public: &str) -> String {
+    use base64::Engine;
+    use x509_parser::prelude::FromDer;
+    const RSA_ENCRYPTION: [u8; 15] = [0x30, 13, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 1, 1, 5, 0];
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        let length = body.len().to_be_bytes();
+        let length = &length[length.iter().take_while(|b| **b == 0).count()..];
+        let long = (body.len() > 127).then_some(0x80 | length.len() as u8);
+        [&[tag][..], long.as_slice(), length, body].concat()
+    }
+    let b = base64::engine::general_purpose::STANDARD;
+    match b.decode(public) {
+        // One already in this form starts with the algorithm, not a number.
+        Ok(key) if x509_parser::x509::SubjectPublicKeyInfo::from_der(&key).is_err() => b.encode(der(0x30, &[&RSA_ENCRYPTION[..], &der(3, &[&[0], &key[..]].concat())].concat())),
+        _ => public.to_string(),
+    }
+}
+
 /// Generate an Ed25519 DKIM key (RFC 8463): (private PKCS#8 DER base64, public
 /// base64, the raw key).
 pub fn generate_dkim_ed25519() -> anyhow::Result<(String, String)> {

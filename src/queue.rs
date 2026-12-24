@@ -629,7 +629,24 @@ pub async fn send_report(state: &State, to: &str, bytes: &[u8]) -> anyhow::Resul
 /// envelope sender of mail from elsewhere can be anyone's address.
 pub async fn send_bounce(state: &State, to: &str, dsn: &Dsn, bytes: &[u8]) -> anyhow::Result<()> {
     let marks = if dsn.own_sender { crate::keywords::Marks::bounce() } else { crate::keywords::Marks::system() };
-    send_marked(state, to, bytes, &marks).await
+    send_marked(state, to, &signed_as_host(state, bytes).await, &marks).await
+}
+
+/// `bytes`, from an address at the host name, signed by the domain here
+/// that is or holds the host: without, its reports fail the DMARC policy
+/// that domain has, and receivers file them as junk or refuse them.
+async fn signed_as_host(state: &State, bytes: &[u8]) -> Vec<u8> {
+    let host = state.hostname().to_ascii_lowercase();
+    let mut name = host.as_str();
+    loop {
+        if state.db.domain_by_name(name).await.ok().flatten().is_some_and(|d| d.active) {
+            return crate::smtp::delivery::dkim_sign(state, name, bytes.to_vec()).await;
+        }
+        match name.split_once('.') {
+            Some((_, parent)) => name = parent,
+            None => return bytes.to_vec(),
+        }
+    }
 }
 
 async fn send_marked(state: &State, to: &str, bytes: &[u8], marks: &crate::keywords::Marks) -> anyhow::Result<()> {

@@ -33,7 +33,7 @@ async fn sign(state: &State, message: &str) -> String {
 async fn verified(state: &State, message: &str) -> Vec<(String, Vec<String>)> {
     let d = state.db.domain_by_name("example.test").await.unwrap().unwrap();
     let zone = HashMap::from([
-        ("r._domainkey.example.test".to_string(), vec![format!("v=DKIM1; k=rsa; p={}", d.dkim_public)]),
+        ("r._domainkey.example.test".to_string(), vec![format!("v=DKIM1; k=rsa; p={}", published_rsa_key(&d.dkim_public))]),
         ("e._domainkey.example.test".to_string(), vec![format!("v=DKIM1; k=ed25519; p={}", d.dkim_ed25519_public)]),
     ]);
     let auth = authenticator(fake_dns(zone).await);
@@ -53,6 +53,23 @@ async fn set(state: &State, change: impl FnOnce(&mut crate::settings::LiveSettin
     let mut s = (*state.settings()).clone();
     change(&mut s);
     state.save_settings(s).await.unwrap();
+}
+
+#[test]
+fn rsa_keys_are_published_as_subject_public_key_infos() {
+    use base64::Engine;
+    use x509_parser::prelude::FromDer;
+    let b = base64::engine::general_purpose::STANDARD;
+    for bits in [2048, 3072] {
+        let (_, bare) = generate_dkim(bits).unwrap();
+        let published = published_rsa_key(&bare);
+        let der = b.decode(&published).unwrap();
+        let (rest, key) = x509_parser::x509::SubjectPublicKeyInfo::from_der(&der).unwrap();
+        assert!(rest.is_empty() && matches!(key.parsed(), Ok(x509_parser::public_key::PublicKey::RSA(k)) if k.key_size() == bits), "{published}");
+        assert_eq!(key.subject_public_key.data.as_ref(), b.decode(&bare).unwrap());
+        assert_eq!(published_rsa_key(&published), published);
+    }
+    assert_eq!(published_rsa_key("kept!"), "kept!", "not a key");
 }
 
 #[tokio::test]
