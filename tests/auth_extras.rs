@@ -596,6 +596,46 @@ async fn traced_mail_is_reported_when_relayed() {
     }
 }
 
+/// SMTP relays are given what they offer to take (RFC 3461 §5.2.1, RFC 2852
+/// §4.1.4), and then the reports are theirs to make.
+#[tokio::test]
+async fn relays_are_given_dsn_and_deliverby() {
+    let s = server().await;
+    let addr = s.listen(Proto::Submission).await;
+    let (mail, rcpt) = ("RET=HDRS ENVID=q+2B1 BY=7200;N", "NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;ann+2Bx@old.test");
+    for (ehlo, dsn, by, reported) in [
+        ("250-r\r\n250-dsn\r\n250 DELIVERBY 60", true, true, false),
+        ("250-r\r\n250 DSN", true, false, true),
+        ("250-r\r\n250 DELIVERBY", false, true, true),
+        ("250 OK", false, false, true),
+    ] {
+        let (far, seen) = relay_offering(ehlo, "250 OK").await;
+        deliver_through(&s, far).await;
+        let before = reports(&s).await.len();
+        submit(addr, mail, rcpt).await;
+        until(&s, "delivery", || async { s.state.db.list_queue().await.unwrap().is_empty() }).await;
+        let seen = seen.lock().clone();
+        let line = |what: &str| seen.iter().find(|l| l.starts_with(what)).unwrap_or_else(|| panic!("{what}: {seen:?}")).clone();
+        let (from, to) = (line("MAIL"), line("RCPT"));
+        assert_eq!((from.contains(" BY=7"), from.contains(" RET=HDRS ENVID=q+2B1")), (by, dsn), "{from}");
+        let notify = if by { "SUCCESS,FAILURE" } else { "SUCCESS,FAILURE,DELAY" };
+        assert_eq!(to, if dsn { format!("RCPT TO:<ana@far.test> NOTIFY={notify} ORCPT=rfc822;ann+2Bx@old.test") } else { "RCPT TO:<ana@far.test>".into() });
+        let r = reports(&s).await;
+        assert_eq!(r.len() - before, reported as usize, "{ehlo}: {r:?}");
+        if reported {
+            assert!(r.last().unwrap().contains("Action: relayed\r\n"), "{r:?}");
+        }
+    }
+    // Refused there: the report is ours.
+    let (far, _) = relay_offering("250-r\r\n250 DSN", "550 5.1.1 No such user").await;
+    deliver_through(&s, far).await;
+    let before = reports(&s).await.len();
+    submit(addr, "ENVID=q2", "NOTIFY=FAILURE").await;
+    until(&s, "the bounce", || async { reports(&s).await.len() > before }).await;
+    let r = reports(&s).await.pop().unwrap();
+    assert!(r.contains("Action: failed\r\n") && r.contains("Original-Envelope-Id: q2\r\n"), "{r}");
+}
+
 /// RFC 3865 §2.7: SMTP relays that offer NO-SOLICITING are told the classes.
 #[tokio::test]
 async fn relays_are_told_solicitation_classes() {

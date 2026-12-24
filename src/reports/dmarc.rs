@@ -131,6 +131,17 @@ fn requested(r: &DmarcRecord, own: bool, effective: Policy) -> Policy {
     }
 }
 
+pub(super) fn dkim_result(r: &DkimResult) -> &'static str {
+    match r {
+        DkimResult::Pass => "pass",
+        DkimResult::Neutral(_) => "neutral",
+        DkimResult::Fail(_) => "fail",
+        DkimResult::PermError(_) => "permerror",
+        DkimResult::TempError(_) => "temperror",
+        DkimResult::None => "none",
+    }
+}
+
 pub(super) fn row(seen: &Seen<'_>, record: &DmarcRecord, policy_domain: &str) -> Option<Row> {
     let header_from = dns_name(seen.dmarc.domain())?;
     let dkim_aligned = seen.dmarc.dkim_result() == &DmarcResult::Pass;
@@ -155,15 +166,7 @@ pub(super) fn row(seen: &Seen<'_>, record: &DmarcRecord, policy_domain: &str) ->
         .iter()
         .filter_map(|o| {
             let s = o.signature()?;
-            let result = match o.result() {
-                DkimResult::Pass => "pass",
-                DkimResult::Neutral(_) => "neutral",
-                DkimResult::Fail(_) => "fail",
-                DkimResult::PermError(_) => "permerror",
-                DkimResult::TempError(_) => "temperror",
-                DkimResult::None => "none",
-            };
-            Some(Signature { domain: dns_name(&s.d)?, selector: dns_name(&s.s)?, result: result.into() })
+            Some(Signature { domain: dns_name(&s.d)?, selector: dns_name(&s.s)?, result: dkim_result(o.result()).into() })
         })
         .collect();
     // §3.1.3's order. The Public Suffix List stands in for the tree walk

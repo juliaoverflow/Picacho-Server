@@ -1118,6 +1118,131 @@ async fn relay_peers_are_given_dsn_and_name_refused_classes() {
     }
 }
 
+/// A relay peer for home.test that refuses `net.example:ADV`; its token.
+async fn refusing_peer(s: &Srv) -> String {
+    settings(s, |st| st.relay.accept_downstream = true).await;
+    let (_, token) = s.state.db.create_peer("home", &["home.test".to_string()]).await.unwrap();
+    s.state.db.create_domain("home.test", "peer", "home").await.unwrap();
+    let r = reqwest::Client::new().get(format!("http://{}/api/relay/v1/pull?no_soliciting=net.example:ADV", s.web)).bearer_auth(&token).send().await.unwrap();
+    assert!(r.status().is_success());
+    token
+}
+
+#[tokio::test]
+async fn solicitations_a_peer_refuses_arent_sent_to_it() {
+    let s = server().await;
+    refusing_peer(&s).await;
+    let (_, shop) = s.state.db.create_peer("shop", &["shop.test".to_string()]).await.unwrap();
+    // From another peer. One that reads refusals is told of each.
+    let c = reqwest::Client::new();
+    let post = async |to: &[&str], class: &str, refusals: Option<bool>| {
+        let mut m = json!({"from": "cy@shop.test", "to": to, "raw": base64::engine::general_purpose::STANDARD.encode(format!("From: cy@shop.test\r\nSolicitation: {class}\r\n\r\nbuy"))});
+        if let Some(r) = refusals {
+            m["refusals"] = json!(r);
+        }
+        let r = c.post(format!("http://{}/api/relay/v1/send", s.web)).bearer_auth(&shop).json(&m).send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    let held = || async { s.state.db.held_count("home").await.unwrap() };
+    let bobs = || async { filed(&s, "bob@example.test", "INBOX").await.len() };
+    let (st, r) = post(&["Ana@home.test", "bob@example.test"], "net.example:ADV", Some(true)).await;
+    assert_eq!((st, &r["refused"]), (200, &json!([{"to": "Ana@home.test", "reply": "550 5.7.1 Solicitations of this class aren't accepted here SOLICIT=net.example:ADV"}])));
+    assert_eq!((held().await, bobs().await), (0, 1));
+    // One from before: a plain refusal if it's all of them, or none.
+    let (st, r) = post(&["ana@home.test"], "net.example:ADV", None).await;
+    assert!(st == 403 && r["error"].as_str().unwrap().contains("5.7.1"), "{st} {r}");
+    let (st, r) = post(&["ana@home.test", "bob@example.test"], "net.example:ADV", None).await;
+    assert_eq!((st, &r["refused"], held().await, bobs().await), (200, &json!([]), 1, 2));
+    let (st, r) = post(&["ana@home.test"], "org.example:X", Some(true)).await;
+    assert_eq!((st, &r["refused"], held().await), (200, &json!([]), 2), "another class");
+
+    // Over JMAP the whole submission is refused, as for any bad recipient.
+    let (j, _) = Jmap::new(&s, "bob@example.test").await;
+    let mut i = Imap::login(s.imap, "bob@example.test").await;
+    let sent = async |i: &mut Imap, subject: &str, class: &str, to: Value| {
+        i.append("INBOX", &format!("From: bob@example.test\r\nSubject: {subject}\r\n{class}\r\nhi\r\n")).await;
+        let e = j.one("Email/query", json!({"filter": {"subject": subject}})).await["ids"][0].clone();
+        let id = j.one("Identity/get", json!({})).await["list"][0]["id"].clone();
+        let r = j.call(json!([["EmailSubmission/set", {"accountId": j.account, "create": {"s": {"identityId": id, "emailId": e, "envelope": {"mailFrom": {"email": "bob@example.test"}, "rcptTo": to}}}}, "0"]])).await;
+        r[0][1].clone()
+    };
+    let to = json!([{"email": "amy@example.test"}, {"email": "ana@home.test"}]);
+    let r = sent(&mut i, "sale1", "Solicitation: net.example:ADV\r\n", to.clone()).await;
+    assert_eq!((&r["notCreated"]["s"]["type"], &r["notCreated"]["s"]["invalidRecipients"]), (&json!("invalidRecipients"), &json!(["ana@home.test"])), "{r}");
+    assert!(filed(&s, "amy@example.test", "INBOX").await.is_empty() && held().await == 2);
+    let r = sent(&mut i, "news1", "", to).await;
+    assert!(r["created"]["s"].is_object() && held().await == 3, "{r}");
+    // Report parameters are checked, as SMTP's are: they go into commands.
+    for p in [json!({"NOTIFY": "SUCCESS\r\nDATA"}), json!({"NOTIFY": "NEVER,DELAY"}), json!({"ORCPT": "rfc822;a@b\r\nX: y"}), json!({"ORCPT": "a@b"})] {
+        let r = sent(&mut i, "news2", "", json!([{"email": "amy@example.test", "parameters": p}])).await;
+        assert_eq!(r["notCreated"]["s"]["type"], "invalidProperties", "{p}: {r}");
+    }
+}
+
+/// RFC 3461 §5.2.7.
+#[tokio::test]
+async fn aliases_pass_report_parameters_on() {
+    let s = server().await;
+    for (alias, to) in [("solo@example.test", "x@far.test"), ("team@example.test", "x@far.test,y@far.test"), ("mixed@example.test", "bob@example.test,z@far.test")] {
+        s.state.db.create_alias(alias, to).await.unwrap();
+    }
+    // What's queued for others, and the reports to the sender.
+    let queue = async || {
+        let (mut copies, mut reports) = (vec![], vec![]);
+        for q in s.state.db.list_queue().await.unwrap() {
+            if q.sender.is_empty() {
+                reports.push(String::from_utf8(s.state.blobs.get(&q.blob).await.unwrap().to_vec()).unwrap());
+            } else {
+                copies.extend(q.recipients.iter().map(|r| (r.clone(), picacho_server::outbound::Dsn::from_json(&q.dsn))));
+            }
+            s.state.db.delete_queue(q.id).await.unwrap();
+        }
+        (copies, reports)
+    };
+    let mut m = Smtp::connect(s.smtp).await;
+    m.cmd("EHLO near.test").await;
+    for (alias, notify, passed, copies, action) in [
+        ("solo", "SUCCESS,FAILURE", "FAILURE", 1, "relayed"),
+        ("team", "SUCCESS", "NEVER", 2, "expanded"),
+        ("team", "NEVER", "NEVER", 2, ""),
+        ("mixed", "SUCCESS,DELAY", "DELAY", 1, "delivered"),
+    ] {
+        for c in ["MAIL FROM:<ed@near.test> RET=HDRS ENVID=e1", &format!("RCPT TO:<{alias}@example.test> NOTIFY={notify} ORCPT=rfc822;{alias}+2Ba@old.test")] {
+            let r = m.cmd(c).await;
+            assert!(r.starts_with("250"), "{c}: {r}");
+        }
+        assert!(m.data("From: ed@near.test\r\nSubject: hi\r\n\r\nhi").await.starts_with("250"));
+        let (got, reports) = queue().await;
+        assert_eq!(got.len(), copies, "{alias}");
+        for (r, d) in &got {
+            let one = d.rcpt(r);
+            assert_eq!((one.notify.as_str(), one.orcpt.as_str(), d.ret.as_str(), d.envid.as_str()), (passed, format!("rfc822;{alias}+a@old.test").as_str(), "HDRS", "e1"), "{alias} {r}");
+        }
+        assert_eq!(reports.len(), usize::from(!action.is_empty()), "{alias} {notify}");
+        for r in reports {
+            assert!(r.contains(&format!("Final-Recipient: rfc822; {alias}@example.test\r\nAction: {action}\r\n")) && !r.contains("far.test"), "the sender doesn't learn where it went: {r}");
+        }
+    }
+    let r = m.cmd("MAIL FROM:<ed@near.test>").await;
+    assert!(r.starts_with("250"));
+    assert!(m.cmd("RCPT TO:<solo@example.test> ORCPT=rfc822;a+0D+0AAction:+20failed").await.starts_with("501"));
+
+    // From people here too.
+    let mut m = Smtp::connect(s.submission).await;
+    m.cmd("EHLO c").await;
+    m.login("amy@example.test").await;
+    for c in ["MAIL FROM:<amy@example.test> HOLDFOR=1", "RCPT TO:<team@example.test> NOTIFY=SUCCESS,FAILURE"] {
+        assert!(m.cmd(c).await.starts_with("250"), "{c}");
+    }
+    assert!(m.data("From: amy@example.test\r\nSubject: later\r\n\r\nhi").await.starts_with("250"));
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(picacho_server::submit::release_due(&s.state).await.unwrap(), 1);
+    let (got, _) = queue().await;
+    assert!(got.len() == 2 && got.iter().all(|(r, d)| d.rcpt(r).notify == "FAILURE"), "{got:?}");
+    let told = filed(&s, "amy@example.test", "INBOX").await;
+    assert!(told.len() == 1 && told[0].1.contains("Final-Recipient: rfc822; team@example.test\r\nAction: expanded\r\n"), "{told:?}");
+}
+
 // ------------------------------------------------------------ JMAP
 
 struct Jmap {
@@ -1139,6 +1264,7 @@ impl Jmap {
         let using = [
             "urn:ietf:params:jmap:core",
             "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission",
             "urn:ietf:params:jmap:calendars",
             "urn:ietf:params:jmap:contacts",
             "urn:ietf:params:jmap:principals",
@@ -3104,6 +3230,14 @@ async fn zero_access_send_checks_recipients_and_hold_time() {
     let send = |body: Value| c.post(format!("{base}/v1/mail/za/send")).bearer_auth(&tok).json(&body).send();
     let at = |secs: i64| picacho_server::time::utc_date(picacho_server::util::now() + secs);
     let submissions = || async { s.state.db.submissions(bob.id).await.unwrap().len() };
+    // Nor what a relay peer's server refuses (RFC 3865).
+    refusing_peer(&s).await;
+    let ad = base64::engine::general_purpose::STANDARD.encode("From: bob@example.test\r\nSolicitation: net.example:ADV\r\n\r\nbuy\r\n");
+    let r = send(json!({"rcptTo": ["amy@example.test", "ana@home.test"], "message": ad})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!((&v["error"], &v["invalidRecipients"]), (&json!("invalid_recipients"), &json!(["ana@home.test"])), "{v}");
+    assert_eq!(submissions().await, 0);
     // A local mailbox that doesn't exist: refused, nothing submitted.
     let r = send(json!({"rcptTo": ["amy@example.test", "nobody@example.test"], "message": msg})).await.unwrap();
     assert_eq!(r.status().as_u16(), 400);

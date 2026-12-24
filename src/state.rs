@@ -39,6 +39,8 @@ pub struct AppState {
     pub tasks: tokio_util::task::TaskTracker,
     /// Wakes relay peers' long-polls when mail is held for them.
     pub peer_wake: dashmap::DashMap<String, Arc<Notify>>,
+    /// DMARC failures relay peers are asked about (src/reports/questions.rs).
+    pub(crate) dmarc_questions: crate::reports::questions::Questions,
     /// Pending ACME HTTP-01 challenges: token -> key authorization.
     pub acme_tokens: dashmap::DashMap<String, String>,
     /// WebDAV / CalDAV / CardDAV object stores.
@@ -103,6 +105,7 @@ impl AppState {
             shutdown: Default::default(),
             tasks: Default::default(),
             peer_wake: Default::default(),
+            dmarc_questions: Default::default(),
             acme_tokens: Default::default(),
             dav,
             za_kicked: Default::default(),

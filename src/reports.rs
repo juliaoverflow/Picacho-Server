@@ -3,6 +3,7 @@
 //! us (kept for the console).
 pub mod dmarc;
 pub mod failures;
+pub mod questions;
 
 use crate::state::State;
 use crate::util::now;

@@ -426,7 +426,8 @@ fn envelope(ctx: &Ctx, env: &Value, default_from: &str) -> Result<Envelope, Valu
                         .map_err(|m| set_error("invalidProperties", m))?;
                         e.hold = Some(t);
                     }
-                    "RET" => e.dsn.ret = val.to_ascii_uppercase(),
+                    "RET" if matches!(val.to_ascii_uppercase().as_str(), "" | "FULL" | "HDRS") => e.dsn.ret = val.to_ascii_uppercase(),
+                    "RET" => return Err(set_error("invalidProperties", "RET must be FULL or HDRS")),
                     "ENVID" => e.dsn.envid = val.chars().take(100).collect(),
                     "REQUIRETLS" => e.requiretls = true,
                     "BY" => {
@@ -455,8 +456,10 @@ fn envelope(ctx: &Ctx, env: &Value, default_from: &str) -> Result<Envelope, Valu
                 for (k, v) in p {
                     let val = v.as_str().unwrap_or("");
                     match k.to_ascii_uppercase().as_str() {
-                        "NOTIFY" => d.notify = val.to_ascii_uppercase(),
-                        "ORCPT" => d.orcpt = val.to_string(),
+                        "NOTIFY" | "ORCPT" if val.is_empty() => {}
+                        "NOTIFY" if crate::held::notify_ok(&val.to_ascii_uppercase()) => d.notify = val.to_ascii_uppercase(),
+                        "ORCPT" if crate::held::orcpt_ok(val) => d.orcpt = val.to_string(),
+                        bad @ ("NOTIFY" | "ORCPT") => return Err(set_error("invalidProperties", format!("Invalid {bad}"))),
                         other => return Err(set_error("invalidProperties", format!("Unsupported rcptTo parameter {other}"))),
                     }
                 }
@@ -539,6 +542,10 @@ pub async fn submission_set(ctx: &mut Ctx, args: &Value) -> R {
                 continue;
             }
             let raw = ctx.state.blobs.get(&row.blob).await?;
+            if let Some((r, why)) = crate::submit::refused_solicitation(&ctx.state, &ctx.account, &env.rcpts, &raw).await {
+                not_created.insert(cid.clone(), json!({"type": "invalidRecipients", "description": why, "invalidRecipients": [r]}));
+                continue;
+            }
             // From and Sender, as SMTP submission checks them: the
             // account's own or Send As addresses, and on behalf of a
             // mailbox only with Sender naming the account.

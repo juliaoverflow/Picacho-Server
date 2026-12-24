@@ -22,6 +22,11 @@ pub fn peer_name(domain: &str) -> String {
     format!("odmr:{}", domain.to_ascii_lowercase())
 }
 
+/// Whether `peer` is an ODMR domain, not a relay link's peer.
+pub fn is_peer(peer: &str) -> bool {
+    peer.starts_with("odmr:")
+}
+
 /// One ATRN at a time per domain (RFC 2645 4.2's 451).
 pub struct Turn(Vec<String>);
 

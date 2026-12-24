@@ -463,8 +463,8 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
   collection sync tokens stay readable.
 - Sieve `snooze`: mail filtered as junk goes to Junk when the script names no folder.
 - Sieve body actions: a script that changes a body more than 512 times fails, which leaves the message as it came; after 16 converted parts `convert` fails; variables are cut at 64 KiB. `foreverypart` visits only the parts of a multipart message, not the message itself, unless the live setting `sieve.foreverypart_message` is on. In IMAPSIEVE, body changes go with copies, redirects and snoozed copies; the message kept in its folder stays as it came, as RFC 6785 §3.1 requires.
-- `security.no_soliciting` over a relay link: when only the `Solicitation:` field names the class and the message's other recipients take it, the upstream accepts it, and the sender is told by a bounce. The same goes for mail that arrives before the upstream has heard of a class (up to a minute), for mail sent through the console, JMAP or another peer there, and for upstreams from before this.
-- DMARC failure reports (`reports.send_dmarc_failures`) cover only mail that failed DMARC altogether, also under `fo=1`, and leave out the content and hide all addresses. Mail received through Cloudflare or for people on other servers, relay peers' included, isn't reported.
+- `security.no_soliciting` over a relay link: over SMTP, when only the `Solicitation:` field names the class (not `SOLICIT=`) and the message's other recipients take it, the upstream accepts it, and the sender is told by a bounce. The same goes for mail that arrives before the upstream has heard of a class (up to a minute), and where one of the servers is from before this.
+- DMARC failure reports (`reports.send_dmarc_failures`) leave out the content and hide all addresses. Mail that passed by SPF or DKIM alone is reported (`fo=1`, `d` or `s`) only with `reports.send_partial_dmarc_failures`; of `fo=1:d` or `fo=1:s` only the letters are read. Mail for a relay peer is reported only if the peer has the same settings on and says within a day that all its recipients are mailboxes there and none is zero-access. Mail received through Cloudflare, or that goes on to other servers, isn't reported.
 - An aggregate DMARC report tells apart 5,000 kinds of mail a day for a domain (50,000 for all); past that, only mail like what was already seen is counted.
 - S/MIME checks trust the system certificate bundle plus `[smime] trust_anchors`. Revocation is checked only with `security.smime_revocation`, by CRLs of up to 10 MiB on public addresses (no delta or indirect CRLs), and where a certificate names none of those by OCSP, only with `security.smime_ocsp`.
 - Public file links (`dav.public_links`) are read-only, and their URLs can't be shown again after they're made, because only the token's hash is kept. A folder's zip holds at most 10,000 files and folders and 4 GB.
@@ -522,7 +522,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/blob.rs` | local / S3 / database blobs, attachment splitting, encryption |
 | `src/mime.rs` | MIME parser, ENVELOPE, BODYSTRUCTURE, RFC 2047 |
 | `src/imap/` | IMAP server (parser, FETCH, SEARCH, sequence sets) |
-| `src/smtp/` | SMTP server, recipient resolution, SRS, DKIM |
+| `src/smtp/` | SMTP server, recipient resolution, SRS, DKIM; `expansion.rs`: DSN parameters of aliases and forwarding |
 | `src/queue.rs` | outbound queue: direct MX, relays, webhooks, bounces |
 | `src/jmap/` | JMAP session, API dispatcher, uploads/downloads, push, mail methods |
 | `src/imap/sort.rs` | SORT and THREAD (RFC 5256) |
@@ -583,7 +583,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/resource.rs`, `src/dpop.rs` | OAuth resource server: verifies the identity provider's access tokens, and DPoP proofs and nonces |
 | `src/resource/endpoints.rs` | endpoints as OAuth resources of their own |
 | `src/jmap/rest.rs` | Pinal Mail REST API (`/v1/mail`) on the JMAP engine |
-| `src/outbound/` | direct MX client: MTA-STS, DANE, TLS-RPT counters, DSN, CHUNKING, REQUIRETLS; `solicited.rs`: `SOLICIT=` to SMTP relays |
+| `src/outbound/` | direct MX client: MTA-STS, DANE, TLS-RPT counters, DSN, CHUNKING, REQUIRETLS; `smtp_relay.rs`: DSN, DELIVERBY and `SOLICIT=` to SMTP relays |
 | `src/filter/` | content filter, Bayes, rspamd and ClamAV clients, greylisting |
 | `src/sieve/`, `src/dav/imip.rs` | Sieve parser and interpreter, delivery, vacation and notifications, ManageSieve; invitations by mail |
 | `src/dav/` | WebDAV/CalDAV/CardDAV server, iCalendar/vCard engine, locks, reports |
@@ -592,7 +592,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/za.rs` | zero-access mail: sealing, keys, Open-mode sessions |
 | `src/za_dav_shares.rs`, `src/za_bindings.rs` | shared zero-access collections over CalDAV and CardDAV; objects in several of them |
 | `src/reports.rs`, `src/reports/dmarc.rs` | TLS reports, and reading both kinds; DMARC aggregate reports sent |
-| `src/reports/failures.rs` | DMARC failure reports (RFC 9991), redacted and rate-limited |
+| `src/reports/failures.rs`, `src/reports/questions.rs` | DMARC failure reports (RFC 9991), redacted and rate-limited; asking relay peers whether their mail may be reported |
 | `src/bimi.rs` | BIMI: inbound `bimi=` results, mark certificate checks, Domain Health record check |
 | `src/acme.rs`, `src/tls.rs` | ACME certificates, hot-reloadable TLS |
 | `src/ops.rs` | audit log, retention, orphan sweep, export/import, IMAP migration, backup |
