@@ -283,7 +283,7 @@ pub async fn import_manifest(state: &State, p: &Principal, data: &[u8]) -> Resul
     if doc["version"].as_i64() != Some(1) {
         return Ok(0);
     }
-    let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
+    let ctx = Ctx { state: state.clone(), principal: p.clone(), read_only: false, shares_files: true, base: String::new(), me: None, share: None, minimal: false, no_tz: false };
     let mut bound = 0;
     for g in doc["groups"].as_array().into_iter().flatten().take(MAX_GROUPS) {
         let paths: Vec<&str> = g.as_array().into_iter().flatten().filter_map(|v| v.as_str()).take(MAX_BINDINGS).collect();

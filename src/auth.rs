@@ -100,7 +100,7 @@ pub enum Service {
 
 /// Scopes: `imap`, `imap:read`, `smtp`, `jmap`, `jmap:read`, `sieve`,
 /// `dav`, `dav:read` (every DAV section), `caldav`, `caldav:read`,
-/// `carddav`, `carddav:read`, `files`, `files:read`, `account`, `account:read`, `admin`, and the
+/// `carddav`, `carddav:read`, `files`, `files:read`, `files:share`, `account`, `account:read`, `admin`, and the
 /// older `mail` (= imap + smtp). Tokens from the identity provider are
 /// translated by `resource::map_scopes` and marked external.
 pub fn access(scopes: &str, svc: Service) -> Access {
@@ -146,6 +146,13 @@ pub fn dav_access(scopes: &str, section: &str) -> Access {
     }
 }
 
+/// Whether files may be shared: public links, and folders with people. An
+/// outside token needs `files:share` for it, next to access to files.
+pub fn shares_files(scopes: &str) -> bool {
+    let has = |x: &str| scopes.split([',', ' ']).any(|s| s == x);
+    has("dav") || has("files:share") && dav_access(scopes, "files") > Access::None
+}
+
 /// What a sign-in may do over JMAP besides reading and filing mail. Tokens
 /// made here with `jmap` may do all of it, as a password may. The identity
 /// provider's are held to their own scopes, as over SMTP, ManageSieve and
@@ -155,6 +162,8 @@ pub struct Reach {
     pub calendars: Access,
     pub contacts: Access,
     pub files: Access,
+    /// Sharing files (`shares_files`).
+    pub share_files: bool,
     /// Sending mail.
     pub send: bool,
     /// Filters, automatic replies, identities and masked addresses.
@@ -162,8 +171,8 @@ pub struct Reach {
 }
 
 impl Reach {
-    pub const ALL: Reach = Reach { calendars: Access::Write, contacts: Access::Write, files: Access::Write, send: true, settings: true };
-    pub const MAIL: Reach = Reach { calendars: Access::None, contacts: Access::None, files: Access::None, send: false, settings: false };
+    pub const ALL: Reach = Reach { calendars: Access::Write, contacts: Access::Write, files: Access::Write, share_files: true, send: true, settings: true };
+    pub const MAIL: Reach = Reach { calendars: Access::None, contacts: Access::None, files: Access::None, share_files: false, send: false, settings: false };
 
     pub fn of(scopes: &str) -> Reach {
         if !scopes.split([',', ' ']).any(|s| s == crate::resource::EXTERNAL) {
@@ -174,6 +183,7 @@ impl Reach {
             calendars: dav_access(scopes, "calendars"),
             contacts: dav_access(scopes, "addressbooks"),
             files: dav_access(scopes, "files"),
+            share_files: shares_files(scopes),
             send: access(scopes, Service::Smtp) == Access::Write,
             settings: access(scopes, Service::Sieve) == Access::Write,
         }
@@ -681,6 +691,19 @@ mod tests {
         let key = k.generate();
         assert!(k.check("nope").is_err());
         assert!(k.check(&key.to_lowercase()).is_ok());
+    }
+    #[test]
+    fn sharing_files_has_a_scope_of_its_own() {
+        let outside = |s: &str| shares_files(&crate::resource::map_scopes(s));
+        assert!(outside("files.read files.share") && outside("files.write files.share"));
+        for s in ["files.read", "files.write", "files.share", "files.share calendar.write", "files.write dav", "files.write files:share"] {
+            assert!(!outside(s), "{s}");
+        }
+        assert!(shares_files("dav") && !shares_files("dav:read") && !shares_files("jmap"));
+        // A token for the JMAP endpoint alone keeps what it may do there.
+        assert!(Reach::of(&format!("{} @jmap", crate::resource::map_scopes("mail.read files.read files.share"))).share_files);
+        assert!(!Reach::of(&crate::resource::map_scopes("mail.read files.write")).share_files);
+        assert!(Reach::of("jmap").share_files);
     }
     #[test]
     fn strength() {

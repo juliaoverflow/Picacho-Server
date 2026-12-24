@@ -27,3 +27,26 @@ fn rights_are_grants_or_refused() {
         assert_eq!(of(file_share::jmap_rights(Some(a), false)), Ok(Some(a)));
     }
 }
+
+#[test]
+fn what_only_shares() {
+    for args in [
+        json!({}),
+        json!({"create": null, "update": {}, "destroy": []}),
+        json!({"update": {"f1": {"shareWith": null}, "f2": {"shareWith/P2": {"mayRead": true}, "shareWith/P3/mayRead": false}}}),
+    ] {
+        assert!(only_shares(&args), "{args}");
+    }
+    for args in [
+        json!({"create": {"a": {"shareWith": null}}}),
+        json!({"destroy": ["f1"]}),
+        json!({"destroy": "f1"}),
+        json!({"update": {"f1": {"shareWith": null, "name": "x"}}}),
+        json!({"update": {"f1": {"shareWith": null}, "f2": {"isSubscribed": false}}}),
+        json!({"update": {"f1": {"shareWithX": null}}}),
+        json!({"update": {"f1": null}}),
+        json!({"update": [{"name": "x"}]}),
+    ] {
+        assert!(!only_shares(&args), "{args}");
+    }
+}

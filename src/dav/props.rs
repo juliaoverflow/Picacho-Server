@@ -495,7 +495,10 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             } else {
                 &["all", "read", "write", "write-properties", "write-content", "bind", "unbind", "unlock", "read-acl", "read-current-user-privilege-set"]
             };
-            for p in privs {
+            // Changing who a folder is shared with is part of "all".
+            let files = node.is_some_and(|n| file_share::in_files(&n.path));
+            let acl = (files && ctx.read_only && ctx.shares_files).then_some(&"write-acl");
+            for p in privs.iter().filter(|p| **p != "all" || !files || ctx.shares_files).chain(acl) {
                 w.open(DAV, "privilege");
                 w.empty(DAV, p);
                 w.close(DAV, "privilege");

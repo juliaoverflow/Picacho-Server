@@ -22,15 +22,15 @@ pub(super) struct Sight {
     /// The principal its own choices (`isSubscribed`) are kept under.
     pub me: i64,
     read_only: bool,
-    /// The owner may share folders.
-    may_share: bool,
+    /// The owner may share folders, and so may this sign-in.
+    pub may_share: bool,
 }
 
 impl Sight {
     pub async fn of(ctx: &Ctx, p: &Principal) -> Result<Sight, MethodError> {
         let read_only = ctx.read_only || ctx.reach.files < crate::auth::Access::Write;
         let Some(v) = &ctx.view else {
-            return Ok(Sight { grants: None, me: p.id, read_only, may_share: file_share::on(&ctx.state) && !read_only });
+            return Ok(Sight { grants: None, me: p.id, read_only, may_share: file_share::on(&ctx.state) && !ctx.read_only && ctx.reach.share_files });
         };
         let me = v.me_principal.ok_or_else(|| MethodError("accountNotSupportedByMethod", "No files are shared with you here.".into()))?;
         Ok(Sight { grants: Some(file_share::grants(&ctx.state, p.id, me).await?), me, read_only, may_share: false })
@@ -109,6 +109,16 @@ pub(super) async fn share_with(ctx: &Ctx, p: &Principal, sight: &Sight, only: Op
         }
     }
     Ok(out)
+}
+
+/// Whether a FileNode/set changes nothing but who directories are shared with.
+pub(super) fn only_shares(args: &Value) -> bool {
+    let none = |k: &str| match args.get(k) {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_object().is_some_and(Map::is_empty) || v.as_array().is_some_and(Vec::is_empty),
+    };
+    let shares = |patch: &Value| patch.as_object().is_some_and(|o| o.keys().all(|k| k == "shareWith" || k.starts_with("shareWith/")));
+    none("create") && none("destroy") && (none("update") || args["update"].as_object().is_some_and(|u| u.values().all(shares)))
 }
 
 /// The grant FileNodeRights ask for, if any.
@@ -214,6 +224,10 @@ pub(super) async fn changes(ctx: &Ctx, owner: &Principal, node: Option<&Node>, p
             return refused(("invalidProperties", "Someone is named twice".into()));
         }
         out.push((g, access));
+    }
+    let had = |g: &i64| now.iter().any(|(_, x, a)| x == g && *a == Access::ReadWrite);
+    if ctx.reach.files < crate::auth::Access::Write && out.iter().any(|(g, a)| *a == Some(Access::ReadWrite) && !had(g)) {
+        return refused(("forbidden", "This app may only read files, so it can't let others change them".into()));
     }
     Ok(Ok(out))
 }

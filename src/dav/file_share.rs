@@ -156,8 +156,12 @@ pub async fn enter(ctx: &Ctx, owner: &Principal, user: &str, path: &str, access:
 }
 
 /// DELETE on a folder shared with the sign-in: they leave it, and it stays
-/// its owner's, as with calendars (invites.rs).
+/// its owner's, as with calendars (invites.rs). It ends a share, so it takes
+/// a sign-in that may share.
 async fn leave(ctx: &Ctx, owner: &Principal, path: &str) -> Result<Option<Response>> {
+    if !ctx.shares_files {
+        return Ok(Some(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges")));
+    }
     let (st, me) = (&ctx.state, ctx.principal.id);
     let shared = match st.db.dav_node(owner.id, path).await?.filter(|n| n.collection) {
         Some(n) => st.db.dav_grants(n.id).await?.iter().any(|(g, _)| *g == me).then_some(n),
@@ -197,7 +201,7 @@ pub async fn shown(ctx: &Ctx, node: Option<&Node>, ns: &str, name: &str) -> bool
 pub async fn write_homes(ctx: &Ctx, want: &props::Want, w: &mut Writer) -> Result<()> {
     for owner in shared_with(&ctx.state, ctx.me().id).await?.into_keys() {
         let (Some(p), Some(home)) = (ctx.state.db.dav_principal_by_id(owner.principal).await?, ctx.state.db.dav_node(owner.principal, "files").await?) else { continue };
-        let theirs = Ctx { state: ctx.state.clone(), principal: p, read_only: true, base: ctx.base.clone(), me: Some(ctx.me().clone()), share: Some(Access::List), minimal: ctx.minimal, no_tz: ctx.no_tz };
+        let theirs = Ctx { state: ctx.state.clone(), principal: p, read_only: true, shares_files: false, base: ctx.base.clone(), me: Some(ctx.me().clone()), share: Some(Access::List), minimal: ctx.minimal, no_tz: ctx.no_tz };
         props::response(&theirs, &props::Res::Node(home), want, w).await;
     }
     Ok(())
