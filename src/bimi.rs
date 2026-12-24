@@ -543,7 +543,7 @@ async fn check_chain(pem: &[u8], domains: &[&str], anchors: &[rustls::pki_types:
         Err(e) => return CertCheck::Invalid(e),
     };
     let certs = CertificateDer::pem_slice_iter(pem).filter_map(Result::ok).collect();
-    match check(Chain { certs, anchors: anchors.to_vec(), at }).await {
+    match check(Chain { certs, anchors: anchors.to_vec(), at }, false).await {
         Status::Good => CertCheck::Valid(mark),
         Status::Revoked => CertCheck::Invalid("the certificate has been revoked".into()),
         Status::Unlisted => CertCheck::Invalid("the certificate doesn't say where to check for revocation".into()),

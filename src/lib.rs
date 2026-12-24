@@ -36,6 +36,7 @@ pub mod ldap;
 pub mod metrics;
 pub mod mime;
 pub mod mtrk;
+pub mod ocsp;
 pub mod odmr;
 pub mod net;
 pub mod oidc;

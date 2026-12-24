@@ -147,8 +147,8 @@
 # S/MIME signature checks for JMAP (smimeStatus, RFC 9219). Signers are
 # trusted when they chain to the system's certificate bundle or to one of
 # these PEM or DER files. Checking them for revocation is a live setting, off
-# by default (console: Security, `security.smime_revocation` and
-# `security.smime_revocation_required`).
+# by default (console: Security, `security.smime_revocation`,
+# `security.smime_ocsp` and `security.smime_revocation_required`).
 # trust_anchors = ["/etc/picacho/smime-ca.pem"]
 
 [zero_access]
