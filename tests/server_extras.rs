@@ -5853,6 +5853,44 @@ async fn send(m: &mut Smtp, from: &str, to: &str, msg: &str) -> String {
 }
 
 #[tokio::test]
+async fn headers_over_a_megabyte_are_refused() {
+    const MAX: usize = 1024 * 1024;
+    let mail = |header: usize, body: usize| {
+        let mut m = String::from("From: x@far.test\r\nTo: bob@example.test\r\nSubject: long\r\n");
+        let line = format!("X-Pad: {}\r\n", "a".repeat(900));
+        while m.len() + line.len() + 100 < header {
+            m.push_str(&line);
+        }
+        let left = header - m.len() - "X-Last: \r\n\r\n".len();
+        m.push_str(&format!("X-Last: {}\r\n\r\n", "b".repeat(left)));
+        assert_eq!(m.len(), header);
+        m.push_str(&"body body body\r\n".repeat(body / 16));
+        m
+    };
+    let s = server().await;
+    let mut m = Smtp::connect(s.smtp).await;
+    m.cmd("EHLO far.test").await;
+    // Up to the limit, whatever the size of the body.
+    let r = send(&mut m, "x@far.test", "bob@example.test", &mail(MAX, 2 * MAX)).await;
+    assert!(r.starts_with("250"), "{r}");
+    let r = send(&mut m, "x@far.test", "bob@example.test", &mail(MAX + 1, 0)).await;
+    assert!(r.starts_with("552 5.3.4 "), "{r}");
+    // The same in chunks, and the connection goes on.
+    let big = mail(MAX + 1, 0);
+    for c in ["MAIL FROM:<x@far.test>", "RCPT TO:<bob@example.test>"] {
+        assert!(m.cmd(c).await.starts_with("250"));
+    }
+    m.w.write_all(format!("BDAT {} LAST\r\n{big}", big.len()).as_bytes()).await.unwrap();
+    let r = m.reply().await;
+    assert!(r.starts_with("552 5.3.4 "), "{r}");
+    let r = send(&mut m, "x@far.test", "bob@example.test", &mail(2000, 0)).await;
+    assert!(r.starts_with("250"), "{r}");
+    let r = picacho_server::cloudflare::ingest(&s.state, "x@far.test", "bob@example.test", big.as_bytes()).await.unwrap();
+    assert!(matches!(r, picacho_server::cloudflare::Ingested::Rejected(_)));
+    assert_eq!(filed(&s, "bob@example.test", "INBOX").await.len(), 2);
+}
+
+#[tokio::test]
 async fn solicitations_are_refused_by_class() {
     let s = server().await;
     let mut m = Smtp::connect(s.smtp).await;

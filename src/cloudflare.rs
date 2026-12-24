@@ -206,6 +206,9 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
     if raw.len() > state.settings().limits.max_message_bytes as usize {
         return Ok(Ingested::Rejected("Message too large".into()));
     }
+    if crate::submit::header_end(&raw) > crate::submit::MAX_HEADER {
+        return Ok(Ingested::Rejected("Message header exceeds 1 MB".into()));
+    }
     // Only our own domains: this isn't an open relay.
     let targets = match resolve(state, rcpt, false).await {
         Ok(t) => t,

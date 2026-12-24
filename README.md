@@ -483,7 +483,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - API tokens are 256-bit random values stored as SHA-256 hashes, shown once, scoped (`admin`, `jmap`, `mail`) and optionally expiring. Bearer requests never fall back to cookies; JMAP POSTs never accept cookies.
 - Console: random 256-bit session tokens stored hashed; `HttpOnly; SameSite=Strict; Secure` cookies; mandatory `X-Picacho` header on writes (CSRF); strict CSP, `frame-ancestors 'none'`, no-referrer; secrets in settings are never sent back to the browser.
 - TLS client certificates (`[tls] client_ca`) are verified by rustls against those CAs only, and checked against their CRLs (`client_crl`); on HTTPS they're never used for requests from other sites (CSRF, cross-site WebSockets), and zero-access accounts don't open with them.
-- Bounded line, literal, message, recipient, connection-per-IP and MIME nesting limits; timeouts on every phase.
+- Bounded line, literal, message, message header (1 MB, over SMTP and from Cloudflare), recipient, connection-per-IP and MIME nesting limits; timeouts on every phase.
 - Blob names are HMACs when encryption is on, so stored object names reveal nothing about content.
 
 ## Performance

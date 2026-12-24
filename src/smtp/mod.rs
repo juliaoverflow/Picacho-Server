@@ -1244,6 +1244,9 @@ impl Session {
     }
 
     async fn accept_message(&mut self, body: Vec<u8>) -> Result<String, DataError> {
+        if crate::submit::header_end(&body) > crate::submit::MAX_HEADER {
+            return Err(DataError::Reject(552, "5.3.4 Message header exceeds 1 MB".into()));
+        }
         // Authenticated mail: From and Sender must be the account's own or
         // Send As addresses, or a Send on Behalf mailbox in From with Sender
         // naming the account, as MAIL FROM is checked.

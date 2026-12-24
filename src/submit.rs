@@ -261,6 +261,11 @@ pub fn authors(message: &[u8]) -> Authors {
     out
 }
 
+/// The largest header taken from outside. Every step of delivery parses the
+/// header again, so tens of megabytes of it cost seconds and most of a
+/// gigabyte of memory.
+pub(crate) const MAX_HEADER: usize = 1024 * 1024;
+
 /// Where a message's header ends: after its first empty line (CRLF or bare
 /// LF), or the whole message when there is none.
 pub(crate) fn header_end(m: &[u8]) -> usize {
