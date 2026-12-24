@@ -106,7 +106,7 @@
 [web]
 # listen = ["0.0.0.0:8080"]
 # tls = false                     # serve the console over HTTPS with [tls]
-# public_url = "https://mail.example.com:8080"   # shown in the startup banner
+# public_url = "https://mail.example.com:8080"   # shown in the startup banner; set it if a proxy changes Host, or WebDAV may refuse COPY and MOVE (502)
 # session_hours = 12
 # trusted_proxies = ["127.0.0.1"] # honor X-Forwarded-For from these
 # metrics = true                  # Prometheus at /metrics

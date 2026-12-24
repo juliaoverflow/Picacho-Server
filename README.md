@@ -562,7 +562,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/jmap/filenode_share.rs`, `src/jmap/filenode_write.rs`, `src/dav/replace.rs` | FileNode rights and `shareWith`; direct HTTP writes; replacing a file only while it's the one known |
 | `src/jmap/unified_diff.rs` | applying a unified diff, for PATCH |
 | `src/dav/file_share.rs`, `src/dav/file_groups.rs`, `src/dav/symlink.rs` | folders shared with people here; and with groups; symbolic links |
-| `src/dav/copy_across.rs` | WebDAV COPY and MOVE between two people's files |
+| `src/dav/copy_across.rs`, `src/dav/destination.rs` | WebDAV COPY and MOVE between two people's files; whether a Destination is on another server |
 | `src/dav/links.rs`, `src/dav/link_password.rs`, `src/dav/link_folder.rs`, `src/dav/ocs.rs` | public file links; their passwords; links to folders; the Nextcloud share API |
 | `src/jmap/shared_mailbox.rs`, `src/submission_reports.rs` | Mailbox/set in shared accounts; bounces and read receipts linked to sent mail |
 | `src/jmap/ws.rs`, `src/websocket.rs` | JMAP over WebSocket; WebSocket handshake, frames and compression |
