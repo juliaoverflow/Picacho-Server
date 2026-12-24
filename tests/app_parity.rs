@@ -2,7 +2,7 @@
 //! in the form the app sends it (its docs/SYNCHRONIZATION.md): Sieve's
 //! ihave, editheader, duplicate and annotations; OBJECTID+, SETQUOTA and
 //! Memos; the JMAP session's owners, REST calls and logs; PACC; and
-//! calendars shared by invitation and kept in order.
+//! calendars shared by invitation (over JMAP too) and kept in order.
 use picacho_server::config::Config;
 use picacho_server::server::{spawn_listener, Proto};
 use picacho_server::state::{AppState, State};
@@ -643,6 +643,234 @@ async fn accepted_calendars_are_reached_over_jmap() {
 
     assert_eq!(s.dav(BOB, "DELETE", CAL, &[], "").await.0, 204);
     assert_eq!(jmap(&s, BOB, calls, &cals).await["methodResponses"][0][1]["type"], "accountNotFound");
+}
+
+const INVITES: &str = "https://pinal.tech/jmap/share-invitations";
+const USING: [&str; 4] = [INVITES, "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:tasks"];
+
+/// One method on the sign-in's own account.
+async fn one(s: &Srv, user: &str, method: &str, mut args: Value) -> Value {
+    args["accountId"] = json!(format!("a{}", s.id(user).await));
+    jmap(s, user, json!([[method, args, "0"]]), &USING).await["methodResponses"][0][1].take()
+}
+
+async fn invite_bob(s: &Srv, access: &'static str) {
+    assert_eq!(s.dav(AMY, "POST", CAL, &[SHARING], &share_body("mailto:bob@example.test", access)).await.0, 204);
+}
+
+async fn all(s: &Srv, user: &str, kind: &str) -> Vec<Value> {
+    one(s, user, &format!("{kind}/get"), json!({"ids": null})).await["list"].as_array().unwrap().clone()
+}
+
+/// Asked, answered and told of it, all over JMAP.
+#[tokio::test]
+async fn invitations_are_answered_over_jmap() {
+    let s = server().await;
+    let mut st = (*s.state.settings()).clone();
+    st.dav.ask_before_sharing = true;
+    s.state.save_settings(st.clone()).await.unwrap();
+    let (amy, pb) = (format!("a{}", s.id(AMY).await), format!("P{}", s.id(BOB).await));
+    let v = session(&s, BOB).await;
+    let bob = v["primaryAccounts"][INVITES].as_str().unwrap().to_string();
+    assert!(v["capabilities"][INVITES].is_object() && v["accounts"][&bob]["accountCapabilities"][INVITES]["maxCommentLength"] == 1000, "{v}");
+    // Only for apps that ask for it, and in one's own account.
+    let r = jmap(&s, BOB, json!([["ShareInvitation/get", {"accountId": bob, "ids": null}, "0"]]), &USING[1..]).await;
+    assert_eq!(r["methodResponses"][0][1]["type"], "unknownMethod");
+    let r = jmap(&s, BOB, json!([["ShareInvitation/get", {"accountId": amy, "ids": null}, "0"]]), &USING).await;
+    assert_eq!(r["methodResponses"][0][1]["type"], "accountNotFound");
+
+    let (bobs, amys) = (one(&s, BOB, "ShareInvitation/get", json!({"ids": []})).await["state"].take(), one(&s, AMY, "ShareInvitationAnswer/get", json!({"ids": []})).await["state"].take());
+    let cal = one(&s, AMY, "Calendar/get", json!({"ids": null})).await["list"][0]["id"].as_str().unwrap().to_string();
+    one(&s, AMY, "Calendar/set", json!({"update": {&cal: {"shareWith": {&pb: {"mayReadItems": true, "mayWriteAll": true}}}}})).await;
+    let r = one(&s, BOB, "ShareInvitation/changes", json!({"sinceState": bobs})).await;
+    let id = r["created"][0].as_str().unwrap().to_string();
+    assert!(r["created"].as_array().unwrap().len() == 1 && r["updated"] == json!([]) && r["destroyed"] == json!([]), "{r}");
+    assert_eq!(one(&s, BOB, "ShareInvitation/query", json!({"calculateTotal": true})).await["ids"], json!([id]));
+    // Pushed to whoever listens, from where they left off.
+    let events = s.http.get(format!("{}/jmap/eventsource?types=ShareInvitation&closeafter=state&ping=0", s.base)).header("last-event-id", bobs.as_str().unwrap()).basic_auth(BOB, Some(PASSWORD)).send().await.unwrap().text().await.unwrap();
+    assert!(events.contains("StateChange") && events.contains("\"ShareInvitation\":"), "{events}");
+    let i = all(&s, BOB, "ShareInvitation").await.remove(0);
+    assert!(i["id"] == json!(id) && i["owner"] == json!({"name": "Amy", "email": AMY, "principalId": format!("P{}", &amy[1..])}) && i["comment"].is_null(), "{i}");
+    assert!(i["objectType"] == "Calendar" && i["objectAccountId"] == json!(amy) && i["objectId"] == json!(cal) && i["rights"]["mayWriteAll"] == true && i["rights"]["mayShare"] == false, "{i}");
+    // No right has changed, so the standard type says nothing.
+    assert_eq!(all(&s, BOB, "ShareNotification").await, Vec::<Value>::new());
+    assert!(session(&s, BOB).await["accounts"].get(&amy).is_none());
+
+    // Nobody else's to see or answer.
+    let yes = json!({"accept": true, "comment": " Yes <please> "});
+    for who in [AMY, "root@example.test"] {
+        assert_eq!(one(&s, who, "ShareInvitation/get", json!({"ids": [id]})).await["notFound"], json!([id]));
+        assert_eq!(one(&s, who, "ShareInvitation/respond", json!({"responses": {&id: yes}})).await["notResponded"][&id]["type"], "notFound");
+        assert_eq!(one(&s, who, "ShareInvitation/set", json!({"destroy": [id]})).await["notDestroyed"][&id]["type"], "notFound");
+    }
+    let r = one(&s, BOB, "ShareInvitation/set", json!({"create": {"n": {}}, "update": {&id: {"accept": true}}})).await;
+    assert!(r["notCreated"]["n"]["type"] == "forbidden" && r["notUpdated"][&id]["type"] == "forbidden", "{r}");
+    let r = one(&s, BOB, "ShareInvitation/respond", json!({"responses": {&id: {"accept": "yes"}, "I0": yes, "x": yes}})).await;
+    assert!(r["responded"] == json!({}) && r["notResponded"][&id]["type"] == "invalidProperties" && r["notResponded"]["I0"]["type"] == "notFound" && r["notResponded"]["x"]["type"] == "notFound", "{r}");
+
+    let before = one(&s, BOB, "ShareInvitation/get", json!({"ids": []})).await["state"].take();
+    let r = one(&s, BOB, "ShareInvitation/respond", json!({"responses": {&id: yes}})).await;
+    assert_eq!(r["responded"][&id], json!({"objectAccountId": amy, "objectId": cal}), "{r}");
+    assert!(r["oldState"] == before && r["newState"] != before, "{r}");
+    assert!(session(&s, BOB).await["accounts"].get(&amy).is_some() && invitations(&s).await.is_empty());
+    assert_eq!(all(&s, BOB, "ShareNotification").await[0]["newRights"]["mayWriteAll"], true);
+    assert_eq!(one(&s, BOB, "ShareInvitation/changes", json!({"sinceState": before})).await["destroyed"], json!([id]));
+    // It came and went since the first look.
+    let r = one(&s, BOB, "ShareInvitation/changes", json!({"sinceState": bobs})).await;
+    assert!(r["created"] == json!([]) && r["destroyed"] == json!([]), "{r}");
+    assert_eq!(one(&s, BOB, "ShareInvitation/respond", json!({"responses": {&id: yes}})).await["notResponded"][&id]["type"], "notFound");
+
+    // Amy hears, over both protocols.
+    let r = one(&s, AMY, "ShareInvitationAnswer/changes", json!({"sinceState": amys})).await;
+    let a = all(&s, AMY, "ShareInvitationAnswer").await.remove(0);
+    assert!(r["created"] == json!([a["id"]]) && a["accepted"] == true && a["comment"] == "Yes <please>" && a["objectId"] == json!(cal), "{r} {a}");
+    assert_eq!(a["answeredBy"], json!({"name": "Bob", "email": BOB, "principalId": pb}));
+    assert_eq!(answers(&s).await.len(), 1);
+    assert!(all(&s, BOB, "ShareInvitationAnswer").await.is_empty());
+    assert_eq!(one(&s, BOB, "ShareInvitationAnswer/set", json!({"destroy": [a["id"]]})).await["notDestroyed"][a["id"].as_str().unwrap()]["type"], "notFound");
+    assert_eq!(one(&s, AMY, "ShareInvitationAnswer/respond", json!({"responses": {}})).await["type"], "unknownMethod");
+    assert_eq!(one(&s, AMY, "ShareInvitationAnswer/set", json!({"destroy": [a["id"]]})).await["destroyed"], json!([a["id"]]));
+    assert!(answers(&s).await.is_empty());
+
+    // Off with sharing.
+    st.dav.sharing = false;
+    s.state.save_settings(st).await.unwrap();
+    assert!(session(&s, BOB).await["capabilities"].get(INVITES).is_none());
+    assert_eq!(one(&s, BOB, "ShareInvitation/get", json!({"ids": null})).await["type"], "accountNotSupportedByMethod");
+}
+
+#[tokio::test]
+async fn jmap_follows_invitations_as_they_change() {
+    let s = server().await;
+    s.props(BOB, "/dav/calendars/bob@example.test/", "0", "<d:resourcetype/>").await;
+    s.props(AMY, CAL, "0", "<d:invite/>").await;
+    let since = |user: &'static str, kind: &'static str, state: Value| {
+        let s = &s;
+        async move {
+            let r = one(s, user, &format!("{kind}/changes"), json!({"sinceState": state})).await;
+            let n = |k: &str| r[k].as_array().unwrap_or_else(|| panic!("{r}")).len();
+            ((n("created"), n("updated"), n("destroyed")), r["newState"].clone())
+        }
+    };
+    let start = one(&s, BOB, "ShareInvitation/get", json!({"ids": null})).await["state"].take();
+    invite_bob(&s, "read").await;
+    let id = all(&s, BOB, "ShareInvitation").await[0]["id"].as_str().unwrap().to_string();
+    let (n, state) = since(BOB, "ShareInvitation", start).await;
+    assert_eq!(n, (1, 0, 0));
+    // More offered, then the calendar renamed.
+    invite_bob(&s, "read-write").await;
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(n, (0, 1, 0));
+    let name = "<d:propertyupdate xmlns:d=\"DAV:\"><d:set><d:prop><d:displayname>Plans</d:displayname></d:prop></d:set></d:propertyupdate>";
+    assert_eq!(s.dav(AMY, "PROPPATCH", CAL, &[], name).await.0, 207);
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(n, (0, 1, 0));
+    let i = all(&s, BOB, "ShareInvitation").await.remove(0);
+    assert!(i["name"] == "Plans" && i["rights"]["mayWriteAll"] == true, "{i}");
+    // Declined: Amy hears; asked again it comes back.
+    let r = one(&s, BOB, "ShareInvitation/respond", json!({"responses": {&id: {"accept": false, "comment": "Not now"}}})).await;
+    assert!(r["responded"].get(&id).is_some_and(Value::is_null), "{r}");
+    let a = all(&s, AMY, "ShareInvitationAnswer").await.remove(0);
+    assert!(a["accepted"] == false && a["comment"] == "Not now", "{a}");
+    assert!(s.props(AMY, CAL, "0", "<d:invite/>").await.contains("invite-declined"));
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(n, (0, 0, 1));
+    invite_bob(&s, "read").await;
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(n, (1, 0, 0));
+    // Withdrawn; removed unanswered, which Amy doesn't hear of; given it by ACL.
+    invite_bob(&s, "no-access").await;
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(n, (0, 0, 1));
+    let heard = one(&s, AMY, "ShareInvitationAnswer/get", json!({"ids": []})).await["state"].take();
+    invite_bob(&s, "read").await;
+    let i = all(&s, BOB, "ShareInvitation").await.remove(0);
+    assert_eq!(one(&s, BOB, "ShareInvitation/set", json!({"destroy": [i["id"]]})).await["destroyed"], json!([i["id"]]));
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert!(n == (0, 0, 0) && since(AMY, "ShareInvitationAnswer", heard).await.0 == (0, 0, 0));
+    invite_bob(&s, "read").await;
+    let (_, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(s.dav(AMY, "ACL", CAL, &[], &acl(BOB, READ)).await.0, 200);
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(n, (0, 0, 1));
+
+    // Gone with what it was to, or with the one who asked.
+    let work = "/dav/calendars/amy@example.test/work/";
+    assert_eq!(s.dav(AMY, "MKCALENDAR", work, &[], "").await.0, 201);
+    assert_eq!(s.dav(AMY, "MKCALENDAR", "/dav/calendars/amy@example.test/more/", &[], "").await.0, 201);
+    for c in ["work", "more"] {
+        assert_eq!(s.dav(AMY, "POST", &format!("/dav/calendars/amy@example.test/{c}/"), &[SHARING], &share_body("mailto:bob@example.test", "read")).await.0, 204);
+    }
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(n, (2, 0, 0));
+    let r = one(&s, BOB, "ShareInvitation/query", json!({"limit": 1, "position": -1, "sort": [{"property": "created"}]})).await;
+    assert!(r["ids"].as_array().unwrap().len() == 1 && r["position"] == 1, "{r}");
+    assert_eq!(one(&s, BOB, "ShareInvitation/query", json!({"filter": {"objectType": "Calendar"}})).await["type"], "unsupportedFilter");
+    assert_eq!(s.dav(AMY, "DELETE", work, &[], "").await.0, 204);
+    let (n, state) = since(BOB, "ShareInvitation", state).await;
+    assert_eq!(n, (0, 0, 1));
+    s.state.db.delete_account(s.id(AMY).await).await.unwrap();
+    let (n, _) = since(BOB, "ShareInvitation", state).await;
+    assert!(n == (0, 0, 1) && all(&s, BOB, "ShareInvitation").await.is_empty());
+    for bad in ["x", "-1", "99999999"] {
+        assert_eq!(one(&s, BOB, "ShareInvitation/changes", json!({"sinceState": bad})).await["type"], "cannotCalculateChanges", "{bad}");
+    }
+}
+
+/// An app is shown, and may answer, what its scopes reach.
+#[tokio::test]
+async fn invitations_over_jmap_keep_to_an_apps_scopes() {
+    let s = server().await;
+    s.props(BOB, "/dav/calendars/bob@example.test/", "0", "<d:resourcetype/>").await;
+    s.props(AMY, CAL, "0", "<d:invite/>").await;
+    invite_bob(&s, "read").await;
+    assert_eq!(s.dav(AMY, "POST", "/dav/addressbooks/amy@example.test/contacts/", &[SHARING], &share_body("mailto:bob@example.test", "read")).await.0, 204);
+    let list = all(&s, BOB, "ShareInvitation").await;
+    let id = |t: &str| list.iter().find(|i| i["objectType"] == t).unwrap()["id"].as_str().unwrap().to_string();
+    let (cal, book) = (id("Calendar"), id("AddressBook"));
+    assert!(list.len() == 2 && list.iter().any(|i| i["rights"]["mayRead"] == true && i["rights"]["mayWrite"] == false), "{list:?}");
+
+    let bob = s.id(BOB).await;
+    let ask = |scopes: &'static str, method: &'static str, mut args: Value| {
+        let s = &s;
+        async move {
+            let (token, hash, prefix) = picacho_server::auth::generate_token();
+            s.state.db.create_token(bob, "app", &hash, &prefix, scopes, None).await.unwrap();
+            args["accountId"] = json!(format!("a{bob}"));
+            let call = |url: String| s.http.get(format!("{}{url}", s.base)).bearer_auth(&token).send();
+            let offered = call("/.well-known/jmap".into()).await.unwrap().json::<Value>().await.unwrap()["capabilities"].get(INVITES).is_some();
+            let body = json!({"using": ["urn:ietf:params:jmap:core", INVITES], "methodCalls": [[method, args, "0"]]});
+            let r: Value = s.http.post(format!("{}/jmap/api", s.base)).bearer_auth(&token).json(&body).send().await.unwrap().json().await.unwrap();
+            (offered, r["methodResponses"][0][1].clone())
+        }
+    };
+    let every = || json!({"ids": null});
+    let yes = json!({"responses": {&cal: {"accept": true}, &book: {"accept": true}}});
+    // As the identity provider's tokens come: mail, and what else they name.
+    let (offered, r) = ask("@external,jmap", "ShareInvitation/get", every()).await;
+    assert!(!offered && r["type"] == "accountNotSupportedByMethod", "{r}");
+    let (offered, r) = ask("@external,jmap,carddav", "ShareInvitation/get", every()).await;
+    assert!(offered && r["list"].as_array().unwrap().len() == 1 && r["list"][0]["id"] == json!(book), "{r}");
+    let r = ask("@external,jmap,carddav", "ShareInvitation/get", json!({"ids": [cal]})).await.1;
+    assert_eq!(r["notFound"], json!([cal]));
+    let r = ask("@external,jmap,caldav:read", "ShareInvitation/respond", yes.clone()).await.1;
+    assert!(r["notResponded"][&cal]["type"] == "forbidden" && r["notResponded"][&book]["type"] == "notFound", "{r}");
+    let r = ask("@external,jmap,caldav:read", "ShareInvitation/set", json!({"destroy": [cal]})).await.1;
+    assert_eq!(r["notDestroyed"][&cal]["type"], "forbidden");
+    for (method, args) in [("ShareInvitation/respond", yes.clone()), ("ShareInvitation/set", json!({"destroy": [cal]}))] {
+        assert_eq!(ask("jmap:read", method, args).await.1["type"], "forbidden", "{method}");
+    }
+    assert_eq!(all(&s, BOB, "ShareInvitation").await.len(), 2);
+    let r = ask("@external,jmap,carddav", "ShareInvitation/respond", yes).await.1;
+    assert!(r["responded"][&book]["objectId"].as_str().unwrap().starts_with('b') && r["notResponded"][&cal]["type"] == "notFound", "{r}");
+    assert_eq!(all(&s, AMY, "ShareInvitationAnswer").await[0]["objectType"], "AddressBook");
+
+    // A zero-access owner's calendars aren't on JMAP for anyone else.
+    let zero = |id: i64| sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, $2, 'private', 0)").bind(id).bind(picacho_server::za::b64(&[7u8; 32])).execute(&s.state.db.pool);
+    zero(s.id(AMY).await).await.unwrap();
+    assert!(all(&s, BOB, "ShareInvitation").await.is_empty());
+    let r = one(&s, BOB, "ShareInvitation/respond", json!({"responses": {&cal: {"accept": true}}})).await;
+    assert_eq!(r["notResponded"][&cal]["type"], "notFound");
 }
 
 #[tokio::test]

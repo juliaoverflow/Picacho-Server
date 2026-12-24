@@ -419,6 +419,26 @@ async fn objects_in_several_calendars_open_in_the_shared_one() {
     }
 }
 
+/// What an app leaves out of a card is kept beside it (src/dav/card_parts.rs)
+/// for other accounts only, though in Open mode the server could read it.
+#[tokio::test]
+async fn nothing_is_kept_beside_a_zero_access_card() {
+    use sqlx::Row;
+    let _one = SERIAL.lock().await;
+    let s = server().await;
+    let bob = s.person(BOB, 40, true).await;
+    let (_, book) = s.collection(&bob, "addressbook", "Friends", 52).await;
+    let at = format!("{book}ana.vcf");
+    let card = |more: &str| format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ana\r\nFN:Ana Ek\r\nN:Ek;Ana;;;\r\nADR:;;5 Storgatan;Lund;;;\r\n{more}END:VCARD\r\n");
+    let left = card("");
+    for (card, status) in [(card("X-JSCONTACT-ADR:;;;Lund;;;;;;;5;Storgatan\r\n"), 201), (left.clone(), 204)] {
+        assert_eq!(s.dav(&bob, "PUT", &at, &[("content-type", "text/vcard")], &card).await.0, status);
+        assert_eq!(s.dav(&bob, "GET", &at, &[], "").await, (200, card));
+    }
+    let props: Vec<String> = sqlx::query("SELECT props FROM dav_nodes WHERE collection = 0").fetch_all(&s.state.db.pool).await.unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(props, ["{}"]);
+}
+
 /// Attachments go when no event links to them. Someone who can't read all
 /// the owner's calendars doesn't settle that.
 #[tokio::test]
@@ -468,4 +488,45 @@ async fn sent_mail_says_what_this_server_saw_of_it() {
         assert_eq!(s.rest(&bob, "GET", &format!("/v1/mail/za/submissions/{bad}"), Value::Null).await.0, 404);
     }
     assert_eq!((s.count("submission_refs").await, s.count("submission_reports").await), (0, 0));
+}
+
+/// WebDAV between two people's files: a zero-access account may take what's
+/// shared with it, sealed on the way, and its own files go to no one.
+#[tokio::test]
+async fn zero_access_files_arent_copied_to_others() {
+    let _one = SERIAL.lock().await;
+    let s = server().await;
+    let mut set = (*s.state.settings()).clone();
+    set.dav.file_sharing = true;
+    s.state.save_settings(set).await.unwrap();
+    let bob = s.person(BOB, 40, true).await;
+    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap().id;
+    let c = s.state.db.create_account("cal@example.test", d, &picacho_server::auth::hash_password("Correct-Horse-9").unwrap(), "Cal", "user", 0).await.unwrap();
+    // The keys kept in memory go by account id, which other tests here use too.
+    za::revoke(&s.state, c);
+    let cal = async |method: &str, path: &str, body: &str| {
+        let r = reqwest::Client::new().request(method.parse().unwrap(), format!("{}/dav/files/cal@example.test/{path}", s.base)).basic_auth("cal@example.test", Some("Correct-Horse-9")).body(body.to_string()).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let own = |p: &str| format!("/dav/files/{BOB}/{p}");
+    let theirs = |p: &str| format!("/dav/files/cal@example.test/{p}");
+    assert_eq!(s.propfind(&bob, &own(""), "0", "<D:displayname/>").await.0, 207);
+    assert_eq!(cal("MKCOL", "ours", "").await.0, 201);
+    assert_eq!(cal("PUT", "ours/a.txt", "from Cal").await.0, 201);
+    let acl = format!("<D:acl xmlns:D=\"DAV:\"><D:ace><D:principal><D:href>/dav/principals/{BOB}/</D:href></D:principal><D:grant><D:privilege><D:read/></D:privilege><D:privilege><D:write/></D:privilege></D:grant></D:ace></D:acl>");
+    assert_eq!(cal("ACL", "ours", &acl).await.0, 200);
+
+    assert_eq!(s.dav(&bob, "COPY", &theirs("ours"), &[("destination", &own("got"))], "").await.0, 201);
+    assert_eq!(s.dav(&bob, "GET", &own("got/a.txt"), &[], "").await, (200, "from Cal".into()));
+    let p = s.state.db.dav_principal(BOB).await.unwrap().unwrap();
+    let blob = s.state.db.dav_node(p.id, "files/got/a.txt").await.unwrap().unwrap().blob;
+    let raw = s.state.blobs.open_bytes(s.state.dav.files.get_raw(&blob).await.unwrap()).unwrap();
+    assert!(za::is_sealed_dav(&raw));
+
+    assert_eq!(s.dav(&bob, "PUT", &own("mine.txt"), &[], "Bob's").await.0, 201);
+    for method in ["COPY", "MOVE"] {
+        assert_eq!(s.dav(&bob, method, &own("mine.txt"), &[("destination", &theirs("ours/mine.txt"))], "").await.0, 403, "{method}");
+    }
+    assert_eq!(cal("GET", "ours/mine.txt", "").await.0, 404);
+    assert_eq!(s.dav(&bob, "GET", &own("mine.txt"), &[], "").await, (200, "Bob's".into()));
 }

@@ -169,6 +169,15 @@ pub async fn published_metadata(issuer: &str) -> Result<bytes::Bytes, String> {
     r
 }
 
+/// The provider's discovery document as it is now.
+pub async fn current_metadata(issuer: &str) -> Result<Value, String> {
+    let issuer = issuer.trim().trim_end_matches('/');
+    if !allowed_url(issuer) {
+        return Err("The issuer must be an https:// URL.".into());
+    }
+    serde_json::from_slice(&fetch_metadata(issuer).await?).map_err(|e| e.to_string())
+}
+
 async fn fetch_metadata(issuer: &str) -> Result<bytes::Bytes, String> {
     let url = format!("{issuer}/.well-known/openid-configuration");
     let mut r = http()
@@ -497,7 +506,7 @@ pub async fn resolve_account(state: &State, cfg: &OidcSettings, id: &Identity) -
     if !groups_allowed(cfg, &id.groups) {
         // Record the groups first, so mail apps and tokens stop working too.
         if let (Some(a), true) = (&account, id.groups_present) {
-            crate::directory::sync(state, a.id, "oidc", Some(&id.groups), &Default::default()).await;
+            crate::directory::sync(state, a.id, "oidc", Some(&id.groups), &Default::default(), now()).await;
         }
         return Err("You aren't in a group that may use this server.".into());
     }
@@ -564,7 +573,7 @@ pub async fn resolve_account(state: &State, cfg: &OidcSettings, id: &Identity) -
         }
     }
     let groups = id.groups_present.then_some(id.groups.as_slice());
-    crate::directory::sync(state, a.id, "oidc", groups, &id.details).await;
+    crate::directory::sync(state, a.id, "oidc", groups, &id.details, now()).await;
     // Without a groups claim nothing is known about membership: aliases stay.
     if mapped && id.groups_present {
         sync_group_aliases(state, &a, &addrs).await;

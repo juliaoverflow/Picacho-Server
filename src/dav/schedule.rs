@@ -82,8 +82,10 @@ pub(super) async fn attending_addrs<'a>(state: &crate::state::State, p: &super::
 /// events they attend), merged: for outbox lookups and JMAP
 /// Principal/getAvailability alike. For a zero-access account, the busy
 /// periods its app published (src/za_collections.rs) count, and its
-/// calendars are read only while its keys are open (Open mode).
-pub(crate) async fn busy_of(state: &crate::state::State, principal: &super::Principal, rs: Utc, re: Utc) -> Result<Vec<(Utc, Utc, String)>> {
+/// calendars are read only while its keys are open (Open mode). Calendars
+/// shared with it count where it says so, as far as `asker` may know
+/// (personal.rs).
+pub(crate) async fn busy_of(state: &crate::state::State, principal: &super::Principal, asker: Option<i64>, rs: Utc, re: Utc) -> Result<Vec<(Utc, Utc, String)>> {
     let db = &state.db;
     let mut periods = vec![];
     let mut avail = vec![];
@@ -113,6 +115,9 @@ pub(crate) async fn busy_of(state: &crate::state::State, principal: &super::Prin
             }
             periods.extend(ical::busy(&obj, rs, re));
         }
+    }
+    if read_calendars {
+        periods.extend(super::personal::busy(state, principal, asker, rs, re).await?);
     }
     // RFC 7953 7.2.5: the calendars' VAVAILABILITYs and the inbox's.
     periods.extend(availability_busy(state, principal.id, rs, re, avail).await?);
@@ -245,7 +250,7 @@ pub async fn outbox_post(ctx: &Ctx, headers: &HeaderMap, body: &[u8]) -> Result<
         };
         match principal.filter(|p| p.active) {
             Some(p) => {
-                let busy = busy_of(&ctx.state, &p, rs, re).await?;
+                let busy = busy_of(&ctx.state, &p, Some(ctx.me().id), rs, re).await?;
                 w.text_el(CALDAV, "request-status", "2.0;Success");
                 let data = render(&reply(req, organizer, a, rs, re, &busy), out_type);
                 // The form in the element, as calendar-data in REPORTs says it (RFC 4791 9.6).

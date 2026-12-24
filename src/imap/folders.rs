@@ -21,14 +21,14 @@ pub(super) enum Place {
 }
 
 pub(super) struct Theirs {
-    owner: Account,
+    pub(super) owner: Account,
     /// The mailbox's stored name, in the owner's account.
-    name: String,
+    pub(super) name: String,
     view: SharedView,
     all: Vec<Mailbox>,
 }
 
-fn exists() -> Resp {
+pub(super) fn exists() -> Resp {
     Resp::No("[ALREADYEXISTS] Mailbox already exists.".into())
 }
 
@@ -36,7 +36,7 @@ fn may_not_create() -> Resp {
     Resp::No("[NOPERM] You may not create folders there.".into())
 }
 
-fn may_not_rename() -> Resp {
+pub(super) fn may_not_rename() -> Resp {
     Resp::No("[NOPERM] You may not rename that folder.".into())
 }
 
@@ -44,7 +44,7 @@ fn may_not_delete() -> Resp {
     Resp::No("[NOPERM] You may not delete that folder.".into())
 }
 
-fn parent(name: &str) -> Option<&str> {
+pub(super) fn parent(name: &str) -> Option<&str> {
     name.rsplit_once(DELIM).map(|(p, _)| p)
 }
 
@@ -162,13 +162,9 @@ impl Session {
         Ok(Some(Ok(m.clone())))
     }
 
-    /// RENAME of a mailbox in another account.
-    pub(super) async fn rename_theirs(&self, from: &Theirs, to: Place) -> anyhow::Result<Resp> {
+    /// RENAME of a mailbox inside another account.
+    pub(super) async fn rename_theirs(&self, from: &Theirs, to: &Theirs) -> anyhow::Result<Resp> {
         let Some(m) = from.seen() else { return Ok(may_not_rename()) };
-        let to = match to {
-            Place::Theirs(t) if t.owner.id == from.owner.id => t,
-            _ => return Ok(Resp::No("[CANNOT] Folders can't move to another account.".into())),
-        };
         if to.seen().is_some() {
             return Ok(exists());
         }
@@ -188,7 +184,7 @@ impl Session {
         };
         if let (true, Some(room), Some(parent)) = (moves, room, parent(&to.name)) {
             if room.name != parent {
-                if let Err(r) = self.create_in(&to, room, parent).await? {
+                if let Err(r) = self.create_in(to, room, parent).await? {
                     return Ok(r);
                 }
             }

@@ -12,17 +12,24 @@
 //! `share-reply-notification` among their own notifications (§4.6.2,
 //! §4.7.1); not of an invitation removed unanswered. Changes to a grant and
 //! its end are told over JMAP (ShareNotification).
+//!
+//! JMAP shows both too (src/jmap/invitations.rs), so whatever makes, changes
+//! or removes one is in the change log of the account it's for.
 use super::share::{self, Access};
 use super::*;
+use crate::db::WriteTx;
 use crate::xml::{Element, Writer};
 
 pub const NOTIFICATIONS: &str = "notifications";
 const CONTENT_TYPE: &str = "application/davsharing+xml";
 /// Listed at once, newest first.
 const MOST_LISTED: i64 = 500;
-const MAX_COMMENT: usize = 1000;
+pub(crate) const MAX_COMMENT: usize = 1000;
 /// How long owners keep answers they don't remove, as JMAP notifications.
 const KEEP_REPLIES: i64 = 30 * 86400;
+/// Their JMAP types, as the change log names them.
+pub(crate) const INVITATION: &str = "ShareInvitation";
+pub(crate) const ANSWER: &str = "ShareInvitationAnswer";
 
 /// Which notification: `<id>.xml` is an invitation, `r<id>.xml` an answer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,21 +48,21 @@ pub enum Note {
 /// What someone answered to an invitation, as the collection's owner sees it.
 #[derive(Debug, Clone)]
 pub struct Reply {
-    id: i64,
-    node: Node,
-    sharee: Principal,
-    accepted: bool,
-    comment: String,
-    created_at: i64,
+    pub id: i64,
+    pub node: Node,
+    pub sharee: Principal,
+    pub accepted: bool,
+    pub comment: String,
+    pub created_at: i64,
 }
 
 /// An invitation not answered yet, as its receiver sees it.
 #[derive(Debug, Clone)]
 pub struct Invite {
     pub id: i64,
-    node: Node,
-    access: Access,
-    comment: String,
+    pub node: Node,
+    pub access: Access,
+    pub comment: String,
     pub created_at: i64,
 }
 
@@ -87,23 +94,79 @@ impl Note {
     }
 }
 
+/// Log `op` for one of `principal`'s, where they have a mail account (JMAP
+/// needs one).
+async fn log(tx: &mut WriteTx<'_>, principal: i64, kind: &str, id: i64, op: &str) -> Result<()> {
+    let account: Option<i64> = sqlx::query("SELECT account_id FROM dav_principals WHERE id = $1").bind(principal).fetch_optional(&mut *tx.tx).await?.and_then(|r| r.try_get(0).ok().flatten());
+    match account {
+        Some(a) => crate::db::Db::log_change(tx, a, kind, id, op).await,
+        None => Ok(()),
+    }
+}
+
+/// Log the end of the invitations a statement removed (`id, grantee_id,
+/// declined, hidden`): of those still waiting, as JMAP shows no others.
+async fn log_ended(tx: &mut WriteTx<'_>, rows: Vec<sqlx::any::AnyRow>) -> Result<()> {
+    for r in rows {
+        if r.get::<i64, _>(2) == 0 && r.get::<i64, _>(3) == 0 {
+            log(tx, r.get(1), INVITATION, r.get(0), "d").await?;
+        }
+    }
+    Ok(())
+}
+
+/// Log the end of the answers a statement removed (`id, owner_id`).
+async fn log_dropped(tx: &mut WriteTx<'_>, rows: Vec<sqlx::any::AnyRow>) -> Result<()> {
+    for r in rows {
+        log(tx, r.get(1), ANSWER, r.get(0), "d").await?;
+    }
+    Ok(())
+}
+
+/// The invitations to a collection and the answers about it, before it goes.
+pub(super) async fn forget_node(tx: &mut WriteTx<'_>, node: i64) -> Result<()> {
+    let gone = sqlx::query("DELETE FROM dav_invites WHERE node_id = $1 RETURNING id, grantee_id, declined, hidden").bind(node).fetch_all(&mut *tx.tx).await?;
+    log_ended(tx, gone).await?;
+    let gone = sqlx::query("DELETE FROM dav_invite_replies WHERE node_id = $1 RETURNING id, owner_id").bind(node).fetch_all(&mut *tx.tx).await?;
+    log_dropped(tx, gone).await
+}
+
+/// Those by and to a principal, before it goes.
+pub(crate) async fn forget_principal(tx: &mut WriteTx<'_>, id: i64) -> Result<()> {
+    let gone = sqlx::query("DELETE FROM dav_invites WHERE grantee_id = $1 OR node_id IN (SELECT id FROM dav_nodes WHERE principal_id = $1) RETURNING id, grantee_id, declined, hidden")
+        .bind(id)
+        .fetch_all(&mut *tx.tx)
+        .await?;
+    log_ended(tx, gone).await?;
+    let gone = sqlx::query("DELETE FROM dav_invite_replies WHERE owner_id = $1 OR sharee_id = $1 RETURNING id, owner_id").bind(id).fetch_all(&mut *tx.tx).await?;
+    log_dropped(tx, gone).await
+}
+
 impl crate::db::Db {
+    /// Whether someone's invitation to a collection waits for an answer.
+    async fn dav_invite_open(tx: &mut WriteTx<'_>, node: i64, grantee: i64) -> Result<bool> {
+        let r = sqlx::query("SELECT 1 FROM dav_invites WHERE node_id = $1 AND grantee_id = $2 AND declined = 0 AND hidden = 0").bind(node).bind(grantee).fetch_optional(&mut *tx.tx).await?;
+        Ok(r.is_some())
+    }
     /// Invites `grantee`, or changes the invitation they have; one they
     /// declined is made again.
     async fn dav_invite(&self, node: i64, grantee: i64, access: Access, comment: &str) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query(
+        let mut tx = self.begin().await?;
+        let waiting = Self::dav_invite_open(&mut tx, node, grantee).await?;
+        let id = sqlx::query(
             "INSERT INTO dav_invites (node_id, grantee_id, access, declined, hidden, comment, created_at) VALUES ($1, $2, $3, 0, 0, $4, $5)
-             ON CONFLICT (node_id, grantee_id) DO UPDATE SET access = excluded.access, declined = 0, hidden = 0, comment = excluded.comment, created_at = excluded.created_at",
+             ON CONFLICT (node_id, grantee_id) DO UPDATE SET access = excluded.access, declined = 0, hidden = 0, comment = excluded.comment, created_at = excluded.created_at RETURNING id",
         )
         .bind(node)
         .bind(grantee)
         .bind(access.name())
         .bind(comment)
         .bind(now())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .fetch_one(&mut *tx.tx)
+        .await?
+        .get(0);
+        log(&mut tx, grantee, INVITATION, id, if waiting { "u" } else { "c" }).await?;
+        tx.commit().await
     }
     /// `dav_invite` for a grant made otherwise (`dav.ask_before_sharing`):
     /// someone asked the same already isn't asked again, or a client that
@@ -117,31 +180,41 @@ impl crate::db::Db {
     }
     /// Take back a collection's invitations not answered yet.
     pub(super) async fn dav_uninvite_all(&self, node: i64) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query("DELETE FROM dav_invites WHERE node_id = $1 AND declined = 0").bind(node).execute(&self.pool).await?;
-        Ok(())
+        let mut tx = self.begin().await?;
+        let gone = sqlx::query("DELETE FROM dav_invites WHERE node_id = $1 AND declined = 0 RETURNING id, grantee_id, declined, hidden").bind(node).fetch_all(&mut *tx.tx).await?;
+        log_ended(&mut tx, gone).await?;
+        tx.commit().await
     }
     /// Keep an answer for the owner, in place of that person's last one to
     /// the same collection.
     async fn dav_add_reply(&self, n: &Node, sharee: i64, accepted: bool, comment: &str) -> Result<()> {
         let now = now();
         let mut tx = self.begin().await?;
-        sqlx::query("DELETE FROM dav_invite_replies WHERE created_at < $1 OR (node_id = $2 AND sharee_id = $3)").bind(now - KEEP_REPLIES).bind(n.id).bind(sharee).execute(&mut *tx.tx).await?;
-        sqlx::query("INSERT INTO dav_invite_replies (owner_id, node_id, sharee_id, accepted, comment, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
+        let gone = sqlx::query("DELETE FROM dav_invite_replies WHERE created_at < $1 OR (node_id = $2 AND sharee_id = $3) RETURNING id, owner_id")
+            .bind(now - KEEP_REPLIES)
+            .bind(n.id)
+            .bind(sharee)
+            .fetch_all(&mut *tx.tx)
+            .await?;
+        log_dropped(&mut tx, gone).await?;
+        let id = sqlx::query("INSERT INTO dav_invite_replies (owner_id, node_id, sharee_id, accepted, comment, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id")
             .bind(n.principal_id)
             .bind(n.id)
             .bind(sharee)
             .bind(accepted as i64)
             .bind(comment)
             .bind(now)
-            .execute(&mut *tx.tx)
-            .await?;
+            .fetch_one(&mut *tx.tx)
+            .await?
+            .get(0);
+        log(&mut tx, n.principal_id, ANSWER, id, "c").await?;
         tx.commit().await
     }
-    async fn dav_drop_reply(&self, owner: i64, id: i64) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query("DELETE FROM dav_invite_replies WHERE id = $1 AND owner_id = $2").bind(id).bind(owner).execute(&self.pool).await?;
-        Ok(())
+    pub(crate) async fn dav_drop_reply(&self, owner: i64, id: i64) -> Result<()> {
+        let mut tx = self.begin().await?;
+        let gone = sqlx::query("DELETE FROM dav_invite_replies WHERE id = $1 AND owner_id = $2 RETURNING id, owner_id").bind(id).bind(owner).fetch_all(&mut *tx.tx).await?;
+        log_dropped(&mut tx, gone).await?;
+        tx.commit().await
     }
     /// The answers `owner` hasn't removed, newest first.
     async fn dav_replies_to(&self, owner: i64) -> Result<Vec<Reply>> {
@@ -154,35 +227,83 @@ impl crate::db::Db {
         .await?;
         let mut out = vec![];
         for r in rows {
-            let (Some(node), Some(sharee)) = (self.dav_node_by_any_id(r.get(1)).await?, self.dav_principal_by_id(r.get(2)).await?) else { continue };
-            out.push(Reply { id: r.get(0), node, sharee, accepted: r.get::<i64, _>(3) != 0, comment: r.get(4), created_at: r.get(5) });
+            out.extend(self.dav_reply_from(&r).await?);
         }
         Ok(out)
     }
+    async fn dav_reply_from(&self, r: &sqlx::any::AnyRow) -> Result<Option<Reply>> {
+        let (Some(node), Some(sharee)) = (self.dav_node_by_any_id(r.get(1)).await?, self.dav_principal_by_id(r.get(2)).await?) else { return Ok(None) };
+        Ok(Some(Reply { id: r.get(0), node, sharee, accepted: r.get::<i64, _>(3) != 0, comment: r.get(4), created_at: r.get(5) }))
+    }
+    /// One of `owner`'s answers.
+    pub(crate) async fn dav_reply(&self, owner: i64, id: i64) -> Result<Option<Reply>> {
+        let r = sqlx::query("SELECT id, node_id, sharee_id, accepted, comment, created_at FROM dav_invite_replies WHERE owner_id = $1 AND id = $2 AND created_at >= $3")
+            .bind(owner)
+            .bind(id)
+            .bind(now() - KEEP_REPLIES)
+            .fetch_optional(&self.pool)
+            .await?;
+        match r {
+            Some(r) => self.dav_reply_from(&r).await,
+            None => Ok(None),
+        }
+    }
+    /// The answers `owner` hasn't removed, newest first: (id, the
+    /// collection's kind, when).
+    pub(crate) async fn dav_reply_ids(&self, owner: i64) -> Result<Vec<(i64, String, i64)>> {
+        let rows = sqlx::query("SELECT r.id, n.kind, r.created_at FROM dav_invite_replies r JOIN dav_nodes n ON n.id = r.node_id WHERE r.owner_id = $1 AND r.created_at >= $2 ORDER BY r.created_at DESC, r.id DESC")
+            .bind(owner)
+            .bind(now() - KEEP_REPLIES)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+    }
     pub(super) async fn dav_uninvite(&self, node: i64, grantee: i64) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query("DELETE FROM dav_invites WHERE node_id = $1 AND grantee_id = $2").bind(node).bind(grantee).execute(&self.pool).await?;
-        Ok(())
+        let mut tx = self.begin().await?;
+        let gone = sqlx::query("DELETE FROM dav_invites WHERE node_id = $1 AND grantee_id = $2 RETURNING id, grantee_id, declined, hidden").bind(node).bind(grantee).fetch_all(&mut *tx.tx).await?;
+        log_ended(&mut tx, gone).await?;
+        tx.commit().await
     }
     async fn dav_invite_declined(&self, node: i64, grantee: i64, access: Access) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query(
+        let mut tx = self.begin().await?;
+        let waiting = Self::dav_invite_open(&mut tx, node, grantee).await?;
+        let id = sqlx::query(
             "INSERT INTO dav_invites (node_id, grantee_id, access, declined, hidden, comment, created_at) VALUES ($1, $2, $3, 1, 0, '', $4)
-             ON CONFLICT (node_id, grantee_id) DO UPDATE SET declined = 1",
+             ON CONFLICT (node_id, grantee_id) DO UPDATE SET declined = 1 RETURNING id",
         )
         .bind(node)
         .bind(grantee)
         .bind(access.name())
         .bind(now())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .fetch_one(&mut *tx.tx)
+        .await?
+        .get(0);
+        if waiting {
+            log(&mut tx, grantee, INVITATION, id, "d").await?;
+        }
+        tx.commit().await
     }
     /// Removed unanswered: the owner isn't told (§4.7.2).
-    async fn dav_invite_hidden(&self, id: i64) -> Result<()> {
-        let _g = self.wl().await;
-        sqlx::query("UPDATE dav_invites SET hidden = 1 WHERE id = $1").bind(id).execute(&self.pool).await?;
-        Ok(())
+    pub(crate) async fn dav_invite_hidden(&self, id: i64) -> Result<()> {
+        let mut tx = self.begin().await?;
+        let hid = sqlx::query("UPDATE dav_invites SET hidden = 1 WHERE id = $1 AND declined = 0 AND hidden = 0 RETURNING grantee_id").bind(id).fetch_optional(&mut *tx.tx).await?;
+        if let Some(r) = hid {
+            log(&mut tx, r.get(0), INVITATION, id, "d").await?;
+        }
+        tx.commit().await
+    }
+    /// The collection's name is shown in its invitations and answers.
+    pub(super) async fn dav_invites_renamed(&self, node: i64) -> Result<()> {
+        let mut tx = self.begin().await?;
+        for (sql, kind) in [
+            ("SELECT id, grantee_id FROM dav_invites WHERE node_id = $1 AND declined = 0 AND hidden = 0", INVITATION),
+            ("SELECT id, owner_id FROM dav_invite_replies WHERE node_id = $1", ANSWER),
+        ] {
+            for r in sqlx::query(sql).bind(node).fetch_all(&mut *tx.tx).await? {
+                log(&mut tx, r.get(1), kind, r.get(0), "u").await?;
+            }
+        }
+        tx.commit().await
     }
     /// (grantee, access, declined) of a collection's invitations.
     async fn dav_invites_of(&self, node: i64) -> Result<Vec<(i64, Access, bool)>> {
@@ -198,10 +319,33 @@ impl crate::db::Db {
         .await?;
         let mut out = vec![];
         for r in rows {
-            let (Some(access), Some(node)) = (Access::parse(&r.get::<String, _>(2)), self.dav_node_by_any_id(r.get(1)).await?) else { continue };
-            out.push(Invite { id: r.get(0), node, access, comment: r.get(3), created_at: r.get(4) });
+            out.extend(self.dav_invite_from(&r).await?);
         }
         Ok(out)
+    }
+    async fn dav_invite_from(&self, r: &sqlx::any::AnyRow) -> Result<Option<Invite>> {
+        let (Some(access), Some(node)) = (Access::parse(&r.get::<String, _>(2)), self.dav_node_by_any_id(r.get(1)).await?) else { return Ok(None) };
+        Ok(Some(Invite { id: r.get(0), node, access, comment: r.get(3), created_at: r.get(4) }))
+    }
+    /// One of the invitations waiting for `grantee`'s answer.
+    pub(crate) async fn dav_invite_for(&self, grantee: i64, id: i64) -> Result<Option<Invite>> {
+        let r = sqlx::query("SELECT id, node_id, access, comment, created_at FROM dav_invites WHERE grantee_id = $1 AND id = $2 AND declined = 0 AND hidden = 0").bind(grantee).bind(id).fetch_optional(&self.pool).await?;
+        match r {
+            Some(r) => self.dav_invite_from(&r).await,
+            None => Ok(None),
+        }
+    }
+    /// The invitations waiting for `grantee`'s answer, newest first: (id,
+    /// the collection's kind, when, its owner's account).
+    pub(crate) async fn dav_invite_ids(&self, grantee: i64) -> Result<Vec<(i64, String, i64, Option<i64>)>> {
+        let rows = sqlx::query(
+            "SELECT i.id, n.kind, i.created_at, p.account_id FROM dav_invites i JOIN dav_nodes n ON n.id = i.node_id JOIN dav_principals p ON p.id = n.principal_id
+             WHERE i.grantee_id = $1 AND i.declined = 0 AND i.hidden = 0 AND p.active = 1 ORDER BY i.created_at DESC, i.id DESC",
+        )
+        .bind(grantee)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.try_get(3).ok().flatten())).collect())
     }
 }
 
@@ -531,13 +675,10 @@ async fn answer(ctx: &Ctx, i: &Invite, body: &[u8]) -> Result<Response> {
         Ok(d) if d.is(DAV, "invite-reply") => d,
         _ => return Ok(empty(StatusCode::BAD_REQUEST)),
     };
-    let db = &ctx.state.db;
     let me = &ctx.principal;
     match (doc.child(DAV, "invite-accepted").is_some(), doc.child(DAV, "invite-declined").is_some()) {
         (false, true) => {
-            db.dav_invite_declined(i.node.id, me.id, i.access).await?;
-            db.dav_add_reply(&i.node, me.id, false, &comment_in(&doc)).await?;
-            changed(&ctx.state, &i.node).await;
+            decline(&ctx.state, me, i, &comment_in(&doc)).await?;
             return Ok(empty(StatusCode::NO_CONTENT));
         }
         (true, false) => {}
@@ -549,15 +690,31 @@ async fn answer(ctx: &Ctx, i: &Invite, body: &[u8]) -> Result<Response> {
             return Ok(precondition(StatusCode::FORBIDDEN, ns, name));
         }
     }
-    let Some(owner) = db.dav_principal_by_id(i.node.principal_id).await?.filter(|p| p.active) else { return Ok(empty(StatusCode::NOT_FOUND)) };
-    let before = db.dav_grants(i.node.id).await?.into_iter().find(|(g, _)| *g == me.id).map(|x| x.1);
-    db.dav_set_grant(i.node.id, me.id, Some(i.access)).await?;
-    db.dav_add_reply(&i.node, me.id, true, &comment_in(&doc)).await?;
-    share::announce_share(&ctx.state, &owner, &owner, &i.node, me.id, before, Some(i.access)).await;
-    changed(&ctx.state, &i.node).await;
+    let Some(owner) = accept(&ctx.state, me, i, &comment_in(&doc)).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
     let mut r = empty(StatusCode::CREATED);
     r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&format!("{}{}", ctx.base, href_node(&owner.username, &i.node.path, true)))?);
     Ok(r)
+}
+
+/// `me` says no to `i`.
+pub(crate) async fn decline(state: &State, me: &Principal, i: &Invite, comment: &str) -> Result<()> {
+    state.db.dav_invite_declined(i.node.id, me.id, i.access).await?;
+    state.db.dav_add_reply(&i.node, me.id, false, comment).await?;
+    changed(state, &i.node).await;
+    Ok(())
+}
+
+/// `me` says yes to `i`, which makes it a grant. The owner, or `None` if
+/// they're no longer here.
+pub(crate) async fn accept(state: &State, me: &Principal, i: &Invite, comment: &str) -> Result<Option<Principal>> {
+    let db = &state.db;
+    let Some(owner) = db.dav_principal_by_id(i.node.principal_id).await?.filter(|p| p.active) else { return Ok(None) };
+    let before = db.dav_grants(i.node.id).await?.into_iter().find(|(g, _)| *g == me.id).map(|x| x.1);
+    db.dav_set_grant(i.node.id, me.id, Some(i.access)).await?;
+    db.dav_add_reply(&i.node, me.id, true, comment).await?;
+    share::announce_share(state, &owner, &owner, &i.node, me.id, before, Some(i.access)).await;
+    changed(state, &i.node).await;
+    Ok(Some(owner))
 }
 
 #[cfg(test)]

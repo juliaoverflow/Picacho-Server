@@ -39,6 +39,8 @@ pub struct AppState {
     pub tasks: tokio_util::task::TaskTracker,
     /// Wakes relay peers' long-polls when mail is held for them.
     pub peer_wake: dashmap::DashMap<String, Arc<Notify>>,
+    /// DMARC failures relay peers are asked about (src/reports/questions.rs).
+    pub(crate) dmarc_questions: crate::reports::questions::Questions,
     /// Pending ACME HTTP-01 challenges: token -> key authorization.
     pub acme_tokens: dashmap::DashMap<String, String>,
     /// WebDAV / CalDAV / CardDAV object stores.
@@ -49,6 +51,10 @@ pub struct AppState {
     pub scram_offer: parking_lot::Mutex<(i64, u8)>,
     /// The key of DPoP nonces, once read (src/dpop.rs).
     pub dpop_nonce_key: tokio::sync::OnceCell<ring::hmac::Key>,
+    /// Calendar, task and contact queries clients may follow (src/jmap/dav/remembered_queries.rs).
+    pub(crate) remembered_queries: crate::jmap::RememberedQueries,
+    /// Encrypts the JMAP states of tokens without mail, once its key is read (src/jmap/without_mail.rs).
+    pub(crate) jmap_state_cipher: tokio::sync::OnceCell<Arc<crate::jmap::StateCipher>>,
 }
 
 pub type State = Arc<AppState>;
@@ -101,11 +107,14 @@ impl AppState {
             shutdown: Default::default(),
             tasks: Default::default(),
             peer_wake: Default::default(),
+            dmarc_questions: Default::default(),
             acme_tokens: Default::default(),
             dav,
             za_kicked: Default::default(),
             scram_offer: Default::default(),
             dpop_nonce_key: Default::default(),
+            remembered_queries: Default::default(),
+            jmap_state_cipher: Default::default(),
         }))
     }
 

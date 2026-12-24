@@ -1,5 +1,6 @@
 //! SMTP server: inbound MX (port 25) and authenticated submission (587/465).
 pub mod delivery;
+pub mod expansion;
 
 use crate::db::Account;
 use crate::imap::proto::{Conn, ReadError};
@@ -426,7 +427,10 @@ impl Session {
                         None => return Ok(()),
                     },
                 };
-                let parsed = b64.decode(data.trim()).ok().and_then(|raw| crate::auth::parse_oauth_sasl(&mech, &raw));
+                let parsed = match b64.decode(data.trim()) {
+                    Ok(raw) => crate::resource::open_clients::credentials(&self.state, &mech, &raw).await,
+                    Err(_) => None,
+                };
                 let Some((u, t)) = parsed else {
                     self.reply(501, "5.5.2 Invalid OAuth response");
                     return Ok(());
@@ -438,7 +442,13 @@ impl Session {
                 return Ok(());
             }
         };
-        match crate::auth::login_service(&self.state, &user, &pass, self.peer, crate::auth::Service::Smtp).await.map(|x| x.0) {
+        let signed_in = crate::auth::login_service(&self.state, &user, &pass, self.peer, crate::auth::Service::Smtp).await.map(|x| x.0);
+        if let Some(why) = crate::resource::open_clients::failure(&self.state, &mech).filter(|_| signed_in.is_err()) {
+            if self.challenge(&why).await?.is_none() {
+                return Ok(());
+            }
+        }
+        match signed_in {
             Err(crate::auth::AuthError::PasswordDisabled) => {
                 self.reply(535, "5.7.8 Account passwords are turned off; use an app password or OAuth");
             }
@@ -947,6 +957,11 @@ impl Session {
                         return;
                     };
                     rdsn.orcpt = format!("{t};{}", crate::outbound::xtext_decode(a));
+                    // It's repeated in reports, a line of its own.
+                    if !crate::held::orcpt_ok(&rdsn.orcpt) {
+                        self.reply(501, "5.5.4 Invalid ORCPT");
+                        return;
+                    }
                 }
                 // RFC 7293: the mailbox must have had the same owner since then.
                 "RRVS" => {
@@ -1362,8 +1377,8 @@ impl Session {
         if !authed && settings.security.verify_inbound {
             if let Some(r) = self.state.resolver.as_ref() {
                 let seal = forwarded && !authed && settings.delivery.arc_seal;
-                let elsewhere = !(remote.is_empty() && transports.is_empty() && peers.is_empty());
-                let report = crate::reports::failures::may_report(&self.state, &local, elsewhere).await;
+                let elsewhere = !(remote.is_empty() && transports.is_empty());
+                let report = crate::reports::failures::may_report(&self.state, &local, &peers, elsewhere).await.then_some(&peers);
                 match check_inbound(r, &self.state, &body, self.peer, &helo, &sender, &self.hostname, seal, report).await {
                     Verdict::Reject(msg) => {
                         self.state.event("info", "smtp", &format!("rejected mail from {sender} ({}): {msg}", self.peer));
@@ -1437,6 +1452,9 @@ impl Session {
         message.extend_from_slice(received.as_bytes());
         message.extend_from_slice(&body);
 
+        // Where aliases and forwarding lead: what goes along of the delivery
+        // reports asked for (RFC 3461 §5.2.7).
+        let (dsn, mut notes) = expansion::expand(&self.dsn, &self.rcpts);
         let mut delivered_local = vec![];
         for acc in local {
             deliver_vouched(&self.state, acc, &sender, local_rcpt.get(&acc).map(|s| s.as_str()).unwrap_or(""), &message, junk || self.masked_junk.contains(&acc), &arrival)
@@ -1456,32 +1474,27 @@ impl Session {
                 let s = if forwarded { delivery::srs_forward(&self.state, &sender).await } else { sender.clone() };
                 (s, message.clone())
             };
-            crate::queue::enqueue_ext(&self.state, &env_from, &rcpts, &payload, "", &self.dsn, self.requiretls).await.map_err(DataError::Internal)?;
+            crate::queue::enqueue_ext(&self.state, &env_from, &rcpts, &payload, "", &dsn, self.requiretls).await.map_err(DataError::Internal)?;
         }
         for (tr, rcpts) in transports {
-            crate::queue::enqueue_ext(&self.state, &sender, &rcpts, &message, &format!("transport:{tr}"), &self.dsn, self.requiretls)
+            crate::queue::enqueue_ext(&self.state, &sender, &rcpts, &message, &format!("transport:{tr}"), &dsn, self.requiretls)
                 .await
                 .map_err(DataError::Internal)?;
         }
         for (p, rcpts) in peers {
-            crate::relay::hold_for_peer(&self.state, &p, &sender, &rcpts, &message, &self.dsn, self.requiretls).await.map_err(DataError::Internal)?;
+            crate::relay::hold_for_peer(&self.state, &p, &sender, &rcpts, &message, &dsn, self.requiretls).await.map_err(DataError::Internal)?;
         }
         // MTRK: what became of each recipient's copy, for MTQP.
         let tracked: Vec<(String, bool)> = self.rcpts.iter().map(|(r, t)| (r.clone(), t.iter().all(|x| matches!(x, Target::Local(_))))).collect();
         crate::mtrk::start(&self.state, &self.dsn, &tracked).await;
         // "delivered" notifications for local recipients that asked for them.
-        if !sender.is_empty() {
-            let notes: Vec<crate::queue::Notice> = self
-                .rcpts
+        notes.extend(
+            self.rcpts
                 .iter()
                 .filter(|(r, t)| t.iter().any(|x| matches!(x, Target::Local(_))) && self.dsn.rcpt(r).notify.contains("SUCCESS"))
-                .map(|(r, _)| crate::queue::Notice { rcpt: r.clone(), action: "delivered", status: "2.0.0".into(), diag: String::new() })
-                .collect();
-            if !notes.is_empty() {
-                let d = crate::queue::build_dsn(&self.state, &sender, &body, &self.dsn, &notes);
-                let _ = crate::queue::send_bounce(&self.state, &sender, &self.dsn, &d).await;
-            }
-        }
+                .map(|(r, _)| crate::queue::Notice { rcpt: r.clone(), action: "delivered", status: "2.0.0".into(), diag: String::new() }),
+        );
+        let _ = crate::queue::report(&self.state, &sender, &body, &self.dsn, &notes).await;
         let who = self.account.as_ref().map(|a| a.email.clone()).unwrap_or_else(|| self.peer.to_string());
         self.state.event(
             "info",
@@ -1534,7 +1547,7 @@ async fn check_inbound(
     sender: &str,
     hostname: &str,
     seal: bool,
-    report_failures: bool,
+    report_failures: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Verdict {
     use mail_auth::{AuthenticatedMessage, AuthenticationResults, DkimResult, DmarcResult, SpfResult};
     let empty = || Verdict::Accept { header: String::new(), quarantine: false, arc: String::new(), auth: Default::default() };
@@ -1617,8 +1630,8 @@ async fn check_inbound(
         }
         let seen = crate::reports::dmarc::Seen { ip, dmarc, dkim: &dkim, spf: &spf, envelope_from: crate::util::domain_of(sender), spf_domain: &mail_from_domain, applied };
         crate::reports::dmarc::record(state, auth, seen).await;
-        if report_failures {
-            crate::reports::failures::report(state, &seen, sender, body);
+        if let Some(peers) = report_failures {
+            crate::reports::failures::report(state, &seen, sender, body, peers);
         }
         if applied == Policy::Reject {
             return Verdict::Reject("Message rejected due to DMARC policy".into());

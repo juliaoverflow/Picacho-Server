@@ -41,6 +41,8 @@ The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/confi
 | VAPID for Web Push | ES256 (RFC 8292) | off | |
 | Checking others' signatures (certificate chains, S/MIME incl. legacy SHA-1, inbound DKIM/ARC, DNSSEC for DANE) | ~ | ~ | Refusing the other party's algorithms would refuse their mail or connection. |
 | Revocation of S/MIME signers and BIMI mark certificates (`src/revocation.rs`) | ~ | ~ | CRLs from the addresses in the certificates, once the chain reaches a trusted anchor. webpki checks each list's signature (RSA-2048+ or ECDSA P-256/P-384 with SHA-256 or better, Ed25519) with the issuer's key. BIMI: always; a revoked certificate fails, a list out of reach is a `temperror`. S/MIME: only with `security.smime_revocation`; a list out of reach fails the signature only with `security.smime_revocation_required`. |
+| OCSP for S/MIME signers' certificates that name no CRL, or none that can be had (`src/ocsp.rs`) | off | ~ | Only with `security.smime_ocsp`, since a request names the certificate. Trusted: the certificate's issuer, or a responder it certified directly (id-kp-OCSPSigning), which is checked by CRL itself unless its certificate has id-pkix-ocsp-nocheck. webpki checks the signatures, with the algorithms it takes for CRLs. SHA-1 only names the issuer and the responder (RFC 6960 §4.1.1, §4.2.1); nothing is trusted because of it. No nonce: answers hold from thisUpdate to nextUpdate, or an hour without one. |
+| Transparency proofs of BIMI mark certificates (`src/ct.rs`) | ~ | ~ | A mark certificate needs a proof (SCT, RFC 6962) signed with ECDSA P-256 by a log in `assets/bimi/ct-logs.pem`, the ones the BIMI Group accepts, or it fails. webpki checks the signature. |
 | ACME account key (instant-acme) | ES256 | ~ | Chosen by the library; the CA only uses it to sign requests. |
 
 ### Moving the ACME key to P-384 without breaking DANE
@@ -58,7 +60,9 @@ The code is in `src/tls.rs` (`provider`, `policy`) and the setting in `src/confi
 | Storage encryption (`src/blob.rs`), zero-access content | AES-256-GCM | ✓ | Already secure against quantum attacks. |
 | TLS cipher suites | AES-256-GCM first, then AES-128-GCM and ChaCha20 (TLS 1.2 allowed) | TLS_AES_256_GCM_SHA384 only, TLS 1.3 only | |
 | DPoP nonces (`src/dpop.rs`) | HMAC-SHA-384 | ✓ | The key is made at first use and kept in the database. |
+| JMAP states for tokens without mail (`src/jmap/without_mail.rs`) | AES-256-GCM, nonce from HMAC-SHA-384 | ✓ | Hides how far the account's change counter moved. The same state encrypts the same way, because apps compare them. The key is made at first use and kept in the database. |
 | Cookies for public links with a password (`src/dav/link_password.rs`) | HMAC-SHA-384 | ✓ | The key is made at first use and kept in the database. A new link password ends the cookies. |
+| Tokens of public links, where they're kept (`dav.public_links_kept`, `src/dav/link_kept.rs`) | AES-256-GCM | ✓ | The key is derived with HMAC-SHA-384 from the storage encryption key, which is in a file and not in the database. Whoever has both can use the links, as they can read the files. Without storage encryption only the tokens' SHA-256 is kept. |
 | HMACs (sessions, URLAUTH, storage keys, SRS, webhooks, addresses hidden in DMARC failure reports), SCRAM-SHA-256 | SHA-256 | ✗ unchanged | Secure against quantum attacks at this strength. Moving them to SHA-384 would invalidate existing sessions, tokens and stored SCRAM keys. SCRAM-SHA-512 is offered once every account has keys. The -PLUS mechanisms bind to the connection with `tls-exporter` (TLS 1.3) or `tls-server-end-point`. |
 | Passwords, those of public file links too | Argon2 | not covered | |
 

@@ -12,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // ------------------------------------------------------------ mock directory
 
+#[derive(Clone)]
 struct Entry {
     dn: &'static str,
     password: &'static str,
@@ -161,14 +162,37 @@ async fn serve_conn(mut sock: tokio::net::TcpStream, dir: Arc<Vec<Entry>>) {
     }
 }
 
+/// What the directory holds now (None: it hangs up), and how often it was asked.
+#[derive(Default)]
+struct Held {
+    entries: parking_lot::Mutex<Option<Arc<Vec<Entry>>>>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Held {
+    fn set(&self, entries: Vec<Entry>) {
+        *self.entries.lock() = Some(Arc::new(entries));
+    }
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 async fn start_directory() -> String {
+    let held = Arc::new(Held::default());
+    *held.entries.lock() = Some(directory());
+    start_directory_of(held).await
+}
+
+async fn start_directory_of(held: Arc<Held>) -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ldap://{}", l.local_addr().unwrap());
-    let dir = directory();
     tokio::spawn(async move {
         loop {
             let Ok((s, _)) = l.accept().await else { return };
-            tokio::spawn(serve_conn(s, dir.clone()));
+            held.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(dir) = held.entries.lock().clone() else { continue };
+            tokio::spawn(serve_conn(s, dir));
         }
     });
     url
@@ -452,4 +476,99 @@ fn validation() {
     assert!(LdapSettings { base_dn: "".into(), ..ok.clone() }.validate().is_err());
     assert!(LdapSettings { url: "http://x".into(), ..ok.clone() }.validate().is_err());
     assert!(LdapSettings { bind_password: None, ..ok }.validate().is_err());
+}
+
+/// `dav.file_sharing_ldap_groups` (src/dav/outside_groups.rs): the directory
+/// is asked who's in a group folders are shared with.
+#[tokio::test]
+async fn folders_are_shared_with_directory_groups() {
+    let person = |mail: &'static str, groups: Vec<&'static str>| Entry { dn: "uid=bob,ou=people,dc=test", password: "bob-dir-pw", attrs: vec![("uid", vec!["bob"]), ("mail", vec![mail]), ("memberOf", groups)] };
+    let service = || Entry { dn: "cn=svc,dc=test", password: "svc-pw", attrs: vec![] };
+    let member = || vec![service(), person("bob@example.test", vec!["cn=Team,ou=groups,dc=test"])];
+    let held = Arc::new(Held::default());
+    held.set(member());
+    let url = start_directory_of(held.clone()).await;
+    let s = start().await;
+    set_ldap(&s, |x| {
+        x.auth.ldap = ldap_cfg(&url);
+        x.dav.file_sharing = true;
+        x.dav.file_sharing_groups = vec!["team".into()];
+        x.security.require_tls_for_auth = false;
+    })
+    .await;
+    // Tokens made here, so that signing in asks the directory nothing.
+    let token = async |email: &str| {
+        let id = s.state.db.account_by_email(email).await.unwrap().unwrap().id;
+        let (token, hash, prefix) = picacho_server::auth::generate_token();
+        s.state.db.create_token(id, "t", &hash, &prefix, "dav", None).await.unwrap();
+        token
+    };
+    let (root, bob) = (token("root@example.test").await, token("bob@example.test").await);
+    let dav = async |token: &str, method: &str, path: &str, body: String| {
+        let r = reqwest::Client::new().request(method.parse().unwrap(), format!("{}{path}", s.base)).bearer_auth(token).body(body).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let folder = "/dav/files/root@example.test/shared/";
+    assert_eq!(dav(&root, "MKCOL", folder, String::new()).await.0, 201);
+    assert_eq!(dav(&root, "PUT", &format!("{folder}a.txt"), "text".into()).await.0, 201);
+    let reads = async || dav(&bob, "GET", &format!("{folder}a.txt"), String::new()).await.0;
+    // The settings an answer was given under are part of it: asking again
+    // without waiting for it to get old.
+    let ask_again = async || set_ldap(&s, |x| x.auth.ldap.display_name.push('.')).await;
+
+    // Nothing shared with a group: nobody is asked about.
+    set_ldap(&s, |x| x.dav.file_sharing_ldap_groups = true).await;
+    assert_eq!((reads().await, held.asked()), (403, 0));
+    let search = "<D:principal-property-search xmlns:D=\"DAV:\"><D:property-search><D:prop><D:displayname/></D:prop><D:match>team</D:match></D:property-search><D:prop><D:displayname/></D:prop></D:principal-property-search>";
+    let found = dav(&root, "REPORT", "/dav/principals/", search.into()).await.1;
+    let group = found.split("/dav/principals/groups/").nth(1).unwrap_or_else(|| panic!("{found}")).split('/').next().unwrap();
+    let acl = format!("<D:acl xmlns:D=\"DAV:\"><D:ace><D:principal><D:href>/dav/principals/groups/{group}/</D:href></D:principal><D:grant><D:privilege><D:read/></D:privilege></D:grant></D:ace></D:acl>");
+    assert_eq!(dav(&root, "ACL", folder, acl).await.0, 200);
+    set_ldap(&s, |x| x.dav.file_sharing_ldap_groups = false).await;
+    assert_eq!((reads().await, held.asked()), (403, 0), "off");
+
+    // On, once for all requests of the next minutes, at once or not.
+    set_ldap(&s, |x| x.dav.file_sharing_ldap_groups = true).await;
+    let all = futures::future::join_all((0..5).map(|_| reads())).await;
+    assert_eq!((all, held.asked()), (vec![200; 5], 1));
+    assert_eq!(dav(&bob, "PUT", &format!("{folder}a.txt"), "x".into()).await.0, 403, "only what's granted");
+
+    // Out of the group, gone, two entries, another's address.
+    for entries in [
+        vec![service(), person("bob@example.test", vec!["cn=other,ou=groups,dc=test"])],
+        vec![service()],
+        [member(), member()].concat(),
+        vec![service(), Entry { dn: "uid=x,ou=people,dc=test", password: "", attrs: vec![("uid", vec!["bob@example.test"]), ("mail", vec!["other@example.test"]), ("memberOf", vec!["cn=team,dc=test"])] }],
+        vec![Entry { dn: "cn=svc,dc=test", password: "changed", attrs: vec![] }, person("bob@example.test", vec!["cn=team,dc=test"])],
+    ] {
+        held.set(entries);
+        ask_again().await;
+        assert_eq!(reads().await, 403);
+        held.set(member());
+        ask_again().await;
+        assert_eq!(reads().await, 200);
+    }
+    // It doesn't answer: nobody is in a group, and it's left alone for a while.
+    *held.entries.lock() = None;
+    ask_again().await;
+    let before = held.asked();
+    assert_eq!((reads().await, reads().await, held.asked()), (403, 403, before + 1));
+    held.set(member());
+    ask_again().await;
+    assert_eq!(reads().await, 200);
+
+    // Not one of those who may sign in here; nobody can be looked up; off.
+    set_ldap(&s, |x| x.auth.ldap.required_groups = vec!["staff".into()]).await;
+    assert_eq!(reads().await, 403);
+    set_ldap(&s, |x| {
+        x.auth.ldap.required_groups = vec!["TEAM".into()];
+    })
+    .await;
+    assert_eq!(reads().await, 200);
+    set_ldap(&s, |x| x.auth.ldap.user_dn_template = "uid={local},ou=people,dc=test".into()).await;
+    assert_eq!(reads().await, 403);
+    set_ldap(&s, |x| x.auth.ldap.user_dn_template = String::new()).await;
+    assert_eq!(reads().await, 200);
+    set_ldap(&s, |x| x.auth.ldap.enabled = false).await;
+    assert_eq!(reads().await, 403);
 }

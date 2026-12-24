@@ -21,15 +21,19 @@ mod lang_catalog;
 mod objectid;
 mod quota;
 pub mod fetch;
+mod folder_move;
 mod folders;
 pub mod proto;
 pub mod search;
 pub mod seq;
 pub mod sort;
 pub mod apart;
+mod apng;
 mod avif;
+mod heif;
 mod picture;
 mod svg;
+mod tone;
 pub mod transcode;
 pub mod utf7;
 pub mod notify;
@@ -481,6 +485,14 @@ impl Session {
                 return Ok(Resp::No("[NOPERM] This sign-in has read-only access.".into()));
             }
         }
+        // A folder moved to another account keeps its id, but this session's
+        // rights on it are gone: found out before the command, not after.
+        if let Some(sel) = self.sel.as_ref().filter(|_| name != "LOGOUT" && self.state.settings().imap.move_between_accounts) {
+            if self.state.db.mailbox_modseq_in(sel.mb.id, sel.mb.account_id).await?.is_none() {
+                self.sync(false).await?;
+                return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
+            }
+        }
         let authed = self.account.is_some();
         let selected = self.sel.is_some();
         // RFC 9586 3: with UIDONLY, message sequence numbers are refused.
@@ -924,13 +936,14 @@ impl Session {
                 let Ok(raw) = b64.decode(data.trim()) else {
                     return Ok(Resp::Bad("Invalid base64.".into()));
                 };
-                let Some((user, token)) = crate::auth::parse_oauth_sasl(&mech, &raw) else {
+                let Some((user, token)) = crate::resource::open_clients::credentials(&self.state, &mech, &raw).await else {
                     return Ok(Resp::Bad("Invalid OAuth response.".into()));
                 };
                 let r = self.check_login(&user, &token).await?;
                 if matches!(r, Resp::No(_)) {
                     // RFC 7628: send the error as a challenge; the client answers with an empty line.
-                    let err = base64::engine::general_purpose::STANDARD.encode(br#"{"status":"invalid_token","scope":"imap"}"#);
+                    let err = crate::resource::open_clients::failure(&self.state, &mech)
+                        .unwrap_or_else(|| base64::engine::general_purpose::STANDARD.encode(br#"{"status":"invalid_token","scope":"imap"}"#));
                     let _ = self.continuation(&err).await?;
                 }
                 Ok(r)
@@ -1473,15 +1486,21 @@ impl Session {
         let target = self.place(&to).await?;
         let from = match self.place(&from).await? {
             Place::Own(n) => n,
-            Place::Theirs(t) if t.sees() => return self.rename_theirs(&t, target).await,
+            Place::Theirs(t) if t.sees() => {
+                return match target {
+                    Place::Theirs(to) if to.owner.id == t.owner.id => self.rename_theirs(&t, &to).await,
+                    elsewhere => self.rename_across(t.owner.id, &t.name, elsewhere).await,
+                }
+            }
             Place::Theirs(_) | Place::Nowhere => from,
         };
         let acc = self.account_id();
         let Some(src) = self.state.db.mailbox(acc, &from).await? else {
             return Ok(Resp::No("[NONEXISTENT] Mailbox doesn't exist.".into()));
         };
-        let Place::Own(to) = target else {
-            return Ok(Resp::No("[CANNOT] Folders can't move to another account.".into()));
+        let to = match target {
+            Place::Own(n) => n,
+            elsewhere => return self.rename_across(acc, &from, elsewhere).await,
         };
         if self.state.db.mailbox(acc, &to).await?.is_some() {
             return Ok(Resp::No("[ALREADYEXISTS] Target mailbox already exists.".into()));
@@ -2570,7 +2589,7 @@ impl Session {
         let (condstore, qresync, uidonly) = (self.condstore, self.qresync, self.uidonly);
         let Some(sel) = self.sel.as_mut() else { return Ok(()) };
         while sel.rx.try_recv().is_ok() {}
-        let modseq = match self.state.db.mailbox_modseq(sel.mb.id).await? {
+        let modseq = match self.state.db.mailbox_modseq_in(sel.mb.id, sel.mb.account_id).await? {
             Some(m) => m,
             None => {
                 self.conn.say("* BYE", "Selected mailbox was deleted.");

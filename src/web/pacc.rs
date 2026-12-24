@@ -4,10 +4,10 @@
 //! Its SHA-256 is published in DNS, so it's made of settings alone: the
 //! same bytes for every request, until one of them changes.
 //!
-//! The identity provider isn't named in `oauth-public`: that says it and
-//! every server here follow draft-ietf-mailmaint-oauth-public, and they
-//! don't (its calendars and contacts scopes alone must open JMAP). Nor is
-//! ManageSieve, which has no port with TLS from the start (§4.2, §5.4.3).
+//! The identity provider is named in `oauth-public` only where an
+//! administrator says it follows draft-ietf-mailmaint-oauth-public
+//! (src/resource/open_clients.rs). ManageSieve isn't named: it has no port
+//! with TLS from the start (§4.2, §5.4.3).
 use crate::state::State;
 use axum::extract::State as AxState;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -33,6 +33,7 @@ struct Input<'a> {
     password: bool,
     name: &'a str,
     help: Option<&'a str>,
+    oauth: Option<Value>,
 }
 
 /// §4.2: an https address without a port.
@@ -49,7 +50,11 @@ fn render(i: &Input) -> Option<String> {
             for p in ["caldav", "carddav"] {
                 protocols.insert(p.into(), json!({"url": format!("{web}/.well-known/{p}")}));
             }
-            protocols.insert("webdav".into(), json!({"url": format!("{web}/dav/files/")}));
+            // §6: the profile's scopes must open every server here, and
+            // none of them is for files.
+            if i.oauth.is_none() {
+                protocols.insert("webdav".into(), json!({"url": format!("{web}/dav/files/")}));
+            }
         }
     }
     for (name, on) in [("imap", i.imap), ("pop3", i.pop3), ("submit", i.submit)] {
@@ -64,7 +69,11 @@ fn render(i: &Input) -> Option<String> {
     if let Some(h) = i.help {
         info["help"] = json!({"documentation": h});
     }
-    let doc = json!({"protocols": protocols, "authentication": {"password": i.password}, "info": info});
+    let mut authentication = json!({"password": i.password});
+    if let Some(o) = &i.oauth {
+        authentication["oauth-public"] = o.clone();
+    }
+    let doc = json!({"protocols": protocols, "authentication": authentication, "info": info});
     serde_json::to_string_pretty(&doc).ok()
 }
 
@@ -80,6 +89,7 @@ fn document(state: &State) -> Option<String> {
     let oauth = settings.auth.oidc.access_tokens;
     render(&Input {
         host: &host,
+        oauth: web.as_deref().and_then(|w| crate::resource::open_clients::named_in_configuration(state, w)),
         web,
         imap: at(&config.listen.imaps, 993),
         pop3: at(&config.listen.pop3s, 995),

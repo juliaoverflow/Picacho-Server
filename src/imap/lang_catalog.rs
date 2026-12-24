@@ -142,6 +142,12 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ),
     ("Empty fetch attribute list", "Leere Liste von Abrufattributen", "Liste d'attributs de récupération vide", "Lista de atributos de obtención vacía"),
     ("Empty header field list", "Leere Liste von Kopffeldern", "Liste de champs d'en-tête vide", "Lista de campos de cabecera vacía"),
+    (
+        "Encrypted mail can't move to another account.",
+        "Verschlüsselte Nachrichten können nicht in ein anderes Konto verschoben werden.",
+        "Les messages chiffrés ne peuvent pas être déplacés vers un autre compte.",
+        "Los mensajes cifrados no se pueden mover a otra cuenta.",
+    ),
     ("Enabled.", "Aktiviert.", "Activé.", "Activado."),
     (
         "Entries and values must come in pairs.",
@@ -569,6 +575,7 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("TLS is already active.", "TLS ist bereits aktiv.", "TLS est déjà actif.", "TLS ya está activo."),
     ("Tag reuse.", "Tag wird schon verwendet.", "Étiquette déjà utilisée.", "Etiqueta ya usada."),
     ("Target mailbox already exists.", "Zielpostfach existiert bereits.", "La boîte aux lettres cible existe déjà.", "El buzón de destino ya existe."),
+    ("That folder is too large to move.", "Dieser Ordner ist zu groß zum Verschieben.", "Ce dossier est trop volumineux pour être déplacé.", "Esa carpeta es demasiado grande para moverla."),
     ("That message was removed.", "Diese Nachricht wurde entfernt.", "Ce message a été supprimé.", "Ese mensaje se ha eliminado."),
     ("The URL is already authorized", "Die URL ist bereits autorisiert", "L'URL est déjà autorisée", "La URL ya está autorizada"),
     (
@@ -582,6 +589,12 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
         "Die Vorschau des Dokuments ist nicht lesbar.",
         "L'aperçu du document est illisible.",
         "La vista previa del documento no se puede leer.",
+    ),
+    (
+        "The inbox and special folders can't move to another account.",
+        "Der Posteingang und besondere Ordner können nicht in ein anderes Konto verschoben werden.",
+        "La boîte de réception et les dossiers spéciaux ne peuvent pas être déplacés vers un autre compte.",
+        "La bandeja de entrada y las carpetas especiales no se pueden mover a otra cuenta.",
     ),
     (
         "The mailbox owner's rights can't be revoked.",
@@ -657,12 +670,6 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
         "Esta parte es demasiado grande para convertirla.",
     ),
     (
-        "HDR pictures can't be converted.",
-        "HDR-Bilder können nicht umgewandelt werden.",
-        "Les images HDR ne peuvent pas être converties.",
-        "Las imágenes HDR no se pueden convertir.",
-    ),
-    (
         "The picture's colors aren't known.",
         "Die Farben des Bildes sind nicht bekannt.",
         "Les couleurs de l'image ne sont pas connues.",
@@ -675,10 +682,10 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
         "Esta animación es demasiado larga para convertirla.",
     ),
     (
-        "This drawing has text, which the server can't draw.",
+        "This drawing has text the server can't draw.",
         "Diese Zeichnung enthält Text, den der Server nicht zeichnen kann.",
-        "Ce dessin contient du texte, que le serveur ne peut pas dessiner.",
-        "Este dibujo tiene texto, que el servidor no puede dibujar.",
+        "Ce dessin contient du texte que le serveur ne peut pas dessiner.",
+        "Este dibujo tiene texto que el servidor no puede dibujar.",
     ),
     (
         "This drawing needs files that aren't in it.",
@@ -687,16 +694,16 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
         "Este dibujo necesita archivos que no contiene.",
     ),
     (
-        "This picture is made of tiles, which the server can't join.",
-        "Dieses Bild besteht aus Kacheln, die der Server nicht zusammensetzen kann.",
-        "Cette image est faite de tuiles, que le serveur ne peut pas assembler.",
-        "Esta imagen está hecha de mosaicos, que el servidor no puede unir.",
-    ),
-    (
         "This picture takes too long to convert.",
         "Das Umwandeln dieses Bildes dauert zu lange.",
         "La conversion de cette image prend trop de temps.",
         "Convertir esta imagen lleva demasiado tiempo.",
+    ),
+    (
+        "This picture's tiles don't fit together.",
+        "Die Kacheln dieses Bildes passen nicht zusammen.",
+        "Les tuiles de cette image ne s'assemblent pas.",
+        "Los mosaicos de esta imagen no encajan.",
     ),
     ("This picture can't be read.", "Dieses Bild ist nicht lesbar.", "Cette image est illisible.", "Esta imagen no se puede leer."),
     ("This picture can't be written.", "Dieses Bild kann nicht geschrieben werden.", "Cette image ne peut pas être écrite.", "Esta imagen no se puede escribir."),

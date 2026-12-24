@@ -1901,22 +1901,31 @@ fn to_utc(c: &Comp, start: Option<When>) -> Comp {
 /// judged on their own and marked rather than dropped, so a declined
 /// occurrence doesn't fall back to the series.
 pub fn keep_attending(cal: &mut Comp, addrs: &[String]) {
-    let mine = |p: &Prop| {
-        let v = p.value.trim();
-        let v = if v.len() >= 7 && v.is_char_boundary(7) && v[..7].eq_ignore_ascii_case("mailto:") { &v[7..] } else { v };
-        let v = v.trim().to_ascii_lowercase();
-        addrs.contains(&v)
-    };
+    let mine = |p: &Prop| is_one_of(p, addrs);
     for c in cal.comps.iter_mut().filter(|c| c.name == "VEVENT") {
         if c.prop("ATTENDEE").is_none() || c.prop("ORGANIZER").is_some_and(mine) {
             continue;
         }
         let attends = c.props_named("ATTENDEE").filter(|a| mine(a)).any(|a| matches!(a.param("PARTSTAT").map(|s| s.to_ascii_uppercase()).as_deref(), Some("ACCEPTED" | "TENTATIVE")));
         if !attends {
-            c.props.retain(|p| p.name != "TRANSP");
-            c.props.push(Prop { name: "TRANSP".into(), params: vec![], value: "TRANSPARENT".into() });
+            make_transparent(c);
         }
     }
+}
+
+/// Whether an ORGANIZER or ATTENDEE is at one of `addrs` (lower case).
+pub(super) fn is_one_of(p: &Prop, addrs: &[String]) -> bool {
+    let v = p.value.trim();
+    let v = if v.len() >= 7 && v.is_char_boundary(7) && v[..7].eq_ignore_ascii_case("mailto:") { &v[7..] } else { v };
+    let v = v.trim().to_ascii_lowercase();
+    addrs.contains(&v)
+}
+
+/// Takes an event out of busy time. Not removed: the occurrence a changed
+/// one stands for would come back.
+pub(super) fn make_transparent(c: &mut Comp) {
+    c.props.retain(|p| p.name != "TRANSP");
+    c.props.push(Prop { name: "TRANSP".into(), params: vec![], value: "TRANSPARENT".into() });
 }
 
 /// Busy periods (start, end, FBTYPE) in [rs, re) for free-busy-query.

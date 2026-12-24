@@ -108,6 +108,7 @@ pub fn routes(state: State) -> Router {
         .route("/api/setup/storage", post(setup_storage))
         .route("/api/setup/storage/test", post(setup_storage_test))
         .route("/api/oidc/test", post(oidc_test))
+        .route("/api/oidc/open-clients", post(oidc_open_clients))
         .route("/api/admin/ldap/test", post(ldap_test))
         .route("/api/admin/cloudflare/worker", post(cloudflare_worker))
         .route("/api/auth/oidc/start", get(oidc_start))
@@ -484,6 +485,22 @@ async fn oidc_test(AxState(state): AxState<State>, headers: HeaderMap, Json(b): 
     Ok(Json(json!({"ok": true, "issuer": d.issuer, "authorization_endpoint": d.authorization_endpoint,
         "token_endpoint": d.token_endpoint, "userinfo_endpoint": d.userinfo_endpoint,
         "redirect_uri": redirect_uri(&state, &headers)})))
+}
+
+#[derive(Deserialize)]
+struct OpenClientsTest {
+    issuer: String,
+    resource: String,
+}
+
+/// What the provider's metadata lacks for apps nobody registered
+/// (src/resource/open_clients.rs).
+async fn oidc_open_clients(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<OpenClientsTest>) -> R {
+    admin(&state, &headers).await?;
+    let origin = url::Url::parse(b.resource.trim()).map_err(|_| bad("Enter the resource identifier first."))?.origin().ascii_serialization();
+    let metadata = crate::oidc::current_metadata(&b.issuer).await.map_err(bad)?;
+    let missing = crate::resource::open_clients::missing(&metadata, &b.issuer, &origin, &state.hostname(), state.settings().dav.enabled);
+    Ok(Json(json!({"missing": missing})))
 }
 
 #[derive(Deserialize)]
@@ -1538,6 +1555,8 @@ async fn put_settings(AxState(state): AxState<State>, headers: HeaderMap, Json(m
     }
     s.validate().map_err(bad)?;
     state.save_settings(s).await?;
+    crate::dav::file_groups::relisted(&state, &old.dav.file_sharing_groups).await?;
+    crate::dav::link_kept::forget(&state).await?;
     state.event("info", "admin", &format!("{} saved settings", who.email));
     Ok(Json(json!({"settings": state.settings().redacted()})))
 }
@@ -2367,7 +2386,9 @@ async fn admin_put_groups(AxState(state): AxState<State>, headers: HeaderMap, Pa
     if b.groups.len() > 500 || b.groups.iter().any(|g| g.len() > 512 || g.chars().any(|c| c.is_control())) {
         return Err(bad("Too many groups, or a group name is too long."));
     }
+    let before: Vec<String> = state.db.account_group_sources(acc.id).await?.into_iter().filter(|(_, s)| s == "manual").map(|(n, _)| n).collect();
     state.db.set_account_groups(acc.id, "manual", &b.groups).await?;
+    crate::dav::file_groups::regrouped(&state, acc.id, &before, &b.groups).await?;
     groups_json(&state, acc.id).await
 }
 

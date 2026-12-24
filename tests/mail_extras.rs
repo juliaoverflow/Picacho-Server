@@ -491,15 +491,24 @@ async fn drawings_and_avif_are_converted_apart() {
     let mut damaged = photo.to_vec();
     let at = damaged.len() - 10;
     damaged[at] ^= 0x55;
+    // A grid that says it's a pixel wider than its tiles.
+    let mut misfit = include_bytes!("fixtures/avif/tiles.avif").to_vec();
+    let at = misfit.windows(8).position(|w| w == [0, 0, 1, 2, 0, 192, 0, 128]).unwrap();
+    misfit[at + 5] += 1;
     let s = server().await;
     let mut c = Imap::login(s.imap).await;
     for (ctype, name, data) in [
         ("image/svg+xml", "a.svg", &svg("<rect width='20' height='20' fill='#c80a0a'/>")[..]),
         ("application/octet-stream", "Photo.AVIF", photo),
-        ("image/svg+xml", "chart.svg", &svg("<text y='9'>Total</text>")),
+        ("image/svg+xml", "chart.svg", &svg("<text y='9'>合計</text>")),
         ("image/svg+xml", "bomb.svg", &bomb),
         ("image/avif", "damaged.avif", &damaged),
         ("image/avif", "not.avif", b"not one"),
+        ("image/svg+xml", "label.svg", &svg("<text y='15' font-family='Arial'>Total</text>")),
+        ("image/avif", "tiles.avif", include_bytes!("fixtures/avif/tiles.avif")),
+        ("image/avif", "hdr.avif", include_bytes!("fixtures/avif/pq.avif")),
+        ("image/avif", "misfit.avif", &misfit),
+        ("image/gif", "dot.gif", b"GIF89a\x01\0\x01\0\x80\0\0\xc8\x0a\x0a\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;"),
     ] {
         c.append("", &with_attachment(ctype, name, data)).await;
     }
@@ -510,14 +519,21 @@ async fn drawings_and_avif_are_converted_apart() {
     for (n, types) in [(1, "\"image/png\" \"image/jpeg\""), (2, "\"image/jpeg\" \"image/png\""), (3, "")] {
         assert!(r.contains(&format!("* {n} CONVERTED (TAG \"{}\") (AVAILABLECONVERSIONS[2] (({types})))\r\n", c.tag())), "{r}");
     }
-    for (n, sides, size) in [(1, "", (40u32, 20u32)), (1, " (\"pix-x\" \"80\")", (80, 40)), (2, "", (64, 48)), (2, " (\"pix-x\" \"32\" \"pix-y\" \"32\")", (32, 24))] {
+    for (n, sides, size) in [(1, "", (40u32, 20u32)), (1, " (\"pix-x\" \"80\")", (80, 40)), (2, "", (64, 48)), (2, " (\"pix-x\" \"32\" \"pix-y\" \"32\")", (32, 24)), (7, "", (40, 20)), (8, "", (192, 128)), (9, "", (64, 48))] {
         let r = c.cmd_raw(&format!("CONVERT {n} (\"image/png\"{sides}) BINARY[2]")).await;
         let at = r.windows(4).position(|w| w == b"IHDR").expect("a PNG") + 4;
         let side = |i: usize| u32::from_be_bytes(r[i..i + 4].try_into().unwrap());
         assert_eq!((side(at), side(at + 4)), size);
     }
     let r = c.cmd("CONVERT 3 (NIL) BINARY[2]").await;
-    assert!(r.contains("(ERROR \"This drawing has text, which the server can't draw.\" BADPARAMETERS \"image/svg+xml\" \"image/png\")"), "{r}");
+    assert!(r.contains("(ERROR \"This drawing has text the server can't draw.\" BADPARAMETERS \"image/svg+xml\" \"image/png\")"), "{r}");
+    // Animations by the name of their type.
+    let r = c.cmd("CONVERSIONS \"image/webp\" \"image/apng\"").await;
+    assert!(r.starts_with("* CONVERSION \"image/webp\" \"image/apng\" (\"pix-x\" \"pix-y\")\r\n"), "{r}");
+    let r = c.cmd_raw("CONVERT 11 (\"image/apng\") BINARY[2]").await;
+    assert!(r.windows(4).any(|w| w == b"acTL") && r.windows(4).any(|w| w == b"IEND"), "{}", String::from_utf8_lossy(&r));
+    let r = c.cmd("CONVERT 10 (NIL) BINARY[2]").await;
+    assert!(r.contains("(ERROR \"This picture's tiles don't fit together.\" BADPARAMETERS \"image/avif\" \"image/jpeg\")"), "{r}");
     let start = std::time::Instant::now();
     for n in 4..=6 {
         let r = c.cmd(&format!("CONVERT {n} (NIL) BINARY[2]")).await;

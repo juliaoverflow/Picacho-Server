@@ -9,6 +9,7 @@
 //! expire after at most `MAX_LIFETIME`; push URLs must be `https` on public
 //! addresses.
 use super::{account_id, Ctx, MethodError};
+use crate::auth::Reach;
 use crate::db::Db;
 use crate::state::State;
 use anyhow::{Context, Result};
@@ -71,6 +72,8 @@ pub struct Sub {
     pub code: String,
     pub verified: bool,
     pub last_state: String,
+    /// The data its maker reached (`Reach::mark`).
+    pub reach: String,
 }
 
 fn sub_from(r: &sqlx::any::AnyRow) -> Sub {
@@ -87,10 +90,11 @@ fn sub_from(r: &sqlx::any::AnyRow) -> Sub {
         code: r.get("verification_code"),
         verified: r.get::<i64, _>("verified") != 0,
         last_state: r.get("last_state"),
+        reach: r.get("reach"),
     }
 }
 
-const COLS: &str = "id, account_id, device_client_id, url, p256dh, auth, expires_at, types, verification_code, verified, last_state";
+const COLS: &str = "id, account_id, device_client_id, url, p256dh, auth, expires_at, types, verification_code, verified, last_state, reach";
 
 impl Db {
     pub async fn push_subscriptions(&self, account_id: Option<i64>) -> Result<Vec<Sub>> {
@@ -102,11 +106,11 @@ impl Db {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn create_push_subscription(&self, account_id: i64, device: &str, url: &str, p256dh: &str, auth: &str, expires: i64, types: &str, code: &str) -> Result<i64> {
+    async fn create_push_subscription(&self, account_id: i64, reach: Reach, device: &str, url: &str, p256dh: &str, auth: &str, expires: i64, types: &str, code: &str) -> Result<i64> {
         let _g = self.wl().await;
         let r = sqlx::query(
-            "INSERT INTO push_subscriptions (account_id, device_client_id, url, p256dh, auth, expires_at, types, verification_code, verified, last_state, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, '', $9) RETURNING id",
+            "INSERT INTO push_subscriptions (account_id, device_client_id, url, p256dh, auth, expires_at, types, verification_code, verified, last_state, created_at, reach)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, '', $9, $10) RETURNING id",
         )
         .bind(account_id)
         .bind(device)
@@ -117,6 +121,7 @@ impl Db {
         .bind(types)
         .bind(code)
         .bind(crate::util::now())
+        .bind(reach.mark())
         .fetch_one(&self.pool)
         .await?;
         Ok(r.get(0))
@@ -362,12 +367,20 @@ fn set_error(t: &str, d: &str) -> Value {
     json!({"type": t, "description": d})
 }
 
+/// The account's subscriptions the app may see and change: they hold push
+/// URLs and keys, which are other apps' business where those reach more.
+async fn seen(ctx: &Ctx) -> Result<Vec<Sub>, MethodError> {
+    let mut all = ctx.state.db.push_subscriptions(Some(ctx.account.id)).await?;
+    all.retain(|s| ctx.reach.covers(&s.reach));
+    Ok(all)
+}
+
 pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String, Value)>, MethodError> {
     match name {
         "PushSubscription/get" => {
             let props: Option<Vec<String>> = args.get("properties").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
             let ids = super::mail::ids_arg(ctx, args)?;
-            let all = ctx.state.db.push_subscriptions(Some(ctx.account.id)).await?;
+            let all = seen(ctx).await?;
             let mut list = vec![];
             let mut not_found = vec![];
             match &ids {
@@ -453,13 +466,13 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String
                     }
                     let code = crate::util::random_token();
                     let types_s = types.as_ref().map(|t| serde_json::to_string(t).unwrap_or_default()).unwrap_or_default();
-                    let id = ctx.state.db.create_push_subscription(ctx.account.id, device, url, &p256dh, &auth, expires, &types_s, &code).await?;
+                    let id = ctx.state.db.create_push_subscription(ctx.account.id, ctx.reach, device, url, &p256dh, &auth, expires, &types_s, &code).await?;
                     ctx.created.insert(cid.clone(), format!("ps{id}"));
                     created.insert(cid.clone(), json!({"id": format!("ps{id}"), "keys": null, "expires": super::mail::utc(expires)}));
                     verify.push(id);
                 }
             }
-            let all = ctx.state.db.push_subscriptions(Some(ctx.account.id)).await?;
+            let all = seen(ctx).await?;
             if let Some(u) = args.get("update").and_then(|v| v.as_object()) {
                 for (id, patch) in u {
                     let id = ctx.id(id);
@@ -498,7 +511,7 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String
                         continue;
                     }
                     if s.verified && s.last_state.is_empty() {
-                        s.last_state = ctx.state.db.jmap_state(ctx.account.id).await?.to_string();
+                        s.last_state = ctx.state.db.state_for(ctx.account.id, Reach::of_mark(&s.reach)).await?.to_string();
                     }
                     ctx.state.db.update_push_subscription(&s).await?;
                     updated.insert(id.clone(), if out.is_empty() { Value::Null } else { Value::Object(out) });
@@ -584,7 +597,9 @@ pub fn spawn(state: State) {
                     if !s.verified {
                         continue;
                     }
-                    let Ok(st) = state.db.jmap_state(s.account_id).await else { continue };
+                    let reach = Reach::of_mark(&s.reach);
+                    let Ok(states) = super::without_mail::States::of(&state, reach).await else { continue };
+                    let Ok(st) = state.db.state_for(s.account_id, reach).await else { continue };
                     // The last state pushed keeps the shared accounts' too
                     // (`push_state_text`), so what moved in them while the
                     // server was down is pushed once it's back.
@@ -596,7 +611,7 @@ pub fn spawn(state: State) {
                     let Ok(Some(acc)) = state.db.get_account(s.account_id).await else { continue };
                     let mut all = Map::new();
                     if look_shared {
-                        let fresh = super::shared::push_states(&state, &acc, s.types.as_deref()).await;
+                        let fresh = super::shared::push_states(&state, &acc, reach, s.types.as_deref()).await;
                         // Without a last look (in memory, or kept), this one
                         // only sets where to start from.
                         if let Some(old) = shared_seen.get(&s.id).or(kept.as_ref()) {
@@ -606,7 +621,7 @@ pub fn spawn(state: State) {
                     }
                     if own_moved {
                         // Without a last state every type is new to it.
-                        let changed = super::push_types(&state, s.account_id, own_last.unwrap_or(-1), st, (None, false), s.types.as_deref()).await;
+                        let changed = super::push_types(&state, s.account_id, own_last.unwrap_or(-1), st, (None, false), reach, s.types.as_deref()).await;
                         if !changed.is_empty() {
                             all.insert(account_id(&acc), Value::Object(changed));
                         }
@@ -620,6 +635,7 @@ pub fn spawn(state: State) {
                     if all.is_empty() {
                         continue;
                     }
+                    states.show_changed(&mut all);
                     let body = json!({"@type": "StateChange", "changed": all});
                     let st2 = state.clone();
                     tokio::spawn(async move {

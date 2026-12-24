@@ -150,6 +150,8 @@ fn default_alarms_are_validated() {
     assert!(one("x", json!({"trigger": {"offset": "later"}})).is_err());
     let many: Map<String, Value> = (0..=MAX_DEFAULT_ALERTS).map(|i| (format!("a{i}"), ok.clone())).collect();
     assert!(default_alarms_text(&many).is_err());
+    // Longer than what's read back.
+    assert!(one("x", json!({"trigger": {"offset": format!("-PT{}5M", "0".repeat(70_000))}})).is_err());
     // What a CalDAV client stores must be VALARMs and nothing else.
     for bad in ["BEGIN:VEVENT\r\nEND:VEVENT\r\n", "TRIGGER:-PT5M\r\n", "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\n", "BEGIN:VALARM\r\nACTION:DISPLAY\r\nEND:VALARM\r\n", "END:X-ALARMS\r\nBEGIN:X-ALARMS\r\n", "garbage"] {
         assert!(default_alerts_of(bad).is_none(), "{bad}");

@@ -349,7 +349,8 @@ pub struct Web {
     pub listen: Vec<SocketAddr>,
     /// Serve the console over HTTPS with the server certificate.
     pub tls: bool,
-    /// Public URL of the console, used in the startup banner.
+    /// Public URL of the console, used in the startup banner, and one of the
+    /// names WebDAV's Destination may have (src/dav/destination.rs).
     pub public_url: Option<String>,
     /// Session lifetime in hours.
     pub session_hours: u64,

@@ -316,4 +316,25 @@ async fn relay_link_carries_mail_both_ways() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(relayed, "upstream never queued the downstream's outbound mail");
+
+    // A class another peer of the upstream refuses: that recipient only.
+    up.state.db.create_domain("shop.test", "peer", "shop").await.unwrap();
+    let (_, shop) = up.state.db.create_peer("shop", &["shop.test".to_string()]).await.unwrap();
+    assert!(http.get(format!("http://{}/api/relay/v1/pull?no_soliciting=net.example:ADV", up.web)).bearer_auth(&shop).send().await.unwrap().status().is_success());
+    let before = folder_count(&down.state, "bob@home.test", "INBOX").await;
+    let ad = b"From: bob@home.test\r\nSolicitation: net.example:ADV\r\nSubject: sale\r\n\r\nbuy\r\n";
+    picacho_server::queue::enqueue(&down.state, "bob@home.test", &["cy@shop.test".to_string(), "dee@far.example".to_string()], ad, "").await.unwrap();
+    for _ in 0..100 {
+        if folder_count(&down.state, "bob@home.test", "INBOX").await > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(folder_count(&down.state, "bob@home.test", "INBOX").await, before + 1, "one bounce");
+    let mb = down.state.db.mailbox(down.state.db.account_by_email("bob@home.test").await.unwrap().unwrap().id, "INBOX").await.unwrap().unwrap();
+    let bounce = down.state.db.messages_by_uids(mb.id, 1, i64::MAX).await.unwrap().pop().unwrap();
+    let bounce = String::from_utf8(down.state.blobs.get(&bounce.blob).await.unwrap().to_vec()).unwrap();
+    assert!(bounce.contains("Final-Recipient: rfc822; cy@shop.test\r\nAction: failed\r\nStatus: 5.7.1\r\n") && bounce.contains("SOLICIT=net.example:ADV") && !bounce.contains("dee@"), "{bounce}");
+    assert_eq!(up.state.db.held_count("shop").await.unwrap(), 0);
+    assert!(up.state.db.list_queue().await.unwrap().iter().any(|i| i.recipients == ["dee@far.example"]));
 }

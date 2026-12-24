@@ -957,12 +957,25 @@ async fn token_claims_sync_the_directory() {
     assert_eq!(s.state.db.account_profile(sam.id).await.unwrap()["phone"], vec!["+1 520 555 0177".to_string()]);
     use_token(token("app", json!({"groups": [], "phone_number": ""}))).await;
     assert_eq!(groups().await, vec!["family", "hiking", "work"]);
+    // A group is as old as the token that named it, not as its use here, and
+    // an older token doesn't make it older (src/dav/outside_groups.rs).
+    let told = || async { sqlx::query_scalar::<_, i64>("SELECT told_at FROM account_groups WHERE name = 'work'").fetch_one(&s.state.db.pool).await.unwrap() };
+    let now = picacho_server::time::Utc::now().timestamp();
+    sqlx::query("UPDATE account_groups SET told_at = 0").execute(&s.state.db.pool).await.unwrap();
+    for (iat, then) in [(json!(now - 3000), now - 3000), (json!(now - 4000), now - 3000), (json!(null), now - 3000), (json!(now - 2000), now - 2000)] {
+        use_token(token("app", json!({"groups": ["work"], "iat": iat}))).await;
+        assert_eq!(told().await, then, "{iat}");
+    }
+    use_token(token("app", json!({"groups": ["work"], "iat": now + 5000}))).await;
+    assert!((told().await - now).abs() < 60, "never ahead of now");
     assert!(s.state.db.account_profile(sam.id).await.unwrap().contains_key("phone"));
 
     // A trusted client's token is authoritative.
     let mut set = (*s.state.settings()).clone();
     set.auth.oidc.token_groups_clients = vec!["pinal-mail".into()];
     s.state.save_settings(set).await.unwrap();
+    use_token(token("pinal-mail", json!({"groups": ["work"], "iat": now - 3000}))).await;
+    assert_eq!((groups().await, told().await), (vec!["work".to_string()], now - 3000));
     use_token(token("pinal-mail", json!({"groups": ["family"]}))).await;
     assert_eq!(groups().await, vec!["family"]);
     use_token(token("pinal-mail", json!({"groups": [], "phone_number": null}))).await;
@@ -1658,6 +1671,18 @@ async fn sharing_files_takes_a_scope_of_its_own() {
     assert_eq!(as_boss("ACL", &theirs, acl(Some(SAM), &["read", "write"])).await, 200);
     let write = idp.token("user-sam", "files.write");
     assert_eq!(dav(&write, false, "PUT", &format!("{theirs}s.txt"), "x".into()).await.0, 201);
+    // Copying and moving between the two takes writing.
+    let across = async |t: &str, method: &str, from: String, to: String| {
+        let r = http.request(method.parse().unwrap(), format!("{}{from}", s.base)).header("destination", to);
+        r.bearer_auth(t).send().await.unwrap().status().as_u16()
+    };
+    for scopes in ["files.read", "files.read files.share", "calendar.write"] {
+        let t = idp.token("user-sam", scopes);
+        assert_eq!(across(&t, "COPY", format!("{theirs}s.txt"), format!("{docs}s.txt")).await, 403, "{scopes}");
+        assert_eq!(across(&t, "MOVE", format!("{docs}a.txt"), format!("{theirs}a.txt")).await, 403, "{scopes}");
+    }
+    assert_eq!(across(&write, "COPY", format!("{theirs}s.txt"), format!("{docs}s.txt")).await, 201);
+    assert_eq!(across(&write, "MOVE", format!("{docs}s.txt"), format!("{theirs}s2.txt")).await, 201);
     assert_eq!(dav(&write, false, "DELETE", &theirs, String::new()).await.0, 403);
     assert_eq!(dav(&write, false, "PROPFIND", &theirs, String::new()).await.0, 207);
     assert_eq!(dav(&whole, false, "DELETE", &theirs, String::new()).await.0, 204);

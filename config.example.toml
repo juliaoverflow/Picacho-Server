@@ -98,15 +98,17 @@
 # Live settings go in that file, not here. A few that are off by default:
 #   [auth.oidc]
 #   endpoint_resources = true       # /dav/, /dav/files/, /.well-known/jmap and /jmap/session are resources of their own (RFC 9728 §3.3); the provider must know them
+#   open_clients = true             # name the provider in domains' app setup (PACC), for apps nobody registered; needs endpoint_resources, and a provider that meets draft-ietf-mailmaint-oauth-public
 #   [reports]
 #   send_dmarc_failures = true      # DMARC failure reports (RFC 9991)
+#   send_partial_dmarc_failures = true  # also for mail that passed by SPF or DKIM alone, where fo= asks; shows domains where their mail is forwarded
 #   [sieve]
 #   foreverypart_message = true     # Sieve foreverypart starts with the message itself, as in Dovecot
 
 [web]
 # listen = ["0.0.0.0:8080"]
 # tls = false                     # serve the console over HTTPS with [tls]
-# public_url = "https://mail.example.com:8080"   # shown in the startup banner
+# public_url = "https://mail.example.com:8080"   # shown in the startup banner; set it if a proxy changes Host, or WebDAV may refuse COPY and MOVE (502)
 # session_hours = 12
 # trusted_proxies = ["127.0.0.1"] # honor X-Forwarded-For from these
 # metrics = true                  # Prometheus at /metrics
@@ -147,8 +149,8 @@
 # S/MIME signature checks for JMAP (smimeStatus, RFC 9219). Signers are
 # trusted when they chain to the system's certificate bundle or to one of
 # these PEM or DER files. Checking them for revocation is a live setting, off
-# by default (console: Security, `security.smime_revocation` and
-# `security.smime_revocation_required`).
+# by default (console: Security, `security.smime_revocation`,
+# `security.smime_ocsp` and `security.smime_revocation_required`).
 # trust_anchors = ["/etc/picacho/smime-ca.pem"]
 
 [zero_access]

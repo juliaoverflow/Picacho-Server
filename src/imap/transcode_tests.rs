@@ -176,7 +176,7 @@ fn pictures_are_told_by_name_and_list_their_conversions() {
     assert_eq!(part("image/png", "a.svg"), "image/png");
     let targets = |from: &str| CONVERSIONS.iter().filter(|c| c.from == from).map(|c| c.to).collect::<Vec<_>>();
     assert_eq!(targets("image/svg+xml"), ["image/png", "image/jpeg"]);
-    assert_eq!(targets("image/gif"), ["image/png", "image/jpeg", "image/gif"]);
+    assert_eq!(targets("image/gif"), ["image/png", "image/jpeg", "image/gif", "image/apng"]);
     // Without a program to read them, they wait for a server that has one.
     let raw = attached("image/avif", "a.avif", b"x");
     assert_eq!(convert(&raw, &[2], &to("NIL", &[])), Err(Failure::Temporary));

@@ -178,8 +178,8 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
     }
     let mut remaining = vec![];
     let mut failed: Vec<(String, String)> = vec![];
-    // (recipient, what a report calls it, whether DELIVERBY has it reported)
-    let mut delivered: Vec<(String, &'static str, bool)> = vec![];
+    // Taken by the next server, and the sender is told so.
+    let mut relayed_on: Vec<String> = vec![];
     let mut last_error = String::new();
     for (key, (transport, rcpts)) in groups {
         let results: Vec<(String, RcptOutcome)> = match &transport {
@@ -187,11 +187,11 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
                 if item.requiretls && !matches!(t.tls, TlsMode::Tls | TlsMode::Starttls) {
                     each(&rcpts, RcptOutcome::Permanent("5.7.10 REQUIRETLS: the configured relay does not require TLS".into()))
                 } else {
-                    each(&rcpts, send_smtp(state, t, &item.sender, &rcpts, &raw).await.into_rcpt())
+                    each(&rcpts, send_smtp(state, t, &item.sender, &rcpts, &raw, &dsn).await)
                 }
             }
             Some(t) if t.kind == TransportKind::Webhook => each(&rcpts, send_webhook(t, &item, &rcpts, &raw).await.into_rcpt()),
-            Some(t) if t.kind == TransportKind::Cloudflare => send_cloudflare(state, t, &item.sender, &rcpts, &raw).await,
+            Some(t) if t.kind == TransportKind::Cloudflare => send_cloudflare(state, t, &item.sender, &rcpts, &raw, &dsn).await,
             Some(t) if t.kind == TransportKind::Picacho => crate::relay::push(state, t, &item, &rcpts, &raw).await,
             _ => {
                 if item.route.starts_with("transport:") && transport.is_none() {
@@ -204,13 +204,15 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
         };
         for (r, o) in results {
             crate::mtrk::update(state, &dsn, &r, &o).await;
+            let report = dsn.relay_reported(&r, &o);
             match o {
-                RcptOutcome::Sent { relayed, by, .. } => {
+                RcptOutcome::Sent { relayed, .. } => {
                     crate::metrics::DELIVERED.inc();
                     state.event("info", "delivery", &format!("queue {}: delivered to {r}", item.id));
                     crate::submit::queue_outcome(state, item.submission_id, &r, true, if relayed { "250 2.0.0 Relayed" } else { "" }).await;
-                    let report = dsn.reports_relay(&r, by);
-                    delivered.push((r, if relayed || report { "relayed" } else { "delivered" }, report));
+                    if report {
+                        relayed_on.push(r);
+                    }
                 }
                 RcptOutcome::Temporary(e) => {
                     last_error = e.clone();
@@ -256,10 +258,8 @@ async fn process(state: &State, item: QueueItem) -> anyhow::Result<()> {
                 }
             }
         }
-        for (r, action, report) in &delivered {
-            if *report || dsn.rcpt(r).notify.split(',').any(|n| n.trim().eq_ignore_ascii_case("SUCCESS")) {
-                notes.push(Notice { rcpt: r.clone(), action, status: "2.0.0".into(), diag: String::new() });
-            }
+        for r in relayed_on {
+            notes.push(Notice { rcpt: r, action: "relayed", status: "2.0.0".into(), diag: String::new() });
         }
         // DELIVERBY with N: late mail is reported once and still tried (RFC
         // 2852 4.1.3), which makes the usual notice of a delay needless.
@@ -321,7 +321,7 @@ fn each(rcpts: &[String], o: RcptOutcome) -> Vec<(String, RcptOutcome)> {
 }
 
 impl Outcome {
-    fn into_rcpt(self) -> RcptOutcome {
+    pub(crate) fn into_rcpt(self) -> RcptOutcome {
         match self {
             Outcome::Sent => RcptOutcome::Sent { relayed: true, tracked: None, by: false },
             Outcome::Temporary(e) => RcptOutcome::Temporary(e),
@@ -437,26 +437,28 @@ fn smtp_transport(state: &State, t: &Transport) -> Result<AsyncSmtpTransport<Tok
     Ok(b.build())
 }
 
-async fn send_smtp(state: &State, t: &Transport, sender: &str, rcpts: &[String], raw: &[u8]) -> Outcome {
+async fn send_smtp(state: &State, t: &Transport, sender: &str, rcpts: &[String], raw: &[u8], dsn: &Dsn) -> RcptOutcome {
+    use crate::outbound::smtp_relay::{send, Parameters};
     let env = match envelope(sender, rcpts) {
         Ok(e) => e,
-        Err(e) => return Outcome::Permanent(e),
+        Err(e) => return RcptOutcome::Permanent(e),
     };
-    let classes = crate::solicit::of_message(raw);
-    if !classes.is_empty() {
+    let parameters = Parameters { classes: crate::solicit::of_message(raw), dsn };
+    if parameters.any(rcpts) {
         return match relay_login(t) {
-            Ok(relay) => crate::outbound::solicited::send(&t.host, &relay, &ClientId::Domain(state.hostname()), &env, raw, &classes).await,
-            Err(e) => Outcome::Temporary(e),
+            Ok(relay) => send(&t.host, &relay, &ClientId::Domain(state.hostname()), &env, raw, &parameters).await,
+            Err(e) => RcptOutcome::Temporary(e),
         };
     }
     let tr = match smtp_transport(state, t) {
         Ok(t) => t,
-        Err(e) => return Outcome::Temporary(e),
+        Err(e) => return RcptOutcome::Temporary(e),
     };
     match tr.send_raw(&env, raw).await {
         Ok(_) => Outcome::Sent,
         Err(e) => classify(e),
     }
+    .into_rcpt()
 }
 
 /// The SMTP settings Cloudflare's endpoint needs, whatever was stored.
@@ -474,7 +476,7 @@ fn cloudflare_smtp(t: &Transport) -> Transport {
 
 /// Cloudflare Email Service: trimmed to the headers it takes, at most 50
 /// recipients per session.
-async fn send_cloudflare(state: &State, t: &Transport, sender: &str, rcpts: &[String], raw: &[u8]) -> Vec<(String, RcptOutcome)> {
+async fn send_cloudflare(state: &State, t: &Transport, sender: &str, rcpts: &[String], raw: &[u8], dsn: &Dsn) -> Vec<(String, RcptOutcome)> {
     let msg = crate::cloudflare::for_sending(raw);
     if msg.len() > crate::cloudflare::MAX_SIZE {
         return each(rcpts, RcptOutcome::Permanent("552 5.3.4 Larger than Cloudflare Email Service takes (25 MiB)".into()));
@@ -482,7 +484,7 @@ async fn send_cloudflare(state: &State, t: &Transport, sender: &str, rcpts: &[St
     let smtp = cloudflare_smtp(t);
     let mut out = vec![];
     for chunk in rcpts.chunks(crate::cloudflare::MAX_RCPTS) {
-        out.extend(each(chunk, send_smtp(state, &smtp, sender, chunk, &msg).await.into_rcpt()));
+        out.extend(each(chunk, send_smtp(state, &smtp, sender, chunk, &msg, dsn).await));
     }
     out
 }
@@ -577,7 +579,7 @@ fn build_dsn_for(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice
         text.push_str("Your message could not be delivered to one or more recipients.\r\n\r\n");
     } else if delayed {
         text.push_str("Your message has not been delivered yet. The mail system will keep trying; no action is needed.\r\n\r\n");
-    } else if notes.iter().all(|n| n.action == "relayed") {
+    } else if notes.iter().all(|n| matches!(n.action, "relayed" | "expanded")) {
         text.push_str("Your message was passed on to the next mail server.\r\n\r\n");
     } else {
         text.push_str("Your message was successfully delivered to the destination(s) listed below.\r\n\r\n");
@@ -617,6 +619,14 @@ fn build_dsn_for(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice
         id = uuid::Uuid::new_v4().simple(),
     );
     msg.into_bytes()
+}
+
+/// Sends the sender one report with `notes`, if there are any.
+pub(crate) async fn report(state: &State, sender: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice]) -> anyhow::Result<()> {
+    if sender.is_empty() || notes.is_empty() {
+        return Ok(());
+    }
+    send_bounce(state, sender, dsn, &build_dsn(state, sender, raw, dsn, notes)).await
 }
 
 /// Deliver a server-generated message (null sender) to `to`, wherever it lives.

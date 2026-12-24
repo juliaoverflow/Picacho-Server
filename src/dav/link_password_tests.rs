@@ -3,7 +3,7 @@
 use super::*;
 
 fn link(id: i64, hash: &str) -> Link {
-    Link { id, principal_id: 1, resource_id: 1, prefix: "aB-_12".into(), label: String::new(), created_at: 0, expires_at: i64::MAX, password_hash: hash.into() }
+    Link { id, principal_id: 1, resource_id: 1, prefix: "aB-_12".into(), label: String::new(), created_at: 0, expires_at: i64::MAX, token_sealed: String::new(), password_hash: hash.into() }
 }
 
 #[test]

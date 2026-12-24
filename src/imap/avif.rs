@@ -1,22 +1,26 @@
-//! AVIF for CONVERT: the file read by mp4parse, its AV1 pictures by rav1d,
-//! as 8-bit RGB or gray. Only runs apart (apart.rs): rav1d aborts its
-//! process on damaged pictures.
+//! AVIF for CONVERT: the file read by heif.rs, its AV1 pictures by rav1d,
+//! as 8-bit RGB or gray, HDR through tone.rs. Only runs apart (apart.rs):
+//! rav1d aborts its process on damaged pictures.
+use super::heif::{self, File, Image, Mirror};
 use super::picture;
+use super::tone::Tone;
 use image::{DynamicImage, GrayAlphaImage, GrayImage, RgbImage, RgbaImage};
 use moxcms::{CicpColorPrimaries, CicpProfile, ColorProfile, MatrixCoefficients, TransferCharacteristics};
-use mp4parse::{AvifContext, Feature, ImageMirror, ImageRotation, ParseStrictness};
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
-use rav1d::include::dav1d::headers::{Dav1dSequenceHeader, DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I444};
+use rav1d::include::dav1d::headers::{Dav1dSequenceHeader, DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422, DAV1D_PIXEL_LAYOUT_I444};
 use rav1d::include::dav1d::picture::Dav1dPicture;
 use rav1d::src::lib as av1;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 const DAMAGED: &str = "This picture can't be read.";
-pub const GRID: &str = "This picture is made of tiles, which the server can't join.";
-pub const HDR: &str = "HDR pictures can't be converted.";
+pub const GRID: &str = "This picture's tiles don't fit together.";
 pub const COLORS: &str = "The picture's colors aren't known.";
+
+/// Transfer characteristics of HDR (ITU-T H.273).
+const PQ: u8 = 16;
+const HLG: u8 = 18;
 
 /// How samples stand for colors, as numbered in ITU-T H.273.
 #[derive(Clone, Copy)]
@@ -29,42 +33,67 @@ struct Colors {
 
 /// The file's colors, else those the picture itself names (AVIF §2.2.1,
 /// MIAF §7.3.6.4).
-fn colors(file: &AvifContext, header: &Dav1dSequenceHeader) -> Colors {
-    if let Some(Ok(nclx)) = file.nclx_colour_information_ptr() {
-        // SAFETY: a `repr(C)` struct of three bytes and a bool, for callers
-        // in C to read; the file outlives this.
-        let [primaries, transfer, matrix, full] = unsafe { *nclx.cast::<[u8; 4]>() };
-        return Colors { primaries, transfer, matrix, full: full != 0 };
+fn colors(file: &File, header: &Dav1dSequenceHeader) -> Colors {
+    if let Some(([primaries, transfer, matrix], full)) = file.nclx {
+        return Colors { primaries, transfer, matrix, full };
     }
     Colors { primaries: header.pri as u8, transfer: header.trc as u8, matrix: header.mtrx as u8, full: header.color_range != 0 }
 }
 
-/// What can be told without decoding.
-pub fn check(body: &[u8]) -> Result<AvifContext, &'static str> {
-    let file = mp4parse::read_avif(&mut &body[..], ParseStrictness::Permissive).map_err(|_| DAMAGED)?;
-    if file.unsupported_features.contains(Feature::Grid) {
-        return Err(GRID);
-    }
-    let data = file.primary_item_coded_data().filter(|d| !d.is_empty()).ok_or(DAMAGED)?;
+fn sequence_header(data: &[u8]) -> Result<Dav1dSequenceHeader, &'static str> {
     let mut header = MaybeUninit::<Dav1dSequenceHeader>::uninit();
     // SAFETY: `data` is as long as it says, and `header` is written if the
     // result is 0.
-    let header = unsafe {
+    unsafe {
         if av1::dav1d_parse_sequence_header(NonNull::new(header.as_mut_ptr()), NonNull::new(data.as_ptr().cast_mut()), data.len()).0 != 0 {
             return Err(DAMAGED);
         }
-        header.assume_init()
-    };
-    if header.max_width as u64 * header.max_height as u64 > picture::MAX_PIXELS {
+        Ok(header.assume_init())
+    }
+}
+
+/// What tiles of a picture have in common (MIAF §7.3.11.4.1).
+fn kind(h: &Dav1dSequenceHeader) -> impl PartialEq {
+    ((h.max_width, h.max_height, h.layout, h.hbd), (h.pri as u8, h.trc as u8, h.mtrx as u8, h.color_range))
+}
+
+/// The header of an image's first tile, if all of them fit together and
+/// aren't too large.
+fn check_image(image: &Image) -> Result<Dav1dSequenceHeader, &'static str> {
+    let first = sequence_header(image.tiles.first().ok_or(DAMAGED)?)?;
+    let (w, h) = (first.max_width as u64, first.max_height as u64);
+    if w * h * image.tiles.len() as u64 > picture::MAX_PIXELS {
         return Err(picture::TOO_LARGE);
     }
-    let c = colors(&file, &header);
-    // PQ and HLG say how bright a screen should be, and need fitting to an
-    // ordinary picture's range.
-    if matches!(c.transfer, 16 | 18) {
-        return Err(HDR);
+    let Some((width, height)) = image.size else { return Ok(first) };
+    // HEIF §6.6.2.3.1: tiles cover all of the picture. One that's wholly
+    // outside it was never meant.
+    let covers = |tile: u64, tiles: usize, whole: u32| {
+        let last = tile * (tiles as u64 - 1);
+        last < whole as u64 && whole as u64 <= last + tile
+    };
+    // Halved color has no sample to split at an odd edge.
+    let across = first.layout == DAV1D_PIXEL_LAYOUT_I420 || first.layout == DAV1D_PIXEL_LAYOUT_I422;
+    let even = !(across && image.columns > 1 && w % 2 == 1) && !(first.layout == DAV1D_PIXEL_LAYOUT_I420 && image.rows > 1 && h % 2 == 1);
+    if !even || !covers(w, image.columns, width) || !covers(h, image.rows, height) {
+        return Err(GRID);
     }
-    if Matrix::of(c.matrix).is_none() {
+    for tile in &image.tiles[1..] {
+        if kind(&sequence_header(tile)?) != kind(&first) {
+            return Err(GRID);
+        }
+    }
+    Ok(first)
+}
+
+/// What can be told without decoding.
+pub fn check(body: &[u8]) -> Result<File<'_>, &'static str> {
+    let file = heif::read(body).ok_or(DAMAGED)?;
+    let header = check_image(&file.main)?;
+    if let Some(alpha) = &file.alpha {
+        check_image(alpha)?;
+    }
+    if Matrix::of(colors(&file, &header).matrix).is_none() {
         return Err(COLORS);
     }
     Ok(file)
@@ -73,38 +102,33 @@ pub fn check(body: &[u8]) -> Result<AvifContext, &'static str> {
 /// The picture, the right way up, and its color profile unless it's sRGB.
 pub fn decode(body: &[u8]) -> Result<(DynamicImage, Option<Vec<u8>>), &'static str> {
     let file = check(body)?;
-    let mut decoder = Decoder::new()?;
-    let main = decoder.decode(file.primary_item_coded_data().ok_or(DAMAGED)?)?;
-    let c = colors(&file, main.header()?);
-    let alpha = match file.alpha_item_coded_data() {
-        Some(data) => Some(Decoder::new()?.decode(data)?),
-        None if file.alpha_item_is_present() => return Err(DAMAGED),
-        None => None,
+    let main = Picture::decode(&file.main)?;
+    let c = colors(&file, main.tiles[0].header()?);
+    let alpha = file.alpha.as_ref().map(Picture::decode).transpose()?;
+    let mut picture = to_picture(&main, c, alpha.as_ref(), file.premultiplied)?;
+    picture = match file.turns {
+        0 => picture,
+        1 => picture.rotate270(),
+        2 => picture.rotate180(),
+        _ => picture.rotate90(),
     };
-    let mut picture = to_picture(&main, c, alpha.as_ref(), file.premultiplied_alpha)?;
-    // MIAF §7.3.6.7: turned first, counterclockwise, and then mirrored.
-    picture = match file.image_rotation().map_err(|_| DAMAGED)? {
-        ImageRotation::D0 => picture,
-        ImageRotation::D90 => picture.rotate270(),
-        ImageRotation::D180 => picture.rotate180(),
-        ImageRotation::D270 => picture.rotate90(),
-    };
-    // SAFETY: null, or a property of the file, which is still here.
-    picture = match unsafe { file.image_mirror_ptr().map_err(|_| DAMAGED)?.as_ref() } {
+    picture = match file.mirror {
         None => picture,
-        Some(ImageMirror::TopBottom) => picture.flipv(),
-        Some(ImageMirror::LeftRight) => picture.fliph(),
+        Some(Mirror::TopBottom) => picture.flipv(),
+        Some(Mirror::LeftRight) => picture.fliph(),
     };
-    let profile = match file.icc_colour_information() {
-        Some(Ok(p)) => Some(p.to_vec()),
-        _ => profile(c)?,
+    let profile = match file.icc {
+        // HDR comes out as sRGB, which the file's own profile isn't for.
+        _ if matches!(c.transfer, PQ | HLG) => None,
+        Some(p) => Some(p.to_vec()),
+        None => profile(c)?.map(|p| p.encode().map_err(|_| COLORS)).transpose()?,
     };
     Ok((picture, profile))
 }
 
 /// A profile for colors other than sRGB's. BT.709 has the same ones, and a
 /// picture that doesn't say is taken for sRGB.
-fn profile(c: Colors) -> Result<Option<Vec<u8>>, &'static str> {
+fn profile(c: Colors) -> Result<Option<ColorProfile>, &'static str> {
     if matches!(c.primaries, 1 | 2) {
         return Ok(None);
     }
@@ -124,7 +148,7 @@ fn profile(c: Colors) -> Result<Option<Vec<u8>>, &'static str> {
     if p.cicp.is_none() {
         return Err(COLORS);
     }
-    p.encode().map(Some).map_err(|_| COLORS)
+    Ok(Some(p))
 }
 
 enum Matrix {
@@ -153,7 +177,8 @@ impl Matrix {
 struct Decoder(Option<Dav1dContext>);
 
 impl Decoder {
-    fn new() -> Result<Decoder, &'static str> {
+    /// For pictures of up to so many pixels.
+    fn new(most: u64) -> Result<Decoder, &'static str> {
         let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
         let mut context = None;
         // SAFETY: the settings are written before they're read.
@@ -162,7 +187,7 @@ impl Decoder {
             let settings = settings.assume_init_mut();
             settings.n_threads = 1;
             settings.max_frame_delay = 1;
-            settings.frame_size_limit = picture::MAX_PIXELS as u32;
+            settings.frame_size_limit = most as u32;
             // Only the best layer of a picture that has several.
             settings.all_layers = 0;
             av1::dav1d_open(Some(NonNull::from(&mut context)), Some(NonNull::from(settings)))
@@ -171,7 +196,7 @@ impl Decoder {
     }
 
     /// The last picture in `data`: those before it are rougher versions.
-    fn decode(&mut self, data: &[u8]) -> Result<Picture, &'static str> {
+    fn decode(&mut self, data: &[u8]) -> Result<Tile, &'static str> {
         let mut unread = Dav1dData::default();
         // SAFETY: the buffer has room for `data`, and is the decoder's or
         // `dav1d_data_unref`'s to free.
@@ -200,8 +225,8 @@ impl Decoder {
         last.ok_or(DAMAGED)
     }
 
-    fn next(&mut self) -> Option<Picture> {
-        let mut p = Picture(Dav1dPicture::default());
+    fn next(&mut self) -> Option<Tile> {
+        let mut p = Tile(Dav1dPicture::default());
         // SAFETY: an open context and an empty picture to fill.
         (unsafe { av1::dav1d_get_picture(self.0, Some(NonNull::from(&mut p.0))) }.0 == 0).then_some(p)
     }
@@ -214,16 +239,17 @@ impl Drop for Decoder {
     }
 }
 
-struct Picture(Dav1dPicture);
+/// One AV1 picture.
+struct Tile(Dav1dPicture);
 
-impl Drop for Picture {
+impl Drop for Tile {
     fn drop(&mut self) {
         // SAFETY: filled by the decoder, or empty.
         unsafe { av1::dav1d_picture_unref(Some(NonNull::from(&mut self.0))) };
     }
 }
 
-impl Picture {
+impl Tile {
     fn header(&self) -> Result<&Dav1dSequenceHeader, &'static str> {
         // SAFETY: the picture holds on to its header.
         unsafe { self.0.seq_hdr.map(|h| h.as_ref()) }.ok_or(DAMAGED)
@@ -238,24 +264,15 @@ impl Picture {
         (self.0.p.layout != DAV1D_PIXEL_LAYOUT_I444, self.0.p.layout == DAV1D_PIXEL_LAYOUT_I420)
     }
 
-    fn gray(&self) -> bool {
-        self.0.p.layout == DAV1D_PIXEL_LAYOUT_I400
-    }
-
-    /// Reads row `y` of a plane into `out`.
+    /// Adds row `y` of a plane to `out`.
     fn row(&self, plane: usize, y: usize, out: &mut Vec<u16>) -> Result<(), &'static str> {
-        let (mut w, mut h) = self.size();
-        if plane > 0 {
-            let (across, down) = self.halved();
-            (w, h) = (w.div_ceil(1 + across as usize), h.div_ceil(1 + down as usize));
-        }
+        let (w, h) = plane_size(self.size(), self.halved(), plane);
         let start = self.0.data[plane].ok_or(DAMAGED)?;
         let stride = self.0.stride[plane.min(1)];
         let bytes = if self.0.p.bpc > 8 { 2 } else { 1 };
         if y >= h || stride < (w * bytes) as isize {
             return Err(DAMAGED);
         }
-        out.clear();
         // SAFETY: planes hold `h` rows of `stride` bytes, and samples over 8
         // bits are aligned u16s.
         unsafe {
@@ -268,11 +285,75 @@ impl Picture {
         }
         Ok(())
     }
+}
+
+/// The size of a plane: luma's is 0, color's may be halved.
+fn plane_size((w, h): (usize, usize), (across, down): (bool, bool), plane: usize) -> (usize, usize) {
+    if plane == 0 { (w, h) } else { (w.div_ceil(1 + across as usize), h.div_ceil(1 + down as usize)) }
+}
+
+/// A whole picture: tiles of one size and kind, row by row.
+struct Picture {
+    tiles: Vec<Tile>,
+    columns: usize,
+    size: (usize, usize),
+}
+
+impl Picture {
+    fn decode(image: &Image) -> Result<Picture, &'static str> {
+        // A tile can hold more than its first header tells.
+        let most = match image.size {
+            Some(_) => sequence_header(&image.tiles[0]).map(|h| h.max_width as u64 * h.max_height as u64)?,
+            None => picture::MAX_PIXELS,
+        };
+        let tiles = image.tiles.iter().map(|t| Decoder::new(most)?.decode(t)).collect::<Result<Vec<_>, _>>()?;
+        let first = tiles.first().ok_or(DAMAGED)?;
+        let mut size = first.size();
+        if let Some((w, h)) = image.size {
+            // What the headers promised (`check_image`) is what came out.
+            let h1 = first.header()?;
+            if size != (h1.max_width as usize, h1.max_height as usize) {
+                return Err(GRID);
+            }
+            for t in &tiles {
+                if t.size() != size || kind(t.header()?) != kind(h1) || (t.0.p.layout, t.0.p.bpc) != (first.0.p.layout, first.0.p.bpc) {
+                    return Err(GRID);
+                }
+            }
+            size = (w as usize, h as usize);
+        }
+        Ok(Picture { columns: image.columns, size, tiles })
+    }
+
+    fn halved(&self) -> (bool, bool) {
+        self.tiles[0].halved()
+    }
+
+    fn gray(&self) -> bool {
+        self.tiles[0].0.p.layout == DAV1D_PIXEL_LAYOUT_I400
+    }
+
+    fn bits(&self) -> i32 {
+        self.tiles[0].0.p.bpc
+    }
+
+    /// Reads row `y` of a plane into `out`, across the tiles.
+    fn row(&self, plane: usize, y: usize, out: &mut Vec<u16>) -> Result<(), &'static str> {
+        out.clear();
+        let halved = self.halved();
+        let (_, tile) = plane_size(self.tiles[0].size(), halved, plane);
+        let first = y / tile.max(1) * self.columns;
+        for t in self.tiles.get(first..first + self.columns).ok_or(DAMAGED)? {
+            t.row(plane, y % tile, out)?;
+        }
+        out.truncate(plane_size(self.size, halved, plane).0);
+        Ok(())
+    }
 
     /// Row `y` of a color plane, at the picture's own size: samples in
     /// between are blended. 16 times the samples' value.
     fn color_row(&self, plane: usize, y: usize, rows: &mut [Vec<u16>; 2], out: &mut Vec<f32>) -> Result<(), &'static str> {
-        let (w, h) = self.size();
+        let (w, h) = self.size;
         let (across, down) = self.halved();
         // The nearer sample, and the one on the other side.
         let pair = |at: usize, half: bool, len: usize| {
@@ -309,45 +390,46 @@ fn byte(v: f32) -> u8 {
     (v * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-fn to_picture(main: &Picture, c: Colors, alpha: Option<&Picture>, premultiplied: bool) -> Result<DynamicImage, &'static str> {
-    let (w, h) = main.size();
-    let gray = main.gray();
-    let matrix = Matrix::of(c.matrix).ok_or(COLORS)?;
-    let identity = matches!(matrix, Matrix::Identity);
-    if w == 0 || h == 0 || alpha.is_some_and(|a| a.size() != (w, h)) || (identity && !gray && main.halved().0) {
-        return Err(DAMAGED);
-    }
-    let bits = main.0.p.bpc;
-    let ((black, luma), (middle, chroma)) = (spread(bits, c.full, true), spread(bits, c.full, false));
-    let (clear, opacity) = match alpha {
-        Some(a) => spread(a.0.p.bpc, a.header()?.color_range != 0, true),
-        None => (0.0, 1.0),
-    };
-    let samples = if gray { 1 } else { 3 } + alpha.is_some() as usize;
-    let mut out = Vec::with_capacity(w * h * samples);
-    let (mut ys, mut us, mut vs, mut alphas, mut rows) = (vec![], vec![], vec![], vec![], [vec![], vec![]]);
-    for y in 0..h {
-        main.row(0, y, &mut ys)?;
+/// A picture's colors, a row at a time: from 0 to 1, but not yet cut there.
+struct Rows<'a> {
+    main: &'a Picture,
+    alpha: Option<&'a Picture>,
+    matrix: Matrix,
+    premultiplied: bool,
+    /// What to take off a sample, and what one is worth.
+    luma: (f32, f32),
+    chroma: (f32, f32),
+    opacity: (f32, f32),
+    samples: [Vec<u16>; 4],
+    halves: [Vec<f32>; 2],
+    colors: Vec<[f32; 3]>,
+    alphas: Vec<f32>,
+}
+
+impl Rows<'_> {
+    /// Reads row `y` into `colors` and `alphas`. Gray is the same thrice.
+    fn read(&mut self, y: usize) -> Result<(), &'static str> {
+        let gray = self.main.gray();
+        let [ys, alphas, blend @ ..] = &mut self.samples;
+        let [us, vs] = &mut self.halves;
+        self.main.row(0, y, ys)?;
         if !gray {
-            main.color_row(1, y, &mut rows, &mut us)?;
-            main.color_row(2, y, &mut rows, &mut vs)?;
+            self.main.color_row(1, y, blend, us)?;
+            self.main.color_row(2, y, blend, vs)?;
         }
-        if let Some(a) = alpha {
-            a.row(0, y, &mut alphas)?;
+        self.alphas.clear();
+        if let Some(a) = self.alpha {
+            a.row(0, y, alphas)?;
+            self.alphas.extend(alphas.iter().map(|a| ((*a as f32 - self.opacity.0) * self.opacity.1).clamp(0.0, 1.0)));
         }
-        for x in 0..w {
-            let l = (ys[x] as f32 - black) * luma;
-            let a = alpha.map(|_| ((alphas[x] as f32 - clear) * opacity).clamp(0.0, 1.0));
-            // Premultiplied colors were made darker by their opacity.
-            let whole = |v: f32| byte(match a {
-                Some(a) if premultiplied && a > 0.0 => v / a,
-                _ => v,
-            });
-            if gray {
-                out.push(whole(l));
-            } else {
+        let ((black, luma), (middle, chroma)) = (self.luma, self.chroma);
+        self.colors.clear();
+        for (x, l) in ys.iter().enumerate() {
+            let l = (*l as f32 - black) * luma;
+            let mut rgb = [l; 3];
+            if !gray {
                 let (u, v) = ((us[x] / 16.0 - middle) * chroma, (vs[x] / 16.0 - middle) * chroma);
-                let rgb = match matrix {
+                rgb = match self.matrix {
                     Matrix::Identity => [(vs[x] / 16.0 - black) * luma, l, (us[x] / 16.0 - black) * luma],
                     Matrix::YCgCo => [l - u + v, l + u, l - u - v],
                     Matrix::Weights(r, b) => {
@@ -355,9 +437,53 @@ fn to_picture(main: &Picture, c: Colors, alpha: Option<&Picture>, premultiplied:
                         [red, (l - r * red - b * blue) / (1.0 - r - b), blue]
                     }
                 };
-                out.extend(rgb.map(whole));
             }
-            out.extend(a.map(byte));
+            // Premultiplied colors were made darker by their opacity.
+            if self.premultiplied && self.alphas.get(x).is_some_and(|a| *a > 0.0) {
+                rgb = rgb.map(|v| v / self.alphas[x]);
+            }
+            self.colors.push(rgb);
+        }
+        Ok(())
+    }
+}
+
+fn to_picture(main: &Picture, c: Colors, alpha: Option<&Picture>, premultiplied: bool) -> Result<DynamicImage, &'static str> {
+    let (w, h) = main.size;
+    let gray = main.gray();
+    let matrix = Matrix::of(c.matrix).ok_or(COLORS)?;
+    let identity = matches!(matrix, Matrix::Identity);
+    if w == 0 || h == 0 || alpha.is_some_and(|a| a.size != (w, h)) || (identity && !gray && main.halved().0) {
+        return Err(DAMAGED);
+    }
+    let opacity = match alpha {
+        Some(a) => spread(a.bits(), a.tiles[0].header()?.color_range != 0, true),
+        None => (0.0, 1.0),
+    };
+    let (luma, chroma) = (spread(main.bits(), c.full, true), spread(main.bits(), c.full, false));
+    let mut rows = Rows { main, alpha, matrix, premultiplied, luma, chroma, opacity, samples: Default::default(), halves: Default::default(), colors: vec![], alphas: vec![] };
+    let mut tone = None;
+    if matches!(c.transfer, PQ | HLG) {
+        // HDR that doesn't name its primaries has BT.2020's (BT.2100).
+        let named = Colors { primaries: if c.primaries == 2 { 9 } else { c.primaries }, ..c };
+        let mut t = Tone::new(c.transfer == HLG, &profile(named)?.unwrap_or_else(ColorProfile::new_srgb));
+        let mut peak = 0.0f32;
+        for y in 0..h {
+            rows.read(y)?;
+            let seen = |x: usize| rows.alphas.get(x).is_none_or(|a| *a > 0.0);
+            peak = rows.colors.iter().enumerate().filter(|(x, _)| seen(*x)).fold(peak, |p, (_, c)| p.max(t.brightness(*c)));
+        }
+        t.set_peak(peak);
+        tone = Some(t);
+    }
+    let samples = if gray { 1 } else { 3 } + alpha.is_some() as usize;
+    let mut out = Vec::with_capacity(w * h * samples);
+    for y in 0..h {
+        rows.read(y)?;
+        for (x, color) in rows.colors.iter().enumerate() {
+            let rgb = tone.as_ref().map_or_else(|| color.map(byte), |t| t.map(*color));
+            out.extend_from_slice(if gray { &rgb[..1] } else { &rgb });
+            out.extend(rows.alphas.get(x).copied().map(byte));
         }
     }
     let (w, h) = (w as u32, h as u32);

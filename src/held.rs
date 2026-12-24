@@ -108,17 +108,12 @@ async fn late(state: &State, q: &QueueItem) -> Result<()> {
 }
 
 /// Reports a held message's relay where that's due (before the message is
-/// deleted): the next server doesn't do DSN and success was asked about (RFC
-/// 3461 §5.2.2), or DELIVERBY says so (RFC 2852 §4.1.4).
+/// deleted).
 pub async fn passed_on(state: &State, q: &QueueItem, dsn: &Dsn, outcomes: &[(String, RcptOutcome)]) {
     if q.sender.is_empty() {
         return;
     }
-    let reported = |r: &str, o: &RcptOutcome| match o {
-        RcptOutcome::Sent { relayed, by, .. } => dsn.reports_relay(r, *by) || (*relayed && dsn.rcpt(r).wants("SUCCESS")),
-        _ => false,
-    };
-    let notes = outcomes.iter().filter(|(r, o)| reported(r, o)).map(|(r, _)| Notice { rcpt: r.clone(), action: "relayed", status: "2.0.0".into(), diag: String::new() });
+    let notes = outcomes.iter().filter(|(r, o)| dsn.relay_reported(r, o)).map(|(r, _)| Notice { rcpt: r.clone(), action: "relayed", status: "2.0.0".into(), diag: String::new() });
     let notes: Vec<Notice> = notes.collect();
     if notes.is_empty() {
         return;
@@ -136,12 +131,12 @@ fn plain(s: &str) -> bool {
     !s.chars().any(char::is_control)
 }
 
-fn notify_ok(v: &str) -> bool {
+pub(crate) fn notify_ok(v: &str) -> bool {
     v == "NEVER" || v.split(',').all(|n| matches!(n, "SUCCESS" | "FAILURE" | "DELAY"))
 }
 
 /// `<type>;<address>`, decoded.
-fn orcpt_ok(v: &str) -> bool {
+pub(crate) fn orcpt_ok(v: &str) -> bool {
     let kind = v.split_once(';').map_or("", |(t, _)| t);
     v.len() <= MAX_ORCPT && plain(v) && !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }

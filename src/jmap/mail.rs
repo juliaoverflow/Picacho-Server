@@ -47,6 +47,11 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         ctx.check_account(args)?;
         return super::masked::call(ctx, name, args).await;
     }
+    if name.starts_with("ShareInvitation") {
+        need(super::SHARE_INVITATIONS)?;
+        ctx.check_account(args)?;
+        return super::invitations::call(ctx, name, args).await;
+    }
     if name.starts_with("FileNode/") {
         need(super::FILENODE)?;
         // Another's account sharing folders (filenode_share.rs).
@@ -84,7 +89,9 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         let reach = match cap {
             super::CONTACTS => ctx.reach.contacts,
             super::PRINCIPALS if name == "Principal/getAvailability" => ctx.reach.calendars,
-            super::PRINCIPALS if name.starts_with("ShareNotification/") => ctx.reach.calendars.min(ctx.reach.contacts),
+            super::PRINCIPALS if name.starts_with("ShareNotification/") && ctx.reach.mail => ctx.reach.calendars.min(ctx.reach.contacts),
+            // Each is held to its own data's (notify.rs).
+            super::PRINCIPALS if name.starts_with("ShareNotification/") => ctx.reach.calendars.max(ctx.reach.contacts).max(ctx.reach.files),
             super::PRINCIPALS => Access::Write,
             _ => ctx.reach.calendars,
         };
@@ -162,6 +169,7 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         "Blob/get" => one(super::blob::blob_get(ctx, args).await?),
         "Blob/lookup" => one(super::blob::blob_lookup(ctx, args).await?),
         "MDN/parse" => one(super::blob::mdn_parse(ctx, args).await?),
+        "Quota/query" if !ctx.reach.mail => one(super::without_mail::quota_query(ctx, args).await?),
         "Quota/query" => {
             let types: Vec<String> = args.get("filter").and_then(|f| f.get("types")).and_then(|t| t.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             let ids: Vec<&str> = if types.is_empty() || types.iter().any(|t| t == "Email" || t == "Mail") { vec!["q0"] } else { vec![] };
@@ -234,7 +242,7 @@ async fn readable_by_ids(ctx: &Ctx, ids: &[i64]) -> Result<Vec<MessageRow>, Meth
 }
 
 pub(super) async fn state_str(ctx: &Ctx) -> Result<String, MethodError> {
-    Ok(ctx.state.db.jmap_state(ctx.account.id).await?.to_string())
+    Ok(ctx.state.db.state_for(ctx.account.id, ctx.reach).await?.to_string())
 }
 
 pub(super) fn num_id(s: &str, prefix: char) -> Option<i64> {
@@ -541,7 +549,7 @@ async fn mailbox_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
     }
     let limit = args.get("limit").and_then(|v| v.as_i64()).map(|l| l.max(0));
     let page: Vec<&String> = ids.iter().skip(usize::try_from(position).unwrap_or(usize::MAX)).take(limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX))).collect();
-    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": query_state(state, flags), "canCalculateChanges": true,
+    let mut out = json!({"accountId": account_id(&ctx.account), "queryState": query_state(state, flags), "canCalculateChanges": ctx.view.is_none(),
         "position": position, "ids": page, "total": total});
     if let Some(l) = limit {
         out["limit"] = json!(l);
@@ -1589,7 +1597,7 @@ async fn email_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> 
     let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(1000).clamp(0, 10_000);
     let ids: Vec<String> = hits.iter().skip(position as usize).take(limit as usize).map(|r| format!("e{}", r.id)).collect();
     let mut out = json!({"accountId": account_id(&ctx.account), "queryState": state_str(ctx).await?,
-        "canCalculateChanges": !args.get("collapseThreads").and_then(|v| v.as_bool()).unwrap_or(false),
+        "canCalculateChanges": ctx.view.is_none() && !args.get("collapseThreads").and_then(|v| v.as_bool()).unwrap_or(false),
         "position": position, "ids": ids});
     if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
         out["total"] = json!(total);
@@ -1772,10 +1780,13 @@ pub async fn blob_bytes(state: &State, a: &Account, reach: crate::auth::Reach, b
         return Ok(state.db.sieve_script_by_id(a.id, id).await?.map(|s| s.content.into_bytes()));
     }
     if let Some(id) = num_id(blob, 'u') {
-        return match state.db.upload(a.id, id).await? {
+        return match state.db.upload(a.id, reach, id).await? {
             Some((key, _, _)) => Ok(Some(state.blobs.get(&key).await?.to_vec())),
             None => Ok(None),
         };
+    }
+    if !reach.mail && blob.starts_with(['b', 'p']) {
+        return Ok(None);
     }
     if let Some(key) = blob.strip_prefix('b') {
         let key = key.replacen("a_", "a/", 1);
@@ -2234,13 +2245,13 @@ async fn quota_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let q = json!({"id": "q0", "resourceType": "octets", "used": a.used_bytes, "hardLimit": if a.quota_bytes > 0 { json!(a.quota_bytes) } else { Value::Null },
         "scope": "account", "name": "Mail storage", "types": ["Email"], "warnLimit": Value::Null, "softLimit": Value::Null});
     // RFC 9425: the message-count limit as a "count" quota.
-    let mut all = vec![q];
-    if let Some(limit) = crate::server::message_limit(&ctx.state, a.id).await? {
+    let mut all = if ctx.reach.mail { vec![q] } else { vec![] };
+    if let Some(limit) = crate::server::message_limit(&ctx.state, a.id).await?.filter(|_| ctx.reach.mail) {
         let (count, _) = ctx.state.db.quota_usage(a.id).await?;
         all.push(json!({"id": "q1", "resourceType": "count", "used": count, "hardLimit": limit,
             "scope": "account", "name": "Mail messages", "types": ["Email"], "warnLimit": Value::Null, "softLimit": Value::Null}));
     }
-    if ctx.reach.files > Access::None {
+    if ctx.reach.files > Access::None || !ctx.reach.mail {
         all.extend(super::filenode::quota(&ctx.state, &a).await?);
     }
     let ids = ids_arg(ctx, args)?;

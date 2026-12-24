@@ -15,6 +15,9 @@
 //! stays the owner's: bound from a folder one may only read into one they
 //! may write, a file could be changed in both. Files of zero-access
 //! accounts aren't shared.
+//!
+//! Folders can be shared with groups of people too (file_groups.rs).
+use super::file_groups::{self, Grantee};
 use super::share::Access;
 use super::*;
 use crate::xml::Writer;
@@ -56,6 +59,10 @@ impl Grants {
         self.at(path) == Some(Access::ReadWrite)
     }
 
+    pub(super) fn extend(&mut self, more: Grants) {
+        self.0.extend(more.0);
+    }
+
     pub fn writes(&self) -> bool {
         self.0.iter().any(|x| x.1 == Access::ReadWrite)
     }
@@ -77,14 +84,26 @@ impl crate::db::Db {
     /// The folders shared with `grantee`, by owner: active ones, whose mail
     /// account (if any) is active and not zero-access.
     async fn dav_folders_shared_with(&self, grantee: i64) -> Result<BTreeMap<Owner, Grants>> {
-        let rows = sqlx::query(
-            "SELECT p.id, p.account_id, n.path, a.access FROM dav_acl a JOIN dav_nodes n ON n.id = a.node_id JOIN dav_principals p ON p.id = n.principal_id
+        self.dav_folders_granted("dav_acl", "a.grantee_id = $1", grantee, &[]).await
+    }
+
+    /// The folders shared with any of these groups but `member`'s own, by owner.
+    pub(super) async fn dav_folders_shared_with_groups(&self, groups: &[String], member: i64) -> Result<BTreeMap<Owner, Grants>> {
+        let marks: Vec<String> = (2..groups.len() + 2).map(|i| format!("${i}")).collect();
+        self.dav_folders_granted("dav_group_acl", &format!("n.principal_id <> $1 AND a.group_key IN ({})", marks.join(",")), member, groups).await
+    }
+
+    async fn dav_folders_granted(&self, table: &str, to: &str, who: i64, groups: &[String]) -> Result<BTreeMap<Owner, Grants>> {
+        let sql = format!(
+            "SELECT p.id, p.account_id, n.path, a.access FROM {table} a JOIN dav_nodes n ON n.id = a.node_id JOIN dav_principals p ON p.id = n.principal_id
              LEFT JOIN accounts ac ON ac.id = p.account_id LEFT JOIN za_accounts z ON z.account_id = p.account_id
-             WHERE a.grantee_id = $1 AND n.collection = 1 AND n.path LIKE 'files/%' AND p.active = 1 AND z.account_id IS NULL AND (p.account_id IS NULL OR ac.active = 1)",
-        )
-        .bind(grantee)
-        .fetch_all(&self.pool)
-        .await?;
+             WHERE {to} AND n.collection = 1 AND n.path LIKE 'files/%' AND p.active = 1 AND z.account_id IS NULL AND (p.account_id IS NULL OR ac.active = 1)"
+        );
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(who);
+        for g in groups {
+            q = q.bind(g);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
         let mut out: BTreeMap<Owner, Grants> = BTreeMap::new();
         for r in rows {
             let Some(access) = Access::parse(&r.get::<String, _>(3)).filter(|a| *a >= Access::Read) else { continue };
@@ -108,6 +127,7 @@ impl crate::db::Db {
     pub(super) async fn dav_move_grants(&self, from: i64, to: i64) -> Result<()> {
         let _g = self.wl().await;
         sqlx::query("UPDATE dav_acl SET node_id = $1 WHERE node_id = $2").bind(to).bind(from).execute(&self.pool).await?;
+        sqlx::query("UPDATE dav_group_acl SET node_id = $1 WHERE node_id = $2").bind(to).bind(from).execute(&self.pool).await?;
         Ok(())
     }
 }
@@ -117,7 +137,16 @@ pub async fn shared_with(state: &State, me: i64) -> Result<BTreeMap<Owner, Grant
     if !on(state) {
         return Ok(BTreeMap::new());
     }
-    state.db.dav_folders_shared_with(me).await
+    let mut all = state.db.dav_folders_shared_with(me).await?;
+    file_groups::add_shared(state, me, &mut all).await?;
+    Ok(all)
+}
+
+/// Whether one of them shares a folder with the other, themselves or
+/// through a group.
+pub async fn between(state: &State, a: i64, b: i64) -> Result<bool> {
+    let shares = async |to: i64, owner: i64| anyhow::Ok(shared_with(state, to).await?.keys().any(|o| o.principal == owner));
+    Ok(shares(a, b).await? || shares(b, a).await?)
 }
 
 /// What `owner` shares with `me`.
@@ -145,7 +174,7 @@ pub async fn enter(ctx: &Ctx, owner: &Principal, user: &str, path: &str, access:
             let to = header_str(h, "destination").and_then(target);
             let fits = match &to {
                 Some(Target::Node(u, dst)) if u == user => in_files(dst) && member(dst),
-                // Refused as another server's (`copy_move`).
+                // Someone else's files (copy_across.rs).
                 _ => true,
             };
             fits && access >= Access::Read && (method == "COPY" || member(path))
@@ -208,12 +237,15 @@ pub async fn write_homes(ctx: &Ctx, want: &props::Want, w: &mut Writer) -> Resul
 }
 
 /// Grants on folders above `n`: (grantee, access, the folder's path).
-pub async fn inherited(ctx: &Ctx, n: &Node) -> Vec<(i64, Access, String)> {
+pub async fn inherited(ctx: &Ctx, n: &Node) -> Vec<(Grantee, Access, String)> {
     if !in_files(&n.path) || !on(&ctx.state) {
         return vec![];
     }
     let all = ctx.state.db.dav_folder_grants(ctx.principal.id).await.unwrap_or_default();
-    all.into_iter().filter(|(p, ..)| is_beneath(&n.path, p)).map(|(p, g, a)| (g, a, p)).collect()
+    let groups = file_groups::grants_by(&ctx.state, ctx.principal.id).await.unwrap_or_default();
+    let mut out: Vec<(Grantee, Access, String)> = all.into_iter().map(|(p, g, a)| (Grantee::Person(g), a, p)).chain(groups.into_iter().map(|(_, p, g, a)| (Grantee::Group(g.key), a, p))).filter(|(.., p)| is_beneath(&n.path, p)).collect();
+    out.sort_by(|a, b| (&a.2, &a.0).cmp(&(&b.2, &b.0)));
+    out
 }
 
 /// The people with a grant at `path`, there or above it.
@@ -231,6 +263,17 @@ pub fn jmap_rights(access: Option<Access>, share: bool) -> Value {
     json!({"mayRead": r, "mayAddChildren": w, "mayRename": w, "mayDelete": w, "mayModifyContent": w, "mayShare": share})
 }
 
+/// The groups with a grant at `path`, there or above it.
+pub async fn groups_at(ctx: &Ctx, path: &str) -> Result<Vec<file_groups::Group>> {
+    let mut out: Vec<file_groups::Group> = vec![];
+    for (_, p, g, _) in file_groups::grants_by(&ctx.state, ctx.principal.id).await? {
+        if (p == path || is_beneath(path, &p)) && !out.contains(&g) {
+            out.push(g);
+        }
+    }
+    Ok(out)
+}
+
 /// Whose rights or sight a change at `path` alters beyond the nodes the
 /// change log will name: asked before it, told after it (`tell`). `kept`:
 /// where a folder goes with its nodes as they are, so what's in it isn't
@@ -240,7 +283,8 @@ pub async fn affected(state: &State, owner: &Principal, path: &str, kept: Option
         return Ok(vec![]);
     }
     let mut by_person: BTreeMap<i64, Grants> = BTreeMap::new();
-    for (p, g, a) in state.db.dav_folder_grants(owner.id).await? {
+    let through_groups = file_groups::grants_by_person(state, owner.id).await?;
+    for (p, g, a) in state.db.dav_folder_grants(owner.id).await?.into_iter().chain(through_groups) {
         by_person.entry(g).or_default().0.push((p, a));
     }
     // With a shared folder go the folders on the way to it, too.

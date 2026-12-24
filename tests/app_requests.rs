@@ -1529,7 +1529,9 @@ async fn dmarc_failures_are_reported_if_turned_on() {
     let mut set = (*s.state.settings()).clone();
     // Settings stored before this existed still load, with it off.
     let mut old = serde_json::to_value(&set).unwrap();
-    assert_eq!(old["reports"].as_object_mut().unwrap().remove("send_dmarc_failures"), Some(json!(false)));
+    for name in ["send_dmarc_failures", "send_partial_dmarc_failures"] {
+        assert_eq!(old["reports"].as_object_mut().unwrap().remove(name), Some(json!(false)));
+    }
     assert_eq!(serde_json::from_value::<picacho_server::settings::LiveSettings>(old).unwrap(), set);
     set.security.verify_inbound = true;
     s.state.save_settings(set.clone()).await.unwrap();
@@ -1595,6 +1597,134 @@ async fn dmarc_failures_are_reported_if_turned_on() {
     let q = settled().await;
     let mail = &q.iter().find(|q| q.0 == "fail@strict.test").unwrap().1;
     assert!(mail.contains("Delivery-Result: reject\r\n"), "{mail}");
+
+    // What passed by SPF alone has its own setting.
+    let mut set = (*s.state.settings()).clone();
+    set.reports.send_partial_dmarc_failures = true;
+    s.state.save_settings(set).await.unwrap();
+    s.send(None, "a@passes.test", BOB, &msg("a@passes.test", "")).await;
+    s.send(None, "a@passes.test", ALICE, &msg("a@passes.test", "")).await;
+    let q = settled().await;
+    let told: Vec<_> = q.iter().filter(|q| q.0 == "fail@passes.test").collect();
+    assert_eq!(told.len(), 1, "not for the zero-access account");
+    let mail = &told[0].1;
+    assert!(mail.contains("\tdmarc=pass header.from=passes.test\r\nIdentity-Alignment: dkim\r\n") && !mail.contains("bob@") && !mail.contains("Incidents"), "{mail}");
+}
+
+/// Mail for a relay peer: this server saw the connection, and the peer says
+/// whether its people's mail may be told of.
+#[tokio::test]
+async fn dmarc_failures_of_a_peers_mail_are_reported_if_it_agrees() {
+    let domains = ["one.test", "two.test", "zero.test", "gone.test", "off.test", "refused.test", "partly.test", "split.test"];
+    let mut zone: Vec<(String, String)> = domains
+        .iter()
+        .map(|d| (format!("_dmarc.{d}"), format!("v=DMARC1; p={}; fo=1; ruf=mailto:fail@{d}", if *d == "refused.test" { "reject" } else { "none" })))
+        .collect();
+    zone.push(("partly.test".into(), "v=spf1 ip4:127.0.0.1 -all".into()));
+    let zone: Vec<(&str, &str)> = zone.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+    let up = server_with(|_| {}, Some(resolver(&zone).await)).await;
+    let (_, token) = up.state.db.create_peer("home", &["example.test".to_string()]).await.unwrap();
+    let (_, other) = up.state.db.create_peer("shop", &["shop.test".to_string()]).await.unwrap();
+    up.state.db.create_domain("shop.test", "peer", "shop").await.unwrap();
+    let id = up.state.db.create_domain("up.test", "local", "").await.unwrap();
+    let mut d = up.state.db.domain_by_name("up.test").await.unwrap().unwrap();
+    assert_eq!(d.id, id);
+    (d.dkim_private, d.dkim_public) = picacho_server::smtp::delivery::generate_dkim(2048).unwrap();
+    d.dkim_selector = "s1".into();
+    up.state.db.update_domain(&d).await.unwrap();
+    let mut d = up.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    (d.mode, d.transport) = ("peer".into(), "home".into());
+    up.state.db.update_domain(&d).await.unwrap();
+    let mut set = (*up.state.settings()).clone();
+    set.security.verify_inbound = true;
+    set.relay.accept_downstream = true;
+    set.reports.contact = Some("postmaster@up.test".into());
+    set.reports.send_dmarc_failures = true;
+    set.reports.send_partial_dmarc_failures = true;
+    up.state.save_settings(set).await.unwrap();
+    let msg = |from: &str| format!("From: <{from}>\r\nTo: <{BOB}>\r\nSubject: Secret plans\r\n\r\nMeet me at noon");
+    let reported = async || {
+        up.state.tasks.close();
+        up.state.tasks.wait().await;
+        up.state.tasks.reopen();
+        let mut to: Vec<_> = up.queued().await.into_iter().map(|q| q.0).filter(|to| to.starts_with("fail@")).collect();
+        to.sort();
+        to
+    };
+
+    // The questions themselves.
+    let relay = format!("{}/api/relay/v1", up.base);
+    let pull = async |token: &str, query: &str| up.http.get(format!("{relay}/pull{query}")).bearer_auth(token).send().await.unwrap().json::<Value>().await.unwrap();
+    let ack = async |token: &str, id: &Value| {
+        let r = up.http.post(format!("{relay}/ack")).bearer_auth(token).json(&json!({"ids": [], "may_report": [id]})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    };
+    up.send(None, "a@one.test", BOB, &msg("a@one.test")).await;
+    assert!(reported().await.is_empty());
+    assert_eq!(pull(&token, "").await["dmarc_failures"], json!([]), "older peers aren't asked");
+    assert_eq!(pull(&other, "?dmarc_failures=true").await["dmarc_failures"], json!([]));
+    let q = pull(&token, "?dmarc_failures=true").await["dmarc_failures"].take();
+    assert_eq!((&q[0]["to"], &q[0]["partial"], q[0].as_object().unwrap().len()), (&json!([BOB]), &json!(false), 3), "nothing of the mail: {q}");
+    ack(&other, &q[0]["id"]).await;
+    assert!(reported().await.is_empty(), "another peer's to answer");
+    ack(&token, &q[0]["id"]).await;
+    ack(&token, &q[0]["id"]).await;
+    assert_eq!(reported().await, ["fail@one.test"]);
+    // For people of two peers, both are asked, each about its own.
+    let (r, mut w) = TcpStream::connect(up.smtp).await.unwrap().into_split();
+    let mut r = BufReader::new(r);
+    reply(&mut r).await;
+    for l in ["EHLO c", "MAIL FROM:<a@split.test>", &format!("RCPT TO:<{BOB}>"), "RCPT TO:<cy@shop.test>", "DATA", &format!("{}\r\n.", msg("a@split.test"))] {
+        w.write_all(format!("{l}\r\n").as_bytes()).await.unwrap();
+        assert!(reply(&mut r).await.starts_with(['2', '3']), "{l}");
+    }
+    drop((r, w));
+    let (home, shop) = (pull(&token, "?dmarc_failures=true").await["dmarc_failures"].take(), pull(&other, "?dmarc_failures=true").await["dmarc_failures"].take());
+    assert_eq!((&home[0]["to"], &shop[0]["to"]), (&json!([BOB]), &json!(["cy@shop.test"])));
+    ack(&token, &home[0]["id"]).await;
+    assert_eq!(reported().await.len(), 1);
+    ack(&other, &shop[0]["id"]).await;
+    assert_eq!(reported().await, ["fail@one.test", "fail@split.test"]);
+    for m in pull(&token, "").await["messages"].as_array().unwrap() {
+        up.state.db.delete_queue(m["id"].as_i64().unwrap()).await.unwrap();
+    }
+
+    // A real peer, whose Alice has a zero-access account.
+    let down = server().await;
+    let zero = down.id(ALICE).await;
+    sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, $2, 'private', 0)").bind(zero).bind(picacho_server::za::b64(&[7u8; 32])).execute(&down.state.db.pool).await.unwrap();
+    down.state.db.create_alias("away@example.test", &format!("{BOB},carol@far.test")).await.unwrap();
+    let mut set = (*down.state.settings()).clone();
+    set.reports.send_dmarc_failures = true;
+    set.relay.upstream = Some(picacho_server::settings::UpstreamRelay { enabled: true, url: up.base.replace("127.0.0.1", "localhost"), token: Some(token), outbound: false, inbound: true, insecure: false });
+    down.state.save_settings(set.clone()).await.unwrap();
+    picacho_server::relay::spawn_puller(down.state.clone());
+    let until = async |to: &str| {
+        for _ in 0..100 {
+            if reported().await.iter().any(|r| r == to) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{to} wasn't told");
+    };
+    up.send(None, "a@zero.test", ALICE, &msg("a@zero.test")).await;
+    up.send(None, "a@gone.test", "away@example.test", &msg("a@gone.test")).await;
+    up.send(None, "a@off.test", "nobody@example.test", &msg("a@off.test")).await;
+    up.send(None, "a@partly.test", BOB, &msg("a@partly.test")).await;
+    up.send(None, "a@two.test", BOB, &msg("a@two.test")).await;
+    until("fail@two.test").await;
+    // Refused by its policy: the peer never gets the mail, but is asked.
+    assert!(up.submit(None, "a@refused.test", BOB, &msg("a@refused.test")).await.starts_with("550"));
+    until("fail@refused.test").await;
+    set.reports.send_partial_dmarc_failures = true;
+    down.state.save_settings(set).await.unwrap();
+    assert_eq!(reported().await, ["fail@one.test", "fail@refused.test", "fail@split.test", "fail@two.test"], "nor what passed by SPF, without that setting there");
+    for (_, mail) in up.queued().await.iter().filter(|q| q.0.starts_with("fail@")) {
+        assert!(!mail.contains(BOB) && !mail.contains("Secret"), "{mail}");
+    }
+    up.send(None, "a@partly.test", BOB, &msg("a@partly.test")).await;
+    until("fail@partly.test").await;
 }
 
 /// The console's check of the records apps set themselves up from (PACC).

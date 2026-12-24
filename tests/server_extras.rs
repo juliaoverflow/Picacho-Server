@@ -1050,10 +1050,10 @@ async fn held_mails_time_runs_on() {
     assert!(r[1].contains("Action: failed\r\n") && r[1].contains("Status: 5.4.7\r\n"), "{}", r[1]);
 
     // In a peer's hands when the time passes: not returned meanwhile.
-    to_ana(&s, "timed.test", "BY=1;R", "").await;
+    to_ana(&s, "timed.test", "BY=5;R", "").await;
     let q = picacho_server::held::take(&s.state, peer, 10).await.unwrap();
     assert_eq!(q.len(), 1);
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(6100)).await;
     assert!(picacho_server::held::take(&s.state, peer, 10).await.unwrap().is_empty());
     assert_eq!((held().await, reports().await.len()), (1, 2));
     // It never said it took it.
@@ -1129,6 +1129,131 @@ async fn relay_peers_are_given_dsn_and_name_refused_classes() {
     }
 }
 
+/// A relay peer for home.test that refuses `net.example:ADV`; its token.
+async fn refusing_peer(s: &Srv) -> String {
+    settings(s, |st| st.relay.accept_downstream = true).await;
+    let (_, token) = s.state.db.create_peer("home", &["home.test".to_string()]).await.unwrap();
+    s.state.db.create_domain("home.test", "peer", "home").await.unwrap();
+    let r = reqwest::Client::new().get(format!("http://{}/api/relay/v1/pull?no_soliciting=net.example:ADV", s.web)).bearer_auth(&token).send().await.unwrap();
+    assert!(r.status().is_success());
+    token
+}
+
+#[tokio::test]
+async fn solicitations_a_peer_refuses_arent_sent_to_it() {
+    let s = server().await;
+    refusing_peer(&s).await;
+    let (_, shop) = s.state.db.create_peer("shop", &["shop.test".to_string()]).await.unwrap();
+    // From another peer. One that reads refusals is told of each.
+    let c = reqwest::Client::new();
+    let post = async |to: &[&str], class: &str, refusals: Option<bool>| {
+        let mut m = json!({"from": "cy@shop.test", "to": to, "raw": base64::engine::general_purpose::STANDARD.encode(format!("From: cy@shop.test\r\nSolicitation: {class}\r\n\r\nbuy"))});
+        if let Some(r) = refusals {
+            m["refusals"] = json!(r);
+        }
+        let r = c.post(format!("http://{}/api/relay/v1/send", s.web)).bearer_auth(&shop).json(&m).send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    let held = || async { s.state.db.held_count("home").await.unwrap() };
+    let bobs = || async { filed(&s, "bob@example.test", "INBOX").await.len() };
+    let (st, r) = post(&["Ana@home.test", "bob@example.test"], "net.example:ADV", Some(true)).await;
+    assert_eq!((st, &r["refused"]), (200, &json!([{"to": "Ana@home.test", "reply": "550 5.7.1 Solicitations of this class aren't accepted here SOLICIT=net.example:ADV"}])));
+    assert_eq!((held().await, bobs().await), (0, 1));
+    // One from before: a plain refusal if it's all of them, or none.
+    let (st, r) = post(&["ana@home.test"], "net.example:ADV", None).await;
+    assert!(st == 403 && r["error"].as_str().unwrap().contains("5.7.1"), "{st} {r}");
+    let (st, r) = post(&["ana@home.test", "bob@example.test"], "net.example:ADV", None).await;
+    assert_eq!((st, &r["refused"], held().await, bobs().await), (200, &json!([]), 1, 2));
+    let (st, r) = post(&["ana@home.test"], "org.example:X", Some(true)).await;
+    assert_eq!((st, &r["refused"], held().await), (200, &json!([]), 2), "another class");
+
+    // Over JMAP the whole submission is refused, as for any bad recipient.
+    let (j, _) = Jmap::new(&s, "bob@example.test").await;
+    let mut i = Imap::login(s.imap, "bob@example.test").await;
+    let sent = async |i: &mut Imap, subject: &str, class: &str, to: Value| {
+        i.append("INBOX", &format!("From: bob@example.test\r\nSubject: {subject}\r\n{class}\r\nhi\r\n")).await;
+        let e = j.one("Email/query", json!({"filter": {"subject": subject}})).await["ids"][0].clone();
+        let id = j.one("Identity/get", json!({})).await["list"][0]["id"].clone();
+        let r = j.call(json!([["EmailSubmission/set", {"accountId": j.account, "create": {"s": {"identityId": id, "emailId": e, "envelope": {"mailFrom": {"email": "bob@example.test"}, "rcptTo": to}}}}, "0"]])).await;
+        r[0][1].clone()
+    };
+    let to = json!([{"email": "amy@example.test"}, {"email": "ana@home.test"}]);
+    let r = sent(&mut i, "sale1", "Solicitation: net.example:ADV\r\n", to.clone()).await;
+    assert_eq!((&r["notCreated"]["s"]["type"], &r["notCreated"]["s"]["invalidRecipients"]), (&json!("invalidRecipients"), &json!(["ana@home.test"])), "{r}");
+    assert!(filed(&s, "amy@example.test", "INBOX").await.is_empty() && held().await == 2);
+    let r = sent(&mut i, "news1", "", to).await;
+    assert!(r["created"]["s"].is_object() && held().await == 3, "{r}");
+    // Report parameters are checked, as SMTP's are: they go into commands.
+    for p in [json!({"NOTIFY": "SUCCESS\r\nDATA"}), json!({"NOTIFY": "NEVER,DELAY"}), json!({"ORCPT": "rfc822;a@b\r\nX: y"}), json!({"ORCPT": "a@b"})] {
+        let r = sent(&mut i, "news2", "", json!([{"email": "amy@example.test", "parameters": p}])).await;
+        assert_eq!(r["notCreated"]["s"]["type"], "invalidProperties", "{p}: {r}");
+    }
+}
+
+/// RFC 3461 §5.2.7.
+#[tokio::test]
+async fn aliases_pass_report_parameters_on() {
+    let s = server().await;
+    for (alias, to) in [("solo@example.test", "x@far.test"), ("team@example.test", "x@far.test,y@far.test"), ("mixed@example.test", "bob@example.test,z@far.test")] {
+        s.state.db.create_alias(alias, to).await.unwrap();
+    }
+    // What's queued for others, and the reports to the sender.
+    let queue = async || {
+        let (mut copies, mut reports) = (vec![], vec![]);
+        for q in s.state.db.list_queue().await.unwrap() {
+            if q.sender.is_empty() {
+                reports.push(String::from_utf8(s.state.blobs.get(&q.blob).await.unwrap().to_vec()).unwrap());
+            } else {
+                copies.extend(q.recipients.iter().map(|r| (r.clone(), picacho_server::outbound::Dsn::from_json(&q.dsn))));
+            }
+            s.state.db.delete_queue(q.id).await.unwrap();
+        }
+        (copies, reports)
+    };
+    let mut m = Smtp::connect(s.smtp).await;
+    m.cmd("EHLO near.test").await;
+    for (alias, notify, passed, copies, action) in [
+        ("solo", "SUCCESS,FAILURE", "FAILURE", 1, "relayed"),
+        ("team", "SUCCESS", "NEVER", 2, "expanded"),
+        ("team", "NEVER", "NEVER", 2, ""),
+        ("mixed", "SUCCESS,DELAY", "DELAY", 1, "delivered"),
+    ] {
+        for c in ["MAIL FROM:<ed@near.test> RET=HDRS ENVID=e1", &format!("RCPT TO:<{alias}@example.test> NOTIFY={notify} ORCPT=rfc822;{alias}+2Ba@old.test")] {
+            let r = m.cmd(c).await;
+            assert!(r.starts_with("250"), "{c}: {r}");
+        }
+        assert!(m.data("From: ed@near.test\r\nSubject: hi\r\n\r\nhi").await.starts_with("250"));
+        let (got, reports) = queue().await;
+        assert_eq!(got.len(), copies, "{alias}");
+        for (r, d) in &got {
+            let one = d.rcpt(r);
+            assert_eq!((one.notify.as_str(), one.orcpt.as_str(), d.ret.as_str(), d.envid.as_str()), (passed, format!("rfc822;{alias}+a@old.test").as_str(), "HDRS", "e1"), "{alias} {r}");
+        }
+        assert_eq!(reports.len(), usize::from(!action.is_empty()), "{alias} {notify}");
+        for r in reports {
+            assert!(r.contains(&format!("Final-Recipient: rfc822; {alias}@example.test\r\nAction: {action}\r\n")) && !r.contains("far.test"), "the sender doesn't learn where it went: {r}");
+        }
+    }
+    let r = m.cmd("MAIL FROM:<ed@near.test>").await;
+    assert!(r.starts_with("250"));
+    assert!(m.cmd("RCPT TO:<solo@example.test> ORCPT=rfc822;a+0D+0AAction:+20failed").await.starts_with("501"));
+
+    // From people here too.
+    let mut m = Smtp::connect(s.submission).await;
+    m.cmd("EHLO c").await;
+    m.login("amy@example.test").await;
+    for c in ["MAIL FROM:<amy@example.test> HOLDFOR=1", "RCPT TO:<team@example.test> NOTIFY=SUCCESS,FAILURE"] {
+        assert!(m.cmd(c).await.starts_with("250"), "{c}");
+    }
+    assert!(m.data("From: amy@example.test\r\nSubject: later\r\n\r\nhi").await.starts_with("250"));
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(picacho_server::submit::release_due(&s.state).await.unwrap(), 1);
+    let (got, _) = queue().await;
+    assert!(got.len() == 2 && got.iter().all(|(r, d)| d.rcpt(r).notify == "FAILURE"), "{got:?}");
+    let told = filed(&s, "amy@example.test", "INBOX").await;
+    assert!(told.len() == 1 && told[0].1.contains("Final-Recipient: rfc822; team@example.test\r\nAction: expanded\r\n"), "{told:?}");
+}
+
 // ------------------------------------------------------------ JMAP
 
 struct Jmap {
@@ -1150,6 +1275,7 @@ impl Jmap {
         let using = [
             "urn:ietf:params:jmap:core",
             "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission",
             "urn:ietf:params:jmap:calendars",
             "urn:ietf:params:jmap:contacts",
             "urn:ietf:params:jmap:principals",
@@ -3115,6 +3241,14 @@ async fn zero_access_send_checks_recipients_and_hold_time() {
     let send = |body: Value| c.post(format!("{base}/v1/mail/za/send")).bearer_auth(&tok).json(&body).send();
     let at = |secs: i64| picacho_server::time::utc_date(picacho_server::util::now() + secs);
     let submissions = || async { s.state.db.submissions(bob.id).await.unwrap().len() };
+    // Nor what a relay peer's server refuses (RFC 3865).
+    refusing_peer(&s).await;
+    let ad = base64::engine::general_purpose::STANDARD.encode("From: bob@example.test\r\nSolicitation: net.example:ADV\r\n\r\nbuy\r\n");
+    let r = send(json!({"rcptTo": ["amy@example.test", "ana@home.test"], "message": ad})).await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!((&v["error"], &v["invalidRecipients"]), (&json!("invalid_recipients"), &json!(["ana@home.test"])), "{v}");
+    assert_eq!(submissions().await, 0);
     // A local mailbox that doesn't exist: refused, nothing submitted.
     let r = send(json!({"rcptTo": ["amy@example.test", "nobody@example.test"], "message": msg})).await.unwrap();
     assert_eq!(r.status().as_u16(), 400);
@@ -4411,7 +4545,7 @@ async fn calendar_event_query_expands_recurrences() {
     };
     let all = [one("20261012T090000"), lunch.clone(), one("20261019T090000"), format!("{day}-20261101T000000"), one("20261102T090000"), one("20261109T090000")];
     let q = j.one("CalendarEvent/query", query(json!({"calculateTotal": true}))).await;
-    assert_eq!((q["ids"].clone(), q["total"].clone(), q["canCalculateChanges"].clone()), (json!(all), json!(6), json!(false)), "{q}");
+    assert_eq!((q["ids"].clone(), q["total"].clone(), q["canCalculateChanges"].clone()), (json!(all), json!(6), json!(true)), "{q}");
     // As before without it.
     let q = j.one("CalendarEvent/query", json!({"filter": range})).await;
     assert_eq!((q["ids"].as_array().unwrap().len(), q["canCalculateChanges"].clone()), (3, json!(true)), "{q}");
@@ -4446,8 +4580,6 @@ async fn calendar_event_query_expands_recurrences() {
     assert_eq!(refused(json!({"filter": range, "sort": [{"property": "mood"}]})).await, "unsupportedSort");
     assert_eq!(refused(json!({"filter": {"after": "2026-01-01T00:00:00", "before": "2027-02-05T00:00:00"}})).await, Value::Null, "400 days");
     assert_eq!(refused(json!({"filter": {"after": "2026-01-01T00:00:00", "before": "2027-02-05T00:00:01"}})).await, "expandDurationTooLarge");
-    let r = j.call(json!([["CalendarEvent/queryChanges", {"accountId": j.account, "expandRecurrences": true, "filter": range, "sinceQueryState": q["queryState"]}, "0"]])).await;
-    assert_eq!(r[0][1]["type"], "cannotCalculateChanges", "{}", r[0]);
 
     // Read: the override in place, and nothing that repeats.
     let g = j.one("CalendarEvent/get", json!({"ids": [all[2], all[4], one("20261026T090000"), one("20261103T090000"), "v999999-20261103T090000", all[2]]})).await;
@@ -4503,6 +4635,294 @@ async fn calendar_event_query_expands_recurrences() {
     assert_eq!(refused(json!({"filter": {"after": "2026-10-01T00:00:00", "before": "2026-12-01T00:00:00", "uid": "team"}})).await, Value::Null, "nothing to do with the question");
 }
 
+/// A query a client follows with /queryChanges.
+struct Followed {
+    kind: &'static str,
+    args: Value,
+    state: Value,
+    ids: Vec<Value>,
+}
+
+impl Followed {
+    /// An expanded query in one's own account.
+    async fn new(j: &Jmap, mut args: Value) -> Followed {
+        args["expandRecurrences"] = json!(true);
+        Followed::of(j, "CalendarEvent", &j.account, args).await
+    }
+
+    async fn of(j: &Jmap, kind: &'static str, acc: &str, mut args: Value) -> Followed {
+        args["accountId"] = json!(acc);
+        let q = in_account(j, &format!("{kind}/query"), acc, args.clone()).await[1].clone();
+        assert_eq!(q["canCalculateChanges"], true, "{q}");
+        Followed { kind, args, state: q["queryState"].clone(), ids: q["ids"].as_array().unwrap().clone() }
+    }
+
+    /// Take the changes as RFC 8620 5.6 says to, which has to give what the
+    /// query gives when it's run again.
+    async fn follow(&mut self, j: &Jmap) -> Value {
+        let mut args = self.args.clone();
+        args["sinceQueryState"] = self.state.clone();
+        args["calculateTotal"] = json!(true);
+        let acc = args["accountId"].as_str().unwrap().to_string();
+        let c = in_account(j, &format!("{}/queryChanges", self.kind), &acc, args).await[1].clone();
+        assert_eq!(c["oldQueryState"], self.state, "{c}");
+        self.ids.retain(|id| !c["removed"].as_array().unwrap().contains(id));
+        for a in c["added"].as_array().unwrap() {
+            self.ids.insert(a["index"].as_u64().unwrap() as usize, a["id"].clone());
+        }
+        let q = in_account(j, &format!("{}/query", self.kind), &acc, self.args.clone()).await[1].clone();
+        assert_eq!((json!(self.ids), c["total"].clone(), c["newQueryState"].clone()), (q["ids"].clone(), json!(self.ids.len()), q["queryState"].clone()), "{c}");
+        self.state = c["newQueryState"].clone();
+        c
+    }
+}
+
+/// No occurrence stays behind when its series changes, moves or goes
+/// (RFC 8620 5.6), whichever protocol did it.
+#[tokio::test]
+async fn expanded_queries_are_followed() {
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let (amy, _) = Jmap::new(&s, "amy@example.test").await;
+    let cal = j.one("Calendar/set", json!({"create": {"w": {"name": "Work"}}})).await["created"]["w"]["id"].as_str().unwrap().to_string();
+    let series = |uid: &str, start: &str, zone: Value| json!({"@type": "Event", "uid": uid, "title": uid, "start": start, "timeZone": zone, "duration": "PT1H", "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 4}]});
+    let mut work = series("work", "2026-10-12T08:00:00", json!("Etc/UTC"));
+    work["calendarIds"] = json!({&cal: true});
+    let r = j.one("CalendarEvent/set", json!({"create": {"team": series("team", "2026-10-12T09:00:00", json!("Europe/Berlin")), "float": series("float", "2026-10-12T10:00:00", Value::Null), "work": work}})).await;
+    let id = |k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let (team, float) = (id("team"), id("float"));
+    let one = |at: &str| format!("{team}-{at}");
+    let range = json!({"after": "2026-10-01T00:00:00", "before": "2026-11-01T00:00:00"});
+    let mut titled = range.clone();
+    titled["title"] = json!("team");
+    let mut all = Followed::new(&j, json!({"filter": range})).await;
+    let mut late = Followed::new(&j, json!({"filter": range, "timeZone": "Pacific/Auckland", "sort": [{"property": "start", "isAscending": false}]})).await;
+    let mut only = Followed::new(&j, json!({"filter": titled})).await;
+    let first = all.state.clone();
+    assert_eq!((all.ids.len(), late.ids.len(), only.ids.len()), (12, 12, 4));
+
+    // Nothing happened, or nothing to do with events.
+    let c = all.follow(&j).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone(), c["newQueryState"].clone()), (json!([]), json!([]), first.clone()), "{c}");
+    j.one("Mailbox/set", json!({"create": {"m": {"name": "Else"}}})).await;
+    assert_eq!(all.follow(&j).await["newQueryState"], first);
+
+    // One occurrence moves, another is taken out.
+    j.one("CalendarEvent/set", json!({"update": {one("20261013T090000"): {"start": "2026-10-20T09:00:00", "title": "Else"}}, "destroy": [one("20261014T090000")]})).await;
+    let c = all.follow(&j).await;
+    let gone = c["removed"].as_array().unwrap();
+    assert!(gone.contains(&json!(one("20261014T090000"))) && gone.iter().all(|id| id.as_str().unwrap().starts_with(&team)), "{c}");
+    late.follow(&j).await;
+    only.follow(&j).await;
+    assert_eq!((all.ids.len(), only.ids.len()), (11, 2));
+
+    // The series starts at another time over CalDAV: every id is new.
+    let path = format!("/dav/calendars/{bob}/default/team.ics");
+    let ics = EVENT.replace("UID:e1", "UID:team").replace("DTSTART:20261124T090000Z", "DTSTART:20261012T070000Z\r\nRRULE:FREQ=DAILY;COUNT=3").replace("DTEND:20261124T100000Z", "DTEND:20261012T080000Z");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/calendar", &ics).await.0, 204);
+    for f in [&mut all, &mut late, &mut only] {
+        f.follow(&j).await;
+        assert!(!f.ids.contains(&json!(one("20261012T090000"))), "{:?}", f.ids);
+    }
+    assert!(all.ids.contains(&json!(one("20261012T070000"))), "{:?}", all.ids);
+    // It no longer repeats, then the floating one leaves the window.
+    let once = ics.replace("RRULE:FREQ=DAILY;COUNT=3\r\n", "");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/calendar", &once).await.0, 204);
+    all.follow(&j).await;
+    assert!(all.ids.contains(&json!(team)) && all.ids.len() == 9, "{:?}", all.ids);
+    j.one("CalendarEvent/set", json!({"update": {&float: {"start": "2027-01-01T10:00:00"}}})).await;
+    all.follow(&j).await;
+    assert_eq!(all.ids.len(), 5);
+    // Its calendar goes, and the event is deleted over CalDAV.
+    assert!(http(&s, bob, "DELETE", &path, "", "", "").await.0 == 204);
+    let r = j.one("Calendar/set", json!({"destroy": [cal], "onDestroyRemoveEvents": true})).await;
+    assert_eq!(r["destroyed"], json!([cal]), "{r}");
+    // `late` missed all of that, and catches up at once.
+    for f in [&mut all, &mut late, &mut only] {
+        f.follow(&j).await;
+        assert!(f.ids.is_empty(), "{:?}", f.ids);
+    }
+    j.one("CalendarEvent/set", json!({"create": {"n": series("new", "2026-10-12T09:00:00", json!("Etc/UTC"))}})).await;
+    let before = all.state.clone();
+    let c = all.follow(&j).await;
+    assert_eq!((all.ids.len(), c["added"].as_array().unwrap().len()), (4, 4), "{c}");
+
+    // What can't be answered.
+    let refused = async |j: &Jmap, more: Value| {
+        let mut args = json!({"accountId": j.account, "filter": range, "expandRecurrences": true, "sinceQueryState": before});
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let r = j.call(json!([["CalendarEvent/queryChanges", args, "0"]])).await;
+        r[0][1]["type"].clone()
+    };
+    assert_eq!(refused(&j, json!({})).await, Value::Null, "an older state can be used again");
+    assert_eq!(refused(&j, json!({"maxChanges": 3})).await, "tooManyChanges");
+    assert_eq!(refused(&j, json!({"maxChanges": 0})).await, "invalidArguments");
+    assert_eq!(refused(&j, json!({"sinceQueryState": null})).await, "invalidArguments");
+    assert_eq!(refused(&j, json!({"filter": null})).await, "invalidArguments");
+    assert_eq!(refused(&j, json!({"expandRecurrences": false})).await, "cannotCalculateChanges", "not that query's state");
+    let plain = j.one("CalendarEvent/query", json!({"filter": range})).await["queryState"].clone();
+    for state in [plain, json!("e0-00000000000000000000000000000000"), json!("")] {
+        assert_eq!(refused(&j, json!({"sinceQueryState": state})).await, "cannotCalculateChanges", "{state}");
+    }
+    assert_eq!(refused(&amy, json!({})).await, "cannotCalculateChanges", "another account's state");
+    let busy = EVENT.replace("UID:e1", "UID:secs").replace("DTSTART:20261124T090000Z", "DTSTART:20261012T090000Z\r\nRRULE:FREQ=SECONDLY").replace("DTEND:20261124T100000Z", "DTEND:20261012T090001Z");
+    assert_eq!(http(&s, bob, "PUT", &format!("/dav/calendars/{bob}/default/secs.ics"), "", "text/calendar", &busy).await.0, 201);
+    assert_eq!(refused(&j, json!({})).await, "cannotCalculateChanges", "more than can be listed");
+}
+
+/// Results the server no longer remembers are still followed while they're
+/// the same, and refused once they aren't.
+#[tokio::test]
+async fn query_states_after_a_restart() {
+    let s = server().await;
+    let (j, _) = Jmap::new(&s, "bob@example.test").await;
+    let event = |uid: &str, start: &str| json!({"@type": "Event", "uid": uid, "title": uid, "start": start, "timeZone": "Etc/UTC", "duration": "PT1H", "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 2}]});
+    let r = j.one("CalendarEvent/set", json!({"create": {"a": event("a", "2026-10-12T08:00:00"), "b": event("b", "2026-10-12T09:00:00"), "far": event("far", "2027-10-12T09:00:00")}})).await;
+    let id = |k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let range = json!({"after": "2026-10-01T00:00:00", "before": "2026-11-01T00:00:00"});
+    let mut f = Followed::new(&j, json!({"filter": range})).await;
+    assert_eq!(f.ids.len(), 4);
+    let first = f.state.clone();
+    let restart = async || {
+        let state = AppState::new(s.state.config.clone()).await.unwrap();
+        let web = picacho_server::web::serve(state, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        Jmap { base: format!("http://{web}"), user: j.user.clone(), c: reqwest::Client::new(), account: j.account.clone() }
+    };
+    let ask = async |j: &Jmap, since: &Value| j.call(json!([["CalendarEvent/queryChanges", {"accountId": j.account, "expandRecurrences": true, "filter": range, "sinceQueryState": since}, "0"]])).await[0][1].clone();
+
+    // Nothing changed, then only what these results don't have.
+    let again = restart().await;
+    let c = f.follow(&again).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone(), f.state.clone()), (json!([]), json!([]), first.clone()), "{c}");
+    j.one("CalendarEvent/set", json!({"update": {id("far"): {"title": "Later"}}})).await;
+    let c = f.follow(&restart().await).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone()), (json!([]), json!([])), "{c}");
+    // An event in them changed and stayed where it was (RFC 8620 5.6).
+    j.one("CalendarEvent/set", json!({"update": {id("b"): {"title": "Bee"}}})).await;
+    let c = f.follow(&restart().await).await;
+    let b = [json!(format!("{}-20261012T090000", id("b"))), json!(format!("{}-20261013T090000", id("b")))];
+    assert_eq!(c["removed"], json!(b), "{c}");
+    // A state with those results, but of a change there wasn't, or one the
+    // change log no longer has.
+    let again = restart().await;
+    let hash = f.state.as_str().unwrap().split_once('-').unwrap().1.to_string();
+    assert_eq!(ask(&again, &json!(format!("e999999-{hash}"))).await["type"], "cannotCalculateChanges");
+    let newest = f.state.as_str().unwrap()[1..].split_once('-').unwrap().0.to_string();
+    s.state.db.set_setting("changes_pruned_below", &newest).await.unwrap();
+    assert_eq!(ask(&again, &first).await["type"], "cannotCalculateChanges");
+    f.follow(&restart().await).await;
+    // The results changed: only the server that gave the state can tell how.
+    let mut f = Followed::new(&j, json!({"filter": range})).await;
+    j.one("CalendarEvent/set", json!({"destroy": [&b[0]]})).await;
+    assert_eq!(ask(&restart().await, &f.state).await["type"], "cannotCalculateChanges");
+    f.follow(&j).await;
+    assert_eq!(f.ids.len(), 3);
+}
+
+/// Queries in another's account are followed through changes and grants
+/// alike, and nobody hears of what wasn't shared with them.
+#[tokio::test]
+async fn shared_queries_are_followed() {
+    let s = server().await;
+    let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap();
+    s.state.db.create_account("cy@example.test", d.id, &picacho_server::auth::hash_password(PW).unwrap(), "Cy", "user", 0).await.unwrap();
+    let (amy, _) = Jmap::new(&s, "amy@example.test").await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let (cy, _) = Jmap::new(&s, "cy@example.test").await;
+    let (pb, pc) = (bob.account.replacen('a', "P", 1), cy.account.replacen('a', "P", 1));
+    let read = json!({"mayReadFreeBusy": true, "mayReadItems": true});
+    let made = |r: &Value, k: &str| r["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    let r = amy.one("Calendar/set", json!({"create": {"team": {"name": "Team", "shareWith": {&pb: read, &pc: read}}, "rota": {"name": "Rota", "shareWith": {&pb: read}}, "own": {"name": "Private"}}})).await;
+    let (team, rota, own) = (made(&r, "team"), made(&r, "rota"), made(&r, "own"));
+    let r = amy.one("AddressBook/set", json!({"create": {"b": {"name": "Office", "shareWith": {&pb: {"mayRead": true}}}, "o": {"name": "Private"}}})).await;
+    let (office, private) = (made(&r, "b"), made(&r, "o"));
+    let event = |uid: &str, cal: &str, hour: u8| json!({"@type": "Event", "uid": uid, "title": uid, "start": format!("2026-12-01T{hour:02}:00:00"), "timeZone": "Etc/UTC", "duration": "PT1H", "calendarIds": {cal: true}, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 3}]});
+    let r = amy.one("CalendarEvent/set", json!({"create": {"t": event("t", &team, 9), "r": event("r", &rota, 10), "p": event("p", &own, 11), "q": event("q", &own, 12)}})).await;
+    let (t, rr, p, q) = (made(&r, "t"), made(&r, "r"), made(&r, "p"), made(&r, "q"));
+    let list = |c: &str| c.replacen('c', "l", 1);
+    let task = |title: &str, cal: &str| json!({"@type": "Task", "title": title, "taskListIds": {list(cal): true}});
+    let r = amy.one("Task/set", json!({"create": {"t": task("t", &team), "p": task("p", &own)}})).await;
+    let (tt, tp) = (made(&r, "t"), made(&r, "p"));
+    let card = |name: &str, book: &str| json!({"@type": "Card", "name": {"full": name}, "addressBookIds": {book: true}});
+    let r = amy.one("ContactCard/set", json!({"create": {"k": card("Kim", &office), "p": card("Pat", &private)}})).await;
+    let (kim, pat) = (made(&r, "k"), made(&r, "p"));
+    let acc = amy.account.clone();
+    let days = json!({"expandRecurrences": true, "filter": {"after": "2026-12-01T00:00:00", "before": "2026-12-05T00:00:00"}});
+
+    let mut plain = Followed::of(&bob, "CalendarEvent", &acc, json!({})).await;
+    let mut expanded = Followed::of(&bob, "CalendarEvent", &acc, days.clone()).await;
+    let mut tasks = Followed::of(&bob, "Task", &acc, json!({"sort": [{"property": "title"}]})).await;
+    let mut cards = Followed::of(&bob, "ContactCard", &acc, json!({})).await;
+    let mut cys = Followed::of(&cy, "CalendarEvent", &acc, json!({})).await;
+    assert_eq!((plain.ids.clone(), expanded.ids.len(), tasks.ids.clone(), cards.ids.clone(), cys.ids.clone()), (vec![json!(t), json!(rr)], 6, vec![json!(tt)], vec![json!(kim)], vec![json!(t)]));
+
+    // A state is its sign-in's, and of one kind of query.
+    let refused = async |j: &Jmap, method: &str, more: Value, since: &Value| {
+        let mut args = more;
+        args["sinceQueryState"] = since.clone();
+        in_account(j, method, &acc, args).await[1]["type"].clone()
+    };
+    for (j, method, more, since) in [
+        (&cy, "CalendarEvent/queryChanges", json!({}), &plain.state),
+        (&cy, "CalendarEvent/queryChanges", days.clone(), &expanded.state),
+        (&amy, "CalendarEvent/queryChanges", days.clone(), &expanded.state),
+        (&bob, "CalendarEvent/queryChanges", json!({}), &expanded.state),
+        (&bob, "CalendarEvent/queryChanges", days.clone(), &plain.state),
+        (&bob, "Task/queryChanges", json!({}), &plain.state),
+        (&bob, "CalendarEvent/queryChanges", json!({}), &json!("0")),
+        (&bob, "CalendarEvent/queryChanges", json!({}), &json!("0.0")),
+    ] {
+        assert_eq!(refused(j, method, more, since).await, "cannotCalculateChanges", "{} {method} {since}", j.user);
+    }
+    assert_eq!(refused(&bob, "Task/queryChanges", json!({"maxChanges": 0}), &tasks.state).await, "invalidArguments");
+
+    // What happens to things that aren't shared isn't told, not even by id.
+    amy.one("CalendarEvent/set", json!({"update": {&p: {"title": "Secret"}}, "destroy": [&q], "create": {"n": event("n", &own, 13)}})).await;
+    amy.one("Task/set", json!({"destroy": [&tp]})).await;
+    amy.one("ContactCard/set", json!({"destroy": [&pat]})).await;
+    for f in [&mut plain, &mut expanded, &mut tasks, &mut cards] {
+        let c = f.follow(&bob).await;
+        assert_eq!((c["removed"].clone(), c["added"].clone()), (json!([]), json!([])), "{c}");
+    }
+    // What happens to those that are is.
+    let r = amy.one("CalendarEvent/set", json!({"update": {&t: {"start": "2026-12-01T15:00:00"}}, "create": {"n": event("early", &team, 7)}})).await;
+    let early = made(&r, "n");
+    let r = amy.one("Task/set", json!({"update": {&tt: {"title": "z"}}, "create": {"n": task("a", &team)}})).await;
+    let first = made(&r, "n");
+    amy.one("ContactCard/set", json!({"destroy": [&kim]})).await;
+    for f in [&mut plain, &mut expanded, &mut tasks, &mut cards] {
+        f.follow(&bob).await;
+    }
+    assert_eq!((plain.ids.clone(), expanded.ids.len(), tasks.ids.clone(), cards.ids.len()), (vec![json!(early), json!(rr), json!(t)], 9, vec![json!(first), json!(tt)], 0));
+
+    // An event moves out of sight, a calendar stops being shared and
+    // another starts to be: gone, gone and there.
+    amy.one("CalendarEvent/set", json!({"update": {&early: {"calendarIds": {&own: true}}}})).await;
+    let c = plain.follow(&bob).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone()), (json!([early]), json!([])), "{c}");
+    amy.one("Calendar/set", json!({"update": {&rota: {"shareWith": null}}})).await;
+    let c = plain.follow(&bob).await;
+    assert_eq!((c["removed"].clone(), c["added"].clone()), (json!([rr]), json!([])), "{c}");
+    // `expanded` missed the first of them. What changed out of sight since
+    // is told as gone and no more.
+    amy.one("CalendarEvent/set", json!({"update": {&rr: {"start": "2026-12-02T10:00:00"}}})).await;
+    let c = expanded.follow(&bob).await;
+    assert!(c["added"] == json!([]) && !c.to_string().contains("20261204T100000"), "{c}");
+    assert_eq!(expanded.ids.len(), 3);
+    amy.one("Calendar/set", json!({"update": {&own: {"shareWith": {&pb: read}}}})).await;
+    let c = plain.follow(&bob).await;
+    assert!(c["removed"].as_array().unwrap().iter().all(|id| *id != json!(q)) && plain.ids.contains(&json!(p)) && plain.ids.contains(&json!(early)), "{c}");
+    expanded.follow(&bob).await;
+    // Cy, who sees only Team, hears only of that.
+    let c = cys.follow(&cy).await.to_string();
+    assert!([&rr, &p, &q, &early].iter().all(|id| !c.contains(&format!("\"{id}\""))), "{c}");
+
+    // Nothing shared any more: no account, whatever the state.
+    amy.one("Calendar/set", json!({"update": {&team: {"shareWith": null}}})).await;
+    assert_eq!(refused(&cy, "CalendarEvent/queryChanges", json!({}), &cys.state).await, "accountNotFound");
+}
+
 /// Occurrences in another's calendar: what the grant allows.
 #[tokio::test]
 async fn occurrences_in_a_shared_calendar() {
@@ -4519,7 +4939,9 @@ async fn occurrences_in_a_shared_calendar() {
     let second = |k: &str| format!("{}-20261202T090000", made["created"][k]["id"].as_str().unwrap_or_else(|| panic!("{made}")));
     let acc = amy.account.clone();
     let q = in_account(&bob, "CalendarEvent/query", &acc, json!({"expandRecurrences": true, "filter": {"after": "2026-12-02T00:00:00", "before": "2026-12-03T00:00:00"}, "sort": [{"property": "uid"}]})).await;
-    assert_eq!(q[1]["ids"], json!([second("r"), second("w")]), "{q}");
+    assert_eq!((q[1]["ids"].clone(), q[1]["canCalculateChanges"].clone()), (json!([second("r"), second("w")]), json!(true)), "{q}");
+    let c = in_account(&bob, "CalendarEvent/queryChanges", &acc, json!({"expandRecurrences": true, "filter": {"after": "2026-12-02T00:00:00", "before": "2026-12-03T00:00:00"}, "sinceQueryState": q[1]["queryState"]})).await;
+    assert_eq!((c[1]["removed"].clone(), c[1]["added"].clone()), (json!([]), json!([])), "{c}");
     let g = in_account(&bob, "CalendarEvent/get", &acc, json!({"ids": [second("r"), second("p")]})).await;
     assert_eq!((g[1]["list"][0]["title"].clone(), g[1]["notFound"].clone()), (json!("r"), json!([second("p")])), "{g}");
     let r = in_account(&bob, "CalendarEvent/set", &acc, json!({"update": {second("r"): {"title": "x"}, second("w"): {"title": "Bob's"}, second("p"): {"title": "x"}}})).await;
@@ -4555,6 +4977,190 @@ async fn contact_component_order_over_carddav() {
     assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &edited).await.0, 204);
     let got = read().await;
     assert!(got.get("isOrdered").is_none() && got.get("defaultSeparator").is_none() && got["components"].as_array().unwrap().len() == 4, "{got}");
+}
+
+/// An address in parts on a vCard 3.0 card another app made, which stays
+/// one and may change it again.
+#[tokio::test]
+async fn contact_address_parts_on_a_vcard3_card() {
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let path = format!("/dav/addressbooks/{bob}/contacts/ana.vcf");
+    let theirs = "BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//Other//App//EN\r\nUID:ana\r\nFN:Ana Ek\r\nN:Ek;Ana;;;\r\nX-THEIRS:1\r\nEND:VCARD\r\n";
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", theirs).await.0, 201);
+    let id = j.one("ContactCard/query", json!({"filter": {"uid": "ana"}})).await["ids"][0].as_str().unwrap().to_string();
+    let read = async || j.one("ContactCard/get", json!({"ids": [&id]})).await["list"][0]["addresses"]["a1"].clone();
+    let state = async || j.one("ContactCard/get", json!({"ids": []})).await["state"].as_str().unwrap().to_string();
+    let a = json!({"components": [{"kind": "name", "value": "Storgatan"}, {"kind": "separator", "value": " "}, {"kind": "number", "value": "5"}, {"kind": "floor", "value": "2"}, {"kind": "locality", "value": "Lund"}], "defaultSeparator": ", ", "isOrdered": true});
+    let same = |got: &Value| ["components", "defaultSeparator", "isOrdered"].iter().all(|k| got[k] == a[k]) && got["full"] == "Storgatan 5, 2, Lund";
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": a}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert!(same(&read().await), "{}", read().await);
+    let (st, vcf) = http(&s, bob, "GET", &path, "", "", "").await;
+    let flat = vcf.replace("\r\n ", "");
+    assert!(st == 200 && flat.contains("VERSION:3.0") && flat.contains("X-THEIRS:1") && flat.contains("ADR;X-ALTID=1:;;5 Storgatan 2;Lund;;;\r\n"), "{vcf}");
+    // Saved again as it was, or with another phone number: still in parts.
+    let more = flat.replace("X-THEIRS:1", "TEL:+46 1");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &more).await.0, 204);
+    assert!(same(&read().await), "{}", read().await);
+    // Moved house in the other app, which keeps lines it doesn't know: what
+    // it wrote is given back as it is, and read as the address.
+    let before = state().await;
+    let moved = more.replace(":;;5 Storgatan 2;Lund;", ":;;Kungsgatan 1;Malmö;");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &moved).await.0, 204);
+    assert_eq!(http(&s, bob, "GET", &path, "", "", "").await.1, moved);
+    let r = j.one("ContactCard/changes", json!({"sinceState": before})).await;
+    // Within the second a card was made, a change is told as `created`.
+    assert!(["created", "updated"].iter().any(|k| r[k] == json!([&id])), "{r}");
+    let got = read().await;
+    assert!(got.get("isOrdered").is_none() && got["full"] == "Kungsgatan 1, Malmö", "{got}");
+    // The old parts go with the next change here.
+    j.one("ContactCard/set", json!({"update": {&id: {"keywords": {"friends": true}}}})).await;
+    let vcf = http(&s, bob, "GET", &path, "", "", "").await.1;
+    assert!(!vcf.contains("X-JSCONTACT") && vcf.contains("Kungsgatan 1;Malmö"), "{vcf}");
+}
+
+/// The card Ana has in the other app, `more` lines added.
+fn other_apps_card(more: &str) -> String {
+    format!("BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//Other//App//EN\r\nUID:ana\r\nFN:Ana Ek\r\n{more}END:VCARD\r\n")
+}
+
+/// A card made in parts over JMAP: its id, and its address and name there.
+async fn card_in_parts(s: &Srv, j: &Jmap, path: &str) -> (String, Value, Value) {
+    let a = json!({"components": [{"kind": "name", "value": "Storgatan"}, {"kind": "separator", "value": " "}, {"kind": "number", "value": "5"}, {"kind": "floor", "value": "2"}, {"kind": "locality", "value": "Lund"}, {"kind": "postcode", "value": "22101"}], "defaultSeparator": ", ", "isOrdered": true});
+    let name = json!([{"kind": "given", "value": "Ana"}, {"kind": "surname", "value": "Ek"}, {"kind": "surname2", "value": "Ruiz"}]);
+    assert_eq!(http(s, "bob@example.test", "PUT", path, "", "text/vcard", &other_apps_card("N:Ek;Ana;;;\r\n")).await.0, 201);
+    let id = j.one("ContactCard/query", json!({"filter": {"uid": "ana"}})).await["ids"][0].as_str().unwrap().to_string();
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": a}, "name": {"components": name}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    (id, a["components"].clone(), name)
+}
+
+/// What the database has beside every card and file.
+async fn node_props(s: &Srv) -> String {
+    use sqlx::Row;
+    let rows = sqlx::query("SELECT props FROM dav_nodes WHERE collection = 0").fetch_all(&s.state.db.pool).await.unwrap();
+    rows.iter().map(|r| r.get::<String, _>(0)).collect()
+}
+
+/// An app that saves a vCard 3.0 card without the lines it doesn't know:
+/// what it stored is given back as it is, and the parts are still there
+/// over JMAP where it left the text alone.
+#[tokio::test]
+async fn contact_parts_stay_when_an_app_leaves_our_lines_out() {
+    let s = server_with(|c| c.storage.encrypt = true).await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let path = format!("/dav/addressbooks/{bob}/contacts/ana.vcf");
+    let (id, a, name) = card_in_parts(&s, &j, &path).await;
+    let read = async |id: &str| {
+        let c = j.one("ContactCard/get", json!({"ids": [id]})).await["list"][0].clone();
+        (c["addresses"]["a1"]["components"].clone(), c["name"]["components"].clone())
+    };
+    let save = async |lines: &str| {
+        let card = other_apps_card(lines);
+        let (st, h, _) = http_h(&s, bob, "PUT", &path, &[("content-type", "text/vcard")], &card).await;
+        assert_eq!(st, 204);
+        // The strong ETag is the stored bytes' (RFC 6352 6.3.2.3).
+        let (_, got, body) = http_h(&s, bob, "GET", &path, &[], "").await;
+        assert_eq!((&body, &got["etag"]), (&card, &h["etag"]));
+    };
+    assert_eq!(read(&id).await, (a.clone(), name.clone()));
+    let left = "N:Ek,Ruiz;Ana;;;\r\nADR;TYPE=HOME:;;5 Storgatan 2;Lund;;22101;\r\n";
+    save(left).await;
+    assert_eq!(read(&id).await, (a.clone(), name.clone()));
+    // Nothing of it readable in the database, nor in WebDAV properties.
+    let props = node_props(&s).await;
+    assert!(props.contains("card_parts") && !props.contains("Storgatan"), "{props}");
+    use base64::Engine;
+    let kept = props.split("\"lines\":\"").nth(1).and_then(|p| p.split('"').next()).unwrap();
+    assert!(!String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(kept).unwrap()).contains("JSCONTACT"));
+    for want in ["<D:allprop/>", "<D:propname/>", "<D:prop><card_parts xmlns=\"\"/></D:prop>"] {
+        let (st, _, x) = http_h(&s, bob, "PROPFIND", &path, &[("depth", "0")], &format!("<D:propfind xmlns:D=\"DAV:\">{want}</D:propfind>")).await;
+        assert!(st == 207 && !x.contains("JSCONTACT") && !x.contains(kept), "{x}");
+    }
+    // A copy and a move have them, and a dead property changes nothing.
+    let to = |name: &str| format!("http://{}/dav/addressbooks/{bob}/{name}", s.web);
+    assert_eq!(http(&s, bob, "MKCOL", &format!("/dav/addressbooks/{bob}/other/"), "", "application/xml", "<D:mkcol xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\"><D:set><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype></D:prop></D:set></D:mkcol>").await.0, 201);
+    assert_eq!(http_h(&s, bob, "COPY", &path, &[("destination", &to("other/copy.vcf"))], "").await.0, 201);
+    let copy = j.one("ContactCard/query", json!({"filter": {"uid": "ana"}})).await["ids"].as_array().unwrap().iter().find(|i| **i != json!(id)).unwrap().as_str().unwrap().to_string();
+    assert_eq!(read(&copy).await, (a.clone(), name.clone()));
+    let moved = format!("/dav/addressbooks/{bob}/contacts/moved.vcf");
+    assert_eq!(http_h(&s, bob, "MOVE", &path, &[("destination", &to("contacts/moved.vcf"))], "").await.0, 201);
+    assert_eq!(http(&s, bob, "PROPPATCH", &moved, "", "application/xml", "<D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop><x xmlns=\"urn:x\">1</x></D:prop></D:set></D:propertyupdate>").await.0, 207);
+    assert_eq!(read(&id).await, (a.clone(), name.clone()));
+    assert_eq!(http_h(&s, bob, "MOVE", &moved, &[("destination", &to("contacts/ana.vcf"))], "").await.0, 201);
+    // Saved once more, now with a new postcode: its field only.
+    save(&left.replace("22101", "22102")).await;
+    let (got, _) = read(&id).await;
+    assert_eq!((got[5]["value"].clone(), got.as_array().unwrap().len(), got[3].clone()), (json!("22102"), 6, a[3].clone()), "{got}");
+    // A change over JMAP puts the lines on the card again.
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"keywords": {"friends": true}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    let vcf = http(&s, bob, "GET", &path, "", "", "").await.1;
+    assert!(vcf.contains("X-JSCONTACT-ADR") && vcf.contains("X-JSCONTACT-N"), "{vcf}");
+    // Left out again, and then another street and name: the app's are what
+    // counts, also once the old ones are back.
+    save(left).await;
+    assert_eq!(read(&id).await.0, a);
+    save("N:Ruiz;Ana;;;\r\nADR:;;Nygatan 1;Lund;;22101;\r\n").await;
+    let plain = |street: &str| json!([{"kind": "name", "value": street}, {"kind": "locality", "value": "Lund"}, {"kind": "postcode", "value": "22101"}]);
+    assert_eq!(read(&id).await, (plain("Nygatan 1"), json!([{"kind": "given", "value": "Ana"}, {"kind": "surname", "value": "Ruiz"}])));
+    save(left).await;
+    assert_eq!(read(&id).await.0, plain("5 Storgatan 2"));
+}
+
+/// Someone who says over JMAP that an address has no parts is believed.
+#[tokio::test]
+async fn contact_parts_taken_off_over_jmap_stay_off() {
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let path = format!("/dav/addressbooks/{bob}/contacts/ana.vcf");
+    let (id, ..) = card_in_parts(&s, &j, &path).await;
+    let left = other_apps_card("N:Ek,Ruiz;Ana;;;\r\nADR:;;5 Storgatan 2;Lund;;22101;\r\n");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &left).await.0, 204);
+    assert!(node_props(&s).await.contains("card_parts"));
+    let plain = json!([{"kind": "name", "value": "5 Storgatan 2"}, {"kind": "locality", "value": "Lund"}, {"kind": "postcode", "value": "22101"}]);
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": {"components": plain}}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert!(!node_props(&s).await.contains("card_parts"));
+    let read = async || j.one("ContactCard/get", json!({"ids": [&id]})).await["list"][0]["addresses"]["a1"]["components"].clone();
+    assert_eq!(read().await, plain);
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &left).await.0, 204);
+    assert_eq!(read().await, plain);
+    // More than is kept beside a card: the write counts, the parts go.
+    let long = "x".repeat(9000);
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": {"components": [{"kind": "number", "value": "5"}, {"kind": "name", "value": long}]}}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &other_apps_card(&format!("N:Ek,Ruiz;Ana;;;\r\nADR:;;5 {long};;;;\r\n"))).await.0, 204);
+    assert!(!node_props(&s).await.contains("card_parts"));
+    assert_eq!(read().await, json!([{"kind": "name", "value": format!("5 {long}")}]));
+    // A card put in the place of a deleted one is another card.
+    let r = j.one("ContactCard/set", json!({"update": {&id: {"addresses": {"a1": {"components": [{"kind": "number", "value": "5"}, {"kind": "name", "value": "Storgatan 2"}]}}}}})).await;
+    assert!(r["updated"].get(&id).is_some(), "{r}");
+    assert_eq!(http(&s, bob, "DELETE", &path, "", "", "").await.0, 204);
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &left).await.0, 201);
+    assert!(!node_props(&s).await.contains("card_parts"));
+}
+
+/// What is kept beside a card is taken off when its account becomes
+/// zero-access (what one of those writes: tests/za_sharing.rs).
+#[tokio::test]
+async fn zero_access_migration_takes_off_kept_contact_parts() {
+    let _za = ZA_SERIAL.lock().await;
+    let s = server().await;
+    let bob = "bob@example.test";
+    let (j, _) = Jmap::new(&s, bob).await;
+    let path = format!("/dav/addressbooks/{bob}/contacts/ana.vcf");
+    card_in_parts(&s, &j, &path).await;
+    let left = other_apps_card("N:Ek,Ruiz;Ana;;;\r\nADR:;;5 Storgatan 2;Lund;;22101;\r\n");
+    assert_eq!(http(&s, bob, "PUT", &path, "", "text/vcard", &left).await.0, 204);
+    assert!(node_props(&s).await.contains("card_parts"));
+    let (acc, _, _) = zero_access_bob(&s).await;
+    picacho_server::za::migrate_dav(&s.state, &acc).await.unwrap();
+    assert!(!node_props(&s).await.contains("card_parts"));
 }
 
 #[tokio::test]
@@ -4636,9 +5242,9 @@ async fn shared_calendars_and_address_books_are_other_accounts() {
     assert_eq!((r[1]["notUpdated"][&planning]["type"].clone(), r[1]["notDestroyed"][&planning]["type"].clone()), (json!("forbidden"), json!("forbidden")), "{r}");
     let r = in_account(&bob, "ContactCard/set", &acc, json!({"create": {"k": {"@type": "Card", "name": {"full": "X"}, "addressBookIds": {&office: true}}}})).await;
     assert_eq!(r[1]["notCreated"]["k"]["type"], "forbidden", "{r}");
-    let r = in_account(&bob, "Calendar/set", &acc, json!({"create": {"n": {"name": "Mine"}}, "update": {&team: {"name": "Renamed", "shareWith": null}}, "destroy": [&rota]})).await;
+    let r = in_account(&bob, "Calendar/set", &acc, json!({"create": {"n": {"name": "Mine"}}, "update": {&team: {"name": "Mine", "description": "Changed", "shareWith": null}}, "destroy": [&rota]})).await;
     assert_eq!(r[1]["notCreated"]["n"]["type"], "forbidden", "{r}");
-    assert_eq!(r[1]["notUpdated"][&team]["properties"], json!(["name", "shareWith"]), "{r}");
+    assert_eq!(r[1]["notUpdated"][&team]["properties"], json!(["description", "shareWith"]), "{r}");
     assert_eq!(r[1]["notDestroyed"][&rota]["type"], "forbidden", "{r}");
 
     // Read-write: Bob adds to Rota, and Amy hears of it.

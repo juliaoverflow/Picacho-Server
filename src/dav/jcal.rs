@@ -55,7 +55,7 @@ fn multi(name: &str) -> bool {
 
 /// Structured vCard values (`;` separated components).
 fn structured(name: &str) -> bool {
-    matches!(name.to_ascii_uppercase().as_str(), "N" | "ADR" | "ORG" | "GENDER" | "CLIENTPIDMAP")
+    matches!(name.to_ascii_uppercase().as_str(), "N" | "ADR" | "ORG" | "GENDER" | "CLIENTPIDMAP" | "X-JSCONTACT-N" | "X-JSCONTACT-ADR" | "X-PHONETIC-N" | "X-PHONETIC-ADR")
 }
 
 fn unescape(s: &str) -> String {

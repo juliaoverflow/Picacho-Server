@@ -107,7 +107,7 @@ fn common_mark_certificates_are_told_apart_and_expire() {
 
 #[test]
 fn a_chain_to_another_root_is_refused() {
-    assert!(verify_chain_with(PAYPAL, &["paypal.com"], DECEMBER_2026, &[]).is_err());
+    assert!(verify_chain_with(PAYPAL, &["paypal.com"], DECEMBER_2026, &[], ct::logs()).is_err());
     // Only the certificate, without its issuers.
     let pem = String::from_utf8_lossy(PAYPAL);
     let end = pem.find("-----END CERTIFICATE-----").unwrap() + "-----END CERTIFICATE-----".len();
@@ -116,6 +116,13 @@ fn a_chain_to_another_root_is_refused() {
     assert!(verify_chain(b"", &["paypal.com"], DECEMBER_2026).is_err());
     // A chain too long to be real.
     assert!(verify_chain(PAYPAL.repeat(3).as_slice(), &["paypal.com"], DECEMBER_2026).is_err());
+}
+
+/// draft-fetch-validation-vmc-wchuang §5.1 step 4.
+#[test]
+fn a_certificate_no_known_log_has_is_refused() {
+    let e = verify_chain_with(PAYPAL, &["paypal.com"], DECEMBER_2026, trust_anchors(), &[]).unwrap_err();
+    assert!(e.contains("transparency log"), "{e}");
 }
 
 #[test]
@@ -248,8 +255,10 @@ fn certificates_are_fetched_from_the_public_internet_only() {
 #[tokio::test]
 async fn revoked_mark_certificates_are_refused() {
     use crate::revocation::tests::{Authority, LEAF};
-    use rcgen::{CustomExtension, ExtendedKeyUsagePurpose, KeyPair, SanType};
+    use rcgen::{CustomExtension, ExtendedKeyUsagePurpose, PublicKeyData, SanType};
     let a = Authority::new("mark");
+    let log = ct::tests::TestLog::new();
+    let logs = [log.known()];
     let anchors = vec![webpki::anchor_from_trusted_cert(a.root.der()).unwrap().to_owned()];
     // Each has a key of its own, so what was found of one isn't used for another.
     let issue = |listed: bool| {
@@ -260,12 +269,12 @@ async fn revoked_mark_certificates_are_refused() {
         if !listed {
             p.crl_distribution_points.clear();
         }
-        let leaf = p.signed_by(&KeyPair::generate().unwrap(), &a.issuing).unwrap();
+        let leaf = log.issue(p, &a.issuing, &a.issuing.key().subject_public_key_info(), now() - 60);
         format!("{}{}", leaf.pem(), a.issuing.pem()).into_bytes()
     };
     let check = |pem: Vec<u8>, domain: &'static str| {
-        let anchors = anchors.clone();
-        async move { check_chain(&pem, &[domain], &anchors).await }
+        let (anchors, logs) = (&anchors, &logs);
+        async move { check_chain(&pem, &[domain], anchors, logs).await }
     };
     a.publish(&[], &[1]);
     assert!(matches!(check(issue(true), "example.com").await, CertCheck::Valid(_)));

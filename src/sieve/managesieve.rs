@@ -575,7 +575,7 @@ impl Session {
                     Some((user, String::from_utf8_lossy(parts[2]).to_string()))
                 }
             }
-            "XOAUTH2" | "OAUTHBEARER" => crate::auth::parse_oauth_sasl(&mech, &raw),
+            "XOAUTH2" | "OAUTHBEARER" => crate::resource::open_clients::credentials(&self.state, &mech, &raw).await,
             _ => {
                 self.no("Unsupported mechanism.");
                 return Ok(());
@@ -585,7 +585,15 @@ impl Session {
             self.no("Invalid authentication data.");
             return Ok(());
         };
-        match crate::auth::login_service(&self.state, &user, &pass, self.peer, crate::auth::Service::Sieve).await {
+        let signed_in = crate::auth::login_service(&self.state, &user, &pass, self.peer, crate::auth::Service::Sieve).await;
+        if let Some(why) = crate::resource::open_clients::failure(&self.state, &mech).filter(|_| signed_in.is_err()) {
+            self.conn.push(&format!("\"{why}\"\r\n"));
+            self.conn.flush().await?;
+            if self.read_cmd().await.is_err() {
+                return Ok(());
+            }
+        }
+        match signed_in {
             Ok((a, crate::auth::Access::Write)) => {
                 self.state.event("info", "auth", &format!("managesieve login {} from {}", a.email, self.peer));
                 self.account = Some(a);

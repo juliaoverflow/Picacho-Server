@@ -10,9 +10,10 @@
 //! user's effective rights are the union of the positive entries that
 //! apply to them minus the union of the negative ones. They never restrict
 //! a mailbox's owner, who always has every right.
-use crate::db::{Db, Mailbox};
+use crate::db::{Db, Mailbox, WriteTx};
 use anyhow::Result;
 use sqlx::Row;
+use std::collections::HashMap;
 
 pub const ALL_RIGHTS: &str = "lrswipkxtea";
 pub const SHARED: &str = "Shared";
@@ -134,6 +135,28 @@ impl Db {
             .await?;
         let rows: Vec<(String, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         Ok(effective(rows.iter().map(|(i, r)| (i.as_str(), r.as_str()))))
+    }
+
+    /// `rights_for` several mailboxes, as they are inside a transaction.
+    pub(crate) async fn rights_tx(tx: &mut WriteTx<'_>, mailboxes: &[i64], email: &str) -> Result<HashMap<i64, String>> {
+        let email = email.to_ascii_lowercase();
+        let ids = mailboxes.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT acl.mailbox_id, acl.identifier, acl.rights FROM acl WHERE {APPLIES_TO} AND acl.mailbox_id IN ({ids})")))
+            .bind(&email)
+            .bind(format!("-{email}"))
+            .fetch_all(&mut *tx.tx)
+            .await?;
+        let mut entries: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+        for r in rows {
+            entries.entry(r.get(0)).or_default().push((r.get(1), r.get(2)));
+        }
+        Ok(entries.into_iter().map(|(id, e)| (id, effective(e.iter().map(|(i, r)| (i.as_str(), r.as_str()))))).collect())
+    }
+
+    /// Give `to`, which has no ACL, a copy of `from`'s.
+    pub(crate) async fn copy_acl_tx(tx: &mut WriteTx<'_>, from: i64, to: i64) -> Result<()> {
+        sqlx::query("INSERT INTO acl (mailbox_id, identifier, rights) SELECT $1, identifier, rights FROM acl WHERE mailbox_id = $2").bind(to).bind(from).execute(&mut *tx.tx).await?;
+        Ok(())
     }
 
     /// Mailboxes shared with `email`: (owner address, mailbox, rights).

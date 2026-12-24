@@ -38,6 +38,10 @@ pub struct ImapSettings {
     /// shared with the same people. Not in zero-access accounts. Folders made
     /// in someone else's account always get it.
     pub create_inherits_acl: bool,
+    /// RENAME moves folders between accounts (src/imap/folder_move.rs):
+    /// whoever may delete someone's shared folder with its mail can take it
+    /// out of their account.
+    pub move_between_accounts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -241,6 +245,11 @@ pub struct ReportSettings {
     /// recipients (src/reports/failures.rs). The contact's domain needs a
     /// DKIM key.
     pub send_dmarc_failures: bool,
+    /// With `send_dmarc_failures`, also report mail that passed DMARC by one
+    /// check and failed another, where the domain asks for that (`fo=1`, `d`
+    /// or `s`). It's mostly forwarded mail, so the sender's domain learns
+    /// where it was forwarded to.
+    pub send_partial_dmarc_failures: bool,
     /// Send SMTP TLS reports (RFC 8460) to domains that ask for them.
     pub send_tls: bool,
     /// Parse DMARC/TLS reports arriving at these local addresses and keep
@@ -350,11 +359,12 @@ pub struct DavSettings {
     /// Turn new shares made through the ACL method or JMAP shareWith into
     /// invitations (src/dav/invites.rs), so nothing is shared with someone
     /// before they accept. Not for folders, which have no invitations. Off
-    /// by default: only apps that read WebDAV notifications show them.
+    /// by default: only apps that read WebDAV notifications or this server's
+    /// JMAP ones (src/jmap/invitations.rs) show them.
     pub ask_before_sharing: bool,
-    /// Let calendar delegates who may write also make, delete and share the
-    /// owner's calendars (src/dav/manage.rs). Off by default: it's more than
-    /// owners gave them when they were chosen.
+    /// Let calendar delegates who may write also make, delete, share and
+    /// rename the owner's calendars (src/dav/manage.rs). Off by default: it's
+    /// more than owners gave them when they were chosen.
     pub delegates_manage_calendars: bool,
     /// Show what zero-access accounts share with each other over CalDAV and
     /// CardDAV too, while both use Open mode (src/za_dav_shares.rs). Off by
@@ -370,9 +380,27 @@ pub struct DavSettings {
     /// default: such a link also shows what's put in the folder later.
     /// Turning it off stops the folder links there are.
     pub public_folder_links: bool,
+    /// Keep the links' tokens, sealed, so that their addresses can be shown
+    /// again (src/dav/link_kept.rs). Off by default: whoever has the database
+    /// and the storage key can then use the links. Does nothing without
+    /// storage encryption. Turning it off forgets them.
+    pub public_links_kept: bool,
     /// Let people share folders of their files with each other (WebDAV ACL;
     /// JMAP FileNode shareWith). Off by default; needs `sharing` too.
     pub file_sharing: bool,
+    /// Groups folders can be shared with too, by name (src/dav/file_groups.rs).
+    /// Groups set here per account count, and those of LDAP and single
+    /// sign-on as the next two say. Empty by default: everyone who can share
+    /// sees these names.
+    pub file_sharing_groups: Vec<String>,
+    /// Who LDAP says is in those groups counts too (src/dav/outside_groups.rs).
+    /// Off by default: someone taken out there keeps access for up to 5
+    /// minutes. Needs LDAP set to search for people, not to bind as them.
+    pub file_sharing_ldap_groups: bool,
+    /// Hours that what single sign-on last said of someone's groups counts
+    /// too. 0, the default: it doesn't. Someone taken out at the provider
+    /// keeps access for up to this long.
+    pub file_sharing_sso_hours: u32,
     /// Days a link works when its maker doesn't say.
     pub link_default_days: u32,
     /// The most days ahead a link may expire (every link expires).
@@ -396,6 +424,10 @@ impl Default for DavSettings {
             public_links: false,
             public_folder_links: false,
             file_sharing: false,
+            file_sharing_groups: vec![],
+            file_sharing_ldap_groups: false,
+            file_sharing_sso_hours: 0,
+            public_links_kept: false,
             link_default_days: 7,
             link_max_days: 30,
         }
@@ -405,6 +437,9 @@ impl Default for DavSettings {
 impl DavSettings {
     /// The longest a link may be set to last.
     pub const LINK_DAYS_LIMIT: u32 = 3650;
+    const MAX_GROUPS: usize = 100;
+    /// The longest `file_sharing_sso_hours` may be.
+    const MAX_SSO_HOURS: u32 = 720;
 
     pub fn validate(&self) -> Result<(), String> {
         if self.link_max_days == 0 || self.link_max_days > Self::LINK_DAYS_LIMIT {
@@ -412,6 +447,20 @@ impl DavSettings {
         }
         if self.link_default_days == 0 || self.link_default_days > self.link_max_days {
             return Err("How long file links last by default must be at least 1 day and no more than the longest allowed.".into());
+        }
+        if self.file_sharing_sso_hours > Self::MAX_SSO_HOURS {
+            return Err(format!("Groups from single sign-on can count for at most {} hours.", Self::MAX_SSO_HOURS));
+        }
+        let groups = &self.file_sharing_groups;
+        if groups.len() > Self::MAX_GROUPS {
+            return Err(format!("Folders can be shared with at most {} groups.", Self::MAX_GROUPS));
+        }
+        if groups.iter().any(|g| g.trim().is_empty() || g.len() > 512 || g.chars().any(char::is_control)) {
+            return Err("A group's name is empty or too long.".into());
+        }
+        let keys: std::collections::BTreeSet<String> = groups.iter().map(|g| crate::dav::file_groups::key(g)).collect();
+        if keys.len() != groups.len() {
+            return Err("A group is listed twice.".into());
         }
         Ok(())
     }
@@ -645,6 +694,10 @@ pub struct OidcSettings {
     /// them are taken there. For apps that want the exact address (RFC 9728
     /// §3.3); the provider has to know these resources too.
     pub endpoint_resources: bool,
+    /// The OAuth profile for open public clients (src/resource/open_clients.rs):
+    /// names the provider in domains' configuration for apps. Apps then prefer
+    /// it to passwords, so the provider has to meet the profile too.
+    pub open_clients: bool,
     /// DPoP proofs must carry this server's nonce (RFC 9449 §9), so one made
     /// ahead of time is no use later. Apps that can't would be locked out.
     pub dpop_nonce: bool,
@@ -673,6 +726,7 @@ impl Default for OidcSettings {
             access_tokens: false,
             resource: String::new(),
             endpoint_resources: false,
+            open_clients: false,
             dpop_nonce: false,
         }
     }
@@ -788,6 +842,10 @@ pub struct SecuritySettings {
     /// name (src/revocation.rs). Off by default: fetching those tells the
     /// authority that this server got mail from one of its customers.
     pub smime_revocation: bool,
+    /// Ask by OCSP about those that name no CRL, or none that can be had
+    /// (src/ocsp.rs). Tells the authority whose mail this server got, not
+    /// only that it got some.
+    pub smime_ocsp: bool,
     /// Fail signatures whose certificates can't be checked.
     pub smime_revocation_required: bool,
 }
@@ -812,6 +870,7 @@ impl Default for SecuritySettings {
             no_soliciting: vec![],
             trusted_senders: vec![],
             smime_revocation: false,
+            smime_ocsp: false,
             smime_revocation_required: false,
         }
     }
@@ -1137,6 +1196,9 @@ impl LiveSettings {
             let resource = o.resource.trim();
             if o.endpoint_resources && !(resource.starts_with("https://") || is_local_http(resource)) {
                 return Err("Metadata for each address needs an https:// resource identifier.".into());
+            }
+            if o.open_clients && !o.endpoint_resources {
+                return Err("Signing in apps nobody registered needs each address named in its own metadata.".into());
             }
         }
         let local = self.delivery.cfbl_local_part.trim();

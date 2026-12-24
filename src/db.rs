@@ -1,5 +1,6 @@
 //! Metadata store over SQLite or PostgreSQL (sqlx `Any`). Every query is
 //! written once with `$n` placeholders, which both engines accept.
+use crate::auth::Reach;
 use crate::config::{Config, DatabaseKind};
 use crate::snooze::{OnMove, Snooze};
 use crate::util::now;
@@ -865,6 +866,9 @@ impl Db {
         if let Some(r) = sqlx::query("SELECT email FROM accounts WHERE id = $1").bind(id).fetch_optional(&mut *tx.tx).await? {
             crate::delegation::forget_mailbox(&mut tx, &r.get::<String, _>(0)).await?;
         }
+        if let Some(r) = sqlx::query("SELECT id FROM dav_principals WHERE account_id = $1").bind(id).fetch_optional(&mut *tx.tx).await? {
+            crate::dav::invites::forget_principal(&mut tx, r.get(0)).await?;
+        }
         sqlx::query("DELETE FROM accounts WHERE id = $1").bind(id).execute(&mut *tx.tx).await?;
         let dropped = Self::release_blobs(&mut tx, &blobs).await?;
         tx.commit().await?;
@@ -1011,6 +1015,12 @@ impl Db {
             .fetch_optional(&self.pool)
             .await?;
         Ok(r.map(|r| r.get::<i64, _>(0)))
+    }
+
+    /// As `mailbox_modseq`, where the mailbox is still in that account.
+    pub async fn mailbox_modseq_in(&self, id: i64, account_id: i64) -> Result<Option<i64>> {
+        let r = sqlx::query("SELECT modseq FROM mailboxes WHERE id = $1 AND account_id = $2").bind(id).bind(account_id).fetch_optional(&self.pool).await?;
+        Ok(r.map(|r| r.get(0)))
     }
 
     pub async fn create_mailbox(&self, account_id: i64, name: &str, special: &str) -> Result<i64> {
@@ -2570,9 +2580,13 @@ impl Db {
             .bind(cutoff)
             .fetch_one(&self.pool)
             .await?;
-        let below: i64 = r.get(0);
+        // The rows kept below are still found here, so it mustn't go back.
+        let before: i64 = self.get_setting("changes_pruned_below").await?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let below = r.get::<i64, _>(0).max(before);
         if below > 0 {
-            sqlx::query("DELETE FROM changes WHERE id <= $1").bind(below).execute(&self.pool).await?;
+            // The newest of each kind stays: states without mail are made of
+            // them (src/jmap/without_mail.rs).
+            sqlx::query("DELETE FROM changes WHERE id <= $1 AND id NOT IN (SELECT MAX(id) FROM changes GROUP BY account_id, kind)").bind(below).execute(&self.pool).await?;
             sqlx::query(
                 "INSERT INTO settings (name, value) VALUES ('changes_pruned_below', $1)
                  ON CONFLICT (name) DO UPDATE SET value = excluded.value",
@@ -2657,26 +2671,29 @@ impl Db {
     }
 
     // ---------- uploads (JMAP) ----------
-    pub async fn add_upload(&self, account_id: i64, blob: &str, size: i64, ctype: &str) -> Result<i64> {
+    pub async fn add_upload(&self, account_id: i64, reach: Reach, blob: &str, size: i64, ctype: &str) -> Result<i64> {
         let _g = self.wl().await;
-        let r = sqlx::query("INSERT INTO uploads (account_id, blob, size, ctype, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id")
+        let r = sqlx::query("INSERT INTO uploads (account_id, blob, size, ctype, created_at, reach) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id")
             .bind(account_id)
             .bind(blob)
             .bind(size)
             .bind(ctype)
             .bind(now())
+            .bind(reach.mark())
             .fetch_one(&self.pool)
             .await?;
         Ok(r.get(0))
     }
 
-    pub async fn upload(&self, account_id: i64, id: i64) -> Result<Option<(String, i64, String)>> {
-        let r = sqlx::query("SELECT blob, size, ctype FROM uploads WHERE id = $1 AND account_id = $2")
+    /// An upload, if a sign-in with `reach` may see it: the ids can be
+    /// guessed, and a mail app's uploads are what it's about to send.
+    pub async fn upload(&self, account_id: i64, reach: Reach, id: i64) -> Result<Option<(String, i64, String)>> {
+        let r = sqlx::query("SELECT blob, size, ctype, reach FROM uploads WHERE id = $1 AND account_id = $2")
             .bind(id)
             .bind(account_id)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(r.map(|r| (r.get(0), r.get(1), r.get(2))))
+        Ok(r.filter(|r| reach.covers(&r.get::<String, _>(3))).map(|r| (r.get(0), r.get(1), r.get(2))))
     }
 
     /// Whether `blob` is readable by the account (one of its messages or uploads).

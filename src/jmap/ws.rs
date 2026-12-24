@@ -3,6 +3,7 @@
 //! objects after WebSocketPushEnable until WebSocketPushDisable. The
 //! handshake and frames are src/websocket.rs.
 use super::authenticate_access;
+use super::without_mail::States;
 use crate::state::State;
 use crate::websocket::{self, Fail, Handshake, Incoming, Socket};
 use axum::body::Body;
@@ -29,7 +30,14 @@ pub async fn upgrade(
         Ok(a) => a,
         Err(r) => return r,
     };
-    handshake.open(super::MAX_REQUEST, move |socket| session(state, account, level, reach, socket))
+    let states = match States::of(&state, reach).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("jmap: {e:#}");
+            return super::problem(axum::http::StatusCode::INTERNAL_SERVER_ERROR, "about:blank", "Storage error.");
+        }
+    };
+    handshake.open(super::MAX_REQUEST, move |socket| session(state, account, level, reach, states, socket))
 }
 
 fn problem(kind: &str, detail: &str, id: Option<&Value>) -> String {
@@ -40,7 +48,7 @@ fn problem(kind: &str, detail: &str, id: Option<&Value>) -> String {
     p.to_string()
 }
 
-async fn session<S: AsyncRead + AsyncWrite + Unpin>(state: State, account: crate::db::Account, level: crate::auth::Access, reach: crate::auth::Reach, mut socket: Socket<S>) {
+async fn session<S: AsyncRead + AsyncWrite + Unpin>(state: State, account: crate::db::Account, level: crate::auth::Access, reach: crate::auth::Reach, states: States, mut socket: Socket<S>) {
     let mut push: Option<i64> = None;
     // The contact directory changes when other people do; look every few seconds.
     let mut dir_seen: Option<i64> = None;
@@ -109,11 +117,11 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(state: State, account: crate
                     }
                     Some("WebSocketPushEnable") => {
                         data_types = v.get("dataTypes").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(64).collect());
-                        push = Some(state.db.jmap_state(account.id).await.unwrap_or(0));
-                        shared_seen = super::shared::push_states(&state, &account, data_types.as_deref()).await;
+                        push = Some(state.db.state_for(account.id, reach).await.unwrap_or(0));
+                        shared_seen = super::shared::push_states(&state, &account, reach, data_types.as_deref()).await;
                         // pushState given: send at once what moved since, in
                         // the sign-in's account and in those shared with it.
-                        if let Some((own, shared)) = v.get("pushState").and_then(|p| p.as_str()).and_then(super::shared::push_state_of) {
+                        if let Some((own, shared)) = v.get("pushState").and_then(|p| p.as_str()).and_then(|p| super::shared::push_state_of(&states.read(p)?)) {
                             push = Some(own);
                             if let Some(shared) = shared {
                                 shared_seen = shared;
@@ -134,8 +142,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(state: State, account: crate
             }
             _ = tick.tick(), if push.is_some() => {
                 ticks += 1;
-                let now = state.db.jmap_state(account.id).await.unwrap_or(0);
-                let dir_on = state.settings().directory.enabled;
+                let now = state.db.state_for(account.id, reach).await.unwrap_or(0);
+                let dir_on = state.settings().directory.enabled && (reach.mail || reach.contacts > crate::auth::Access::None);
                 let mut dir_now = dir_seen;
                 if dir_on && (ticks.is_multiple_of(5) || dir_seen.is_none()) && crate::directory::refresh(&state, &account).await.is_ok() {
                     dir_now = state.db.directory_state(account.id).await.ok();
@@ -148,13 +156,13 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(state: State, account: crate
                 let mut shared_moved = serde_json::Map::new();
                 if look_shared_now || ticks.is_multiple_of(super::SHARED_EVERY) {
                     look_shared_now = false;
-                    let fresh = super::shared::push_states(&state, &account, data_types.as_deref()).await;
+                    let fresh = super::shared::push_states(&state, &account, reach, data_types.as_deref()).await;
                     shared_moved = super::shared::moved(&shared_seen, &fresh);
                     shared_seen = fresh;
                 }
                 if Some(now) != push || dir_moved || !shared_moved.is_empty() {
                     let mut changed = shared_moved;
-                    let own = super::push_types(&state, account.id, push.unwrap_or(now), now, (dir_now.filter(|_| dir_on), dir_moved), data_types.as_deref()).await;
+                    let own = super::push_types(&state, account.id, push.unwrap_or(now), now, (dir_now.filter(|_| dir_on), dir_moved), reach, data_types.as_deref()).await;
                     if !own.is_empty() {
                         changed.insert(super::account_id(&account), Value::Object(own));
                     }
@@ -163,7 +171,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(state: State, account: crate
                     if changed.is_empty() {
                         continue;
                     }
-                    let ev = json!({"@type": "StateChange", "changed": changed, "pushState": super::shared::push_state_text(now, &shared_seen)});
+                    states.show_changed(&mut changed);
+                    let ev = json!({"@type": "StateChange", "changed": changed, "pushState": states.show(super::shared::push_state_text(now, &shared_seen))});
                     if socket.send(ev.to_string()).await.is_err() {
                         return;
                     }

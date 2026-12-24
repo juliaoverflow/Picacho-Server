@@ -876,6 +876,9 @@ async fn send(AxState(state): AxState<State>, headers: HeaderMap, body: Bytes) -
             };
             return Err((status, Json(json!({"error": code, "error_description": desc, "invalidRecipients": [r]}))).into_response());
         }
+        if let Some((r, why)) = crate::submit::refused_solicitation(&state, &a, &rcpts, &raw).await {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_recipients", "error_description": why, "invalidRecipients": [r]}))).into_response());
+        }
         let limit = state.settings().limits.send_rate_per_hour;
         if limit > 0 && state.db.record_send(a.id).await.map_err(internal)? > limit as i64 {
             return Err(err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Hourly sending limit reached."));

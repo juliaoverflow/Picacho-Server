@@ -178,6 +178,47 @@ fn webp_becomes_gif_moving_or_not() {
     assert_eq!(frames(&out).len(), 1);
 }
 
+/// The pictures of an APNG: a place, how long, and how often it plays.
+fn moving_png(png: &[u8], x: u32, y: u32) -> (Vec<([u8; 4], u32)>, u32) {
+    let mut r = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+    let plays = *r.info().animation_control().unwrap();
+    let frames = image::codecs::png::PngDecoder::new(Cursor::new(png)).unwrap().apng().unwrap().into_frames();
+    let all: Vec<_> = frames.map(|f| f.unwrap()).map(|f| (f.buffer().get_pixel(x, y).0, f.delay().numer_denom_ms())).map(|(p, (n, d))| (p, n / d)).collect();
+    assert_eq!(all.len(), plays.num_frames as usize);
+    // And as a reader that checks every part of it.
+    let mut buffer = vec![0; r.output_buffer_size().unwrap()];
+    for _ in &all {
+        r.next_frame(&mut buffer).unwrap();
+    }
+    r.finish().unwrap();
+    (all, plays.num_plays)
+}
+
+#[test]
+fn animations_stay_animations_as_apng() {
+    for (times, plays) in [(None, 1), (Some(0), 0), (Some(3), 4)] {
+        let out = convert(&moving(times), "image/gif", "image/apng", &params(&[("pix-x", "16")])).unwrap();
+        assert_eq!(image::load_from_memory(&out).unwrap().into_rgba8().dimensions(), (16, 8));
+        assert_eq!(moving_png(&out, 5, 5), (vec![([200, 10, 10, 255], 100), ([10, 180, 10, 255], 200), ([0; 4], 300)], plays));
+    }
+    // Half see-through, which GIF can't be, and only part of it changes.
+    let first = RgbaImage::from_fn(64, 32, |x, _| Rgba([x as u8 * 3, 7, 9, 128]));
+    let mut second = first.clone();
+    second.put_pixel(40, 20, Rgba([1, 2, 3, 77]));
+    let still = moving_webp(&[first.clone().into(), first.clone().into(), second.into()], 1);
+    let out = convert(&still, "image/webp", "image/apng", &[]).unwrap();
+    let at = |x, y| moving_png(&out, x, y).0.iter().map(|(p, _)| *p).collect::<Vec<_>>();
+    assert_eq!(at(40, 20), [[120, 7, 9, 128], [120, 7, 9, 128], [1, 2, 3, 77]]);
+    assert_eq!(at(41, 20), [[123, 7, 9, 128]; 3]);
+    let once = convert(&moving_webp(&[first.clone().into()], 1), "image/webp", "image/apng", &[]).unwrap();
+    assert!(out.len() < once.len() + 300, "{} {}", out.len(), once.len());
+    // A picture that doesn't move is an animation of one.
+    let out = convert(&encoded(&first.into(), ImageFormat::WebP), "image/webp", "image/apng", &[]).unwrap();
+    assert_eq!(moving_png(&out, 1, 1), (vec![([3, 7, 9, 128], 0)], 1));
+    // Only what's asked for moves.
+    assert!(convert(&moving(None), "image/gif", "image/png", &[]).unwrap().windows(4).all(|w| w != b"acTL"));
+}
+
 #[test]
 fn endless_animations_are_refused() {
     // One pixel changes, on a large picture, thousands of times: small to
@@ -193,9 +234,13 @@ fn endless_animations_are_refused() {
     let start = Instant::now();
     assert!(matches!(convert(&gif, "image/gif", "image/gif", &[]), Err(TOO_LONG | UNWRITABLE)));
     assert!(start.elapsed() < 2 * TIME);
+    let start = Instant::now();
+    assert!(matches!(convert(&gif, "image/gif", "image/apng", &[]), Err(TOO_LONG | UNWRITABLE)));
+    assert!(start.elapsed() < 2 * TIME);
     let cut = moving(None);
     for n in [1, cut.len() / 3, cut.len() / 2, cut.len() - 20] {
         let _ = convert(&cut[..n], "image/gif", "image/gif", &[]);
+        let _ = convert(&cut[..n], "image/gif", "image/apng", &[]);
     }
 }
 

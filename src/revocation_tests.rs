@@ -1,6 +1,6 @@
 use super::*;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer, CrlDistributionPoint, CrlIssuingDistributionPoint, DnType, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams,
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer, CrlDistributionPoint, CrlIssuingDistributionPoint, CrlScope, DnType, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams,
     SerialNumber,
 };
 
@@ -12,11 +12,16 @@ pub(crate) struct Authority {
     name: &'static str,
 }
 
-const INTERMEDIATE: u64 = 7;
+pub(crate) const INTERMEDIATE: u64 = 7;
 pub(crate) const LEAF: u64 = 42;
 
 impl Authority {
     pub(crate) fn new(name: &'static str) -> Authority {
+        Authority::issuing_with(name, |_| ())
+    }
+
+    /// With changes to the issuing authority's certificate.
+    pub(crate) fn issuing_with(name: &'static str, change: impl FnOnce(&mut CertificateParams)) -> Authority {
         let ca = |what: &str| {
             let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
             p.distinguished_name.push(DnType::CommonName, format!("{name} {what}"));
@@ -28,6 +33,7 @@ impl Authority {
         let mut p = ca("issuing");
         p.serial_number = Some(SerialNumber::from(INTERMEDIATE));
         p.crl_distribution_points = vec![CrlDistributionPoint { uris: vec![format!("http://{name}.example.com/root.crl")] }];
+        change(&mut p);
         let issuing = CertifiedIssuer::signed_by(p, KeyPair::generate().unwrap(), &root).unwrap();
         Authority { root, issuing, name }
     }
@@ -56,15 +62,30 @@ impl Authority {
         preload(&format!("http://{}.example.com/root.crl", self.name), crl(&self.root, intermediates, 2099, None));
         preload(&self.address(), crl(&self.issuing, leaves, 2099, None));
     }
+
+    /// The root's list, revoking nothing.
+    pub(crate) fn root_list(&self) -> Vec<u8> {
+        crl(&self.root, &[], 2099, None)
+    }
+
+    /// Has the root's list in memory, for the certificates that name `uri`,
+    /// and of those for one kind only.
+    pub(crate) fn publish_scoped(&self, revoked: &[u64], uri: &str, kind: Option<CrlScope>) {
+        preload(&format!("http://{}.example.com/root.crl", self.name), scoped(&self.root, revoked, 2099, Some((uri, kind))));
+    }
 }
 
 fn crl(by: &CertifiedIssuer<'static, KeyPair>, revoked: &[u64], until: i32, scope: Option<&str>) -> Vec<u8> {
+    scoped(by, revoked, until, scope.map(|u| (u, None)))
+}
+
+fn scoped(by: &CertifiedIssuer<'static, KeyPair>, revoked: &[u64], until: i32, scope: Option<(&str, Option<CrlScope>)>) -> Vec<u8> {
     let day = rcgen::date_time_ymd(2025, 1, 1);
     CertificateRevocationListParams {
         this_update: day,
         next_update: rcgen::date_time_ymd(until, 1, 1),
         crl_number: SerialNumber::from(1u64),
-        issuing_distribution_point: scope.map(|u| CrlIssuingDistributionPoint { distribution_point: CrlDistributionPoint { uris: vec![u.into()] }, scope: None }),
+        issuing_distribution_point: scope.map(|(u, scope)| CrlIssuingDistributionPoint { distribution_point: CrlDistributionPoint { uris: vec![u.into()] }, scope }),
         revoked_certs: revoked.iter().map(|s| RevokedCertParams { serial_number: SerialNumber::from(*s), revocation_time: day, reason_code: None, invalidity_date: None }).collect(),
         key_identifier_method: KeyIdMethod::Sha256,
     }
@@ -78,16 +99,16 @@ fn crl(by: &CertifiedIssuer<'static, KeyPair>, revoked: &[u64], until: i32, scop
 async fn a_revoked_certificate_anywhere_in_the_chain_is_found() {
     let a = Authority::new("found");
     a.publish(&[], &[1, 2]);
-    assert_eq!(check(a.chain(a.params())).await, Status::Good);
+    assert_eq!(check(a.chain(a.params()), false).await, Status::Good);
     a.publish(&[], &[1, LEAF]);
     let chain = a.chain(a.params());
-    assert_eq!(check(chain.clone()).await, Status::Revoked);
+    assert_eq!(check(chain.clone(), false).await, Status::Revoked);
     a.publish(&[INTERMEDIATE], &[]);
-    assert_eq!(check(a.chain(a.params())).await, Status::Revoked);
+    assert_eq!(check(a.chain(a.params()), false).await, Status::Revoked);
     // What was found is kept a while.
-    assert_eq!(check(chain).await, Status::Revoked);
+    assert_eq!(check(chain, false).await, Status::Revoked);
     // A trusted certificate itself: nothing to ask.
-    assert_eq!(check(Chain::default()).await, Status::Good);
+    assert_eq!(check(Chain::default(), false).await, Status::Good);
 }
 
 #[tokio::test]
@@ -97,7 +118,7 @@ async fn lists_that_prove_nothing_leave_it_unknown() {
     let status = |der: Vec<u8>| {
         a.publish(&[], &[]);
         preload(&a.address(), der);
-        check(a.chain(a.params()))
+        check(a.chain(a.params()), false)
     };
     assert_eq!(status(vec![]).await, Status::Unknown, "none");
     assert_eq!(status(b"<html>".to_vec()).await, Status::Unknown, "not a list");
@@ -118,10 +139,10 @@ async fn trouble_with_one_list_hides_nothing_in_another() {
     let a = Authority::new("hidden");
     a.publish(&[], &[LEAF]);
     preload("http://hidden.example.com/root.crl", crl(&Authority::new("hidden").root, &[], 2099, None));
-    assert_eq!(check(a.chain(a.params())).await, Status::Revoked);
+    assert_eq!(check(a.chain(a.params()), false).await, Status::Revoked);
     a.publish(&[INTERMEDIATE], &[]);
     preload(&a.address(), vec![]);
-    assert_eq!(check(a.chain(a.params())).await, Status::Revoked);
+    assert_eq!(check(a.chain(a.params()), false).await, Status::Revoked);
 }
 
 #[tokio::test]
@@ -131,7 +152,7 @@ async fn certificates_that_name_no_list_or_have_expired() {
     for points in [vec![], vec!["ldap://example.com/x".to_string()], vec![format!("http://example.com/{}", "x".repeat(MAX_ADDRESS))]] {
         let mut p = a.params();
         p.crl_distribution_points = points.into_iter().map(|u| CrlDistributionPoint { uris: vec![u] }).collect();
-        assert_eq!(check(a.chain(p)).await, Status::Unlisted);
+        assert_eq!(check(a.chain(p), false).await, Status::Unlisted);
     }
     // Expired since it was used: lists may have dropped it, or still say it.
     let expired = || {
@@ -139,13 +160,13 @@ async fn certificates_that_name_no_list_or_have_expired() {
         (p.not_before, p.not_after) = (rcgen::date_time_ymd(2024, 1, 1), rcgen::date_time_ymd(2025, 1, 1));
         Chain { at: 1_720_000_000, ..a.chain(p) }
     };
-    assert_eq!(check(expired()).await, Status::Unknown);
+    assert_eq!(check(expired(), false).await, Status::Unknown);
     a.publish(&[], &[LEAF]);
-    assert_eq!(check(expired()).await, Status::Revoked);
+    assert_eq!(check(expired(), false).await, Status::Revoked);
     // No path to the anchor: nothing it names is asked for.
     let mut stray = a.chain(a.params());
     stray.certs.truncate(1);
-    assert_eq!(check(stray).await, Status::Unknown);
+    assert_eq!(check(stray, false).await, Status::Unknown);
 }
 
 #[tokio::test]

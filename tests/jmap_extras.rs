@@ -252,6 +252,11 @@ async fn a_shared_folder_changes_only_as_its_rights_allow() {
     }
     // myRights says the same.
     let list = s.one(ALICE, "Mailbox/get", json!({"accountId": bob})).await["list"].clone();
+    // What shared accounts can't be asked for isn't promised (RFC 8620 5.5).
+    for of in ["Mailbox/query", "Email/query"] {
+        assert_eq!(s.one(ALICE, of, json!({"accountId": bob})).await["canCalculateChanges"], false, "{of}");
+        assert_eq!(s.one(BOB, of, json!({"accountId": bob})).await["canCalculateChanges"], true, "{of}");
+    }
     let right = |id: &str| {
         let m = list.as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
         let r = &m["myRights"];
