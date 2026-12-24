@@ -7,9 +7,12 @@ use super::edit::{Edit, Header};
 use super::parse::{Arg, Command, Known, Script, Test};
 use super::stored::{Seen, DEFAULT_SECONDS, MAX_SECONDS};
 use jiff::tz::{Offset, TimeZone};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
-use body::{mime_parts, Loop, MimePart};
+use std::time::{Duration, Instant};
+use body::{mime_parts, too_many_fields, Clock, Loop, MimePart};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -171,7 +174,7 @@ struct Run<'a, 'e> {
     actions: Vec<Action>,
     edited: Vec<Option<Edit>>,
     /// The header fields as the script has changed them.
-    headers: Vec<(String, String)>,
+    headers: Cow<'e, [(String, String)]>,
     /// The message, once the script changed its body.
     message: Option<Arc<Vec<u8>>>,
     /// Its header as changed since then.
@@ -188,7 +191,8 @@ struct Run<'a, 'e> {
     work: usize,
     held: usize,
     conversions: usize,
-    converting: std::time::Duration,
+    converting: Duration,
+    clock: Clock,
     extracted: usize,
     seen: Vec<Seen>,
     cancel_keep: bool,
@@ -224,6 +228,8 @@ pub(super) fn is_field_name(s: &str) -> bool {
 
 const MAX_STEPS: usize = 100_000;
 const MAX_ACTIONS: usize = 64;
+/// Characters one `:matches` compares.
+const MAX_COMPARED: usize = 10_000_000;
 /// Addresses `redirect :list` sends to.
 const MAX_LIST_REDIRECTS: usize = 8;
 /// The longest variable, all of them, and the longest string with variables
@@ -235,6 +241,15 @@ const MAX_EXPANDED: usize = 1 << 20;
 const NEED_PARTS: [&str; 6] = ["mime", "foreverypart", "extracttext", "replace", "enclose", "convert"];
 
 pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
+    run_on(script, env, Clock::since(Instant::now()))
+}
+
+fn run_on(script: &Script, env: &Env<'_>, clock: Clock) -> Outcome {
+    let needs_parts = NEED_PARTS.iter().any(|e| script.uses(e)) || env.scripts.values().any(|s| NEED_PARTS.iter().any(|e| s.uses(e)));
+    let (parts, read) = match if env.headers.len() > super::deliver::MAX_FIELDS { Err(too_many_fields()) } else if needs_parts { mime_parts(env.raw) } else { Ok(vec![]) } {
+        Ok(parts) => (parts, Ok(())),
+        Err(e) => (vec![], Err(e)),
+    };
     let mut r = Run {
         env,
         requires: script.requires.iter().cloned().collect(),
@@ -244,7 +259,7 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         flags: env.initial_flags.iter().cloned().collect(),
         actions: vec![],
         edited: vec![],
-        headers: env.headers.clone(),
+        headers: Cow::Borrowed(&env.headers),
         message: None,
         header: None,
         header_changes: 0,
@@ -256,6 +271,7 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         held: 0,
         conversions: 0,
         converting: Default::default(),
+        clock,
         extracted: 0,
         seen: vec![],
         cancel_keep: false,
@@ -265,13 +281,13 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         depth: 0,
         returned: false,
         calendar_done: false,
-        parts: if NEED_PARTS.iter().any(|e| script.uses(e)) || env.scripts.values().any(|s| NEED_PARTS.iter().any(|e| s.uses(e))) { mime_parts(env.raw) } else { vec![] },
+        parts,
         cur: None,
         loops: vec![],
         breaking: None,
     };
     let mut errors = vec![];
-    if let Err(e) = r.block(&script.commands) {
+    if let Err(e) = read.and_then(|()| r.block(&script.commands)) {
         errors.push(e);
         // RFC 5228 2.10.6: on a runtime error, fall back to implicit keep.
         (r.actions, r.edited) = r.actions.into_iter().zip(r.edited).filter(|(a, _)| !matches!(a, Action::Discard)).unzip();
@@ -434,49 +450,49 @@ fn relational(op: &str, ord: std::cmp::Ordering) -> bool {
     }
 }
 
-/// `:matches` glob with `*` and `?`, recording what each wildcard matched.
-fn glob(pat: &[char], s: &[char], fold: bool, caps: &mut Vec<String>) -> bool {
-    fn eq(a: char, b: char, fold: bool) -> bool {
-        if fold {
-            a.eq_ignore_ascii_case(&b)
-        } else {
-            a == b
-        }
-    }
-    fn go(p: &[char], s: &[char], fold: bool, caps: &mut Vec<String>, budget: &mut u32) -> bool {
-        *budget = budget.saturating_sub(1);
-        if *budget == 0 {
-            return false;
-        }
-        match p.first() {
-            None => s.is_empty(),
+/// `:matches` glob with `*` and `?`: where in `s` each wildcard's match is,
+/// each as short as it can be. Not recursive, as patterns may come from mail.
+fn glob(pat: &[char], s: &[char], fold: bool) -> Option<Vec<Range<usize>>> {
+    let eq = |a: char, b: char| if fold { a.eq_ignore_ascii_case(&b) } else { a == b };
+    let mut found: Vec<Range<usize>> = vec![];
+    let (mut p, mut at) = (0, 0);
+    // After the last `*`: the pattern, and how many wildcards there were.
+    let mut star = None;
+    for _ in 0..MAX_COMPARED {
+        match pat.get(p) {
             Some('*') => {
-                for k in 0..=s.len() {
-                    caps.push(s[..k].iter().collect());
-                    if go(&p[1..], &s[k..], fold, caps, budget) {
-                        return true;
-                    }
-                    caps.pop();
-                }
-                false
+                found.push(at..at);
+                p += 1;
+                star = Some((p, found.len()));
+                continue;
             }
-            Some('?') => {
-                if s.is_empty() {
-                    return false;
-                }
-                caps.push(s[0].to_string());
-                if go(&p[1..], &s[1..], fold, caps, budget) {
-                    return true;
-                }
-                caps.pop();
-                false
+            Some('?') if at < s.len() => {
+                found.push(at..at + 1);
+                (p, at) = (p + 1, at + 1);
+                continue;
             }
-            Some('\\') if p.len() > 1 => !s.is_empty() && eq(p[1], s[0], fold) && go(&p[2..], &s[1..], fold, caps, budget),
-            Some(c) => !s.is_empty() && eq(*c, s[0], fold) && go(&p[1..], &s[1..], fold, caps, budget),
+            Some('\\') if p + 1 < pat.len() && at < s.len() && eq(pat[p + 1], s[at]) => {
+                (p, at) = (p + 2, at + 1);
+                continue;
+            }
+            Some(c) if (*c != '\\' || p + 1 == pat.len()) && at < s.len() && eq(*c, s[at]) => {
+                (p, at) = (p + 1, at + 1);
+                continue;
+            }
+            None if at == s.len() => return Some(found),
+            _ => {}
         }
+        // It doesn't fit here: the last `*` takes one more.
+        let (after, wildcards) = star?;
+        found.truncate(wildcards);
+        let taken = &mut found[wildcards - 1];
+        if taken.end >= s.len() {
+            return None;
+        }
+        taken.end += 1;
+        (p, at) = (after, taken.end);
     }
-    let mut budget = 200_000;
-    go(pat, s, fold, caps, &mut budget)
+    None
 }
 
 fn match_one(o: &Opts, value: &str, key: &str, caps: &mut Vec<String>) -> bool {
@@ -493,13 +509,9 @@ fn match_one(o: &Opts, value: &str, key: &str, caps: &mut Vec<String>) -> bool {
         MatchType::Matches => {
             let p: Vec<char> = key.chars().collect();
             let s: Vec<char> = value.chars().collect();
-            let mut c = vec![];
-            if glob(&p, &s, fold, &mut c) {
-                *caps = std::iter::once(value.to_string()).chain(c).collect();
-                true
-            } else {
-                false
-            }
+            let Some(found) = glob(&p, &s, fold) else { return false };
+            *caps = std::iter::once(value.to_string()).chain(found.into_iter().map(|w| s[w].iter().collect())).collect();
+            true
         }
         MatchType::Regex => {
             let Ok(re) = regex::RegexBuilder::new(key).case_insensitive(fold).size_limit(1 << 20).build() else { return false };
@@ -516,20 +528,22 @@ fn match_one(o: &Opts, value: &str, key: &str, caps: &mut Vec<String>) -> bool {
     }
 }
 
-/// Apply a match over values × keys (with :count handled on the number of values).
-fn match_any(o: &Opts, values: &[String], keys: &[String], caps: &mut Vec<String>) -> bool {
+/// Apply a match over values × keys (with :count handled on the number of
+/// values). Both may be many, and the values the sender's.
+fn match_any(o: &Opts, values: &[String], keys: &[String], caps: &mut Vec<String>, clock: &Clock) -> Result<bool, String> {
     if let MatchType::Count(op) = &o.mtype {
         let n = values.len().to_string();
-        return keys.iter().any(|k| relational(op, compare(Comparator::Numeric, &n, k)));
+        return Ok(keys.iter().any(|k| relational(op, compare(Comparator::Numeric, &n, k))));
     }
     for v in values {
         for k in keys {
+            clock.check()?;
             if match_one(o, v, k, caps) {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Addresses in a header value: `"Name" <a@b>, c@d` -> [a@b, c@d].
@@ -711,7 +725,7 @@ impl Run<'_, '_> {
         let mut out = vec![];
         for p in &self.parts[range] {
             for n in &names {
-                let mut vals: Vec<&String> = p.headers.iter().filter(|(h, _)| h == n).map(|(_, v)| v).collect();
+                let mut vals: Vec<&String> = p.headers(self.base()).iter().filter(|(h, _)| h == n).map(|(_, v)| v).collect();
                 // RFC 5703 4.1: a missing Content-Type is text/plain.
                 let dflt;
                 if vals.is_empty() && n == "content-type" && (has("type") || has("subtype") || has("contenttype")) {
@@ -748,6 +762,7 @@ impl Run<'_, '_> {
         if self.steps > MAX_STEPS {
             return Err("script ran too long".into());
         }
+        self.clock.check()?;
         if self.has("ihave") {
             self.check(|known| super::parse::check_test(known, t))?;
         }
@@ -836,7 +851,7 @@ impl Run<'_, '_> {
                 if matches!(o2.mtype, MatchType::Value(_) | MatchType::Count(_)) {
                     o2.mtype = MatchType::Contains;
                 }
-                keys.iter().any(|k| match_one(&o2, &text, k, &mut caps))
+                match_any(&o2, &[text], &keys, &mut caps, &self.clock)?
             }
             "string" => {
                 let o = opts(&t.args, &[]);
@@ -856,7 +871,7 @@ impl Run<'_, '_> {
                     Some(v) => v.iter().flat_map(|n| self.vars.get(&n.to_ascii_lowercase()).cloned().unwrap_or_default().split_whitespace().map(|s| s.to_string()).collect::<Vec<_>>()).collect(),
                     None => self.flags.iter().cloned().collect(),
                 };
-                match_any(&o, &flags, &keys, &mut caps)
+                match_any(&o, &flags, &keys, &mut caps, &self.clock)?
             }
             "mailboxexists" => {
                 let names = self.strs(t.args.first());
@@ -869,7 +884,7 @@ impl Run<'_, '_> {
             "notify_method_capability" => {
                 let o = opts(&t.args, &[]);
                 let known = super::notify::mailto(&self.str1(o.positional.first())).is_some() && self.str1(o.positional.get(1)).eq_ignore_ascii_case("online");
-                known && match_any(&o, &["maybe".into()], &self.strs(o.positional.get(2)), &mut caps)
+                known && match_any(&o, &["maybe".into()], &self.strs(o.positional.get(2)), &mut caps, &self.clock)?
             }
             "specialuse_exists" => {
                 // RFC 8579 §5: `specialuse_exists [<mailbox>] <attributes>`.
@@ -898,7 +913,7 @@ impl Run<'_, '_> {
                     n => self.env.environment.get(n).cloned(),
                 };
                 match value {
-                    Some(v) => match_any(&o, &[v], &keys, &mut caps),
+                    Some(v) => match_any(&o, &[v], &keys, &mut caps, &self.clock)?,
                     None => false,
                 }
             }
@@ -908,7 +923,7 @@ impl Run<'_, '_> {
                 let v = if t.name == "spamtest" { self.env.spamtest } else { self.env.virustest };
                 let mut o2 = o;
                 o2.comparator = Comparator::Numeric;
-                match_any(&o2, &[v.to_string()], &keys, &mut caps)
+                match_any(&o2, &[v.to_string()], &keys, &mut caps, &self.clock)?
             }
             "date" | "currentdate" => {
                 let o = opts(&t.args, &["zone", "index"]);
@@ -928,7 +943,7 @@ impl Run<'_, '_> {
                     d = d.with_time_zone(off.to_time_zone());
                 }
                 match date_part(&d, &part.to_ascii_lowercase()) {
-                    Some(v) => match_any(&o, &[v], &keys, &mut caps),
+                    Some(v) => match_any(&o, &[v], &keys, &mut caps, &self.clock)?,
                     None => false,
                 }
             }
@@ -949,7 +964,7 @@ impl Run<'_, '_> {
                     _ => (None, &o.positional[..]),
                 };
                 match self.annotation(folder.as_deref(), &self.str1(rest.first()))? {
-                    Some(v) => match_any(&o, &[v], &self.strs(rest.get(1)), &mut caps),
+                    Some(v) => match_any(&o, &[v], &self.strs(rest.get(1)), &mut caps, &self.clock)?,
                     None => false,
                 }
             }
@@ -984,7 +999,7 @@ impl Run<'_, '_> {
     }
 
     fn annotation(&self, folder: Option<&str>, entry: &str) -> Result<Option<String>, String> {
-        self.env.annotation.map_or(Ok(None), |read| read(folder, entry))
+        self.env.annotation.map_or(Ok(None), |read| self.clock.apart(|| read(folder, entry)))
     }
 
     /// RFC 7352.
@@ -1004,7 +1019,7 @@ impl Run<'_, '_> {
         };
         let Some(id) = id.filter(|_| seconds > 0) else { return Ok(false) };
         let key = super::stored::key(text("handle").as_deref(), &id);
-        let found = seen(&key)?;
+        let found = self.clock.apart(|| seen(&key))?;
         self.seen.retain(|s| s.key != key);
         self.seen.push(Seen { key, seconds, last: o.tags.iter().any(|t| t == "last") });
         Ok(found)
@@ -1025,10 +1040,11 @@ impl Run<'_, '_> {
         self.snapshot = None;
         let mut bytes = self.header.as_ref().map(Header::bytes).unwrap_or_default();
         bytes.extend_from_slice(b"\r\n");
-        self.headers = super::deliver::headers(&bytes);
+        let headers = super::deliver::headers(&bytes);
         if let Some(top) = self.parts.first_mut() {
-            top.headers = self.headers.clone();
+            top.decoded = headers.clone().into();
         }
+        self.headers = Cow::Owned(headers);
         Ok(())
     }
 
@@ -1053,7 +1069,7 @@ impl Run<'_, '_> {
     /// `match_any`, or for `:list` whether a value is in one of the lists.
     fn matching(&self, o: &Opts, values: &[String], keys: &[String], caps: &mut Vec<String>) -> Result<bool, String> {
         if o.mtype != MatchType::List {
-            return Ok(match_any(o, values, keys, caps));
+            return match_any(o, values, keys, caps, &self.clock);
         }
         let book = self.list(keys)?;
         let hit = values.iter().map(|v| v.trim().to_lowercase()).find(|v| book.contains(v));
@@ -1122,6 +1138,7 @@ impl Run<'_, '_> {
             if self.steps > MAX_STEPS {
                 return Err("script ran too long".into());
             }
+            self.clock.check()?;
             if self.has("ihave") {
                 self.check(|known| super::parse::check_command(known, c))?;
             }
@@ -1141,8 +1158,13 @@ impl Run<'_, '_> {
                         Some(Arg::Num(n)) => Some(*n as usize),
                         _ => None,
                     };
-                    let matches = |v: &str| values.as_ref().is_none_or(|keys| match_any(&o, &[v.to_string()], keys, &mut vec![]));
-                    self.edit(|h| h.delete(&name, index, o.tags.iter().any(|t| t == "last"), matches))?;
+                    // Out of time, it matches none, and the next step fails.
+                    let clock = std::mem::replace(&mut self.clock, Clock::since(Instant::now()));
+                    let matches = |v: &str| values.as_ref().is_none_or(|keys| match_any(&o, &[v.to_string()], keys, &mut vec![], &clock).unwrap_or(false));
+                    let done = self.edit(|h| h.delete(&name, index, o.tags.iter().any(|t| t == "last"), matches));
+                    self.clock = clock;
+                    done?;
+                    self.clock.check()?;
                 }
                 "if" => {
                     let ok = self.test(&c.tests[0])?;
@@ -1373,7 +1395,7 @@ impl Run<'_, '_> {
                         known_organizers: o.tag_values.contains_key("organizers"),
                     };
                     let (outcome, reason) = match self.env.calendar {
-                        Some(run) => run(&how),
+                        Some(run) => self.clock.apart(|| run(&how)),
                         None => ("no_action".into(), "only mail being delivered is processed".into()),
                     };
                     for (name, value) in [(sv("outcome"), outcome), (sv("reason"), reason)] {
@@ -1385,10 +1407,10 @@ impl Run<'_, '_> {
                 "vacation" => {
                     let o = opts(&c.args, &["days", "seconds", "subject", "from", "addresses", "handle", "fcc", "flags", "specialuse", "mailboxid"]);
                     let num = |k: &str| match o.tag_values.get(k) {
-                        Some(Arg::Num(n)) => Some(*n as i64),
+                        Some(Arg::Num(n)) => Some(i64::try_from(*n).unwrap_or(i64::MAX)),
                         _ => None,
                     };
-                    let seconds = num("seconds").or(num("days").map(|d| d * 86400)).unwrap_or(7 * 86400);
+                    let seconds = num("seconds").or(num("days").map(|d| d.saturating_mul(86400))).unwrap_or(7 * 86400);
                     let sv = |k: &str| o.tag_values.get(k).map(|a| self.str1(Some(a)));
                     let reason = self.str1(o.positional.first());
                     let handle = sv("handle").unwrap_or_else(|| crate::util::sha256_hex(format!("{reason}{:?}", sv("subject")).as_bytes())[..16].to_string());

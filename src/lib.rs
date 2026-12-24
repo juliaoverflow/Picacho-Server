@@ -29,6 +29,8 @@ pub mod external;
 pub mod gssapi;
 pub mod held;
 pub mod filter;
+#[cfg(test)]
+mod fuzz;
 pub mod imap;
 pub mod jmap;
 pub mod keywords;

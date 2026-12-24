@@ -203,7 +203,7 @@ pub fn convert_part(raw: &[u8], part: &Part, want: &Target) -> Result<Converted,
         (epub_text(&s)?, vec![])
     };
     let get = |n: &str| want.params.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
-    let label = get("charset").unwrap_or("utf-8");
+    let label = get("charset").unwrap_or("utf-8").trim();
     let blame = |why, name: &str| Failure::Bad {
         why,
         from: Some(s.from.clone()),
@@ -253,7 +253,8 @@ impl Charset {
     pub fn encode(self, text: &str, replacement: Option<&str>) -> Option<Vec<u8>> {
         let mut known: HashMap<char, bool> = HashMap::new();
         let mut has = |c: char| match self {
-            _ if c.is_ascii() => true,
+            // ISO-2022-JP has no place for these three: they switch it.
+            _ if c.is_ascii() && !matches!(c, '\u{e}' | '\u{f}' | '\u{1b}') => true,
             Charset::UpTo(last) => c as u32 <= last,
             Charset::Web { encoding, .. } if encoding == encoding_rs::UTF_8 => true,
             Charset::Web { encoding, iso } => *known.entry(c).or_insert_with(|| {

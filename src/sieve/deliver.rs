@@ -115,21 +115,34 @@ fn default_folder(junk: bool) -> String {
     if junk { "Junk" } else { "INBOX" }.to_string()
 }
 
-/// Header fields, unfolded and RFC 2047-decoded, lower-case names.
+/// Header fields a script takes, of a message with its parts.
+pub(crate) const MAX_FIELDS: usize = 100_000;
+
+/// Header fields, unfolded and RFC 2047-decoded, lower-case names. Stops
+/// past `MAX_FIELDS`.
 pub(crate) fn headers(raw: &[u8]) -> Vec<(String, String)> {
-    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
-    let head = &raw[..end];
+    let head = &raw[..super::edit::end_of(raw)];
     let mut out: Vec<(String, String)> = vec![];
+    // Whether the last line was one without a colon, which isn't a field's.
+    let mut stray = false;
     for line in head.split(|b| *b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.first().is_some_and(|c| *c == b' ' || *c == b'\t') {
+            if stray {
+                continue;
+            }
             if let Some(last) = out.last_mut() {
                 last.1.push(' ');
                 last.1.push_str(String::from_utf8_lossy(line).trim());
+                continue;
             }
-            continue;
         }
-        if let Some(p) = line.iter().position(|c| *c == b':') {
+        let colon = line.iter().position(|c| *c == b':');
+        stray = colon.is_none();
+        if out.len() > MAX_FIELDS {
+            break;
+        }
+        if let Some(p) = colon {
             out.push((String::from_utf8_lossy(&line[..p]).trim().to_ascii_lowercase(), String::from_utf8_lossy(&line[p + 1..]).trim().to_string()));
         }
     }
@@ -501,5 +514,11 @@ mod tests {
         let h = headers(b"Subject: =?utf-8?B?SMOpbGxv?=\r\nTo: a@b.c,\r\n d@e.f\r\n\r\nbody");
         assert_eq!(h[0], ("subject".into(), "Héllo".into()));
         assert_eq!(h[1].1, "a@b.c, d@e.f");
+    }
+    #[test]
+    fn header_lines_that_arent_fields() {
+        assert!(headers(b"\r\nTo: body\r\n\r\n").is_empty());
+        let h = headers(b" A: 1\r\nstray\r\n more\r\nB: 2\r\n 3\r\n\r\n");
+        assert_eq!(h, [("a".to_string(), "1".to_string()), ("b".into(), "2 3".into())]);
     }
 }

@@ -97,6 +97,14 @@ impl Element {
     }
 }
 
+const MAX_ATTRIBUTES: usize = 256;
+
+/// A name without a prefix, near enough: the reader takes anything up to a
+/// space, which written out again wouldn't be XML.
+fn is_name(s: &str) -> bool {
+    !s.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.') && !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c) || (!c.is_ascii() && c != '\u{fffe}' && c != '\u{ffff}'))
+}
+
 /// Parse a document; returns the root element.
 pub fn parse(input: &[u8]) -> Result<Element, String> {
     if input.len() > 16 * 1024 * 1024 {
@@ -118,11 +126,14 @@ pub fn parse(input: &[u8]) -> Result<Element, String> {
                     return Err("XML nested too deeply".into());
                 }
                 let ns = match ns {
-                    ResolveResult::Bound(n) => n.as_ref().to_string(),
+                    ResolveResult::Bound(n) => quick_xml::escape::unescape(n.as_ref()).map_or_else(|_| n.as_ref().to_string(), |n| n.into_owned()),
                     _ => String::new(),
                 };
                 let name = s.local_name().as_ref().to_string();
-                let mut attrs = vec![];
+                if !is_name(&name) {
+                    return Err("invalid XML: not a name".into());
+                }
+                let mut attrs: Vec<(String, String)> = vec![];
                 for a in s.attributes().flatten() {
                     // `xml:lang` keeps its prefix, or it'd be written back as another attribute.
                     let k = if a.key.as_ref().starts_with("xml:") { a.key.as_ref().to_string() } else { a.key.local_name().as_ref().to_string() };
@@ -132,6 +143,13 @@ pub fn parse(input: &[u8]) -> Result<Element, String> {
                     }
                     if a.key.as_ref().starts_with("xmlns") {
                         continue;
+                    }
+                    // Prefixes aren't kept, so two may be alike without them.
+                    if attrs.iter().any(|(other, _)| *other == k) {
+                        continue;
+                    }
+                    if !is_name(&k) || attrs.len() >= MAX_ATTRIBUTES {
+                        return Err("invalid XML: attributes".into());
                     }
                     let v = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.to_string()).unwrap_or_default();
                     attrs.push((k, v));
@@ -188,6 +206,7 @@ pub fn parse(input: &[u8]) -> Result<Element, String> {
 /// references and CDATA sections are separate events).
 fn push_text(e: &mut Element, s: &str) {
     match e.children.last_mut() {
+        _ if s.is_empty() => {}
         Some(Node::Text(t)) => t.push_str(s),
         _ => e.children.push(Node::Text(s.to_string())),
     }
@@ -202,6 +221,8 @@ pub fn escape(s: &str) -> String {
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
             '\'' => o.push_str("&apos;"),
+            // XML 1.0 §2.2 has no way to write these.
+            '\u{fffe}' | '\u{ffff}' => {}
             c if (c as u32) < 0x20 && c != '\n' && c != '\r' && c != '\t' => {}
             '\u{fffe}' | '\u{ffff}' => {}
             c => o.push(c),
@@ -361,5 +382,19 @@ mod tests {
         let back = parse(out.as_bytes()).unwrap();
         assert_eq!(back.child("DAV:", "href").unwrap().text(), "/a&b");
         assert!(back.child("DAV:", "prop").unwrap().child("urn:ietf:params:xml:ns:caldav", "calendar-data").is_some());
+    }
+
+    #[test]
+    fn what_is_read_can_be_written() {
+        for bad in ["<a x\"y=\"1\"/>", "<a\"b/>", "<a><1/></a>", "<a 'b=\"\"/>"] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+        assert!(parse(format!("<a {}/>", (0..300).map(|i| format!("b{i}=\"\" ")).collect::<String>()).as_bytes()).is_err());
+        // A namespace is itself, not as it's written; prefixes of attributes
+        // aren't kept, and two of one name wouldn't be XML.
+        let e = parse(b"<x:a xmlns:x=\"h:?a&amp;b\" xmlns:y=\"y\" x:c=\"1\" y:c=\"2\"><b><![CDATA[]]></b></x:a>").unwrap();
+        assert_eq!((e.ns.as_str(), &e.attrs[..]), ("h:?a&b", &[("c".to_string(), "1".to_string())][..]));
+        assert_eq!(parse(e.to_xml().as_bytes()), Ok(e));
+        assert_eq!(escape("a\u{fffe}\u{1}\u{ffff}b"), "ab");
     }
 }

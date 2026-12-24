@@ -47,6 +47,15 @@ fn sizes_fit_without_stretching_or_growing() {
 }
 
 #[test]
+fn large_pictures_keep_their_colors_when_tiny() {
+    let white: DynamicImage = image::ImageBuffer::from_pixel(1500, 700, image::Luma([u16::MAX])).into();
+    let out = convert(&encoded(&white, ImageFormat::Png), "image/png", "image/png", &params(&[("pix-x", "2")])).unwrap();
+    let back = image::load_from_memory(&out).unwrap();
+    assert_eq!((back.width(), back.height()), (2, 1));
+    assert!(back.into_luma8().pixels().all(|p| p[0] == 255));
+}
+
+#[test]
 fn transparency_turns_white_and_gray_stays_gray() {
     let clear: DynamicImage = RgbaImage::from_pixel(8, 8, Rgba([0, 0, 0, 0])).into();
     let out = convert(&encoded(&clear, ImageFormat::Png), "image/png", "image/jpeg", &[]).unwrap();
@@ -188,4 +197,90 @@ fn endless_animations_are_refused() {
     for n in [1, cut.len() / 3, cut.len() / 2, cut.len() - 20] {
         let _ = convert(&cut[..n], "image/gif", "image/gif", &[]);
     }
+}
+
+#[test]
+fn animations_of_nothing_are_refused() {
+    let gif = moving(None);
+    // Its first extension swallows the pictures: it starts well, with none.
+    let mut none = moving(Some(0));
+    let at = none.windows(6).position(|w| w == b"APE2.0").unwrap();
+    let end = at + none[at..].iter().position(|b| *b == 0x2c).unwrap();
+    none.drain(at..=end);
+    assert!(readable(&none, "image/gif"));
+    assert_eq!(convert(&none, "image/gif", "image/gif", &[]), Err(DAMAGED));
+    let mut flat = gif;
+    flat[6..8].copy_from_slice(&[0, 0]);
+    assert!(!readable(&flat, "image/gif") && convert(&flat, "image/gif", "image/gif", &[]).is_err());
+}
+
+/// A PNG's checksums as they should be, so that what's changed is read.
+fn checked(png: &mut [u8]) {
+    let mut at = 8;
+    while let Some(n) = png.get(at..at + 4).map(|n| u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize) {
+        let Some(end) = at.checked_add(8 + n).filter(|e| e + 4 <= png.len()) else { return };
+        let mut sum = flate2::Crc::new();
+        sum.update(&png[at + 4..end]);
+        png[end..end + 4].copy_from_slice(&sum.sum().to_be_bytes());
+        at = end + 4;
+    }
+}
+
+#[test]
+fn fuzzed() {
+    use crate::fuzz;
+    let mut some: Vec<(&str, Vec<u8>)> = vec![];
+    let shades: DynamicImage = RgbaImage::from_fn(37, 21, |x, y| Rgba([x as u8 * 6, y as u8 * 12, 90, if x > 30 { 0 } else { 255 }])).into();
+    for (from, f) in TYPES {
+        some.push((from, encoded(&red(), f)));
+        let p = if from == "image/jpeg" { shades.to_rgb8().into() } else { shades.clone() };
+        some.push((from, encoded(&p, f)));
+        if from != "image/gif" && from != "image/webp" {
+            some.push((from, encoded(&shades.to_luma8().into(), f)));
+        }
+    }
+    some.push(("image/jpeg", turned(6)));
+    some.push(("image/gif", moving(Some(0))));
+    some.push(("image/webp", moving_webp(&[DynamicImage::from(red().into_rgba8()), shades.clone()], 2)));
+    let bodies: Vec<&[u8]> = some.iter().map(|(_, b)| &b[..]).collect();
+    const WORDS: &[&[u8]] = &[b"\xff\xd8", b"\xff\xda", b"\xff\xc0", b"\xff\xe1", b"\xff\xe2", b"\xff\xff\xff\xff", b"\x7f\xff", b"\0\0", b"IDAT", b"iCCP", b"tRNS", b"acTL", b"ANMF", b"VP8X", b"ALPH", b"NETSCAPE2.0", b"\x21\xf9\x04", b"\x2c", b"II*\0", b"MM\0*", b"\0\0\x4e\x20"];
+    fuzz::run("picture", 250, |r| {
+        let (mut from, body) = &some[r.below(some.len())];
+        let mut body = body.clone();
+        if !r.one_in(20) {
+            fuzz::mutate(r, &mut body, WORDS, &bodies);
+        }
+        if from == "image/png" {
+            checked(&mut body);
+        }
+        if r.one_in(20) {
+            from = r.pick(&TYPES.map(|(t, _)| t));
+        }
+        let to = r.pick(&["image/jpeg", "image/png", "image/gif"]);
+        if to == "image/gif" && !matches!(from, "image/gif" | "image/webp") {
+            return;
+        }
+        let (x, y) = ([1, 2, 16, 64, 500, MAX_SIDE][r.below(6)], [1, 3, 20, 32, 500, MAX_SIDE][r.below(6)]);
+        let asked = params(&[("pix-x", &x.to_string()), ("pix-y", &y.to_string())]);
+        let size = decoder(&body, from).map(|d| d.dimensions());
+        let start = Instant::now();
+        let (made, held) = fuzz::memory(|| convert(&body, from, to, &asked));
+        assert!(start.elapsed() < 2 * TIME, "{:?}", start.elapsed());
+        assert!(held < 3 * MAX_MEMORY as usize, "{held} bytes for {} of {from}", body.len());
+        assert!(made.is_err() || readable(&body, from));
+        let Ok(made) = made else { return };
+        let (w, h) = size.unwrap();
+        let most = w.max(h);
+        if to == "image/gif" {
+            for f in GifDecoder::new(Cursor::new(&made)).unwrap().into_frames() {
+                let (a, b) = f.unwrap_or_else(|e| panic!("{e}: {w}x{h} in {x}x{y}, {from} {body:x?} {made:x?}")).into_buffer().dimensions();
+                assert!(a <= x && b <= y && a.max(b) <= most, "{w}x{h} in {x}x{y}: {a}x{b}");
+            }
+            return;
+        }
+        let d = decoder(&made, to).unwrap();
+        let (a, b) = d.dimensions();
+        assert!(a <= x && b <= y && a.max(b) <= most, "{w}x{h} in {x}x{y}: {a}x{b}");
+        DynamicImage::from_decoder(d).unwrap();
+    });
 }

@@ -4,6 +4,8 @@
 
 /// The most characters of a list of keywords (§2.2).
 pub const MAX: usize = 1000;
+/// The most looked at in a message, which may repeat them for megabytes.
+const MAX_READ: usize = 5000;
 /// Longer lines of a Received comment are folded.
 const LINE: usize = 900;
 
@@ -20,10 +22,14 @@ pub fn parse(list: &str) -> Option<Vec<String>> {
 /// once, as many as a list may have.
 pub fn of_message(raw: &[u8]) -> Vec<String> {
     let head = &raw[..crate::submit::header_end(raw)];
-    let (mut out, mut length) = (Vec::<String>::new(), 0);
+    let (mut out, mut length, mut read) = (Vec::<String>::new(), 0, 0);
     for f in crate::mime::parse(head).fields.iter().filter(|f| f.name.eq_ignore_ascii_case("solicitation")) {
         let value = String::from_utf8_lossy(&crate::mime::unfold(&head[f.value_start..f.end])).into_owned();
         for w in value.split(',').map(str::trim).filter(|w| is_word(w)) {
+            read += 1;
+            if read > MAX_READ {
+                return out;
+            }
             if out.iter().any(|o| o.eq_ignore_ascii_case(w)) {
                 continue;
             }
@@ -48,10 +54,10 @@ pub fn refusal(matched: &[String]) -> String {
     format!("Solicitations of this class aren't accepted here SOLICIT={}", matched.join(","))
 }
 
-/// The Received comment (§2.6).
+/// The Received comment (§2.6), without what doesn't fit a line.
 pub fn comment(keywords: &[String]) -> String {
     let (mut out, mut line) = (String::from("(SOLICIT="), 0);
-    for (i, k) in keywords.iter().enumerate() {
+    for (i, k) in keywords.iter().filter(|k| k.len() <= LINE).enumerate() {
         if i > 0 {
             out.push(',');
             line += 1;

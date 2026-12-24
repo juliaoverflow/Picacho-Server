@@ -59,3 +59,40 @@ fn changes_are_limited() {
     assert!((0..MAX_CHANGES).all(|_| h.add("X-A", "x", false).is_ok()));
     assert!(h.add("X-A", "x", false).is_err());
 }
+
+#[test]
+fn fuzzed() {
+    use crate::fuzz;
+    const VALUES: &[&str] = &["x", "", "a\r\nX-Evil: 1", "a\r\n\r\nX-Evil: 1", "Grüße\r\nX-Evil: 1", "two words", "\u{85}X-Evil: 1", "\0", " x ", "=?utf-8?Q?a?=", "=?"];
+    const NAMES: &[&str] = &["X-A", "subject", "To", "Received", "x-a\r\nX-Evil", "a b", "", "Original-Subject", "é", "Content-Type"];
+    fuzz::run("edit", 2000, |r| {
+        let raw = crate::util::normalize_crlf(&fuzz::mail(r));
+        let old = crate::sieve::deliver::headers(&raw);
+        assert!(with_header(&raw, &Header::of(&raw).bytes()) == raw || end_of(&raw) == raw.len(), "{raw:?}");
+        let mut h = Header::of(&raw);
+        // What each field says, as the changes should leave it.
+        let mut wanted = old.clone();
+        for _ in 0..1 + r.below(4) {
+            let (name, last) = (r.pick(NAMES), r.one_in(2));
+            if r.one_in(3) {
+                let kept = KEPT.iter().chain(&ORIGINALS).any(|k| name.eq_ignore_ascii_case(k));
+                if h.delete(name, None, false, |_| true).is_ok() && !kept {
+                    wanted.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+                }
+                continue;
+            }
+            let value: String = if r.one_in(6) { "wé ".repeat(r.size(MAX_VALUE / 4)) } else { (0..1 + r.below(3)).map(|_| r.pick(VALUES)).collect() };
+            if h.add(name, &value, last).is_ok() && !ORIGINALS.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+                let at = if last { wanted.len() } else { 0 };
+                wanted.insert(at, (name.to_ascii_lowercase(), value));
+            }
+        }
+        let made = with_header(&raw, &h.bytes());
+        assert!(made.ends_with(&raw[end_of(&raw)..]));
+        let plain = |l: &[(String, String)]| -> Vec<(String, String)> {
+            let spaced = |v: &str| v.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+            l.iter().map(|(n, v)| (n.clone(), spaced(&crate::mime::decode_rfc2047(spaced(v).as_bytes())))).collect()
+        };
+        assert_eq!(plain(&crate::sieve::deliver::headers(&made)), plain(&wanted), "{}", String::from_utf8_lossy(&raw));
+    });
+}

@@ -249,11 +249,11 @@ fn summarize_dmarc(doc: &crate::xml::Element) -> Option<(String, String, String,
     let mut pass = 0i64;
     let mut rows = vec![];
     for rec in doc.elements().filter(|e| e.name == "record") {
-        let count: i64 = rec.find_text("row/count").parse().unwrap_or(0);
+        let count = rec.find_text("row/count").parse::<i64>().unwrap_or(0).max(0);
         let ok = rec.find_text("row/policy_evaluated/dkim") == "pass" || rec.find_text("row/policy_evaluated/spf") == "pass";
-        total += count;
+        total = total.saturating_add(count);
         if ok {
-            pass += count;
+            pass = pass.saturating_add(count);
         }
         rows.push(json!({
             "source_ip": rec.find_text("row/source_ip"),
@@ -325,10 +325,10 @@ pub async fn maybe_ingest(state: &State, rcpts: &[String], raw: &[u8]) {
             let parse_t = |s: &str| crate::time::parse_rfc3339(s).map_or(0, |d| d.timestamp());
             let begin = parse_t(v["date-range"]["start-datetime"].as_str().unwrap_or(""));
             let end = parse_t(v["date-range"]["end-datetime"].as_str().unwrap_or(""));
-            let (mut ok, mut bad) = (0, 0);
+            let (mut ok, mut bad) = (0i64, 0i64);
             for p in v["policies"].as_array().into_iter().flatten() {
-                ok += p["summary"]["total-successful-session-count"].as_i64().unwrap_or(0);
-                bad += p["summary"]["total-failure-session-count"].as_i64().unwrap_or(0);
+                ok = ok.saturating_add(p["summary"]["total-successful-session-count"].as_i64().unwrap_or(0));
+                bad = bad.saturating_add(p["summary"]["total-failure-session-count"].as_i64().unwrap_or(0));
             }
             store_report(state, "tls", &org, &id, &domain, begin, end, &json!({"successful": ok, "failed": bad}), &text).await;
         } else if let Ok(doc) = crate::xml::parse(text.as_bytes()) {

@@ -4,10 +4,17 @@
 //! Offsets point into the original message so FETCH BODY[section] returns
 //! exact bytes. Parsing is iterative over lines and never allocates copies of
 //! bodies. Nesting depth and part counts are bounded against hostile input.
+use std::cell::OnceCell;
 use std::fmt::Write;
 
 const MAX_DEPTH: usize = 32;
 const MAX_PARTS: usize = 2000;
+/// Addresses read from one field, and Message-IDs: the last ones, which
+/// name the nearest messages of a thread.
+const MAX_ADDRESSES: usize = 1000;
+const MAX_IDS: usize = 1000;
+/// How many forwards in one another a base subject is looked for in.
+const MAX_FORWARDS: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct HeaderField {
@@ -184,9 +191,10 @@ pub fn unfold(v: &[u8]) -> Vec<u8> {
 
 fn line_end(data: &[u8], from: usize, end: usize) -> (usize, usize) {
     // Returns (end of line content, start of next line).
-    match memchr(b'\n', &data[from..end]) {
-        Some(i) => {
-            let nl = from + i;
+    // The standard library's fastest search for a byte.
+    let taken = std::io::BufRead::skip_until(&mut &data[from..end], b'\n').unwrap_or(0);
+    match (from + taken).checked_sub(1).filter(|nl| *nl >= from && data[*nl] == b'\n') {
+        Some(nl) => {
             let content_end = if nl > from && data[nl - 1] == b'\r' { nl - 1 } else { nl };
             (content_end, nl + 1)
         }
@@ -199,10 +207,10 @@ fn memchr(c: u8, s: &[u8]) -> Option<usize> {
 }
 
 /// Parse the header block at `start`; returns fields and body start.
-fn parse_header(data: &[u8], start: usize, end: usize) -> (Vec<HeaderField>, usize) {
+fn parse_header(data: &[u8], start: usize, end: usize, most: usize) -> (Vec<HeaderField>, usize) {
     let mut fields: Vec<HeaderField> = vec![];
     let mut p = start;
-    while p < end {
+    while p < end && fields.len() <= most {
         let (ce, next) = line_end(data, p, end);
         if ce == p {
             // Empty line ends the header.
@@ -280,6 +288,8 @@ impl<'a> Tokens<'a> {
                     }
                     self.p += 1;
                 }
+                // Past a backslash that ends the text.
+                self.p = self.p.min(self.s.len());
             } else {
                 break;
             }
@@ -365,13 +375,43 @@ impl<'a> Tokens<'a> {
 
 /// Parse a whole message.
 pub fn parse(data: &[u8]) -> Part {
-    let mut count = 0;
-    parse_part(data, 0, data.len(), false, 0, &mut count)
+    parse_part(data, 0, data.len(), false, 0, &mut Reading { parts: 0, fields: usize::MAX, dashed: OnceCell::new() })
 }
 
-fn parse_part(data: &[u8], start: usize, end: usize, digest: bool, depth: usize, count: &mut usize) -> Part {
-    *count += 1;
-    let (fields, body_start) = parse_header(data, start, end);
+/// `parse`, unless the message and its parts have more than `most` header
+/// fields: a list of those takes far more memory than the message.
+pub fn parse_within(data: &[u8], most: usize) -> Option<Part> {
+    let mut reading = Reading { parts: 0, fields: most.saturating_add(1), dashed: OnceCell::new() };
+    let root = parse_part(data, 0, data.len(), false, 0, &mut reading);
+    (reading.fields > 0).then_some(root)
+}
+
+/// What `parse_part` has come to.
+struct Reading {
+    parts: usize,
+    /// How many more there may be.
+    fields: usize,
+    dashed: OnceCell<Vec<usize>>,
+}
+
+/// Where lines start that may be delimiters. Found once, so that each
+/// multipart in another needn't go through all their lines again.
+fn dashed_lines(data: &[u8]) -> Vec<usize> {
+    let mut out = vec![];
+    let mut p = 0;
+    while p < data.len() {
+        if data[p..].starts_with(b"--") {
+            out.push(p);
+        }
+        p = line_end(data, p, data.len()).1;
+    }
+    out
+}
+
+fn parse_part(data: &[u8], start: usize, end: usize, digest: bool, depth: usize, reading: &mut Reading) -> Part {
+    reading.parts += 1;
+    let (fields, body_start) = parse_header(data, start, end, reading.fields);
+    reading.fields = reading.fields.saturating_sub(fields.len());
     let mut part = Part { start, body_start, end, fields, ..Default::default() };
     let ct = part.header(data, "content-type").and_then(|v| parse_content_type(&v));
     match ct {
@@ -391,17 +431,17 @@ fn parse_part(data: &[u8], start: usize, end: usize, digest: bool, depth: usize,
             part.params = vec![("charset".into(), "us-ascii".into())];
         }
     }
-    if depth >= MAX_DEPTH || *count >= MAX_PARTS {
+    if depth >= MAX_DEPTH || reading.parts >= MAX_PARTS || reading.fields == 0 {
         return part;
     }
     if part.ctype.eq_ignore_ascii_case("multipart") {
         if let Some(boundary) = part.param("boundary").map(|b| b.to_string()) {
             let is_digest = part.csub.eq_ignore_ascii_case("digest");
-            for (s, e) in split_multipart(data, body_start, end, boundary.as_bytes()) {
-                if *count >= MAX_PARTS {
+            for (s, e) in split_multipart(data, body_start, end, boundary.as_bytes(), reading.dashed.get_or_init(|| dashed_lines(data))) {
+                if reading.parts >= MAX_PARTS || reading.fields == 0 {
                     break;
                 }
-                part.children.push(parse_part(data, s, e, is_digest, depth + 1, count));
+                part.children.push(parse_part(data, s, e, is_digest, depth + 1, reading));
             }
         } else {
             // Multipart without a boundary is treated as plain text.
@@ -412,20 +452,23 @@ fn parse_part(data: &[u8], start: usize, end: usize, digest: bool, depth: usize,
     } else if part.ctype.eq_ignore_ascii_case("message")
         && (part.csub.eq_ignore_ascii_case("rfc822") || part.csub.eq_ignore_ascii_case("global"))
     {
-        part.message = Some(Box::new(parse_part(data, body_start, end, false, depth + 1, count)));
+        part.message = Some(Box::new(parse_part(data, body_start, end, false, depth + 1, reading)));
     }
     part
 }
 
 /// Ranges of the body parts of a multipart body.
-fn split_multipart(data: &[u8], start: usize, end: usize, boundary: &[u8]) -> Vec<(usize, usize)> {
+fn split_multipart(data: &[u8], start: usize, end: usize, boundary: &[u8], dashed: &[usize]) -> Vec<(usize, usize)> {
     let mut parts = vec![];
-    let mut p = start;
     let mut current: Option<usize> = None;
-    while p < end {
-        let (ce, next) = line_end(data, p, end);
-        let line = &data[p..ce];
-        if line.len() >= 2 + boundary.len() && line.starts_with(b"--") && &line[2..2 + boundary.len()] == boundary {
+    let first = dashed.partition_point(|p| *p < start);
+    for &p in dashed[first..].iter().take_while(|p| **p < end) {
+        if data[p + 2..].starts_with(boundary) {
+            let (ce, next) = line_end(data, p, end);
+            let line = &data[p..ce];
+            if line.len() < 2 + boundary.len() {
+                continue;
+            }
             let rest = &line[2 + boundary.len()..];
             let is_close = rest.starts_with(b"--");
             let tail = if is_close { &rest[2..] } else { rest };
@@ -447,7 +490,6 @@ fn split_multipart(data: &[u8], start: usize, end: usize, boundary: &[u8]) -> Ve
                 current = Some(next);
             }
         }
-        p = next;
     }
     if let Some(s) = current {
         parts.push((s, end));
@@ -543,6 +585,7 @@ impl<'a> AddrParser<'a> {
                     }
                     self.p += 1;
                 }
+                self.p = self.p.min(self.s.len());
             } else {
                 return;
             }
@@ -722,6 +765,7 @@ impl<'a> AddrParser<'a> {
                 loop {
                     self.skip_cfws();
                     match self.peek() {
+                        _ if out.len() >= MAX_ADDRESSES => break,
                         None => break,
                         Some(b';') => {
                             self.p += 1;
@@ -774,7 +818,7 @@ impl<'a> AddrParser<'a> {
 pub fn parse_addresses(v: &[u8]) -> Vec<Address> {
     let mut p = AddrParser { s: v, p: 0, last_comment: None };
     let mut out = vec![];
-    while p.p < v.len() && out.len() < 1000 {
+    while p.p < v.len() && out.len() < MAX_ADDRESSES {
         p.skip_cfws();
         match p.peek() {
             None => break,
@@ -1114,6 +1158,9 @@ pub fn msg_ids(v: &[u8]) -> Vec<String> {
             Some(b) => {
                 let id = rest[a + 1..a + b].trim();
                 if !id.is_empty() && !id.contains(char::is_whitespace) {
+                    if out.len() == 2 * MAX_IDS {
+                        out.drain(..MAX_IDS);
+                    }
                     out.push(id.to_string());
                 }
                 rest = &rest[a + b + 1..];
@@ -1121,6 +1168,7 @@ pub fn msg_ids(v: &[u8]) -> Vec<String> {
             None => break,
         }
     }
+    out.drain(..out.len().saturating_sub(MAX_IDS));
     out
 }
 
@@ -1219,76 +1267,48 @@ fn strip_html(h: &str) -> String {
 
 /// RFC 5256 base subject: strip Re:/Fwd:/[blob] prefixes and (fwd) trailers.
 pub fn base_subject(subject: &str) -> String {
-    let mut s: String = subject.split_whitespace().collect::<Vec<_>>().join(" ");
-    loop {
+    let subject = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = subject.as_str();
+    for _ in 0..MAX_FORWARDS {
         // (2) trailing "(fwd)"
-        loop {
-            let t = s.trim_end();
-            if t.len() >= 5 && t.get(t.len() - 5..).is_some_and(|x| x.eq_ignore_ascii_case("(fwd)")) {
-                s = t[..t.len() - 5].to_string();
-            } else {
-                s = t.to_string();
-                break;
-            }
+        s = s.trim_end();
+        while let Some((rest, _)) = s.len().checked_sub(5).and_then(|at| s.split_at_checked(at)).filter(|(_, x)| x.eq_ignore_ascii_case("(fwd)")) {
+            s = rest.trim_end();
         }
         // (3)/(4) leaders and blobs
-        loop {
-            let before = s.clone();
-            s = s.trim_start().to_string();
-            if let Some(rest) = strip_refwd(&s) {
-                s = rest;
-                continue;
-            }
-            if let Some(rest) = strip_blob(&s) {
-                if !rest.trim().is_empty() {
-                    s = rest;
-                    continue;
-                }
-            }
-            if s == before {
-                break;
-            }
+        s = s.trim_start();
+        while let Some(rest) = strip_refwd(s) {
+            s = rest.trim_start();
+        }
+        // With no leader after the blobs, there's none after fewer of them.
+        while let Some(rest) = strip_blob(s).filter(|r| !r.is_empty()) {
+            s = rest;
         }
         // (5) [fwd: ... ]
-        if s.len() >= 6 && s.get(..5).is_some_and(|x| x.eq_ignore_ascii_case("[fwd:")) && s.ends_with(']') {
-            s = s[5..s.len() - 1].to_string();
-            continue;
+        match s.split_at_checked(5) {
+            Some((fwd, rest)) if fwd.eq_ignore_ascii_case("[fwd:") && rest.ends_with(']') => s = &rest[..rest.len() - 1],
+            _ => break,
         }
-        break;
     }
     s.trim().to_string()
 }
 
-fn strip_blob(s: &str) -> Option<String> {
+fn strip_blob(s: &str) -> Option<&str> {
     let s2 = s.strip_prefix('[')?;
-    let end = s2.find(']')?;
-    if s2[..end].contains('[') {
-        return None;
-    }
-    Some(s2[end + 1..].trim_start().to_string())
+    let end = s2.find(['[', ']'])?;
+    s2[end..].strip_prefix(']').map(str::trim_start)
 }
 
 /// `*blob ("re" / "fw" / "fwd") *WSP [blob] ":"`
-fn strip_refwd(s: &str) -> Option<String> {
-    let mut rest = s.to_string();
-    while let Some(r) = strip_blob(&rest) {
+fn strip_refwd(s: &str) -> Option<&str> {
+    let mut rest = s;
+    while let Some(r) = strip_blob(rest) {
         rest = r;
     }
-    let lower = rest.to_ascii_lowercase();
-    let after = if lower.starts_with("re") {
-        &rest[2..]
-    } else if lower.starts_with("fwd") {
-        &rest[3..]
-    } else if lower.starts_with("fw") {
-        &rest[2..]
-    } else {
-        return None;
-    };
-    let mut after = after.trim_start().to_string();
-    if let Some(r) = strip_blob(&after) {
-        after = r;
-    }
-    after.strip_prefix(':').map(|x| x.to_string())
+    let starts = |with: &str| rest.get(..with.len()).is_some_and(|x| x.eq_ignore_ascii_case(with));
+    let leader = ["re", "fwd", "fw"].into_iter().find(|l| starts(l))?;
+    let after = rest[leader.len()..].trim_start();
+    strip_blob(after).unwrap_or(after).strip_prefix(':')
 }
 
 pub fn summarize(data: &[u8]) -> Summary {
@@ -1421,9 +1441,12 @@ pub fn decode_rfc2047(v: &[u8]) -> String {
     let mut out = String::new();
     let mut rest: &str = &s;
     let mut last_was_word = false;
+    // The next "?=", kept: a field may start a million words and end one.
+    let mut next_end = 0;
     while let Some(start) = rest.find("=?") {
         let before = &rest[..start];
         let after = &rest[start + 2..];
+        let at = s.len() - after.len();
         let parsed = (|| {
             let q1 = after.find('?')?;
             let charset = &after[..q1];
@@ -1432,9 +1455,16 @@ pub fn decode_rfc2047(v: &[u8]) -> String {
                 return None;
             }
             let text_start = q1 + 3;
-            let end = after[text_start..].find("?=")? + text_start;
+            if next_end < at + text_start {
+                next_end = after[text_start..].find("?=").map_or(usize::MAX, |i| at + text_start + i);
+            }
+            if next_end == usize::MAX {
+                return None;
+            }
+            let end = next_end - at;
             let text = &after[text_start..end];
             let bytes = match enc {
+                "B" | "b" if text.contains('?') => return None,
                 "B" | "b" => base64::engine::general_purpose::STANDARD
                     .decode(text.trim_end_matches('='))
                     .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(text.trim_end_matches('=')))
@@ -1589,3 +1619,7 @@ mod html_tests {
         assert_eq!(strip_html("<style>/* é */</style>né").trim(), "né");
     }
 }
+
+#[cfg(test)]
+#[path = "mime_tests.rs"]
+mod fuzz_tests;

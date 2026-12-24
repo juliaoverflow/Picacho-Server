@@ -366,3 +366,128 @@ async fn clients_that_stall_are_let_go() {
     drop(slow.await.unwrap());
     assert_eq!(s.recv().await, Incoming::Gone);
 }
+
+/// What a client's bytes come to: the events, and whether it failed.
+fn whole(deflate: bool, most: usize, wire: &[u8], mut cuts: impl FnMut() -> usize) -> (Vec<Event>, Option<Fail>) {
+    let mut d = Decoder::new(deflate, most);
+    let (mut out, mut at) = (vec![], 0);
+    while at < wire.len() {
+        let end = (at + cuts().max(1)).min(wire.len());
+        d.buf.extend_from_slice(&wire[at..end]);
+        at = end;
+        loop {
+            match d.next_event() {
+                Ok(Some(e)) => {
+                    assert!(!matches!(&e, Event::Text(t) if t.len() > most) && !matches!(&e, Event::Ping(p) if p.len() > 125));
+                    out.push(e);
+                }
+                Ok(None) => break,
+                Err(f) => return (out, Some(f)),
+            }
+            assert!(d.message.as_ref().is_none_or(|m| m.data.len() <= most) && d.control.len() <= 125);
+        }
+    }
+    (out, None)
+}
+
+#[test]
+fn fuzzed_frames() {
+    use crate::fuzz;
+    fuzz::run("websocket", 1500, |r| {
+        let deflate = !r.one_in(4);
+        let most = [0, 1, 125, 126, 1000, 65_535, 65_536, 200_000][r.below(8)];
+        let (mut wire, mut wanted) = (vec![], vec![]);
+        // Good messages in fragments, with control frames between them.
+        for _ in 0..1 + r.below(4) {
+            let longest = if r.one_in(10) { 70_000 } else { 400 };
+            let size = r.size(most.min(longest) + 1);
+            let text: String = match r.below(3) {
+                0 => "é".repeat(size / 2),
+                1 => "ab ".repeat(size / 3),
+                _ => r.bytes(size).iter().map(|b| (b'!' + b % 90) as char).collect(),
+            };
+            let window = 9 + r.below(7) as u8;
+            let z = if deflate && r.one_in(2) { deflated(text.as_bytes(), window).inspect(|z| assert!(z.len() < text.len())) } else { None };
+            let mut rest = z.as_deref().unwrap_or(text.as_bytes());
+            let mut b0 = if z.is_some() { 0x41 } else { 0x01 } + u8::from(r.one_in(6));
+            wanted.push(if b0 & 0xf == 2 { Event::Binary } else { Event::Text(text.clone()) });
+            loop {
+                let (part, after) = rest.split_at(if r.one_in(3) { r.below(rest.len() + 1) } else { rest.len() });
+                let last = after.is_empty() && !r.one_in(8);
+                wire.extend(masked(b0 | if last { 0x80 } else { 0 }, part));
+                (rest, b0) = (after, 0);
+                if last {
+                    break;
+                }
+                if r.one_in(3) {
+                    let n = r.below(126);
+                    let p = r.bytes(n);
+                    wire.extend(masked(0x89, &p));
+                    // Before the message it's in the middle of.
+                    wanted.insert(wanted.len() - 1, Event::Ping(p));
+                }
+            }
+        }
+        assert_eq!(whole(deflate, most, &wire, || usize::MAX), (wanted, None));
+        match r.below(4) {
+            0 => {}
+            1 => {
+                // A payload that isn't deflate, or is and goes wrong.
+                let n = r.size(300);
+                let mut z = if r.one_in(3) { r.bytes(n) } else { deflated(&b"abcabcabd ".repeat(n + 20), 15).unwrap_or_default() };
+                fuzz::mutate(r, &mut z, &[b"\0\0\0\xff\xff", b"\x01\0\0\xff\xff", &[0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]], &[]);
+                wire = masked(0xc1, &z);
+            }
+            2 => {
+                // A frame's head changed, or a wrong length.
+                let at = r.below(wire.len().min(14));
+                wire[at] = r.next() as u8;
+            }
+            _ => fuzz::mutate(r, &mut wire, &[b"\x81\xfe", b"\xc1\xff", b"\x80\x80\0\0\0\0", b"\x88\x82\0\0\0\0\x03\xe8", b"\x7f\xff\xff\xff"], &[]),
+        }
+        let (events, failed) = fuzz::bounded("frames", wire.len() + most, 8, || whole(deflate, most, &wire, || usize::MAX));
+        for step in [1, 2 + r.below(20)] {
+            let (e, f) = whole(deflate, most, &wire, || step);
+            // Of data both too long and wrong, either is said.
+            assert!(e == events && f.is_some() == failed.is_some(), "{step}: {f:?} {failed:?}");
+        }
+        let (e, f) = whole(deflate, most, &wire, || r.size(9000));
+        assert!(e == events && f.is_some() == failed.is_some(), "{f:?} {failed:?}");
+    });
+}
+
+#[test]
+fn fuzzed_handshakes() {
+    use crate::fuzz;
+    const OFFERS: &[&str] = &[
+        "permessage-deflate", "permessage-deflate; client_no_context_takeover; server_no_context_takeover", "permessage-deflate; client_max_window_bits", "x-other; a=1, permessage-deflate",
+        "permessage-deflate ; client_max_window_bits = \"9\"", "permessage-deflate; server_max_window_bits=8, permessage-deflate; server_max_window_bits=\"10\"", "permessage-deflate; a=\"b c\"",
+    ];
+    const WORDS: &[&[u8]] = &[b";", b",", b"=", b"\"", b" ", b"\t", b"permessage-deflate", b"server_max_window_bits=", b"client_max_window_bits=", b"15", b"9", b"08", b"a", b"\x80", b"/"];
+    fuzz::run("handshake", 4000, |r| {
+        let mut b = r.pick(OFFERS).as_bytes().to_vec();
+        if r.one_in(20) {
+            b = fuzz::repeated(r, &b, WORDS, 1 << 16);
+        }
+        let other = r.pick(OFFERS).as_bytes();
+        fuzz::mutate(r, &mut b, WORDS, &[other]);
+        let Ok(v) = HeaderValue::from_bytes(&b) else { return };
+        let mut parts = axum::http::Request::new(()).into_parts().0;
+        let mut set = |r: &mut fuzz::Rng, name: header::HeaderName, values: &[&'static str]| {
+            parts.headers.append(name, HeaderValue::from_static(r.pick(values)));
+        };
+        set(r, header::CONNECTION, &["Upgrade", "keep-alive, upgrade", "upgrad", ",,upgrade"]);
+        set(r, header::UPGRADE, &["websocket", "WebSocket", "h2c, websocket", "x"]);
+        set(r, header::SEC_WEBSOCKET_KEY, &["dGhlIHNhbXBsZSBub25jZQ==", " dGhlIHNhbXBsZSBub25jZQ== ", "dGhl", "====", ""]);
+        set(r, header::SEC_WEBSOCKET_VERSION, &["13", "8", "13, 8"]);
+        parts.headers.append(header::SEC_WEBSOCKET_EXTENSIONS, v);
+        if let Ok(Some(d)) = fuzz::bounded("offers", b.len(), 100, || agree_deflate(&parts.headers)) {
+            // The answer is one offer more, and says what was agreed.
+            assert!((9..=15).contains(&d.window) && HeaderValue::from_str(&d.answer).is_ok());
+            let [(name, params)] = &extensions(&d.answer).unwrap()[..] else { panic!("{}", d.answer) };
+            assert!(name == DEFLATE && answer_offer(params).unwrap() == d, "{}", d.answer);
+        }
+        // No connection to upgrade: refused, whatever it asks for.
+        assert!(Handshake::read(&mut parts, "jmap").is_err_and(|e| e.status().is_client_error()));
+    });
+}

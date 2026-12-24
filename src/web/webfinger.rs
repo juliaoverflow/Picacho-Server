@@ -84,7 +84,7 @@ fn domain(uri: &str) -> Option<Option<String>> {
         _ => return Some(None),
     };
     Some(match host {
-        url::Host::Domain(d) => Some(d.trim_end_matches('.').to_string()),
+        url::Host::Domain(d) => Some(d.strip_suffix('.').unwrap_or(&d).to_string()).filter(|d| crate::util::valid_domain(d)),
         _ => None,
     })
 }

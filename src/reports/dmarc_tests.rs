@@ -270,3 +270,69 @@ async fn rows_are_counted_and_bounded() {
     };
     assert_eq!((n("192.0.2.3", "example.com").await, n("192.0.2.1", "example.com").await, n("192.0.2.3", "example.org").await), (None, Some(4), Some(1)));
 }
+
+#[test]
+fn counts_in_reports_cant_overflow() {
+    let record = |n: &str| format!("<record><row><count>{n}</count><policy_evaluated><dkim>pass</dkim></policy_evaluated></row></record>");
+    let xml = format!("<feedback>{}{}{}</feedback>", record("9223372036854775807"), record("5"), record("-9223372036854775808"));
+    let (.., summary) = crate::reports::summarize_dmarc(&crate::xml::parse(xml.as_bytes()).unwrap()).unwrap();
+    assert_eq!((&summary["messages"], &summary["failed"]), (&serde_json::json!(i64::MAX), &serde_json::json!(0)));
+}
+
+/// What strangers choose of a report we send, and all of one we get.
+#[test]
+fn fuzzed() {
+    use crate::fuzz;
+    const TEXTS: &[&str] = &["example.com", "Mail & <Co>", "]]>", "<!--", "&amp;", "&#0;", "\0\u{b}\u{1f}", "\u{fffe}\u{ffff}", "é\u{85}\u{2028}", "\r", "\r\n", "\t", "\"'", "<?xml", "a..b", "", " x ", "\u{202e}", "_dmarc.x", "-a.com"];
+    const WORDS: &[&[u8]] = &[
+        b"<", b">", b"/>", b"</record>", b"<record>", b"<row>", b"<count>", b"9223372036854775807", b"-9223372036854775808", b"&", b"&#x10FFFF;", b"&#xD800;", b"&#0;", b"&a;", b"<![CDATA[", b"]]>", b"<!--", b"-->", b"<!DOCTYPE a [<!ENTITY a \"b\">]>", b"<?xml version=\"1.0\"?>", b"xmlns:a=\"b\" ",
+        b"xmlns=\"\"", b"a=\"b\" ", b"<a:b>", b"\0", b"\xff", b"\xef\xbb\xbf", b"\xff\xfe",
+    ];
+    let sample = sample();
+    let record = &sample[sample.find("<record>").unwrap()..sample.find("</feedback>").unwrap()];
+    fuzz::run("dmarc", 600, |r| {
+        let text = |r: &mut fuzz::Rng| (0..r.below(4)).map(|_| r.pick(TEXTS)).collect::<String>();
+        let named = |r: &mut fuzz::Rng| {
+            let t = text(r);
+            dns_name(&t).inspect(|n| assert!(!n.is_empty() && n.is_ascii() && !n.contains(|c: char| c.is_control() || " <>&\"'".contains(c)), "{t:?}: {n:?}"))
+        };
+        let rows: Vec<(Row, i64)> = (0..r.below(4))
+            .map(|_| {
+                let signatures = (0..r.below(4)).filter_map(|_| Some(Signature { domain: named(r)?, selector: named(r)?, result: "pass".into() })).collect();
+                let row = Row { source_ip: "192.0.2.1".into(), disposition: "none".into(), header_from: named(r).unwrap_or_default(), envelope_from: named(r).unwrap_or_default(), signatures, spf: named(r).map(|d| (d, "fail".into())), reasons: vec![("other".into(), text(r))], ..Default::default() };
+                assert_eq!(serde_json::from_str::<Row>(&serde_json::to_string(&row).unwrap()).unwrap(), row);
+                (row, 1 + r.below(1000) as i64)
+            })
+            .collect();
+        let (org, domain) = (text(r), named(r).unwrap_or_default());
+        let xml = to_xml(&Report { org_name: &org, email: "a@b.example", report_id: "1", begin: 1, end: 2, domain: &domain, policy: &Published::default(), rows: &rows });
+        // Only what XML 1.0 allows, and it reads back as it was.
+        assert!(xml.chars().all(|c| matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)), "{org:?}");
+        let doc = crate::xml::parse(xml.as_bytes()).unwrap();
+        let (_, id, d, begin, end, summary) = crate::reports::summarize_dmarc(&doc).unwrap();
+        assert_eq!((id.as_str(), &d, begin, end), ("1", &domain, 1, 2));
+        assert_eq!(summary["messages"], rows.iter().map(|(_, n)| n).sum::<i64>());
+        let records = summary["records"].as_array().unwrap();
+        assert!(records.len() == rows.len() && records.iter().zip(&rows).all(|(s, (row, _))| s["header_from"] == *row.header_from));
+
+        let mut hostile = if r.one_in(2) { xml.into_bytes() } else { sample.clone().into_bytes() };
+        if r.one_in(10) {
+            let most = if fuzz::long() { 1 << (12 + r.below(8)) } else { 1 << 15 };
+            let many = fuzz::repeated(r, record.as_bytes(), WORDS, most);
+            let at = r.below(hostile.len());
+            hostile.splice(at..at, many);
+        }
+        fuzz::mutate(r, &mut hostile, WORDS, &[record.as_bytes()]);
+        let hostile = String::from_utf8_lossy(&hostile).into_owned();
+        if let Ok(doc) = fuzz::bounded("xml", hostile.len(), 200, || crate::xml::parse(hostile.as_bytes())) {
+            fuzz::bounded("summary", hostile.len(), 400, || crate::reports::summarize_dmarc(&doc));
+            // Written out, it's read as the same again, but for characters
+            // XML can't have, which are left out the first time.
+            let read = |xml: &str| crate::xml::parse(xml.as_bytes()).unwrap_or_else(|e| panic!("{e}: {xml}")).to_xml();
+            let again = read(&doc.to_xml());
+            assert_eq!(read(&again), again);
+        }
+        let packed = if r.one_in(2) { crate::reports::gzip(hostile.as_bytes()) } else { hostile.into_bytes() };
+        let _ = crate::reports::decompress(r.pick(&["r.xml.gz", "r.zip", "r.xml"]), r.pick(&["application/gzip", "application/zip", "text/xml"]), &packed);
+    });
+}

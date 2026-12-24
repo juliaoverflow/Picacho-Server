@@ -464,7 +464,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
   server (apps should show its fingerprint to compare). Object sizes and
   collection sync tokens stay readable.
 - Sieve `snooze`: mail filtered as junk goes to Junk when the script names no folder.
-- Sieve body actions: a script that changes a body more than 512 times fails, which leaves the message as it came; after 16 converted parts `convert` fails; variables are cut at 64 KiB. `foreverypart` visits only the parts of a multipart message, not the message itself, unless the live setting `sieve.foreverypart_message` is on. In IMAPSIEVE, body changes go with copies, redirects and snoozed copies; the message kept in its folder stays as it came, as RFC 6785 §3.1 requires.
+- Sieve scripts: one that runs for more than 5 seconds (waiting and `convert` aside), changes a body more than 512 times or makes more than 1 GiB of changed messages fails, as does any script on a message with more than 100,000 header fields. The message is then kept as it came, even if the script would have discarded it: a sender can bring that about with a message made for it (tens of megabytes, or thousands of parts). After 16 converted parts or 10 seconds of converting `convert` fails; variables are cut at 64 KiB. `foreverypart` visits only the parts of a multipart message, not the message itself, unless the live setting `sieve.foreverypart_message` is on. In IMAPSIEVE, body changes go with copies, redirects and snoozed copies; the message kept in its folder stays as it came, as RFC 6785 §3.1 requires.
 - `security.no_soliciting` over a relay link: when only the `Solicitation:` field names the class and the message's other recipients take it, the upstream accepts it, and the sender is told by a bounce. The same goes for mail that arrives before the upstream has heard of a class (up to a minute), for mail sent through the console, JMAP or another peer there, and for upstreams from before this.
 - DMARC failure reports (`reports.send_dmarc_failures`) cover only mail that failed DMARC altogether, also under `fo=1`, and leave out the content and hide all addresses. Mail received through Cloudflare or for people on other servers, relay peers' included, isn't reported.
 - An aggregate DMARC report tells apart 5,000 kinds of mail a day for a domain (50,000 for all); past that, only mail like what was already seen is counted.
@@ -508,6 +508,15 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 - `uidbatches` (8): it wants ranges lowest first and the same answer twice, where RFC 10022 has them highest first and lets a server refuse; batches of 1 are refused too.
 - `search-partial`, `sort-partial` (1 each): `PARTIAL 4:2` is answered as asked, not as `2:4`.
 
+The parsers that strangers feed (WebSocket frames and handshakes, pictures and documents for CONVERT, MIME, Sieve scripts and the messages they make, keywords, solicitation classes, WebFinger, DMARC reports) are fuzzed with changed and generated input: `cargo test` runs a few hundred fixed cases of each. To run them for longer, one target at a time, with optimisation and all checks on:
+
+```bash
+CARGO_PROFILE_DEV_OPT_LEVEL=3 PICACHO_FUZZ_SECONDS=1200 PICACHO_FUZZ_THREADS=4 \
+  cargo test --lib -- --exact mime::fuzz_tests::fuzzed --nocapture   # all: cargo test --lib -- --list | grep fuzz
+```
+
+`PICACHO_FUZZ_SEED` picks where it starts. A case that fails, hangs, or takes time or memory out of proportion is printed as `PICACHO_FUZZ_CASE=…`, which runs that one alone (`src/fuzz.rs`).
+
 `scripts/davtest.sh` runs the WebDAV **litmus** suite and Apple's **CalDAVTester** (CalDAV and CardDAV core suites) in Docker against a throwaway server. Current result, with the tools built from source: litmus **104/104** (0.13: basic, copymove, props, locks, http) and 106/106 (0.18). CalDAVTester core suites: **479 passed, 74 failed, 148 skipped**, counting the calendar-query and expansion tests (`reports.xml`: 61 passed, 7 failed, 47 skipped), which didn't run before: they first store a VFREEBUSY, which the script now leaves out. Skipped tests need features `tests/docker/caldavtester/serverinfo.xml` doesn't turn on (scheduling, sharing, proxies, attachments). Most failures expect Apple CalendarServer behaviour: the `/.well-known` target being the server root, scheduling inbox and outbox, a non-ASCII test principal, and server-side repair of malformed data. Two need `RANGE=THISANDFUTURE` (see Known limits).
 
 `tests/app_requests.rs` sends requests in the form the Picacho app writes them: messages from parts, header searches, folder sharing, working in someone else's mailbox, snoozing (JMAP, IMAP SNOOZE and Sieve), contact photos and labels, Sieve filters as the app writes them (address book, notifications, invitations), folder names in Sieve and IMAP URLs, `REPLACE` of large drafts, searches in shared folders, forged `Authentication-Results`, DKIM for local recipients, both DKIM keys, DNS suggestions, the PACC record check, and DMARC aggregate and failure reports against a local DNS server.
@@ -527,6 +536,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/db.rs` | metadata store, SQLite/PostgreSQL |
 | `src/blob.rs` | local / S3 / database blobs, attachment splitting, encryption |
 | `src/mime.rs` | MIME parser, ENVELOPE, BODYSTRUCTURE, RFC 2047 |
+| `src/fuzz.rs` | fuzzing for the unit tests: random input, time and memory limits |
 | `src/imap/` | IMAP server (parser, FETCH, SEARCH, sequence sets) |
 | `src/smtp/` | SMTP server, recipient resolution, SRS, DKIM |
 | `src/queue.rs` | outbound queue: direct MX, relays, webhooks, bounces |

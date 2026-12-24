@@ -63,7 +63,7 @@ fn kept(script: &str) -> String {
 
 /// The types of a message's parts, depth first.
 fn types(raw: &str) -> Vec<String> {
-    body::mime_parts(raw.as_bytes()).iter().map(|p| format!("{}/{}", p.ctype, p.csub)).collect()
+    body::mime_parts(raw.as_bytes()).unwrap().iter().map(|p| format!("{}/{}", p.ctype, p.csub)).collect()
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn text_cant_get_out_of_its_part_or_header() {
     let bad = "set \"v\" \"a\r\nX-Evil: 1\r\n\r\nbody\"; ";
     for s in ["replace :subject \"${v}\" \"t\";", "enclose :subject \"${v}\" \"t\";", "enclose :headers [\"${v}\", \"To\r\nX-Evil: 1\"] \"t\";"] {
         let m = kept(&format!("{bad}{s}"));
-        assert!(!body::mime_parts(m.as_bytes())[0].headers.iter().any(|(n, _)| n == "x-evil"), "{m}");
+        assert!(!body::mime_parts(m.as_bytes()).unwrap()[0].headers(m.as_bytes()).iter().any(|(n, _)| n == "x-evil"), "{m}");
     }
     let o = go_on(MIXED, &format!("{ALL}{bad}replace :from \"\\\"${{v}}\\\" <a@b.example>\" \"t\";"));
     assert!(!made(MIXED, &o.kept).contains("\r\nX-Evil"));
@@ -331,11 +331,110 @@ fn work_and_size_are_limited() {
     // Header changes count over body changes.
     let o = go_on(MIXED, &format!("{ALL}{}", "replace \"x\"; addheader \"X-A\" \"b\"; addheader \"X-A\" \"b\"; addheader \"X-A\" \"b\"; ".repeat(30)));
     assert!(o.errors.first().is_some_and(|e| e.contains("header changes")), "{:?}", o.errors);
-    let big = format!("Subject: x\r\n\r\n{}", "0123456789abcdef\r\n".repeat(50 << 20 >> 4));
+    let big = format!("Subject: x\r\n\r\n{}", "0123456789abcdef\r\n".repeat(25 << 20 >> 4));
     let o = go_on(&big, &format!("{ALL}enclose \"1\"; enclose \"2\"; enclose \"3\";"));
     assert!(o.kept.is_some() && o.errors.is_empty(), "nothing holds on to the first two");
     let o = go_on(&big, &format!("{ALL}enclose \"1\"; fileinto \"A\"; enclose \"2\"; fileinto \"B\"; enclose \"3\"; fileinto \"C\";"));
     assert!(o.kept.is_none() && o.errors.first().is_some_and(|e| e.contains("too large")), "{:?}", o.errors);
+}
+
+#[test]
+fn a_script_out_of_time_leaves_the_message() {
+    let go = |script: &str, started| run_on(&parse(&format!("{ALL}{script}")).unwrap(), &env(MIXED, ""), body::Clock::since(started));
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+    for script in ["replace \"x\";", "enclose \"x\"; fileinto \"A\";", "discard;", "deleteheader \"to\" \"b@example.org\"; discard;", "if header :is \"to\" \"b@example.org\" { discard; }"] {
+        let o = go(script, long_ago);
+        assert!(o.keep && o.kept.is_none() && o.actions.is_empty() && o.errors == ["script ran too long"], "{script}: {:?}", o.errors);
+        assert!(go(script, Instant::now()).errors.is_empty(), "{script}");
+    }
+}
+
+#[test]
+fn over_any_limit_the_message_stays_as_it_came() {
+    let flat = format!("Subject: x\r\n\r\n{}", "x".repeat(30 << 20));
+    let fields = |n: usize| "X-A: b\r\n".repeat(n);
+    let part_fields = format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n{}\r\nx\r\n--b--\r\n", fields(100_001));
+    let deep: String = (0..12).map(|i| format!("Content-Type: multipart/mixed; boundary=\"b{i}\"\r\n\r\n--b{i}\r\n")).collect();
+    let changed = "replace \"changed\"; fileinto :copy \"A\"; ";
+    for (raw, script, why) in [
+        (MIXED, format!("{changed}{}", "replace \"x\"; ".repeat(512)), "more than 512 changes"),
+        (MIXED, format!("{changed}{}", "addheader \"X-A\" \"b\"; ".repeat(65)), "more than 64 header changes"),
+        (MIXED, format!("{changed}{}", (0..64).map(|i| format!("fileinto \"{i}\"; ")).collect::<String>()), "too many actions"),
+        (&deep, format!("addheader \"X-A\" \"b\"; {}stop;{}", "foreverypart { ".repeat(9), "}".repeat(9)), "nested too deeply"),
+        (MIXED, format!("{changed}{}", "if false { stop; } ".repeat(50_001)), "ran too long"),
+        (&flat, "enclose \"x\"; ".repeat(40), "too large"),
+        (&flat, "enclose \"x\"; fileinto \"B\"; ".repeat(3), "too large"),
+        (&format!("{}\r\nhi", fields(100_001)), changed.into(), "header fields"),
+        (&part_fields, changed.into(), "header fields"),
+    ] {
+        let o = go_on(raw, &format!("{ALL}{script}"));
+        assert!(o.errors.len() == 1 && o.errors[0].contains(why), "{why}: {:?}", o.errors);
+        assert!(o.keep && o.kept.is_none(), "{why}");
+    }
+    // Just within, it's as any other.
+    assert!(go_on(&format!("{}\r\nhi", fields(99_000)), &format!("{ALL}{changed}")).errors.is_empty());
+}
+
+#[test]
+fn hostile_messages_are_done_with_soon() {
+    let parts = |n: usize, each: &str| format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n{}--b--\r\n", format!("--b\r\n{each}\r\n").repeat(n));
+    let deep: String = (0..30).map(|i| format!("Content-Type: multipart/mixed; boundary=\"b{i}\"\r\n\r\n--b{i}\r\n")).collect();
+    let list: String = (0..500).map(|i| format!("\"a{i}@b.example\",")).collect();
+    for (what, raw, script) in [
+        ("fields in each part", parts(450, &format!("{}\r\nx", "Subject: =?utf-8?Q?a?=\r\n".repeat(100))), "foreverypart { replace \"x\"; if header :mime :anychild \"subject\" \"zq\" { stop; } }".to_string()),
+        ("short lines, deep", format!("{deep}\r\n{}", "--\r\n".repeat(50_000)), "enclose \"x\"; ".repeat(100)),
+        ("many senders", format!("From: {}\r\n\r\nhi", "a@b.c, ".repeat(5_000)), format!("if address :is \"from\" [{}] {{ discard; }}", list.trim_end_matches(','))),
+        ("wildcards", format!("Subject: x\r\n\r\n{}", "a".repeat(300_000)), "if body :matches \"*b*\" { discard; } if body :matches \"*a*a*a*b\" { discard; }".into()),
+        ("fields to delete", format!("{}\r\nhi", "X-A: b\r\n".repeat(80_000)), "deleteheader \"x-a\";".into()),
+        ("fields without end", format!("{}\r\nhi", "a:\r\n".repeat(120_000)), "discard;".into()),
+    ] {
+        let started = Instant::now();
+        let o = go_on(&raw, &format!("{ALL}{script}"));
+        assert!(o.keep, "{what}");
+        assert!(started.elapsed() < Duration::from_secs(30), "{what}: {:?} {:?}", started.elapsed(), o.errors);
+    }
+}
+
+#[test]
+fn long_patterns_match_without_running_out_of_stack() {
+    let long = "a?\\\\".repeat(10_000);
+    let o = go_on(&format!("Subject: {}\r\n\r\n", "ab\\".repeat(10_000)), &format!("{ALL}if header :matches \"subject\" \"{}\" {{ fileinto \"${{1}}${{2}}\"; }}", long.replace('\\', "\\\\")));
+    assert!(matches!(&o.actions[..], [Action::FileInto { folder, .. }] if folder == "bb"), "{:?} {:?}", o.actions, o.errors);
+}
+
+#[test]
+fn messages_cut_short_keep_their_parts_apart() {
+    let types_of = |raw: &str, script: &str| types(&made(raw, &go_on(raw, &format!("{ALL}{script}")).kept));
+    let each = "foreverypart { replace \"x\"; }";
+    // An empty part has no line break before the next delimiter, one at the
+    // end none after its own, and a digest's messages may have no header.
+    assert_eq!(types_of("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n--b\r\n\r\nhi\r\n--b--\r\n", each), ["multipart/mixed", "text/plain", "text/plain"]);
+    assert_eq!(types_of("Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nhi\r\n--b", each), ["multipart/mixed", "text/plain", "text/plain"]);
+    let digest = "Content-Type: multipart/digest; boundary=b\r\n\r\n--b\r\n\r\n--b--\r\n";
+    let inner = "foreverypart { if header :mime :subtype \"content-type\" \"plain\" { replace \"x\"; } }";
+    assert_eq!(types_of(digest, inner), ["multipart/digest", "message/rfc822", "text/plain"]);
+    assert_eq!(types_of(digest, "foreverypart { replace :mime \"\r\nno type\"; break; }"), ["multipart/digest", "text/plain"]);
+}
+
+#[test]
+fn stray_lines_stay_out_of_new_headers() {
+    let part = |entity: &str| kept(&format!("foreverypart {{ replace :mime \"{entity}\"; }}"));
+    let m = part("Content-Type: text/html;\r\n--b\r\nX-Evil: 1\r\n\r\n<b>");
+    assert!(types(&m) == ["multipart/mixed", "text/html", "text/html", "text/html"] && !m.contains("X-Evil"), "{m}");
+    // One that starts with a space isn't more of the field before it.
+    let m = kept("replace :mime \" Content-Type: text/html\r\n\r\n<b>\";");
+    assert_eq!(types(&m), ["text/html"], "{m}");
+    let raw = " Subject: x\r\nstray\r\nTo: a@b.example\r\n\r\nhi\r\n";
+    let m = made(raw, &go_on(raw, &format!("{ALL}enclose :headers [\"\", \"To\"] \"t\";")).kept);
+    assert!(m.contains("\r\nSubject: x\r\nTo: a@b.example\r\n"), "{m}");
+    let m = made(raw, &go_on(raw, &format!("{ALL}addheader \"X-A\" \"b\";")).kept);
+    assert!(m.starts_with("X-A: b\r\nSubject: x\r\n"), "{m}");
+}
+
+#[test]
+fn far_away_vacations_are_cut_short() {
+    let o = go("vacation :days 9223372036854775807 \"x\"; vacation :seconds 18446744073709551615 \"y\";");
+    assert!(o.actions.iter().all(|a| matches!(a, Action::Vacation(v) if v.seconds == 365 * 86400)), "{:?}", o.actions);
 }
 
 const TEXTS: &str = "Subject: t\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-1; name=\"a.txt\"\r\nContent-Transfer-Encoding: 8bit\r\nContent-ID: <1>\r\n\r\none\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\ntwo é\r\n--b--\r\n";
@@ -450,4 +549,207 @@ fn foreverypart_starts_with_the_message_where_its_set_to() {
     // The message has no text of its own to take.
     let o = with(nested, "foreverypart { extracttext \"t\"; set \"n\" \"${n}[${t}]\"; } fileinto \"${n}\";");
     assert_eq!(seen(&o), "[][][1][2][3]");
+}
+
+/// Fuzzing. No message has an X-Evil field; scripts try to make one.
+mod fuzzed {
+    use super::*;
+    use crate::fuzz::{self, Rng};
+    use crate::imap::transcode::Converted;
+    use crate::sieve::compose::{self, Cover, Entity, Renamed};
+
+    const TEXTS: &[&str] = &[
+        "x", "", "Grüße", "two words", "a\r\nX-Evil: 1", "a\r\n\r\nX-Evil: 1", "a\nX-Evil: 1", "a\rX-Evil: 1", "\r\nX-Evil: 1\r\n", "x\r\n--b\r\nX-Evil: 1\r\n\r\ny\r\n--b--", "--", "--bb--\r\n", "a\u{85}X-Evil: 1\u{2028}X-Evil: 1", "\0", "=?utf-8?Q?=0D=0AX-Evil:_1?=",
+        "${a}", "${t}", "${1}\r\n${t}", "${a}${a}${a}", "=?utf-8?Q?a", "\\*?", ".\r\n..", "\u{feff}", " lead", "\"", "From x",
+    ];
+    const ENTITIES: &[&str] = &[
+        "Content-Type: text/html; charset=utf-8\r\n\r\n<b>é</b>", " Content-Type: text/html\r\n\r\nx", "\tContent-Type: text/html\r\n\r\nx", "Content-Type: multipart/mixed; boundary=z\r\n\r\n--z\r\n\r\n1\r\n--z\r\nContent-Type: text/html\r\n\r\n2\r\n--z--", "Content-Type: text/plain;\r\n--b\r\nX-Evil: 1\r\n\r\nx",
+        "Content-Type: text/plain\r\nno colon\r\nX-Evil: 1\r\n\r\nx", "X-Evil: 1\r\n\r\n", "nothing", "\r\nbody", "Content-Type: message/rfc822\r\n\r\nSubject: in\r\n\r\nx", "Content-Transfer-Encoding: base64\r\n\r\nLS1i", "Content-Transfer-Encoding: x\r\n\r\n--b", "Content-Type: a/b\r\nContent-Type: c/d\r\n\r\n", "Content-X:\r\n X-Evil: 1\r\n\r\n${t}",
+    ];
+    const FROMS: &[&str] = &["a@b.example", "\"R. Obot\" <r@example.org>, x@example.org", "é <a@b.example>", "\"a\r\nX-Evil: 1\" <a@b.example>", "a@b.example\r\nX-Evil: 1", "Group: a@b.example;", "${a}", "<a@(\\", "=?utf-8?Q?=0D=0AX-Evil:_1?= <a@b.example>", "a@b.example (x\r\nX-Evil: 1)"];
+
+    fn text(r: &mut Rng) -> String {
+        match r.below(12) {
+            0 => "w".repeat(r.size(9000)),
+            1 => "é".repeat(r.size(5000)),
+            2 => r.pick(ENTITIES).into(),
+            _ => (0..1 + r.below(2)).map(|_| r.pick(TEXTS)).collect(),
+        }
+    }
+
+    fn quoted(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    fn test(r: &mut Rng, depth: usize) -> String {
+        let key = quoted(&text(r));
+        let how = r.pick(&["", ":is", ":contains", ":matches", ":regex", ":count \"gt\" :comparator \"i;ascii-numeric\"", ":value \"lt\" :comparator \"i;octet\""]);
+        let part = r.pick(&["", ":mime", ":mime :anychild", ":mime :type", ":mime :anychild :param \"name\"", ":mime :contenttype"]);
+        let field = r.pick(&["subject", "content-type", "x-a", "from", "content-disposition"]);
+        match r.below(12) {
+            0 | 1 if depth < 3 => format!("{}({}, {})", r.pick(&["allof", "anyof"]), test(r, depth + 1), test(r, depth + 1)),
+            2 if depth < 3 => format!("not {}", test(r, depth + 1)),
+            3 => format!("header {part} {how} {} {key}", quoted(field)),
+            4 => format!("header {part} :matches {} [\"*\", {key}]", quoted(field)),
+            5 => format!("address {part} {how} {} {key}", r.pick(&["\"from\"", "[\"to\", \"x-a\"]"])),
+            6 => format!("body {} {} {key}", r.pick(&["", ":raw", ":text"]), how),
+            7 => format!("size :{} {}", r.pick(&["over", "under"]), r.below(2000)),
+            8 => format!("exists {part} {}", quoted(field)),
+            9 => format!("convert {}", conversion(r)),
+            10 => format!("string {how} \"${{n}}\" {key}"),
+            _ => "true".into(),
+        }
+    }
+
+    fn conversion(r: &mut Rng) -> String {
+        let from = r.pick(&["text/plain", "text/html", "image/png", "application/exe"]);
+        let to = r.pick(&["text/plain", "text/plain", "image/jpeg"]);
+        let how = r.pick(&["charset=utf-8", "charset=us-ascii", "charset=iso-8859-1\", \"unknown-character-replacement=?", "charset", "charset= utf-8\r\nX-Evil: 1", "charset=iso-2022-jp", "pix-x=3", ""]);
+        format!("\"{from}\" \"{to}\" [\"{how}\"]")
+    }
+
+    fn block(r: &mut Rng, depth: usize, looped: bool) -> String {
+        let mut out = String::new();
+        for _ in 0..1 + r.below(4) {
+            let t = quoted(&text(r));
+            let c = match r.below(18) {
+                0 | 1 if depth < 4 => format!("foreverypart {} {{ {} }}", r.pick(&["", ":name \"o\""]), block(r, depth + 1, true)),
+                2 if depth < 4 => format!("if {} {{ {} }} else {{ {} }}", test(r, 0), block(r, depth + 1, looped), block(r, depth + 1, looped)),
+                3 | 4 => format!("replace {t};"),
+                5 => format!("replace :subject {} :from {} {t};", quoted(&text(r)), quoted(r.pick(FROMS))),
+                6 | 7 => format!("replace :mime {};", if r.one_in(5) { quoted(&String::from_utf8_lossy(&fuzz::mail(r))) } else { quoted(r.pick(ENTITIES)) }),
+                8 => format!("enclose {t};"),
+                9 => format!("enclose :subject {} :headers [\"To\", {}, \"content-type\", \"From\", \"subject\"] {t};", quoted(&text(r)), quoted(&text(r))),
+                10 | 11 if looped => format!("extracttext {} \"{}\";", r.pick(&["", ":first 5", ":upper :encodeurl", ":length", ":quotewildcard :lowerfirst"]), r.pick(&["a", "t", "1a"])),
+                12 => format!("convert {};", conversion(r)),
+                13 => format!("addheader {} \"{}\" {t};", r.pick(&["", ":last"]), r.pick(&["X-A", "Content-Type", "Subject", "${a}", "MIME-Version"])),
+                14 => format!("deleteheader {} \"{}\" {};", r.pick(&["", ":index 1", ":index 2 :last"]), r.pick(&["X-A", "Content-Type", "Subject", "To", "MIME-Version"]), if r.one_in(2) { format!(":matches {t}") } else { String::new() }),
+                15 => format!("set \"{}\" {t};", r.pick(&["a", "n", "t"])),
+                16 => format!("{};", r.pick(&["fileinto \"A\"", "keep", "redirect :copy \"c@example.net\"", "stop", "vacation :days 9223372036854775807 \"x\"", "notify \"mailto:b@example.org\""])),
+                _ if looped => format!("break{};", r.pick(&["", "", " :name \"o\""])),
+                _ => "keep;".into(),
+            };
+            out.push_str(&c);
+            out.push(' ');
+        }
+        out
+    }
+
+    fn is_evil(m: &[u8]) -> bool {
+        mime::parse(m).fields.iter().any(|f| f.name.eq_ignore_ascii_case("x-evil")) || crate::sieve::deliver::headers(m).iter().any(|(n, _)| n == "x-evil")
+    }
+
+    #[test]
+    fn scripts() {
+        fuzz::run("sieve", 600, |r| {
+            // As mail comes in: its lines end in CRLF.
+            let raw = crate::util::normalize_crlf(&fuzz::mail(r));
+            let mut source = format!("{ALL}{}", block(r, 0, false));
+            if r.one_in(10) {
+                let mut b = source.into_bytes();
+                fuzz::mutate(r, &mut b, &[b"\"", b"{", b"}", b";", b"[", b"text:\r\n", b"\r\n.\r\n", b":", b"/*", b"*/", b"#", b"9999999999G"], &[MIXED.as_bytes()]);
+                source = String::from_utf8_lossy(&b).into_owned();
+            }
+            let Ok(script) = parse(&source) else { return };
+            let text = crate::sieve::deliver::body_text(&raw);
+            let convert = |raw: &[u8], part: &mime::Part, want: &crate::imap::transcode::Target| convert_part(raw, part, want).ok();
+            let e = Env { headers: crate::sieve::deliver::headers(&raw), raw: &raw, size: raw.len() as u64, convert: Some(&convert), message_as_part: r.one_in(2), ..env("", &text) };
+            let o = run(&script, &e);
+            assert_eq!(o.actions.len(), o.edited.len());
+            if !o.errors.is_empty() {
+                assert!(o.keep && o.kept.is_none(), "{:?}", o.errors);
+            }
+            for edit in o.edited.iter().chain([&o.kept]).flatten() {
+                let m = edit.apply(&raw);
+                assert!(!is_evil(&m), "{source}\n---\n{}", String::from_utf8_lossy(&m));
+                let _ = mime::summarize(&m);
+            }
+        });
+    }
+
+    /// The parts, each as its type, header and what's in it.
+    fn seen(raw: &[u8], parts: &[body::MimePart]) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+        parts.iter().map(|p| (format!("{}/{}", p.ctype, p.csub), p.part.header_bytes(raw).trim_ascii_end().to_vec(), if p.part.is_multipart() || p.end > 0 && p.part.csub == "rfc822" { vec![] } else { p.part.body_bytes(raw).to_vec() })).collect()
+    }
+
+    /// Checks that `made` is `raw` with the part at `at` changed and no other.
+    fn only_changed(raw: &[u8], made: &[u8], at: usize, inside: usize) -> body::MimePart {
+        let (old, mut new) = (body::mime_parts(raw).unwrap(), body::mime_parts(made).unwrap());
+        let show = || format!("part {at}\n{}\n--- became\n{}", String::from_utf8_lossy(raw), String::from_utf8_lossy(made));
+        assert_eq!(new.len(), old.len() - (old[at].end - at) + inside, "{}", show());
+        let (a, b) = (seen(raw, &old), seen(made, &new));
+        for i in 0..at {
+            assert!(a[i].0 == b[i].0 && a[i].1 == b[i].1, "{i} before {}", show());
+        }
+        for (x, y) in a[old[at].end..].iter().zip(&b[at + inside..]) {
+            // The end of what isn't closed may have got a line break.
+            assert!(x.0 == y.0 && x.1 == y.1 && (x.2 == y.2 || [&x.2[..], b"\r\n"].concat() == y.2), "after {}", show());
+        }
+        new.swap_remove(at)
+    }
+
+    #[test]
+    fn bodies() {
+        fuzz::run("bodies", 1500, |r| {
+            let raw = crate::util::normalize_crlf(&fuzz::mail(r));
+            let parts = body::mime_parts(&raw).unwrap();
+            if parts.len() > 1000 {
+                return;
+            }
+            let at = r.below(parts.len());
+            let part = &parts[at];
+            let around: Vec<String> = parts[..at].iter().filter(|p| p.end > at).filter_map(|p| p.part.param("boundary")).map(String::from).collect();
+            let t = text(r);
+            let lines = crate::util::normalize_crlf(t.as_bytes());
+            let same = |b: &[u8]| b == lines || b == [&lines[..], b"\r\n"].concat();
+
+            let renamed = Renamed { subject: r.one_in(2).then(|| text(r)), from: if r.one_in(2) { compose::mailboxes(r.pick(FROMS)) } else { None } };
+            let made = compose::replaced(&raw, &part.part, part.message, &Entity::text(&t, &around), &renamed);
+            let new = only_changed(&raw, &made, at, 1);
+            assert!((new.ctype.as_str(), new.csub.as_str()) == ("text", "plain") && same(&crate::imap::fetch::part_bytes(&made, &new.part).unwrap()), "{t:?} at {at} of\n{}\n---\n{}", String::from_utf8_lossy(&raw), String::from_utf8_lossy(&made));
+            assert!(!is_evil(&made) && !new.headers(&made).iter().any(|(n, _)| n == "x-evil"));
+
+            let source = if r.one_in(3) { String::from_utf8_lossy(&fuzz::mail(r)).into_owned() } else { r.pick(ENTITIES).to_string() };
+            if let Ok(entity) = Entity::mime(&source, &around) {
+                let source_raw = crate::util::normalize_crlf(source.as_bytes());
+                let own = body::mime_parts(&source_raw).unwrap();
+                let made = compose::replaced(&raw, &part.part, part.message, &entity, &Renamed::default());
+                // Lines that aren't a field's are left out, whatever they'd make of it.
+                let clean = own[0].part.fields.iter().all(|f| source_raw[f.start..f.end].split_inclusive(|b| *b == b'\n').skip(1).all(|l| l.starts_with(b" ") || l.starts_with(b"\t")));
+                if !clean {
+                    assert!(!is_evil(&made));
+                    return;
+                }
+                let new = only_changed(&raw, &made, at, own.len());
+                assert!((&new.ctype, &new.csub) == (&own[0].ctype, &own[0].csub), "{source:?} at {at} of\n{}\n---\n{}", String::from_utf8_lossy(&raw), String::from_utf8_lossy(&made));
+                assert!(!new.headers(&made).iter().any(|(n, _)| n == "x-evil"));
+            }
+
+            let n = r.below(100);
+            let data = r.bytes(n);
+            let c = |params| Converted { to: ["image/png", "text/plain"][data.len() % 2], params, data: data.clone() };
+            let made = compose::converted(&raw, &[(&part.part, part.message, c(vec![("charset".into(), text(r)), ("format".into(), "flowed".into())]))]);
+            let new = only_changed(&raw, &made, at, 1);
+            assert!(format!("{}/{}", new.ctype, new.csub) == ["image/png", "text/plain"][data.len() % 2] && crate::imap::fetch::part_bytes(&made, &new.part) == Ok(data));
+            assert!(!is_evil(&made));
+
+            let names = [text(r), "To".into(), "X-A".into(), "Content-Type".into(), "Subject".into()];
+            let subject = r.one_in(2).then(|| text(r));
+            let cover = Cover { text: &t, subject: subject.as_deref(), headers: &names[r.below(5)..], owner: "bob@example.org", now: 1_750_000_000 };
+            let made = compose::enclosed(&raw, &cover);
+            let root = mime::parse(&made);
+            let show = || format!("{}\n--- became\n{}", String::from_utf8_lossy(&raw), String::from_utf8_lossy(&made));
+            let [words, old] = &root.children[..] else { panic!("{}", show()) };
+            assert!(root.csub == "mixed" && old.body_bytes(&made) == raw && old.csub == "rfc822", "byte for byte: {}", show());
+            assert!(same(&crate::imap::fetch::part_bytes(&made, words).unwrap()) && !is_evil(&made), "{}", show());
+            let field = |n: &str| root.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(n)).count();
+            assert!(field("message-id") == 1 && field("mime-version") == 1 && field("content-type") == 1 && field("from") >= 1, "{}", show());
+            if let Some(s) = &subject {
+                let words = |s: &str| s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+                let (got, s) = (words(&mime::decode_rfc2047(&root.header(&made, "subject").unwrap())), compose::cut(s, crate::sieve::edit::MAX_VALUE));
+                // Encoded words a script gives are left as they are.
+                assert!(got == words(s) || got == words(&mime::decode_rfc2047(s.as_bytes())), "{got:?} {s:?}");
+            }
+        });
+    }
 }

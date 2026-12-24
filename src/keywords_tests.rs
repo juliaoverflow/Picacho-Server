@@ -207,3 +207,46 @@ fn one_click_needs_https_and_its_post_field() {
     }
     assert!(offered(b"List-Unsubscribe: <h\xc3\xa9ttps://>\r\nList-Unsubscribe-Post: \xff\r\n\r\n").is_none());
 }
+
+#[test]
+fn fuzzed() {
+    use crate::fuzz::{self, MAIL};
+    const FLAGS: &[&str] = &["\\Seen", "$istrusted", "$HasAttachment", "$hasnoattachment", "$CANUNSUBSCRIBE", "Mine", "", "$autosent $maskedemail", "$imported\t$x"];
+    fuzz::run("keywords", 400, |r| {
+        let mut raw = fuzz::mail(r);
+        if r.one_in(2) {
+            raw = [LIST.as_bytes(), &raw].concat();
+            fuzz::mutate(r, &mut raw, MAIL, &[b"List-Unsubscribe: <mailto:a@b.example>,<HTTPS://\xc3\xa9.example/>\r\n\r\n", b"Authentication-Results: a;\r\n dmarc = FAIL\r\n"]);
+        }
+        if r.one_in(20) {
+            let most = if fuzz::long() { 1 << (12 + r.below(8)) } else { 1 << 14 };
+            let many = fuzz::repeated(r, &raw, &[b"<https://xn--a/>", b"<https://a.example/>", b"<", b">", b",", b"https://", b"\r\n ", b"List-Unsubscribe: <https://a/>\r\n"], most);
+            raw = [b"List-Unsubscribe: <https://a.example/>", &many[..], b"\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n"].concat();
+        }
+        let n = raw.len();
+        let got = fuzz::bounded("offered", n, 200, || offered(&raw));
+        // As many as there are fields of each, and none where there's none.
+        if let Some(count) = got {
+            assert_eq!(count, LIST_FIELDS.map(|f| values(&raw, f).len()));
+            assert!(count.iter().all(|c| *c > 0));
+        }
+        fuzz::bounded("dmarc", n, 200, || fails_dmarc(&raw));
+        // A failure put on top is seen, whatever the rest is.
+        assert!(fails_dmarc(&[b"Authentication-Results: a;\r\n\tdmarc=fail\r\n", &raw[..]].concat()));
+        let list = |r: &mut fuzz::Rng| (0..r.below(5)).map(|_| r.pick(FLAGS).to_string()).collect::<Vec<_>>();
+        let (before, flags) = (list(r), list(r));
+        let mut header = crate::sieve::edit::Header::of(&raw);
+        let _ = header.add(r.pick(&["X-A", "From", "List-Unsubscribe"]), "x", r.one_in(2));
+        let edit = Edit { message: r.one_in(2).then(|| Arc::new(fuzz::mail(r))), header: r.one_in(2).then(|| Arc::new(header.bytes())), version: r.below(2) };
+        for e in [None, Some(&edit)] {
+            let out = fuzz::bounded("kept", 2 * n + edit.apply(&raw).len(), 400, || kept(&before, &flags, &raw, e));
+            // Only the server's that were there, or the other of the two.
+            for f in out.iter().filter(|f| is_servers(f)) {
+                let has = |k: &str| before.iter().any(|b| b.eq_ignore_ascii_case(k));
+                assert!(has(f) || ([HAS_ATTACHMENT, NO_ATTACHMENT].contains(&f.as_str()) && (has(HAS_ATTACHMENT) || has(NO_ATTACHMENT))), "{before:?} {flags:?} {out:?}");
+            }
+        }
+        let on = Marks::bounce().on(&flags.join(" "), Some(r.one_in(2)));
+        assert_eq!(on.split(' ').filter(|f| is_servers(f)).count(), 2, "{on}");
+    });
+}

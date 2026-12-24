@@ -4,32 +4,60 @@ use super::*;
 use crate::imap::transcode::{source_type, Converted, Target};
 use crate::mime::Part;
 use crate::sieve::compose::{self, Cover, Entity, Renamed};
+use crate::sieve::deliver::MAX_FIELDS;
 use crate::sieve::edit::end_of;
 use std::borrow::Cow;
-use std::time::{Duration, Instant};
+use std::cell::{Cell, OnceCell};
 
+/// How long one script may run, but for what it waits for and converts: the
+/// delivery waits for it. Unoptimised builds are several times slower.
+const RUNNING: Duration = Duration::from_secs(if cfg!(debug_assertions) { 20 } else { 5 });
 /// How often one script may change the message's body. A script that goes
 /// over a limit leaves the message as it came, so a sender mustn't get a
 /// usual one there by adding parts.
 const MAX_CHANGES: usize = 512;
 /// The bytes of all the messages it makes, with what reading a part costs,
 /// and of those that actions hold on to. One change is always possible.
-const MAX_WORK: usize = 4 << 30;
+const MAX_WORK: usize = 1 << 30;
 const PART_WORK: usize = 512;
-const MAX_HELD: usize = 128 << 20;
+const MAX_HELD: usize = 64 << 20;
 /// What the parts one `convert` made may come to.
 const MAX_CONVERTED: usize = 64 << 20;
 /// Parts one script may have converted, and for how long.
 const MAX_CONVERSIONS: usize = 16;
-const CONVERTING: Duration = Duration::from_secs(30);
+const CONVERTING: Duration = Duration::from_secs(10);
 /// What `extracttext` reads of a part, and of all of them.
 const MAX_EXTRACT: usize = 1 << 20;
 const MAX_EXTRACTED: usize = 64 << 20;
 
+/// How long a script has run.
+pub(super) struct Clock {
+    started: Instant,
+    /// What doesn't count.
+    apart: Cell<Duration>,
+}
+
+impl Clock {
+    pub fn since(started: Instant) -> Self {
+        Clock { started, apart: Cell::default() }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.started.elapsed().saturating_sub(self.apart.get()) > RUNNING { Err("script ran too long".into()) } else { Ok(()) }
+    }
+
+    /// Runs `f`, which waits for others or has a limit of its own.
+    pub fn apart<T>(&self, f: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let out = f();
+        self.apart.set(self.apart.get() + started.elapsed());
+        out
+    }
+}
+
 /// One MIME part of the message.
 pub(super) struct MimePart {
-    /// (lower-case name, decoded unfolded value) in order.
-    pub headers: Vec<(String, String)>,
+    pub decoded: OnceCell<Vec<(String, String)>>,
     pub ctype: String,
     pub csub: String,
     /// One past the last part nested in this one.
@@ -43,29 +71,38 @@ pub(super) struct MimePart {
     pub since: usize,
 }
 
-pub(super) fn mime_parts(raw: &[u8]) -> Vec<MimePart> {
-    fn walk(raw: &[u8], p: Part, message: bool, out: &mut Vec<MimePart>) {
+impl MimePart {
+    /// (lower-case name, decoded unfolded value) in order; `raw` is the
+    /// message it's a part of. Read when first asked for: a change makes all
+    /// parts anew.
+    pub fn headers(&self, raw: &[u8]) -> &[(String, String)] {
+        let value = |f: &crate::mime::HeaderField| crate::mime::decode_rfc2047(&crate::mime::unfold(&raw[f.value_start..f.end])).trim().to_string();
+        self.decoded.get_or_init(|| self.part.fields.iter().map(|f| (f.name.to_ascii_lowercase(), value(f))).collect())
+    }
+}
+
+pub(super) fn too_many_fields() -> String {
+    format!("more than {MAX_FIELDS} header fields")
+}
+
+pub(super) fn mime_parts(raw: &[u8]) -> Result<Vec<MimePart>, String> {
+    fn walk(p: Part, message: bool, out: &mut Vec<MimePart>) {
         let i = out.len();
-        let headers = p
-            .fields
-            .iter()
-            .map(|f| (f.name.to_ascii_lowercase(), crate::mime::decode_rfc2047(&crate::mime::unfold(&raw[f.value_start..f.end])).trim().to_string()))
-            .collect();
-        let (ctype, csub) = if p.explicit_type { (p.ctype.to_ascii_lowercase(), p.csub.to_ascii_lowercase()) } else { ("text".into(), "plain".into()) };
+        let (ctype, csub) = (p.ctype.to_ascii_lowercase(), p.csub.to_ascii_lowercase());
         let Part { children, message: nested, .. } = p;
         let part = Part { children: vec![], message: None, ..p };
-        out.push(MimePart { headers, ctype, csub, end: 0, part, message, since: 0 });
+        out.push(MimePart { decoded: OnceCell::new(), ctype, csub, end: 0, part, message, since: 0 });
         for c in children {
-            walk(raw, c, false, out);
+            walk(c, false, out);
         }
         if let Some(m) = nested {
-            walk(raw, *m, true, out);
+            walk(*m, true, out);
         }
         out[i].end = out.len();
     }
     let mut out = vec![];
-    walk(raw, crate::mime::parse(raw), true, &mut out);
-    out
+    walk(crate::mime::parse_within(raw, MAX_FIELDS).ok_or_else(too_many_fields)?, true, &mut out);
+    Ok(out)
 }
 
 /// A running `foreverypart`.
@@ -117,7 +154,7 @@ fn text_of(raw: &[u8], part: &MimePart) -> String {
 
 impl Run<'_, '_> {
     /// The message without header changes since its body last changed.
-    fn base(&self) -> &[u8] {
+    pub(super) fn base(&self) -> &[u8] {
         self.message.as_ref().map_or(self.env.raw, |m| m.as_slice())
     }
 
@@ -141,7 +178,7 @@ impl Run<'_, '_> {
 
     pub(super) fn raw_body(&self) -> String {
         let raw = self.base();
-        let start = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+        let start = (end_of(raw) + 2).min(raw.len());
         String::from_utf8_lossy(&raw[start..]).into_owned()
     }
 
@@ -162,10 +199,11 @@ impl Run<'_, '_> {
         let Some(header) = &self.header else { return Ok(()) };
         let (whole, changes) = (crate::sieve::edit::with_header(self.base(), &header.bytes()), header.changes);
         self.make_room(whole.len())?;
+        self.clock.check()?;
         self.header_changes = changes;
         self.header = None;
         self.snapshot = None;
-        let mut parts = mime_parts(&whole);
+        let mut parts = mime_parts(&whole)?;
         for (new, old) in parts.iter_mut().zip(&self.parts) {
             new.since = old.since;
         }
@@ -180,8 +218,10 @@ impl Run<'_, '_> {
             return Err(format!("more than {MAX_CHANGES} changes of the body"));
         }
         self.make_room(new.len())?;
+        self.clock.check()?;
         self.changes += 1;
-        let mut parts = mime_parts(&new);
+        let same_header = new[..end_of(&new)] == self.base()[..end_of(self.base())];
+        let mut parts = mime_parts(&new)?;
         let old = std::mem::take(&mut self.parts);
         let had = |i: usize| old.get(i).map_or(0, |p| p.since);
         let grown = parts.len().saturating_sub(old.len());
@@ -207,7 +247,9 @@ impl Run<'_, '_> {
             l.outer = l.outer.map(|i| shift(i).min(last));
         }
         self.cur = self.cur.map(|i| shift(i).min(last));
-        self.headers = crate::sieve::deliver::headers(&new);
+        if !same_header {
+            self.headers = Cow::Owned(crate::sieve::deliver::headers(&new));
+        }
         self.parts = parts;
         self.message = Some(Arc::new(new));
         self.text = None;
@@ -301,7 +343,7 @@ impl Run<'_, '_> {
             }
             self.conversions += 1;
             let started = Instant::now();
-            let result = convert(self.base(), &self.parts[i].part, &want);
+            let result = self.clock.apart(|| convert(self.base(), &self.parts[i].part, &want));
             self.converting += started.elapsed();
             let Some(result) = result else { return false };
             if done.iter().map(|(_, c)| c.data.len()).sum::<usize>() + result.data.len() > MAX_CONVERTED {

@@ -1,8 +1,9 @@
 //! The bytes of the messages that `replace` and `enclose` (RFC 5703) and
 //! `convert` (RFC 6558) make. What isn't changed keeps its bytes.
 use super::edit::{folded, MAX_VALUE};
+use super::interp::is_field_name;
 use crate::imap::transcode::Converted;
-use crate::mime::{self, Part};
+use crate::mime::{self, HeaderField, Part};
 use base64::Engine;
 
 /// The longest line of a body sent as it is (RFC 5322 §2.1.1).
@@ -47,8 +48,20 @@ fn is_content(name: &str) -> bool {
     name.get(..8).is_some_and(|n| n.eq_ignore_ascii_case("content-"))
 }
 
-fn line(bytes: &[u8]) -> Vec<u8> {
-    let mut out = bytes.to_vec();
+fn push_line(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(bytes);
+    if !bytes.ends_with(b"\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// Field `f` of `raw` for a place in another header: without what would
+/// make it part of the field before it there, and without lines that aren't
+/// its own, which may be delimiters.
+fn field(raw: &[u8], f: &HeaderField) -> Vec<u8> {
+    let mut lines = raw[f.start..f.end].trim_ascii_start().split_inclusive(|b| *b == b'\n');
+    let mut out = lines.next().unwrap_or_default().to_vec();
+    out.extend(lines.filter(|l| l.starts_with(b" ") || l.starts_with(b"\t")).flatten());
     if !out.ends_with(b"\n") {
         out.extend_from_slice(b"\r\n");
     }
@@ -84,8 +97,13 @@ impl Entity {
             (encoding, keep_encoding) = (Some("8bit".into()), false);
         }
         let mut fields = vec![];
-        for f in root.fields.iter().filter(|f| is_content(&f.name) && (keep_encoding || !f.name.eq_ignore_ascii_case("content-transfer-encoding"))) {
-            fields.extend(line(&raw[f.start..f.end]));
+        // Without a type it's text, but in a digest it wouldn't be.
+        if !root.explicit_type {
+            fields.extend_from_slice(b"Content-Type: text/plain\r\n");
+        }
+        let anew = |name: &str| (!keep_encoding && name.eq_ignore_ascii_case("content-transfer-encoding")) || (!root.explicit_type && name.eq_ignore_ascii_case("content-type"));
+        for f in root.fields.iter().filter(|f| is_content(&f.name) && !anew(&f.name)) {
+            fields.extend(field(&raw, f));
         }
         if let Some(e) = encoding.filter(|_| !keep_encoding) {
             fields.extend_from_slice(format!("Content-Transfer-Encoding: {e}\r\n").as_bytes());
@@ -131,7 +149,7 @@ pub struct Renamed {
 /// part of one (`message`), its other fields stay, the old Subject and From
 /// as Original-Subject and Original-From where `renamed` has new ones.
 pub fn replaced(raw: &[u8], part: &Part, message: bool, new: &Entity, renamed: &Renamed) -> Vec<u8> {
-    let mut head = vec![];
+    let mut head = opening(raw, part, message).to_vec();
     if message {
         let subject = renamed.subject.as_deref().map(|s| format!("Subject: {}\r\n", folded(cut(s, MAX_VALUE), 9)));
         let from = renamed.from.as_deref().map(|f| format!("From: {f}\r\n"));
@@ -141,9 +159,9 @@ pub fn replaced(raw: &[u8], part: &Part, message: bool, new: &Entity, renamed: &
                 Some((_, old, _, new)) => {
                     head.extend_from_slice(new.take().unwrap_or_default().as_bytes());
                     head.extend_from_slice(format!("{old}:").as_bytes());
-                    head.extend(line(&raw[f.value_start..f.end]));
+                    push_line(&mut head, &raw[f.value_start..f.end]);
                 }
-                None => head.extend(line(&raw[f.start..f.end])),
+                None => push_line(&mut head, &raw[f.start..f.end]),
             }
         }
         for (_, _, _, new) in anew {
@@ -157,6 +175,18 @@ pub fn replaced(raw: &[u8], part: &Part, message: bool, new: &Entity, renamed: &
     splice(raw, &[(part, head, &new.body)])
 }
 
+/// What ends the delimiter before a part, or the header of the part around a
+/// message, where the message that came was cut short there.
+fn opening(raw: &[u8], part: &Part, message: bool) -> &'static [u8] {
+    match &raw[..part.start] {
+        [] | [.., b'\n', b'\n'] | [.., b'\n', b'\r', b'\n'] => b"",
+        [.., b'\n'] if !message => b"",
+        _ if !message => b"\r\n",
+        [.., b'\n'] => b"\r\n",
+        _ => b"\r\n\r\n",
+    }
+}
+
 /// `raw` with new headers and bodies for these parts, in message order.
 fn splice(raw: &[u8], parts: &[(&Part, Vec<u8>, &Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() + parts.iter().map(|(_, h, b)| h.len() + b.len() + 2).sum::<usize>());
@@ -167,6 +197,10 @@ fn splice(raw: &[u8], parts: &[(&Part, Vec<u8>, &Vec<u8>)]) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(body);
         at = part.end;
+        // An empty part has no line break before the delimiter after it.
+        if at < raw.len() && !raw[at..].starts_with(b"\r\n") && !raw[at..].starts_with(b"\n") {
+            out.extend_from_slice(b"\r\n");
+        }
     }
     out.extend_from_slice(&raw[at..]);
     if !out.ends_with(b"\n") {
@@ -206,9 +240,9 @@ pub fn converted(raw: &[u8], parts: &[(&Part, bool, Converted)]) -> Vec<u8> {
         .iter()
         .zip(&bodies)
         .map(|((part, message, c), body)| {
-            let mut head = vec![];
+            let mut head = opening(raw, part, *message).to_vec();
             for f in part.fields.iter().filter(|f| !REMADE.iter().any(|n| f.name.eq_ignore_ascii_case(n))) {
-                head.extend(line(&raw[f.start..f.end]));
+                push_line(&mut head, &raw[f.start..f.end]);
             }
             if *message && !part.fields.iter().any(|f| f.name.eq_ignore_ascii_case("mime-version")) {
                 head.extend_from_slice(b"MIME-Version: 1.0\r\n");
@@ -250,8 +284,9 @@ pub struct Cover<'a> {
 
 /// `raw`, byte for byte, as an attachment of a new message (RFC 5703 §6).
 pub fn enclosed(raw: &[u8], cover: &Cover) -> Vec<u8> {
-    let root = mime::parse(raw);
-    let copy = |name: &str| -> Vec<u8> { root.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(name)).flat_map(|f| line(&raw[f.start..f.end])).collect() };
+    // Only its header, however much there is in it.
+    let root = mime::parse(&raw[..crate::submit::header_end(raw)]);
+    let copy = |name: &str| -> Vec<u8> { root.fields.iter().filter(|f| f.name.eq_ignore_ascii_case(name)).flat_map(|f| field(raw, f)).collect() };
     let mut head = vec![];
     let mut done: Vec<String> = vec!["mime-version".into()];
     let own = [
@@ -270,7 +305,7 @@ pub fn enclosed(raw: &[u8], cover: &Cover) -> Vec<u8> {
     });
     done.push("subject".into());
     for name in cover.headers.iter().map(|h| h.to_ascii_lowercase()) {
-        if !is_content(&name) && !done.contains(&name) {
+        if is_field_name(&name) && !is_content(&name) && !done.contains(&name) {
             head.extend(copy(&name));
             done.push(name);
         }

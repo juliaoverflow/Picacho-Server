@@ -57,7 +57,8 @@ impl Header {
         let mut fields: Vec<(String, Vec<u8>)> = vec![];
         for line in raw[..end_of(raw)].split_inclusive(|b| *b == b'\n') {
             match fields.last_mut() {
-                Some((_, bytes)) if line.starts_with(b" ") || line.starts_with(b"\t") => bytes.extend_from_slice(line),
+                // One without a colon isn't a field: it stays with the one before.
+                Some((_, bytes)) if line.starts_with(b" ") || line.starts_with(b"\t") || !line.contains(&b':') => bytes.extend_from_slice(line),
                 _ => {
                     let name = line.split(|b| *b == b':').next().unwrap_or_default();
                     fields.push((String::from_utf8_lossy(name).trim().to_ascii_lowercase(), line.to_vec()));
@@ -91,7 +92,20 @@ impl Header {
             return Ok(());
         }
         let field = (name.to_ascii_lowercase(), format!("{name}: {}\r\n", folded(value, name.len() + 2)).into_bytes());
-        if last { self.fields.push(field) } else { self.fields.insert(0, field) }
+        if last {
+            self.fields.push(field);
+            return Ok(());
+        }
+        // A first line that starts with a space isn't a field's, but would
+        // be this one's.
+        if let Some((_, first)) = self.fields.first_mut() {
+            let spaces = first.iter().take_while(|b| b" \t".contains(b)).count();
+            first.drain(..spaces);
+            if first.starts_with(b"\r\n") {
+                self.fields.remove(0);
+            }
+        }
+        self.fields.insert(0, field);
         Ok(())
     }
 
@@ -112,12 +126,12 @@ impl Header {
             let i = if last { at.len().checked_sub(n) } else { n.checked_sub(1) };
             at = i.and_then(|i| at.get(i).copied()).into_iter().collect();
         }
-        for i in at.into_iter().rev() {
-            let value = super::deliver::headers(&self.fields[i].1).pop().map(|(_, v)| v).unwrap_or_default();
-            if matches(&value) {
-                self.fields.remove(i);
-            }
-        }
+        let (mut i, mut at) = (0, at.into_iter().peekable());
+        self.fields.retain(|(_, field)| {
+            let looked_at = at.next_if_eq(&i).is_some();
+            i += 1;
+            !looked_at || !matches(&super::deliver::headers(field).pop().map(|(_, v)| v).unwrap_or_default())
+        });
         Ok(())
     }
 }

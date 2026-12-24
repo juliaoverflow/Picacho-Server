@@ -78,6 +78,14 @@ fn characters_outside_the_charset_fail_or_are_replaced() {
 }
 
 #[test]
+fn what_switches_iso_2022_jp_isnt_text_in_it() {
+    let raw = text("; charset=utf-8", "a\u{1b}(Bあ".as_bytes());
+    assert_eq!(why(convert(&raw, &[1], &to("NIL", &[("charset", "iso-2022-jp")]))).0, "Some characters aren't in that charset.");
+    let c = convert(&raw, &[1], &to("NIL", &[("charset", " ISO-2022-JP\r\n"), ("unknown-character-replacement", "?")])).unwrap();
+    assert_eq!((c.data.as_slice(), c.params[0].1.as_str()), (&b"a?(B\x1b$B$\"\x1b(B"[..], "iso-2022-jp"));
+}
+
+#[test]
 fn iwork_documents_give_their_preview() {
     let pages = zipped(&[("index.xml", b"<x/>"), ("QuickLook/Preview.pdf", b"%PDF-1.7 plan")]);
     for (ctype, name) in [("application/vnd.apple.pages", "plan"), ("application/octet-stream", "Plan.PAGES"), ("application/x-iwork-keynote-sffkey", "k.key")] {
@@ -190,4 +198,93 @@ fn encoded_words_change_charset() {
     let ascii = Charset::find("us-ascii").unwrap();
     assert_eq!(convert_header(b"=?utf-8?Q?=C3=A9?=", "us-ascii", ascii, None), b"=?utf-8?Q?=C3=A9?=");
     assert_eq!(convert_header(b"=?utf-8?Q?=C3=A9?=", "us-ascii", ascii, Some("?")), b"=?us-ascii?B?Pw==?=");
+}
+
+#[test]
+fn fuzzed() {
+    use crate::fuzz::{self, MAIL};
+    const CHARSETS: &[&str] = &["utf-8", "us-ascii", "iso-8859-1", "ISO-8859-15", "windows-1252", "koi8-r", "shift_jis", "iso-2022-jp", "euc-kr", "gb18030", "big5", "utf-16", "utf-16le", "x-user-defined", "replacement", "utf-7", "", " utf-8 ", "utf-8\r\nX-Evil: 1", "x\u{e9}"];
+    const TEXTS: &[&[u8]] = &["naïve €5 ж\u{1f600}\u{feff}".as_bytes(), b"caf\xe9 \x80\x9f", b"\xff\xfea\0b\0", b"\xef\xbb\xbfx", b"\x1b$B$\"\x1b(B \x1b(J~\\", b"\x82\xa0\x81", b"\x84\x31\xa4\x37", b"", b"plain\r\n"];
+    const PAGES: &[&[u8]] = &[b"<p>", b"</p>", b"<html>", b"&amp;", b"&#x10FFFF;", b"&#99999999999;", b"&", b"<", b">", b"\xc3\xa9", b"\xff", b"<!--", b"-->", b"<br/>", b"<style>", b"a ", b"\r\n", b"<itemref idref='c0'/>", b"<item id='c0' href='../../a.xhtml#x'/>", b"%2e%", b"PK\x01\x02"];
+    let epub = book(&[("a.xhtml", b"<html><body><p>One &amp; two</p></body></html>"), ("b.xhtml", b"<p>b</p>")], "<itemref idref='c1'/><itemref idref='c0'/>");
+    let pages = zipped(&[("index.xml", b"<x/>"), ("QuickLook/Preview.pdf", b"%PDF-1.7 plan")]);
+    fuzz::run("transcode", 500, |r| {
+        let given = |r: &mut fuzz::Rng, name: &str| to("NIL", &[("charset", name), ("unknown-character-replacement", r.pick(&["?", "", "é", "123456789"]))]);
+        match r.below(4) {
+            // Any mail, any part of it.
+            0 => {
+                let raw = fuzz::mail(r);
+                let path: Vec<usize> = (0..r.below(4)).map(|_| r.below(4)).collect();
+                let name = r.pick(CHARSETS);
+                let want = if r.one_in(2) { given(r, name) } else { to(r.pick(&["text/plain", "NIL", "image/png"]), &[]) };
+                let can = available(&raw, &path, &want);
+                let made = fuzz::bounded("convert", raw.len(), 400, || convert(&raw, &path, &want));
+                assert!(made.is_err() || can.is_ok_and(|c| c.contains(&made.as_ref().unwrap().to)));
+            }
+            // Text there and back again.
+            1 => {
+                let mut body = [r.pick(TEXTS), r.pick(TEXTS)].concat();
+                if r.one_in(3) {
+                    fuzz::mutate(r, &mut body, TEXTS, &[]);
+                }
+                let raw = text(&format!("; charset=\"{}\"", r.pick(CHARSETS).replace("\r\n", "")), &body);
+                let name = r.pick(CHARSETS);
+                let plain = convert(&raw, &[1], &to("NIL", &[("charset", "utf-8")]));
+                if let (Ok(plain), Ok(made)) = (plain, convert(&raw, &[1], &to("NIL", &[("charset", name)]))) {
+                    let label = &made.params[0].1;
+                    assert!(!label.contains(|c: char| c.is_whitespace() || c.is_control()), "{label:?}");
+                    let back = match label.as_str() {
+                        "iso-8859-1" => made.data.iter().map(|b| *b as char).collect(),
+                        l => Encoding::for_label(l.as_bytes()).unwrap().decode_without_bom_handling(&made.data).0.into_owned(),
+                    };
+                    // These have one code for ¥ and \\, and for wide and narrow signs.
+                    let plain = String::from_utf8(plain.data).unwrap();
+                    if ["shift_jis", "iso-2022-jp"].contains(&label.as_str()) {
+                        assert_eq!(back.chars().count(), plain.chars().count(), "{name}: {plain}");
+                    } else {
+                        assert_eq!(back, plain, "{name}");
+                    }
+                }
+                let _ = convert(&raw, &[1], &given(r, name));
+            }
+            // Archives: broken ones, and whole ones that hold broken files.
+            2 => {
+                let mut page = b"<html><body><p>x</p>".to_vec();
+                if r.one_in(4) {
+                    let most = if fuzz::long() { 1 << (12 + r.below(8)) } else { 1 << 13 };
+                    page.extend(fuzz::repeated(r, b"<p>&eacute;</p>", PAGES, most));
+                }
+                fuzz::mutate(r, &mut page, PAGES, &[]);
+                let mut spine = b"<itemref idref='c0'/><itemref idref='c1'/>".to_vec();
+                fuzz::mutate(r, &mut spine, PAGES, &[]);
+                let mut z = match r.below(4) {
+                    0 => pages.clone(),
+                    1 => zipped(&[("a/QuickLook/Preview.pdf", &[&b"%PDF-"[..], &page].concat())]),
+                    2 => epub.clone(),
+                    _ => book(&[("a.xhtml", &page), ("../b.xhtml", b"<p>b</p>")], &String::from_utf8_lossy(&spine)),
+                };
+                if r.one_in(2) {
+                    fuzz::mutate(r, &mut z, &[b"PK\x01\x02", b"PK\x03\x04", b"PK\x05\x06", b"PK\x06\x06", b"\xff\xff\xff\xff", b"\0\0\0\0", b"QuickLook/Preview.pdf"], &[&epub, &pages]);
+                }
+                let ctype = r.pick(&["application/epub+zip", "application/vnd.apple.pages"]);
+                let raw = attached(ctype, "a", &z);
+                let made = fuzz::bounded("archive", raw.len() + page.len(), 400, || convert(&raw, &[2], &to("NIL", &[])));
+                assert!(made.is_err() || made.is_ok_and(|m| m.to != "application/pdf" || m.data.starts_with(b"%PDF-")));
+            }
+            // Headers.
+            _ => {
+                let mut head = b"From: =?KOI8-R?Q?=D7=C1=D3=D1_?= <v@x.test>\r\nSubject: =?iso-8859-1*fr?B?6Q==?= =?x-none?Q?a?= =?utf-8?Q?=0D=0AX-Evil:_1?=\r\n\r\n".to_vec();
+                if r.one_in(4) {
+                    let most = if fuzz::long() { 1 << (12 + r.below(8)) } else { 1 << 14 };
+                    head = fuzz::repeated(r, &head, MAIL, most);
+                }
+                fuzz::mutate(r, &mut head, MAIL, &[]);
+                let label = r.pick(&["utf-8", "iso-8859-1", "us-ascii", "koi8-r", "gb18030"]);
+                let to = Charset::find(label).unwrap();
+                let made = fuzz::bounded("header", head.len(), 100, || convert_header(&head, label, to, [None, Some("?")][r.below(2)]));
+                let fields = |h: &[u8]| h.split(|b| *b == b'\n').filter(|l| !l.starts_with(b" ") && !l.starts_with(b"\t")).count();
+                assert_eq!(fields(&made), fields(&head), "{}\n---\n{}", String::from_utf8_lossy(&head), String::from_utf8_lossy(&made));
+            }
+        }
+    });
 }

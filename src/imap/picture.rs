@@ -16,6 +16,8 @@ const MAX_SIDE: u32 = 20_000;
 pub const MAX_PIXELS: u64 = 64_000_000;
 const MAX_MEMORY: u64 = 384 << 20;
 const QUALITY: u8 = 85;
+/// How many times smaller, a side, one step makes a picture.
+const MAX_STEP: u32 = 128;
 /// Largest animation written, and how long that may take.
 const MAX_ANIMATION: usize = 32 << 20;
 const TIME: Duration = Duration::from_secs(12);
@@ -51,6 +53,9 @@ fn decoder<'a>(body: &'a [u8], from: &str) -> Result<impl ImageDecoder + 'a, &'s
     r.limits(limits);
     let d = r.into_decoder().map_err(|_| unreadable)?;
     let (w, h) = d.dimensions();
+    if w == 0 || h == 0 {
+        return Err(unreadable);
+    }
     if w as u64 * h as u64 > MAX_PIXELS || d.total_bytes() > MAX_MEMORY {
         return Err(TOO_LARGE);
     }
@@ -90,9 +95,14 @@ pub fn convert(body: &[u8], from: &str, to: &str, params: &[(String, String)]) -
 }
 
 /// Made smaller if it's larger than asked for.
-pub fn fit(picture: DynamicImage, x: Option<u32>, y: Option<u32>) -> DynamicImage {
+pub fn fit(mut picture: DynamicImage, x: Option<u32>, y: Option<u32>) -> DynamicImage {
     let (w, h) = (x.unwrap_or(MAX_SIDE), y.unwrap_or(MAX_SIDE));
-    if picture.width() > w || picture.height() > h { picture.thumbnail(w, h) } else { picture }
+    while picture.width() > w || picture.height() > h {
+        // `thumbnail` adds up all that becomes one pixel in 32 bits, which
+        // 65,538 white ones of 16 bits don't fit in.
+        picture = picture.thumbnail(picture.width().div_ceil(MAX_STEP).max(w), picture.height().div_ceil(MAX_STEP).max(h));
+    }
+    picture
 }
 
 pub fn write(picture: DynamicImage, profile: Option<Vec<u8>>, to: &str) -> Result<Vec<u8>, &'static str> {
@@ -157,6 +167,7 @@ fn animation(body: &[u8], from: &str, x: Option<u32>, y: Option<u32>) -> Result<
     };
     let mut out = Bounded(vec![]);
     let mut e = GifEncoder::new_with_speed(&mut out, GIF_SPEED);
+    let mut empty = true;
     if let Some(r) = repeat {
         e.set_repeat(r).map_err(|_| UNWRITABLE)?;
     }
@@ -176,9 +187,10 @@ fn animation(body: &[u8], from: &str, x: Option<u32>, y: Option<u32>) -> Result<
             p.0 = if p[3] < 128 { [0; 4] } else { [p[0], p[1], p[2], 255] };
         }
         e.encode_frame(Frame::from_parts(rgba, 0, 0, delay)).map_err(|_| UNWRITABLE)?;
+        empty = false;
     }
     drop(e);
-    Ok(out.0)
+    if empty { Err(DAMAGED) } else { Ok(out.0) }
 }
 
 /// Output that stops at `MAX_ANIMATION`.
