@@ -41,10 +41,12 @@
 //! - with Read-Write: also create, change and destroy them, as over CalDAV
 //!   (the owner hears of it through CalendarEventNotification or
 //!   TaskNotification; no scheduling messages are sent for the owner);
-//! - always: set its own `color`, `sortOrder`, `isSubscribed` and
-//!   `isVisible` for the collection, which nobody else sees.
+//! - always: set up the collection for itself, which nobody else sees:
+//!   `sortOrder` and `isSubscribed`, and for calendars and task lists also
+//!   `name`, `color`, `timeZone`, `isVisible`, the default alerts and
+//!   (calendars) `includeInAvailability` (`src/dav/personal.rs`).
 //!
-//! The collection itself (name, sharing, ...) stays the owner's to change.
+//! The collection itself (description, sharing, ...) stays the owner's to change.
 //! With `dav.delegates_manage_calendars` a delegate who may write also
 //! makes, shares and destroys the owner's calendars and task lists, and sets
 //! their description (`src/dav/manage.rs`), and has the account even with no

@@ -4795,9 +4795,9 @@ async fn shared_calendars_and_address_books_are_other_accounts() {
     assert_eq!((r[1]["notUpdated"][&planning]["type"].clone(), r[1]["notDestroyed"][&planning]["type"].clone()), (json!("forbidden"), json!("forbidden")), "{r}");
     let r = in_account(&bob, "ContactCard/set", &acc, json!({"create": {"k": {"@type": "Card", "name": {"full": "X"}, "addressBookIds": {&office: true}}}})).await;
     assert_eq!(r[1]["notCreated"]["k"]["type"], "forbidden", "{r}");
-    let r = in_account(&bob, "Calendar/set", &acc, json!({"create": {"n": {"name": "Mine"}}, "update": {&team: {"name": "Renamed", "shareWith": null}}, "destroy": [&rota]})).await;
+    let r = in_account(&bob, "Calendar/set", &acc, json!({"create": {"n": {"name": "Mine"}}, "update": {&team: {"name": "Mine", "description": "Changed", "shareWith": null}}, "destroy": [&rota]})).await;
     assert_eq!(r[1]["notCreated"]["n"]["type"], "forbidden", "{r}");
-    assert_eq!(r[1]["notUpdated"][&team]["properties"], json!(["name", "shareWith"]), "{r}");
+    assert_eq!(r[1]["notUpdated"][&team]["properties"], json!(["description", "shareWith"]), "{r}");
     assert_eq!(r[1]["notDestroyed"][&rota]["type"], "forbidden", "{r}");
 
     // Read-write: Bob adds to Rota, and Amy hears of it.

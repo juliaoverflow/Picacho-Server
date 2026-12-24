@@ -563,6 +563,9 @@ fn alarm_keys(c: &Comp) -> Vec<(String, &Comp)> {
 /// The most default alerts a calendar keeps per kind (with or without a time).
 pub const MAX_DEFAULT_ALERTS: usize = 32;
 
+/// The longest text they're kept as; what's longer isn't read back.
+const MAX_DEFAULT_ALARMS_TEXT: usize = 64 * 1024;
+
 /// The VALARM property that keeps a default alert's JMAP id.
 const ALERT_ID: &str = "X-JMAP-ID";
 
@@ -592,6 +595,9 @@ pub fn default_alarms_text(alerts: &Map<String, Value>) -> Result<String, String
         c.props.push(p(ALERT_ID, id));
         out.push_str(&ical::serialize(&c));
     }
+    if out.len() > MAX_DEFAULT_ALARMS_TEXT {
+        return Err("The default alerts are too long".into());
+    }
     Ok(out)
 }
 
@@ -602,7 +608,7 @@ pub fn default_alerts_of(text: &str) -> Option<Map<String, Value>> {
     if text.trim().is_empty() {
         return Some(Map::new());
     }
-    if text.len() > 64 * 1024 {
+    if text.len() > MAX_DEFAULT_ALARMS_TEXT {
         return None;
     }
     let wrap = ical::parse(&format!("BEGIN:X-ALARMS\r\n{}\r\nEND:X-ALARMS\r\n", text.trim())).ok()?;
@@ -638,7 +644,7 @@ fn uses_default_alerts(c: &Comp) -> bool {
 
 /// The VALARMs of a default alarm property's text, marked as defaults.
 fn default_valarms(text: &str) -> Vec<Comp> {
-    if text.trim().is_empty() || text.len() > 64 * 1024 || default_alerts_of(text).is_none() {
+    if text.trim().is_empty() || text.len() > MAX_DEFAULT_ALARMS_TEXT || default_alerts_of(text).is_none() {
         return vec![];
     }
     let Ok(wrap) = ical::parse(&format!("BEGIN:X-ALARMS\r\n{}\r\nEND:X-ALARMS\r\n", text.trim())) else { return vec![] };

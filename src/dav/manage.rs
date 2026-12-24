@@ -5,13 +5,13 @@
 //! would: the same change logs, and the same cancellations to guests over
 //! CalDAV.
 //!
-//! Whose a setting is (`setting`): the name, description and time zone are
-//! the calendar's, the same for everyone. The color and order are each
-//! person's own, as over JMAP: a delegate sets how they see it, and
-//! the owner's stay. Default alarms and whether the calendar counts as busy
-//! are the owner's alone. JMAP Calendars keeps the name and time zone per
-//! person too (draft-ietf-jmap-calendars 4.3), so there a delegate changes
-//! only the owner's description (src/jmap/dav.rs).
+//! Whose a setting is over CalDAV (`setting`): the name, description and
+//! time zone are the calendar's, for everyone who hasn't set their own. The
+//! color and order are each person's own, as over JMAP: a delegate sets how
+//! they see it, and the owner's stay. Default alarms and whether the
+//! calendar counts as busy are the owner's alone. Over JMAP all of these
+//! but the description are a delegate's own, as anyone's it's shared with
+//! (personal.rs, src/jmap/dav.rs).
 //!
 //! Who the delegates are stays the owner's alone (proxy.rs). A delegate
 //! can't grant themselves anything: it would outlast their delegation.
@@ -89,14 +89,32 @@ pub fn setting(ns: &str, name: &str) -> Setting {
     }
 }
 
-/// The sign-in's own `key` ("color", "order") for the owner's calendar `n`,
-/// where it runs it and has chosen one.
-pub async fn own(ctx: &Ctx, n: &Node, key: &str) -> Option<String> {
-    let me = ctx.me.as_ref()?;
-    if !n.is_calendar() || !runs(ctx, n).await {
-        return None;
+/// The keys a delegate's own name or time zone, set over JMAP, is kept under
+/// (personal.rs) for the property `e`: its value's first.
+fn own_keys(e: &crate::xml::Element) -> &'static [&'static str] {
+    match (e.ns.as_str(), e.name.as_str()) {
+        (DAV, "displayname") => &["displayname"],
+        (CALDAV, "calendar-timezone") => &["timezone", "timezone_id"],
+        (CALDAV, "calendar-timezone-id") => &["timezone_id", "timezone"],
+        _ => &[],
     }
-    ctx.state.db.dav_user_props(me.id).await.ok()?.get(&n.id)?.get(key)?.as_str().map(String::from)
+}
+
+/// Whether `e` sets the name or time zone the delegate is shown as their
+/// own: an app saving a calendar whole sends it back, and that mustn't make
+/// it everyone's.
+pub fn is_own_echoed(own: &Map<String, Value>, e: &crate::xml::Element) -> bool {
+    let shown = own_keys(e).first().and_then(|k| own.get(*k)).and_then(|v| v.as_str());
+    // XML turns the VTIMEZONE's CRLFs into LFs.
+    shown.is_some_and(|s| s.split_whitespace().eq(e.text().split_whitespace()))
+}
+
+/// A name or time zone a delegate sets for everyone is theirs too: their
+/// own would hide it from them.
+pub fn drop_own(own: &mut Map<String, Value>, e: &crate::xml::Element) {
+    for k in own_keys(e) {
+        own.remove(*k);
+    }
 }
 
 /// Keeps delegate `me`'s own choices for the owner's calendar `n`. The
