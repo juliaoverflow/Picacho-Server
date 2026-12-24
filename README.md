@@ -448,7 +448,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - PACC doesn't name the identity provider (that promises the OAuth profile for open public clients, whose calendar or contacts scope alone opens JMAP; here JMAP needs `mail.read`) or ManageSieve (it has no port with TLS from the start), and lists only servers on their usual ports (the draft has no way to name others).
 - WebSocket clients that ask for a 256-byte deflate window (`server_max_window_bits=8`) go uncompressed.
 - JMAP `logs` name an error inside the server by a reference only; its text is in the server's log beside the same reference.
-- FileNode: direct HTTP writes take PUT only (PATCH answers 415). Shared folders (`dav.file_sharing`) are shared with people, not groups, to read or to read and write, and never from zero-access accounts. WebDAV can't copy or move between two people's files (JMAP can copy). Searching in files reads text files up to 1 MiB, and is refused past 5000 files or 64 MiB.
+- FileNode: PATCH at the write URL takes unified diffs (`text/x-diff`, named in `Accept-Patch`) on files up to 64 MiB; other formats answer 415. Shared folders (`dav.file_sharing`) are shared with people, not groups, to read or to read and write, and never from zero-access accounts. WebDAV can't copy or move between two people's files (JMAP can copy). Searching in files reads text files up to 1 MiB, and is refused past 5000 files or 64 MiB.
 - CONVERT doesn't convert HEIC pictures, or iWork documents saved without a PDF preview. Pictures over 64 megapixels are refused.
 - CONVERT refuses SVG drawings with text or that need other files, and AVIF pictures in HDR or made of a grid of tiles.
 - An animation stays one only when a GIF or WebP is converted to GIF. As JPEG or PNG it's the first picture.
@@ -557,6 +557,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/jmap/preferences.rs` | CalendarPreferences |
 | `src/jmap/filenode.rs`, `src/jmap/filenode_plan.rs` | JMAP FileNode; the order its changes are made in |
 | `src/jmap/filenode_share.rs`, `src/jmap/filenode_write.rs`, `src/dav/replace.rs` | FileNode rights and `shareWith`; direct HTTP writes; replacing a file only while it's the one known |
+| `src/jmap/unified_diff.rs` | applying a unified diff, for PATCH |
 | `src/dav/file_share.rs`, `src/dav/symlink.rs` | folders shared with people here; symbolic links |
 | `src/dav/links.rs`, `src/dav/link_password.rs`, `src/dav/link_folder.rs`, `src/dav/ocs.rs` | public file links; their passwords; links to folders; the Nextcloud share API |
 | `src/jmap/shared_mailbox.rs`, `src/submission_reports.rs` | Mailbox/set in shared accounts; bounces and read receipts linked to sent mail |

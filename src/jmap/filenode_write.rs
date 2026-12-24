@@ -3,18 +3,30 @@
 //! If-Match checked together with the write, so an app never undoes a
 //! change it hasn't seen, whichever protocol made it.
 //!
-//! PATCH takes the formats of the `supportedPatchTypes` capability (JMAP
-//! blob extensions), which this server doesn't have: 415 for any (§5.3).
+//! PATCH changes it by a unified diff (unified_diff.rs). §5.3 has clients
+//! look for the formats in the `blob2` capability (JMAP blob extensions),
+//! which would promise methods this server doesn't have, so they're named
+//! in Accept-Patch (RFC 5789 3.1) instead. 415 for any other.
 use super::filenode;
 use super::filenode_share::Sight;
+use super::unified_diff;
 use super::*;
 use crate::auth::Access;
 use crate::dav::{locks, replace, store};
 use sha2::Digest;
 
+const DIFF: &str = "text/x-diff";
+const ACCEPT_PATCH: header::HeaderName = header::HeaderName::from_static("accept-patch");
+/// The largest file, diff and result PATCH works on: all three are in
+/// memory at once.
+const MAX_PATCHED: u64 = 64 * 1024 * 1024;
+/// How often a PATCH without If-Match starts again when another write gets
+/// in between.
+const TRIES: usize = 3;
+
 pub fn routes(state: State) -> Router {
     let max = state.settings().dav.max_resource_bytes.min(4 * 1024 * 1024 * 1024) as usize;
-    Router::new().route("/jmap/file/{account}/{node}", axum::routing::put(write).patch(write)).layer(DefaultBodyLimit::max(max)).with_state(state)
+    Router::new().route("/jmap/file/{account}/{node}", axum::routing::put(write).patch(write).options(options)).layer(DefaultBodyLimit::max(max)).with_state(state)
 }
 
 /// `webWriteUrlTemplate` for an account's files.
@@ -24,6 +36,10 @@ pub fn url(base: &str, account: &Account) -> String {
 
 fn refuse(status: StatusCode, detail: &str) -> Response {
     problem(status, "about:blank", detail)
+}
+
+async fn options() -> Response {
+    (StatusCode::NO_CONTENT, [(header::ALLOW, "OPTIONS, PATCH, PUT"), (ACCEPT_PATCH, DIFF)]).into_response()
 }
 
 /// Whether `s` follows RFC 9110 8.3.1: a type, and any parameters.
@@ -130,9 +146,7 @@ async fn put(state: &State, me: Account, level: Access, reach: Reach, account: &
     if ctx.read_only || reach.files < Access::Write || !sight.writes(&n.path) {
         return forbidden("You may only read this file.");
     }
-    if req.method() == axum::http::Method::PATCH {
-        return Ok(refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "No patch format is supported. Use PUT."));
-    }
+    let patching = req.method() == axum::http::Method::PATCH;
     let h = req.headers().clone();
     // RFC 9110 14.5: a server that doesn't know partial PUT refuses it.
     if h.contains_key(header::CONTENT_RANGE) {
@@ -146,6 +160,11 @@ async fn put(state: &State, me: Account, level: Access, reach: Reach, account: &
         Some(Ok(t)) if valid_content_type(t) => t.split(';').next().unwrap_or_default().trim().to_string(),
         Some(_) => return Ok(refuse(StatusCode::BAD_REQUEST, "That Content-Type isn't one.")),
     };
+    if patching && !media.eq_ignore_ascii_case(DIFF) {
+        let mut r = refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "PATCH takes text/x-diff only.");
+        r.headers_mut().insert(ACCEPT_PATCH, HeaderValue::from_static(DIFF));
+        return Ok(r);
+    }
     let changed = || Ok(refuse(StatusCode::PRECONDITION_FAILED, "The file has changed."));
     // It exists, so If-None-Match: * never holds.
     if h.contains_key(header::IF_NONE_MATCH) && h.get_all(header::IF_NONE_MATCH).iter().any(|v| v.to_str().is_ok_and(|v| v.split(',').any(|t| t.trim() == "*" || t.trim().trim_start_matches("W/").trim_matches('"') == filenode::blob_id(&n)))) {
@@ -154,8 +173,9 @@ async fn put(state: &State, me: Account, level: Access, reach: Reach, account: &
     if !matches(&h, &filenode::blob_id(&n)) {
         return changed();
     }
-    let max = state.settings().dav.max_resource_bytes as usize;
-    let Ok(body) = axum::body::to_bytes(req.into_body(), max).await else { return Ok(refuse(StatusCode::PAYLOAD_TOO_LARGE, "The file is larger than the server takes.")) };
+    let too_large = || Ok(refuse(StatusCode::PAYLOAD_TOO_LARGE, if patching { "That's too large to patch. Use PUT." } else { "The file is larger than the server takes." }));
+    let max = state.settings().dav.max_resource_bytes.min(if patching { MAX_PATCHED } else { u64::MAX }) as usize;
+    let Ok(body) = axum::body::to_bytes(req.into_body(), max).await else { return too_large() };
     if let Some(why) = digest_mismatch(&h, &body) {
         return Ok(refuse(StatusCode::BAD_REQUEST, why));
     }
@@ -166,21 +186,60 @@ async fn put(state: &State, me: Account, level: Access, reach: Reach, account: &
     if locks::all_locks(state, p.id).await.iter().any(|l| paths.iter().any(|x| locks::covers(l, x))) {
         return Ok(refuse(StatusCode::LOCKED, "It's locked by another app."));
     }
-    let now = crate::util::now() * 1000;
-    let etag = crate::dav::etag_of(&body);
-    let done = replace::file(state, &p, n.id, &media, &body, &|n| matches(&h, &filenode::blob_id(n)), &|n| filenode::props_written(n, now, &etag)).await?;
-    let resource = match done {
-        replace::Outcome::Done(r) => r,
-        replace::Outcome::Changed => return changed(),
-        replace::Outcome::Gone => return not_found(),
-        replace::Outcome::OverQuota => return Ok(refuse(StatusCode::INSUFFICIENT_STORAGE, "Not enough storage.")),
+    let mut n = n;
+    let mut tries = 0;
+    let (resource, media, content, etag) = loop {
+        let (media, content) = if patching {
+            if n.size as u64 > max as u64 {
+                return too_large();
+            }
+            let old = match crate::dav::read_blob(state, &n).await {
+                Ok(old) => old,
+                // Unless another write took it away just now, it's an error.
+                Err(e) => match filenode::find(&ctx, &p, &sight, node).await? {
+                    Some(x) if x.blob != n.blob && tries < TRIES => {
+                        n = x;
+                        tries += 1;
+                        continue;
+                    }
+                    _ => return Err(e.into()),
+                },
+            };
+            match unified_diff::apply(&old, &body, max) {
+                Ok(new) => (n.ctype.clone(), Bytes::from(new)),
+                Err(unified_diff::Failed::Malformed(why)) => return Ok(refuse(StatusCode::BAD_REQUEST, why)),
+                Err(unified_diff::Failed::Conflict) => return Ok(refuse(StatusCode::CONFLICT, "The patch doesn't fit the file.")),
+                Err(unified_diff::Failed::TooLarge) => return too_large(),
+            }
+        } else {
+            (media.clone(), body.clone())
+        };
+        let now = crate::util::now() * 1000;
+        let etag = crate::dav::etag_of(&content);
+        // A patched file is still what the patch was applied to.
+        let may = |x: &crate::dav::Node| matches(&h, &filenode::blob_id(x)) && (!patching || (x.blob == n.blob && x.ctype == n.ctype));
+        match replace::file(state, &p, n.id, &media, &content, &may, &|n| filenode::props_written(n, now, &etag)).await? {
+            replace::Outcome::Done(r) => break (r, media, content, etag),
+            replace::Outcome::Changed if patching => {
+                match filenode::find(&ctx, &p, &sight, node).await? {
+                    Some(x) if !matches(&h, &filenode::blob_id(&x)) => return changed(),
+                    Some(x) if tries < TRIES => n = x,
+                    Some(_) => return Ok(refuse(StatusCode::CONFLICT, "The file keeps changing.")),
+                    None => return not_found(),
+                }
+                tries += 1;
+            }
+            replace::Outcome::Changed => return changed(),
+            replace::Outcome::Gone => return not_found(),
+            replace::Outcome::OverQuota => return Ok(refuse(StatusCode::INSUFFICIENT_STORAGE, "Not enough storage.")),
+        }
     };
     let blob = filenode::blob_id_of(resource, &etag);
-    let mut out = json!({"blobId": blob, "size": body.len(), "mediaType": media});
+    let mut out = json!({"blobId": blob, "size": content.len(), "mediaType": filenode::media_type_of(&media)});
     for v in fields(&h, &["want-repr-digest"]) {
         for (algorithm, weight) in v.to_str().ok().and_then(members).unwrap_or_default() {
             // RFC 9530 4: 0 is not wanted.
-            if let Some(d) = digest(&algorithm, &body).filter(|_| weight != "0") {
+            if let Some(d) = digest(&algorithm, &content).filter(|_| weight != "0") {
                 out[format!("digest:{algorithm}")] = json!(base64::engine::general_purpose::STANDARD.encode(d));
             }
         }
