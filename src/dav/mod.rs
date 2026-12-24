@@ -1313,7 +1313,8 @@ async fn answer(state: State, peer: SocketAddr, req: Request<Body>) -> Response 
         q.done(&ctx.state).await;
     }
     let done = r.as_ref().is_ok_and(|r| r.status().is_success());
-    if managing && done {
+    // PROPPATCH notes it itself: its 207 may say nothing changed.
+    if managing && done && method.as_str() != "PROPPATCH" {
         let did = match method.as_str() {
             "DELETE" => "deleted",
             "ACL" | "POST" => "changed who shares",

@@ -580,9 +580,7 @@ async fn delegates_can_be_let_manage_calendars() {
     assert!(s.propfind(BOB, &notes(BOB), "1", "<d:notificationtype/>").await.body.contains("share-reply-notification"));
     assert!(!s.propfind(AMY, &notes(AMY), "1", "<d:notificationtype/>").await.body.contains("share-reply-notification"));
 
-    // Not the name, the groups, contacts, files, the inbox or the home.
-    let rename = "<d:propertyupdate xmlns:d=\"DAV:\"><d:set><d:prop><d:displayname>Mine</d:displayname></d:prop></d:set></d:propertyupdate>";
-    assert_eq!(status(AMY, "PROPPATCH", &team, &[], rename).await, 403);
+    // Not the groups, contacts, files, the inbox or the home.
     assert_eq!(set_members(&s, AMY, &write, &[&principal(AMY), &principal(CAT)]).await.status, 403);
     for (m, p) in [
         ("MKCOL", format!("/dav/addressbooks/{BOB}/x/")),
@@ -621,6 +619,111 @@ async fn delegates_can_be_let_manage_calendars() {
     // Off again: at once.
     delegates_manage(&s, false).await;
     nothing("off again").await;
+}
+
+fn patch(set: &str, remove: &str) -> String {
+    let part = |op: &str, props: &str| if props.is_empty() { String::new() } else { format!("<d:{op}><d:prop>{props}</d:prop></d:{op}>") };
+    format!("<d:propertyupdate xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:a=\"http://apple.com/ns/ical/\" xmlns:x=\"urn:x\">{}{}</d:propertyupdate>", part("set", set), part("remove", remove))
+}
+
+/// The name, description and time zone are the calendar's; the color and
+/// order each person's; alarms, busy time and the default the owner's.
+#[tokio::test]
+async fn delegates_change_calendar_settings() {
+    let s = office().await;
+    let (read, write, work) = (format!("{}calendar-proxy-read/", principal(BOB)), format!("{}calendar-proxy-write/", principal(BOB)), cal(BOB, "work"));
+    let set = async |user: &str, path: &str, set: &str, remove: &str| s.req(user, "PROPPATCH", path, &[], &patch(set, remove)).await;
+    let seen = async |user: &str| s.propfind(user, &work, "0", "<d:displayname/><c:calendar-description/><c:calendar-timezone-id/><a:calendar-color xmlns:a=\"http://apple.com/ns/ical/\"/><a:calendar-order xmlns:a=\"http://apple.com/ns/ical/\"/><cs:getctag/>").await.body;
+    let has = |body: &str, name: &str, value: &str| texts(body, name) == [value];
+    let name = "<d:displayname>Office</d:displayname>";
+    assert_eq!(set(BOB, &work, "<d:displayname>Work</d:displayname><a:calendar-color>#111111</a:calendar-color><a:calendar-order>1</a:calendar-order><c:schedule-calendar-transp><c:transparent/></c:schedule-calendar-transp>", "").await.status, 207);
+    assert_eq!(s.req(BOB, "ACL", &work, &[], &acl(&[(CAT, "write")])).await.status, 200);
+
+    // Off, to read only, and shared with but not a delegate: none of it.
+    set_members(&s, BOB, &write, &[&principal(AMY)]).await;
+    assert_eq!(set(AMY, &work, name, "").await.status, 403, "off");
+    delegates_manage(&s, true).await;
+    set_members(&s, BOB, &write, &[]).await;
+    set_members(&s, BOB, &read, &[&principal(AMY)]).await;
+    for (who, props) in [(AMY, name), (CAT, name), (AMY, "<a:calendar-color>#222222</a:calendar-color>")] {
+        let r = set(who, &work, props, "").await;
+        assert!(r.status == 403 && r.body.contains("need-privileges"), "{who}: {}", r.body);
+    }
+    set_members(&s, BOB, &read, &[]).await;
+    set_members(&s, BOB, &write, &[&principal(AMY)]).await;
+
+    // The calendar's: Bob's apps hear of it, over CalDAV and JMAP.
+    let state = s.jmap(BOB, "Calendar/get", json!({"ids": []})).await["state"].clone();
+    let ctag = texts(&seen(BOB).await, "getctag");
+    let r = set(AMY, &work, &format!("{name}<c:calendar-description>Rooms</c:calendar-description><c:calendar-timezone-id>Europe/Madrid</c:calendar-timezone-id><x:note>hi</x:note>"), "").await;
+    assert!(r.status == 207 && r.body.contains("200 OK") && !r.body.contains("403"), "{}", r.body);
+    for who in [BOB, AMY, CAT] {
+        let b = seen(who).await;
+        assert!(has(&b, "displayname", "Office") && has(&b, "calendar-description", "Rooms") && has(&b, "calendar-timezone-id", "Europe/Madrid"), "{who}: {b}");
+    }
+    assert_ne!(texts(&seen(BOB).await, "getctag"), ctag);
+    let ch = s.jmap(BOB, "Calendar/changes", json!({"sinceState": state})).await;
+    assert_eq!(ch["updated"].as_array().unwrap().len(), 1, "{ch}");
+    assert_eq!(set(AMY, &work, "", "<c:calendar-description/>").await.status, 207);
+    assert!(texts(&seen(BOB).await, "calendar-description").iter().all(String::is_empty));
+
+    // Her own: the same as over JMAP, and nothing for Bob to fetch.
+    let (bob, bob_sees) = (format!("a{}", s.id(BOB).await), seen(BOB).await);
+    let jmap = async |user: &str, method: &str, mut args: Value| {
+        args["accountId"] = json!(bob);
+        let r = s.http.post(format!("http://{}/jmap/api", s.web)).basic_auth(user, Some(PW)).json(&json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:calendars"], "methodCalls": [[method, args, "0"]]})).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["methodResponses"][0][1].take()
+    };
+    let office = async |user: &str| jmap(user, "Calendar/get", json!({"ids": null})).await["list"].as_array().unwrap().iter().find(|c| c["name"] == "Office").unwrap().clone();
+    let (his, hers) = (jmap(BOB, "Calendar/get", json!({"ids": []})).await["state"].clone(), jmap(AMY, "Calendar/get", json!({"ids": []})).await["state"].clone());
+    let own = "<a:calendar-color>#222222</a:calendar-color><a:calendar-order>7</a:calendar-order>";
+    let r = s.req(AMY, "PROPPATCH", &work, &[("prefer", "return=minimal")], &patch(own, "")).await;
+    assert!(r.status == 200 && r.body.is_empty(), "{}", r.body);
+    let b = seen(AMY).await;
+    assert!(has(&b, "calendar-color", "#222222") && has(&b, "calendar-order", "7"), "{b}");
+    assert_eq!(seen(BOB).await, bob_sees);
+    assert!(has(&seen(CAT).await, "calendar-color", "#111111"));
+    assert_eq!((office(AMY).await["color"].clone(), office(AMY).await["sortOrder"].clone(), office(BOB).await["color"].clone()), (json!("#222222"), json!(7), json!("#111111")));
+    assert_eq!(jmap(BOB, "Calendar/get", json!({"ids": []})).await["state"], his);
+    let ch = jmap(AMY, "Calendar/changes", json!({"sinceState": hers})).await;
+    assert_eq!(ch["updated"], json!([office(AMY).await["id"]]), "{ch}");
+    assert_eq!(set(AMY, &work, "", "<a:calendar-color/>").await.status, 207);
+    assert!(has(&seen(AMY).await, "calendar-color", "#111111"));
+
+    // Bob's alone, and nothing else in the request is kept.
+    let alarm = "<c:default-alarm-vevent-datetime>BEGIN:VALARM\nACTION:AUDIO\nTRIGGER:-PT5M\nEND:VALARM</c:default-alarm-vevent-datetime>";
+    let busy = "<c:schedule-calendar-transp><c:opaque/></c:schedule-calendar-transp>";
+    for (add, remove, error) in [
+        (busy, "", "need-privileges"),
+        (alarm, "", "need-privileges"),
+        ("", "<c:schedule-calendar-transp/>", "need-privileges"),
+        ("<c:calendar-availability/>", "", "need-privileges"),
+        ("<c:supported-calendar-component-set><c:comp name=\"VTODO\"/></c:supported-calendar-component-set>", "", "cannot-modify-protected-property"),
+        ("<d:owner/>", "", "cannot-modify-protected-property"),
+    ] {
+        let r = set(AMY, &work, &format!("<d:displayname>No</d:displayname><a:calendar-color>#333333</a:calendar-color>{add}"), remove).await;
+        assert!(r.status == 207 && r.body.contains("424") && r.body.contains("403") && r.body.contains(error), "{add}{remove}: {}", r.body);
+    }
+    let b = seen(AMY).await;
+    assert!(has(&b, "displayname", "Office") && has(&b, "calendar-color", "#111111"), "{b}");
+    assert!(s.propfind(BOB, &work, "0", "<c:schedule-calendar-transp/>").await.body.contains("transparent"));
+    // Nor where invitations go, the home, contacts, or who the delegates are.
+    let default = format!("<c:schedule-default-calendar-URL><d:href>{work}</d:href></c:schedule-default-calendar-URL>");
+    for (path, props) in [(cal(BOB, "inbox"), default.as_str()), (format!("/dav/calendars/{BOB}/"), name), (format!("/dav/addressbooks/{BOB}/contacts/"), name), (write.clone(), name)] {
+        assert_eq!(set(AMY, &path, props, "").await.status, 403, "{path}");
+    }
+    assert!(matches!(set(AMY, &cal(BOB, "nowhere"), name, "").await.status, 403 | 404));
+    // Read-only apps of hers can't either.
+    let (token, hash, prefix) = picacho_server::auth::generate_token();
+    s.state.db.create_token(s.id(AMY).await, "app", &hash, &prefix, "caldav:read", None).await.unwrap();
+    let r = s.http.request("PROPPATCH".parse().unwrap(), format!("http://{}{work}", s.web)).bearer_auth(&token).body(patch(name, "")).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+
+    // Off again: Bob's color, and no more changes.
+    assert_eq!(set(AMY, &work, own, "").await.status, 207);
+    delegates_manage(&s, false).await;
+    assert_eq!(set(AMY, &work, name, "").await.status, 403);
+    assert!(has(&seen(AMY).await, "calendar-color", "#111111"));
 }
 
 #[tokio::test]
@@ -670,6 +773,26 @@ async fn delegates_manage_calendars_over_jmap() {
         assert_eq!(r["notUpdated"][&new]["type"], "forbidden", "{why}: {r}");
     }
     assert!(jmap(BOB, "Calendar/get", json!({"ids": [new]})).await["list"][0]["shareWith"].get(&pc).is_some());
+    // The description is the calendar's; the name, time zone, availability
+    // and alerts would be her own, so they never change Bob's.
+    let state = jmap(BOB, "Calendar/get", json!({"ids": []})).await["state"].clone();
+    let r = jmap(AMY, "Calendar/set", json!({"update": {&new: {"description": "Rooms", "color": "#222222"}}})).await;
+    assert!(r["updated"].get(&new).is_some(), "{r}");
+    let seen = jmap(BOB, "Calendar/get", json!({"ids": [new]})).await["list"][0].take();
+    assert_eq!((&seen["description"], &seen["color"]), (&json!("Rooms"), &json!("#123456")), "{seen}");
+    assert_eq!(jmap(BOB, "Calendar/changes", json!({"sinceState": state})).await["updated"], json!([new]));
+    for (key, value) in [("name", json!("Mine")), ("timeZone", json!("Europe/Madrid")), ("includeInAvailability", json!("all")), ("defaultAlertsWithTime", Value::Null)] {
+        let r = jmap(AMY, "Calendar/set", json!({"update": {&new: {"description": "No", key: value}}})).await;
+        let e = &r["notUpdated"][&new];
+        assert!(e["type"] == "forbidden" && e["properties"] == json!([key]), "{r}");
+    }
+    for (patch, why) in [(json!({"description": "No", format!("shareWith/{pa}"): read}), "forbidden"), (json!({"description": 1}), "invalidProperties"), (json!({"description": "x".repeat(20_000)}), "invalidProperties")] {
+        let r = jmap(AMY, "Calendar/set", json!({"update": {&new: patch}})).await;
+        assert_eq!(r["notUpdated"][&new]["type"], why, "{r}");
+    }
+    let r = jmap(CAT, "Calendar/set", json!({"update": {&new: {"description": "No"}}})).await;
+    assert_eq!(r["notUpdated"][&new]["type"], "forbidden", "{r}");
+    assert_eq!(jmap(BOB, "Calendar/get", json!({"ids": [new]})).await["list"][0]["description"], "Rooms");
     // Contacts aren't calendars, and Cat isn't a delegate.
     let r = jmap(AMY, "AddressBook/set", json!({"create": {"n": {"name": "New"}}})).await;
     assert_eq!(r["notCreated"]["n"]["type"], "forbidden", "{r}");

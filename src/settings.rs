@@ -352,9 +352,9 @@ pub struct DavSettings {
     /// before they accept. Not for folders, which have no invitations. Off
     /// by default: only apps that read WebDAV notifications show them.
     pub ask_before_sharing: bool,
-    /// Let calendar delegates who may write also make, delete and share the
-    /// owner's calendars (src/dav/manage.rs). Off by default: it's more than
-    /// owners gave them when they were chosen.
+    /// Let calendar delegates who may write also make, delete, share and
+    /// rename the owner's calendars (src/dav/manage.rs). Off by default: it's
+    /// more than owners gave them when they were chosen.
     pub delegates_manage_calendars: bool,
     /// Show what zero-access accounts share with each other over CalDAV and
     /// CardDAV too, while both use Open mode (src/za_dav_shares.rs). Off by

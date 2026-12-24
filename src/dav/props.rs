@@ -807,10 +807,14 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             }
             _ => return false,
         },
-        (APPLE, "calendar-color") | (APPLE, "calendar-order") => match node.and_then(|n| n.prop_str(if name == "calendar-color" { "color" } else { "order" })) {
-            Some(v) => w.text_el(APPLE, name, &v),
-            None => return false,
-        },
+        (APPLE, "calendar-color") | (APPLE, "calendar-order") => {
+            let Some(n) = node else { return false };
+            let key = if name == "calendar-color" { "color" } else { "order" };
+            match manage::own(ctx, n, key).await.or_else(|| n.prop_str(key)) {
+                Some(v) => w.text_el(APPLE, name, &v),
+                None => return false,
+            }
+        }
         (CALDAV, "schedule-calendar-transp") => match node {
             Some(n) if n.is_calendar() => {
                 w.open(CALDAV, name);
@@ -1180,6 +1184,17 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
         Ok(d) if d.is(DAV, "propertyupdate") => d,
         _ => return Ok(empty(StatusCode::BAD_REQUEST)),
     };
+    // Another's calendar, by a delegate who runs it (manage.rs).
+    let delegate = ctx.me.as_ref().filter(|_| n.is_calendar());
+    if delegate.is_some() && !manage::runs(ctx, &n).await {
+        return Ok(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges"));
+    }
+    let own_before = match delegate {
+        Some(me) => ctx.state.db.dav_user_props(me.id).await?.remove(&n.id).unwrap_or_default(),
+        None => Map::new(),
+    };
+    let mut own = own_before.clone();
+    let mut owners: Vec<(String, String)> = vec![];
     let mut props = n.props.clone();
     let mut results: Vec<(String, String, StatusCode)> = vec![];
     for op in doc.elements() {
@@ -1204,6 +1219,25 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
                     _ => results.push((e.ns.clone(), e.name.clone(), StatusCode::CONFLICT)),
                 }
                 continue;
+            }
+            if delegate.is_some() && !protected(&e.ns, &e.name) {
+                match manage::setting(&e.ns, &e.name) {
+                    manage::Setting::Shared => {}
+                    manage::Setting::Own(key) => {
+                        if set {
+                            own.insert(key.into(), json!(e.text()));
+                        } else {
+                            own.remove(key);
+                        }
+                        results.push((e.ns.clone(), e.name.clone(), StatusCode::OK));
+                        continue;
+                    }
+                    manage::Setting::Owners => {
+                        owners.push((e.ns.clone(), e.name.clone()));
+                        results.push((e.ns.clone(), e.name.clone(), StatusCode::FORBIDDEN));
+                        continue;
+                    }
+                }
             }
             if set {
                 if e.is(CALDAV, "supported-calendar-component-set") || protected(&e.ns, &e.name) {
@@ -1243,29 +1277,29 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
     if !failed {
         note_default_calendar(ctx, &n, &props).await?;
     }
+    if let Some(me) = delegate.filter(|_| !failed) {
+        if own != own_before {
+            manage::set_own(ctx, me, &n, &own).await?;
+        }
+        if props != n.props {
+            manage::note(&ctx.state, &ctx.principal.username, &me.username, "changed the settings of");
+        }
+    }
+    // A delegate's own choices alone change nothing of the owner's.
+    if !failed && (delegate.is_none() || props != n.props) {
+        ctx.state.db.dav_set_props(n.id, &props).await?;
+        if n.collection {
+            let _ = ctx.state.db.dav_change(n.id, "", false).await;
+            // JMAP clients see the calendar's or address book's new properties.
+            jmap_collection_updated(&ctx.state, ctx.principal.id, &n).await;
+            refresh_if_alarms_changed(ctx, &n, &props).await?;
+        } else {
+            record_change(&ctx.state, ctx.principal.id, path, false).await;
+        }
+    }
     if !failed && ctx.minimal {
         // RFC 8144 3.1: success needs no details.
-        ctx.state.db.dav_set_props(n.id, &props).await?;
-        if n.collection {
-            let _ = ctx.state.db.dav_change(n.id, "", false).await;
-            // JMAP clients see the calendar's or address book's new properties.
-            jmap_collection_updated(&ctx.state, ctx.principal.id, &n).await;
-            refresh_if_alarms_changed(ctx, &n, &props).await?;
-        } else {
-            record_change(&ctx.state, ctx.principal.id, path, false).await;
-        }
         return Ok(empty(StatusCode::OK));
-    }
-    if !failed {
-        ctx.state.db.dav_set_props(n.id, &props).await?;
-        if n.collection {
-            let _ = ctx.state.db.dav_change(n.id, "", false).await;
-            // JMAP clients see the calendar's or address book's new properties.
-            jmap_collection_updated(&ctx.state, ctx.principal.id, &n).await;
-            refresh_if_alarms_changed(ctx, &n, &props).await?;
-        } else {
-            record_change(&ctx.state, ctx.principal.id, path, false).await;
-        }
     }
     let mut w = multistatus();
     w.open(DAV, "response");
@@ -1280,7 +1314,7 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
         w.text_el(DAV, "status", &status_line(code));
         if code == StatusCode::FORBIDDEN {
             w.open(DAV, "error");
-            w.empty(DAV, "cannot-modify-protected-property");
+            w.empty(DAV, if owners.contains(&(ns, name)) { "need-privileges" } else { "cannot-modify-protected-property" });
             w.close(DAV, "error");
         }
         w.close(DAV, "propstat");

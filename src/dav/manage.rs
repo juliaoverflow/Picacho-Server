@@ -1,12 +1,20 @@
 //! Delegates who run the owner's calendars (`dav.delegates_manage_calendars`,
 //! off by default): a write delegate (proxy.rs) may then also make the
-//! owner's calendars, delete them and say who they're shared with, over
-//! CalDAV and JMAP. What they do is done as the owner would: the same
-//! change logs, and the same cancellations to guests over CalDAV.
+//! owner's calendars, delete them, say who they're shared with and change
+//! their settings, over CalDAV and JMAP. What they do is done as the owner
+//! would: the same change logs, and the same cancellations to guests over
+//! CalDAV.
 //!
-//! Who the delegates are stays the owner's alone (proxy.rs), and so do a
-//! calendar's name and settings once it's made. A delegate can't grant
-//! themselves anything: it would outlast their delegation.
+//! Whose a setting is (`setting`): the name, description and time zone are
+//! the calendar's, the same for everyone. The color and order are each
+//! person's own, as over JMAP: a delegate sets how they see it, and
+//! the owner's stay. Default alarms and whether the calendar counts as busy
+//! are the owner's alone. JMAP Calendars keeps the name and time zone per
+//! person too (draft-ietf-jmap-calendars 4.3), so there a delegate changes
+//! only the owner's description (src/jmap/dav.rs).
+//!
+//! Who the delegates are stays the owner's alone (proxy.rs). A delegate
+//! can't grant themselves anything: it would outlast their delegation.
 use super::share::Access;
 use super::*;
 
@@ -55,12 +63,60 @@ pub async fn runs(ctx: &Ctx, n: &Node) -> bool {
     }
 }
 
-/// Whether a request by `me` on `path` of `owner`'s makes, deletes or
-/// shares a calendar, and they may. `shares`: it's a POST that shares
-/// (invites.rs).
+/// Whose a property of the owner's calendar is, when a delegate who runs it
+/// sets it with PROPPATCH.
+pub enum Setting {
+    /// The calendar's, for everyone.
+    Shared,
+    /// The delegate's own, kept under this key (`dav_user_props`).
+    Own(&'static str),
+    /// The owner's alone.
+    Owners,
+}
+
+pub fn setting(ns: &str, name: &str) -> Setting {
+    match (ns, name) {
+        (CALDAV, "calendar-description" | "calendar-timezone" | "calendar-timezone-id") => Setting::Shared,
+        (APPLE, "calendar-color") => Setting::Own("color"),
+        (APPLE, "calendar-order") => Setting::Own("order"),
+        // Default alarms ring on the owner's devices, and
+        // schedule-calendar-transp is "the owner's busy time information"
+        // (RFC 6638 9.1, which lets it be protected).
+        (CALDAV, _) => Setting::Owners,
+        // The name, and dead properties: DAV:write-properties, which
+        // delegates have, is for those (RFC 3744 3.3).
+        _ => Setting::Shared,
+    }
+}
+
+/// The sign-in's own `key` ("color", "order") for the owner's calendar `n`,
+/// where it runs it and has chosen one.
+pub async fn own(ctx: &Ctx, n: &Node, key: &str) -> Option<String> {
+    let me = ctx.me.as_ref()?;
+    if !n.is_calendar() || !runs(ctx, n).await {
+        return None;
+    }
+    ctx.state.db.dav_user_props(me.id).await.ok()?.get(&n.id)?.get(key)?.as_str().map(String::from)
+}
+
+/// Keeps delegate `me`'s own choices for the owner's calendar `n`. The
+/// owner has nothing to fetch: it's logged for the delegate alone.
+pub async fn set_own(ctx: &Ctx, me: &Principal, n: &Node, own: &Map<String, Value>) -> Result<()> {
+    ctx.state.db.dav_set_user_props(me.id, n.id, own).await?;
+    if let Some(acc) = me.account_id {
+        for k in jmap_kinds(n) {
+            ctx.state.db.log_shared_change(acc, jmap_account_of(&ctx.principal), k, n.id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a request by `me` on `path` of `owner`'s makes, deletes, shares
+/// or changes the settings of a calendar, and they may. `shares`: it's a
+/// POST that shares (invites.rs).
 pub async fn request(state: &State, owner: &Principal, me: &Principal, method: &str, path: &str, shares: bool) -> bool {
     let calendar = path.starts_with("calendars/") && path.split('/').count() == 2;
-    calendar && (matches!(method, "MKCALENDAR" | "MKCOL" | "DELETE" | "ACL") || shares) && manages(state, owner.id, me.id).await
+    calendar && (matches!(method, "MKCALENDAR" | "MKCOL" | "DELETE" | "ACL" | "PROPPATCH") || shares) && manages(state, owner.id, me.id).await
 }
 
 /// The server's own log of what a delegate did.

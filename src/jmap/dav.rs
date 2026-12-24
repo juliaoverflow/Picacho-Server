@@ -617,6 +617,12 @@ fn invalid_props(bad: Vec<String>, why: Vec<String>) -> Value {
 /// which nobody else sees (the rest are the owner's to change).
 const SHAREE_PROPS: &[&str] = &["color", "sortOrder", "isSubscribed", "isVisible"];
 
+/// The owner's collection properties a delegate who runs their calendars may
+/// set: those the drafts don't keep for each person (draft-ietf-jmap-calendars
+/// 4.3 and draft-ietf-jmap-tasks 3.3 do that with the name, time zone,
+/// default alerts and availability, so setting one can't change the owner's).
+const DELEGATE_PROPS: &[&str] = &["description"];
+
 /// Keys of the node properties a sharee's own color and sortOrder stand in for.
 const SHAREE_KEYS: &[&str] = &["color", "order"];
 
@@ -669,25 +675,30 @@ fn sharee_rights(kind: Kind, a: Access, runs: bool) -> Value {
 /// Calendar/set (TaskList/set, AddressBook/set) update in another's
 /// account: the sign-in's own color, sortOrder, isSubscribed and
 /// isVisible, kept for it alone; the rest is the owner's (`forbidden`),
-/// but for shareWith where the sign-in runs the owner's calendars. What
-/// `updated` says of it.
+/// but for shareWith and `DELEGATE_PROPS` where the sign-in runs the owner's
+/// calendars. What `updated` says of it.
 async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &Map<String, Value>, mine: &mut HashMap<i64, Map<String, Value>>) -> Result<Result<Value, Value>, MethodError> {
     let top = |k: &str| k.split('/').next().unwrap_or("").replace("~1", "/").replace("~0", "~");
     let writable = writable_props(kind);
     if let Some(e) = unsettable_props(kind, patch, &shown_json(ctx, kind, c, false, mine.get(&c.id).unwrap_or(&Map::new())).await) {
         return Ok(Err(e));
     }
-    let mut owners: Vec<String> = patch.keys().map(|k| top(k)).filter(|k| (k == "shareWith" && !manages(ctx, kind)) || (writable.contains(&k.as_str()) && !SHAREE_PROPS.contains(&k.as_str()))).collect();
+    let runs = manages(ctx, kind);
+    let delegates = |k: &str| runs && DELEGATE_PROPS.contains(&k);
+    let mut owners: Vec<String> = patch.keys().map(|k| top(k)).filter(|k| (k == "shareWith" && !runs) || (writable.contains(&k.as_str()) && !SHAREE_PROPS.contains(&k.as_str()) && !delegates(k))).collect();
     owners.sort();
     owners.dedup();
     if !owners.is_empty() {
-        let mut e = set_error("forbidden", format!("Only the owner may change {}", owners.join(", ")));
+        // Over CalDAV, someone who runs them may change some of these.
+        let why = if runs { "You can't change this here:" } else { "Only the owner may change" };
+        let mut e = set_error("forbidden", format!("{why} {}", owners.join(", ")));
         e["properties"] = json!(owners);
         return Ok(Err(e));
     }
     let own: Map<String, Value> = patch.iter().filter(|(k, _)| writable.contains(&top(k).as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     let before = mine.get(&c.id).cloned().unwrap_or_default();
     let mut user = before.clone();
+    let mut props = c.props.clone();
     if !own.is_empty() {
         let mut current = shown_json(ctx, kind, c, false, &before).await;
         if let Err(e) = apply_patch(&mut current, &own) {
@@ -701,7 +712,8 @@ async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &M
             // color and sortOrder land in `scratch` as the node keys, which
             // here stand for the sign-in's own.
             let mut scratch = Map::new();
-            match set_collection_prop(kind, &key, current.get(&key).unwrap_or(&Value::Null), &mut scratch, &mut user) {
+            let into = if delegates(&key) { &mut props } else { &mut scratch };
+            match set_collection_prop(kind, &key, current.get(&key).unwrap_or(&Value::Null), into, &mut user) {
                 Ok(()) => {
                     for k in SHAREE_KEYS.iter().filter(|k| (**k == "color" && key == "color") || (**k == "order" && key == "sortOrder")) {
                         match scratch.remove(*k) {
@@ -729,6 +741,14 @@ async fn sharee_update(ctx: &Ctx, p: &Principal, kind: Kind, c: &Node, patch: &M
         }
         crate::dav::jmap_collection_updated(&ctx.state, p.id, c).await;
         crate::dav::manage::note(&ctx.state, &p.username, &me.username, "changed who shares");
+    }
+    if props != c.props {
+        ctx.state.db.dav_set_props(c.id, &props).await?;
+        let _ = ctx.state.db.dav_change(c.id, "", false).await;
+        crate::dav::jmap_collection_updated(&ctx.state, p.id, c).await;
+        if let Some(me) = sharee(ctx).await? {
+            crate::dav::manage::note(&ctx.state, &p.username, &me.username, "changed the settings of");
+        }
     }
     if user != before {
         ctx.state.db.dav_set_user_props(viewer(ctx, p), c.id, &user).await?;
