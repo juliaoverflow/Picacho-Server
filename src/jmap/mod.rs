@@ -21,6 +21,7 @@ pub(crate) mod filenode;
 mod filenode_plan;
 mod filenode_share;
 mod filenode_write;
+mod invitations;
 mod mail;
 mod mail_sharing;
 mod mailbox_query;
@@ -89,8 +90,12 @@ pub const PRINCIPALS_OWNER: &str = "urn:ietf:params:jmap:principals:owner";
 pub const REST: &str = "urn:ietf:params:jmap:rest";
 pub const BACKEND_INFO: &str = "urn:ietf:params:jmap:backendinfo";
 pub const DEBUG: &str = "urn:ietf:params:jmap:debug";
+/// DAV invitations and their answers, documented in docs/JMAP-INVITATIONS.md.
+/// RFC 8620 §1.8: a URL in the vendor's domain.
+pub const SHARE_INVITATIONS: &str = "https://pinal.tech/jmap/share-invitations";
 /// Capabilities a request may name in `using`.
-const KNOWN: [&str; 24] = [
+const KNOWN: [&str; 25] = [
+    SHARE_INVITATIONS,
     CALENDAR_PREFERENCES,
     PRINCIPALS_OWNER, REST, BACKEND_INFO, DEBUG,
     SNOOZE,
@@ -379,6 +384,12 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
         let own = account_id(&a);
         session["accounts"][&own]["accountCapabilities"][FILENODE] = f;
         session["primaryAccounts"][FILENODE] = json!(own);
+    }
+    if invitations::offered(&state, &a, reach).await {
+        let own = account_id(&a);
+        session["capabilities"][SHARE_INVITATIONS] = json!({});
+        session["accounts"][&own]["accountCapabilities"][SHARE_INVITATIONS] = json!({"maxCommentLength": crate::dav::invites::MAX_COMMENT});
+        session["primaryAccounts"][SHARE_INVITATIONS] = json!(own);
     }
     let none = crate::auth::Access::None;
     let (calendars, contacts) = (reach.calendars > none, reach.contacts > none);
@@ -727,6 +738,7 @@ const PUSH_TYPES: &[&str] = &[
     "Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission", "Identity", "Calendar", "CalendarEvent", "AddressBook", "ContactCard", "TaskList", "Task",
     "CalendarEventNotification", "TaskNotification", "ShareNotification", "MaskedEmail",
     "FileNode", "ParticipantIdentity", "CalendarPreferences",
+    crate::dav::invites::INVITATION, crate::dav::invites::ANSWER,
 ];
 
 /// The StateChange `changed` map for one account. Contacts states carry the

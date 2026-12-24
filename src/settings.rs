@@ -350,7 +350,8 @@ pub struct DavSettings {
     /// Turn new shares made through the ACL method or JMAP shareWith into
     /// invitations (src/dav/invites.rs), so nothing is shared with someone
     /// before they accept. Not for folders, which have no invitations. Off
-    /// by default: only apps that read WebDAV notifications show them.
+    /// by default: only apps that read WebDAV notifications or this server's
+    /// JMAP ones (src/jmap/invitations.rs) show them.
     pub ask_before_sharing: bool,
     /// Let calendar delegates who may write also make, delete, share and
     /// rename the owner's calendars (src/dav/manage.rs). Off by default: it's

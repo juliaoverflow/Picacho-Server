@@ -30,7 +30,7 @@ pub mod ical;
 pub mod rrule;
 pub mod rscale;
 pub mod imip;
-mod invites;
+pub(crate) mod invites;
 pub mod itip;
 pub mod jcal;
 pub mod jscal;
@@ -233,6 +233,7 @@ impl crate::db::Db {
             .map(|r| (r.get::<String, _>(0), r.get::<String, _>(1)))
             .collect();
         let mut tx = self.begin().await?;
+        invites::forget_principal(&mut tx, id).await?;
         sqlx::query("DELETE FROM dav_changes WHERE collection_id IN (SELECT id FROM dav_nodes WHERE principal_id = $1)").bind(id).execute(&mut *tx.tx).await?;
         sqlx::query("DELETE FROM dav_nodes WHERE principal_id = $1").bind(id).execute(&mut *tx.tx).await?;
         sqlx::query("DELETE FROM dav_locks WHERE principal_id = $1").bind(id).execute(&mut *tx.tx).await?;
@@ -642,6 +643,9 @@ impl crate::db::Db {
             }
         }
         for n in nodes.iter() {
+            if n.is_calendar() || n.is_addressbook() {
+                invites::forget_node(tx, n.id).await?;
+            }
             sqlx::query("DELETE FROM dav_nodes WHERE id = $1").bind(n.id).execute(&mut *tx.tx).await?;
             if n.collection {
                 sqlx::query("DELETE FROM dav_changes WHERE collection_id = $1").bind(n.id).execute(&mut *tx.tx).await?;
@@ -1897,6 +1901,9 @@ pub async fn jmap_collection_updated(state: &State, principal: i64, n: &Node) {
     state.hub.notify_dav(principal);
     let kinds = jmap_types(state, principal, n).await;
     log_jmap_kinds(state, principal, n.id, kinds, "u").await;
+    if n.is_calendar() || n.is_addressbook() {
+        let _ = state.db.dav_invites_renamed(n.id).await;
+    }
 }
 
 /// The JMAP types an object stops and starts being when a write changes

@@ -23,7 +23,7 @@ mod occurrences;
 type R = Result<Vec<(String, Value)>, MethodError>;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Calendar,
     Event,
     Book,
@@ -35,7 +35,7 @@ enum Kind {
 }
 
 impl Kind {
-    fn of(name: &str) -> Option<Kind> {
+    pub(super) fn of(name: &str) -> Option<Kind> {
         Some(match name.split('/').next()? {
             "Calendar" => Kind::Calendar,
             "CalendarEvent" => Kind::Event,
@@ -46,7 +46,7 @@ impl Kind {
             _ => return None,
         })
     }
-    fn prefix(self) -> char {
+    pub(super) fn prefix(self) -> char {
         match self {
             Kind::Calendar => 'c',
             Kind::Event => 'v',
@@ -56,7 +56,7 @@ impl Kind {
             Kind::Task => 'x',
         }
     }
-    fn type_name(self) -> &'static str {
+    pub(super) fn type_name(self) -> &'static str {
         match self {
             Kind::Calendar => "Calendar",
             Kind::Event => "CalendarEvent",
@@ -657,7 +657,7 @@ async fn shown_json(ctx: &Ctx, kind: Kind, c: &Node, default: bool, user: &Map<S
 
 /// `myRights` of a collection shared at `a`; `runs`: and it's the
 /// sign-in's to share and destroy.
-fn sharee_rights(kind: Kind, a: Access, runs: bool) -> Value {
+pub(super) fn sharee_rights(kind: Kind, a: Access, runs: bool) -> Value {
     let (r, w) = (a >= Access::Read, a == Access::ReadWrite);
     let mut rights = match kind {
         Kind::TaskList => json!({"mayReadItems": r, "mayRead": r, "mayWrite": w, "mayWriteAll": w, "mayWriteOwn": w, "mayUpdatePrivate": w, "mayAdmin": false, "mayDelete": false, "mayShare": false}),

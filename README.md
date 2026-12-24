@@ -444,7 +444,7 @@ Message-IDs (threading); full-text indexing and Bayes learning skip them.
 - `CalendarEvent/queryChanges` doesn't take `expandRecurrences`: run the query again. An expanded query that finds more than 50,000 occurrences is refused (`cannotCalculateOccurrences`).
 - With `dav.delegates_manage_calendars`, delegates rename the owner's calendars and set their time zone over CalDAV only: JMAP Calendars makes both each person's own, which this server doesn't keep yet (`forbidden`). Default alarms and whether a calendar counts as busy stay the owner's.
 - Zero-access calendars can't be delegated: each needs its key sealed to the other person by the owner's app. Sharing them one by one works.
-- DAV invitations: what's shared stays at its owner's address, and people can't be invited from other servers. Invitations and answers are WebDAV notifications only, so apps that use JMAP alone don't show them.
+- DAV invitations: what's shared stays at its owner's address, and people can't be invited from other servers. JMAP has no standard for invitations, so apps that use JMAP alone show them only if they know this server's own capability for them (`docs/JMAP-INVITATIONS.md`).
 - PACC doesn't name the identity provider (that promises the OAuth profile for open public clients, whose calendar or contacts scope alone opens JMAP; here JMAP needs `mail.read`) or ManageSieve (it has no port with TLS from the start), and lists only servers on their usual ports (the draft has no way to name others).
 - WebSocket clients that ask for a 256-byte deflate window (`server_max_window_bits=8`) go uncompressed.
 - JMAP `logs` name an error inside the server by a reference only; its text is in the server's log beside the same reference.
@@ -555,6 +555,7 @@ scripts/imaptest.sh fetch-body         # a single imaptest script
 | `src/time.rs` | dates and time zones (jiff), with the IANA database built in |
 | `src/dav/participant.rs`, `src/jmap/participants.rs` | who a person is in events |
 | `src/jmap/preferences.rs` | CalendarPreferences |
+| `src/jmap/invitations.rs`, `docs/JMAP-INVITATIONS.md` | sharing invitations and their answers over JMAP |
 | `src/jmap/filenode.rs`, `src/jmap/filenode_plan.rs` | JMAP FileNode; the order its changes are made in |
 | `src/jmap/filenode_share.rs`, `src/jmap/filenode_write.rs`, `src/dav/replace.rs` | FileNode rights and `shareWith`; direct HTTP writes; replacing a file only while it's the one known |
 | `src/jmap/unified_diff.rs` | applying a unified diff, for PATCH |

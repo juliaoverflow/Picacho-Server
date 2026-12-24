@@ -865,6 +865,9 @@ impl Db {
         if let Some(r) = sqlx::query("SELECT email FROM accounts WHERE id = $1").bind(id).fetch_optional(&mut *tx.tx).await? {
             crate::delegation::forget_mailbox(&mut tx, &r.get::<String, _>(0)).await?;
         }
+        if let Some(r) = sqlx::query("SELECT id FROM dav_principals WHERE account_id = $1").bind(id).fetch_optional(&mut *tx.tx).await? {
+            crate::dav::invites::forget_principal(&mut tx, r.get(0)).await?;
+        }
         sqlx::query("DELETE FROM accounts WHERE id = $1").bind(id).execute(&mut *tx.tx).await?;
         let dropped = Self::release_blobs(&mut tx, &blobs).await?;
         tx.commit().await?;
