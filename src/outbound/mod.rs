@@ -476,6 +476,13 @@ impl Client {
         if m.dsn.conperm && self.has("CONPERM") {
             mail.push_str(" CONPERM");
         }
+        // RFC 3865 §2.7.
+        if self.has("NO-SOLICITING") {
+            let keywords = crate::solicit::of_message(m.raw);
+            if !keywords.is_empty() {
+                mail.push_str(&format!(" SOLICIT={}", keywords.join(",")));
+            }
+        }
         // RFC 3885 5: tracking follows the message to a server that keeps it.
         let tracking = !m.dsn.mtrk.is_empty() && !m.dsn.envid.is_empty() && dsn_ok && self.has("MTRK");
         if tracking {

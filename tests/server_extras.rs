@@ -4630,3 +4630,222 @@ async fn zero_access_calendars_are_shared_with_zero_access_accounts() {
     assert_eq!(c.get(&objects).bearer_auth(&amy_tok).send().await.unwrap().status().as_u16(), 404);
     assert_eq!(c.delete(format!("{shares}/{a_amy}")).bearer_auth(&tok).send().await.unwrap().status().as_u16(), 404);
 }
+
+// ------------------------------------------------- solicitations, keywords
+
+async fn settings(s: &Srv, change: impl FnOnce(&mut picacho_server::settings::LiveSettings)) {
+    let mut st = (*s.state.settings()).clone();
+    change(&mut st);
+    st.validate().unwrap();
+    s.state.save_settings(st).await.unwrap();
+}
+
+/// The flags of each message in a folder, sorted, and the messages.
+async fn filed(s: &Srv, email: &str, folder: &str) -> Vec<(Vec<String>, String)> {
+    let id = s.state.db.account_by_email(email).await.unwrap().unwrap().id;
+    let Some(mb) = s.state.db.mailbox(id, folder).await.unwrap() else { return vec![] };
+    let mut out = vec![];
+    for m in s.state.db.messages_by_uids(mb.id, 1, i64::MAX).await.unwrap() {
+        let mut flags: Vec<String> = m.flags.split_whitespace().map(String::from).collect();
+        flags.sort();
+        let raw = if m.blob.starts_with("z/") { vec![] } else { s.state.blobs.get(&m.blob).await.unwrap().to_vec() };
+        out.push((flags, String::from_utf8(raw).unwrap()));
+    }
+    out
+}
+
+/// Sends a message; the reply that ended it.
+async fn send(m: &mut Smtp, from: &str, to: &str, msg: &str) -> String {
+    for c in [format!("MAIL FROM:<{from}>"), format!("RCPT TO:<{to}>")] {
+        let r = m.cmd(&c).await;
+        if !r.starts_with("250") {
+            m.cmd("RSET").await;
+            return r;
+        }
+    }
+    m.data(msg).await
+}
+
+#[tokio::test]
+async fn solicitations_are_refused_by_class() {
+    let s = server().await;
+    let mut m = Smtp::connect(s.smtp).await;
+    // Offered without classes: none is refused by default (RFC 3865 §2.8).
+    assert!(m.cmd("EHLO far.test").await.contains("250-NO-SOLICITING\r\n"));
+    let r = m.cmd("MAIL FROM:<x@far.test> SOLICIT=net.example:ADV,org.example:ADV:ADLT").await;
+    assert!(r.starts_with("250"), "{r}");
+    assert!(m.cmd("RCPT TO:<bob@example.test>").await.starts_with("250"));
+    assert!(m.data("From: x@far.test\r\nSubject: sale\r\n\r\nbuy").await.starts_with("250"));
+    let got = filed(&s, "bob@example.test", "INBOX").await.remove(0).1;
+    let received = "(Picacho Server) with ESMTP\r\n\t(SOLICIT=net.example:ADV,org.example:ADV:ADLT)\r\n\tid ";
+    assert!(got.contains(received), "{got}");
+    // §2.7: where the client doesn't say, the message does.
+    assert!(send(&mut m, "x@far.test", "bob@example.test", "Solicitation: net.example:ADV\r\nFrom: x@far.test\r\n\r\nbuy").await.starts_with("250"));
+    assert!(filed(&s, "bob@example.test", "INBOX").await[1].1.contains("(SOLICIT=net.example:ADV)"));
+
+    settings(&s, |st| st.security.no_soliciting = vec!["net.example:ADV".into(), "com.example:X".into()]).await;
+    let mut m = Smtp::connect(s.smtp).await;
+    assert!(m.cmd("EHLO far.test").await.contains("250-NO-SOLICITING net.example:ADV,com.example:X\r\n"));
+    let long = "a".repeat(1000);
+    for bad in ["SOLICIT=", "SOLICIT", "SOLICIT=9a", "SOLICIT=a,,b", "SOLICIT=a SOLICIT=b", &format!("SOLICIT={long}a")] {
+        let r = m.cmd(&format!("MAIL FROM:<x@far.test> {bad}")).await;
+        assert!(r.starts_with("501 5.5.4"), "{bad}: {r}");
+    }
+    assert!(m.cmd(&format!("MAIL FROM:<x@far.test> SIZE=100 SOLICIT={long}")).await.starts_with("250"));
+    assert!(m.cmd("RCPT TO:<bob@example.test>").await.starts_with("250"), "another class");
+    m.cmd("RSET").await;
+    assert!(m.cmd("MAIL FROM:<x@far.test> SOLICIT=org.example:Y,NET.example:adv").await.starts_with("250"));
+    let r = m.cmd("RCPT TO:<bob@example.test>").await;
+    assert!(r.starts_with("550 5.7.1 ") && r.ends_with(" SOLICIT=NET.example:adv\r\n"), "{r}");
+    // The next message is another one.
+    m.cmd("RSET").await;
+    assert!(send(&mut m, "x@far.test", "bob@example.test", "From: x@far.test\r\n\r\nSolicitation: net.example:ADV").await.starts_with("250"));
+    let r = send(&mut m, "x@far.test", "bob@example.test", "From: x@far.test\r\nSolicitation: org.example:Y,\r\n net.example:ADV\r\n\r\nbuy").await;
+    assert!(r.starts_with("550 5.7.1 ") && r.ends_with(" SOLICIT=net.example:ADV\r\n"), "{r}");
+
+    // Not for people who sign in, here or on the submission port.
+    let mail = "From: bob@example.test\r\nSolicitation: net.example:ADV\r\nSubject: ours\r\n\r\nhi";
+    for port in [s.smtp, s.submission] {
+        let mut m = Smtp::connect(port).await;
+        m.cmd("EHLO c").await;
+        m.login("bob@example.test").await;
+        assert!(m.cmd("MAIL FROM:<bob@example.test> SOLICIT=net.example:ADV").await.starts_with("250"));
+        assert!(m.cmd("RCPT TO:<amy@example.test>").await.starts_with("250"));
+        assert!(m.data(mail).await.starts_with("250"));
+    }
+    let mut m = Smtp::connect(s.submission).await;
+    assert!(m.cmd("EHLO c").await.contains("250-NO-SOLICITING\r\n"));
+    // Mail Cloudflare hands over is refused too.
+    let r = picacho_server::cloudflare::ingest(&s.state, "x@far.test", "bob@example.test", mail.as_bytes()).await.unwrap();
+    assert!(matches!(r, picacho_server::cloudflare::Ingested::Rejected(why) if why.contains("SOLICIT=net.example:ADV")));
+}
+
+#[tokio::test]
+async fn solicitation_classes_and_trusted_senders_are_validated() {
+    let s = server().await;
+    let mut st = (*s.state.settings()).clone();
+    // Settings stored before these existed still load.
+    let mut old = serde_json::to_value(&st).unwrap();
+    for k in ["no_soliciting", "trusted_senders"] {
+        assert!(old["security"].as_object_mut().unwrap().remove(k).is_some());
+    }
+    assert_eq!(serde_json::from_value::<picacho_server::settings::LiveSettings>(old).unwrap(), st);
+    for bad in [vec!["9x"], vec!["a b"], vec![""], vec!["a,b"], vec!["a:b\r\n250 X"], vec![&"a".repeat(600), &"b".repeat(600)]] {
+        st.security.no_soliciting = bad.iter().map(|k| k.to_string()).collect();
+        assert!(st.validate().is_err(), "{bad:?}");
+    }
+    st.security.no_soliciting = vec!["com.example:ADV".into()];
+    st.validate().unwrap();
+    st.security.trusted_senders = vec!["nobody".into()];
+    assert!(st.validate().is_err());
+}
+
+const PLAIN: &str = "$hasnoattachment";
+
+#[tokio::test]
+async fn only_checked_senders_here_are_trusted() {
+    let s = server().await;
+    let id = s.state.db.account_by_email("amy@example.test").await.unwrap().unwrap().id;
+    s.state.db.create_alias("team@example.test", "amy@example.test").await.unwrap();
+    let mail = |from: &str, extra: &str| format!("{extra}From: Team <{from}>\r\nTo: bob@example.test\r\nSubject: hello\r\nMessage-ID: <t1@example.test>\r\n\r\nhi");
+    let mut sub = Smtp::connect(s.submission).await;
+    sub.cmd("EHLO c").await;
+    sub.login("amy@example.test").await;
+    let last = || async { filed(&s, "bob@example.test", "INBOX").await.pop().unwrap().0 };
+    assert!(send(&mut sub, "amy@example.test", "bob@example.test", &mail("team@example.test", "")).await.starts_with("250"));
+    assert_eq!(last().await, [PLAIN], "nobody is, by default");
+    settings(&s, |st| st.security.trusted_senders = vec!["Team@example.test".into()]).await;
+    assert!(send(&mut sub, "amy@example.test", "bob@example.test", &mail("team@example.test", "")).await.starts_with("250"));
+    assert_eq!(last().await, [PLAIN, "$istrusted"]);
+    assert!(send(&mut sub, "amy@example.test", "bob@example.test", &mail("amy@example.test", "")).await.starts_with("250"));
+    assert_eq!(last().await, [PLAIN], "another address of theirs");
+    // From elsewhere, whatever it says of itself.
+    let mut m = Smtp::connect(s.smtp).await;
+    m.cmd("EHLO c").await;
+    let forged = mail("team@example.test", "Authentication-Results: mx.example.test; dkim=pass; dmarc=pass\r\nX-Keywords: $istrusted\r\nKeywords: $istrusted\r\n");
+    assert!(send(&mut m, "team@example.test", "bob@example.test", &forged).await.starts_with("250"));
+    assert_eq!(last().await, [PLAIN]);
+    // Bob holds a real one and may resend it, but not as trusted.
+    let mut bob = Smtp::connect(s.submission).await;
+    bob.cmd("EHLO c").await;
+    bob.login("bob@example.test").await;
+    assert!(send(&mut bob, "bob@example.test", "bob@example.test", &mail("team@example.test", "Resent-From: bob@example.test\r\n")).await.starts_with("250"));
+    assert_eq!(last().await, [PLAIN]);
+    assert!(send(&mut bob, "bob@example.test", "bob@example.test", &mail("team@example.test", "")).await.starts_with("550"));
+    // Without the ownership check, nobody else becomes trusted.
+    settings(&s, |st| st.security.enforce_sender_ownership = false).await;
+    assert!(send(&mut bob, "bob@example.test", "bob@example.test", &mail("team@example.test", "")).await.starts_with("250"));
+    assert_eq!(last().await, [PLAIN]);
+    let two = mail("team@example.test", "From: bob@example.test\r\n");
+    assert!(send(&mut sub, "amy@example.test", "bob@example.test", &two).await.starts_with("250"));
+    assert_eq!(last().await, [PLAIN]);
+    // Bob's script files it as junk: no longer.
+    let bob_id = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id;
+    s.state.db.sieve_put(bob_id, "main", "require \"fileinto\"; fileinto \"Junk\";").await.unwrap();
+    s.state.db.sieve_activate(bob_id, Some("main")).await.unwrap();
+    assert!(send(&mut sub, "amy@example.test", "bob@example.test", &mail("team@example.test", "")).await.starts_with("250"));
+    assert_eq!(filed(&s, "bob@example.test", "Junk").await.pop().unwrap().0, [PLAIN]);
+    // This server's own report is; Amy's vacation reply isn't, but her copy
+    // of it says what it is.
+    assert!(sub.cmd("MAIL FROM:<amy@example.test>").await.starts_with("250"));
+    assert!(sub.cmd("RCPT TO:<bob@example.test> NOTIFY=SUCCESS").await.starts_with("250"));
+    assert!(sub.data(&mail("amy@example.test", "")).await.starts_with("250"));
+    let report = filed(&s, "amy@example.test", "INBOX").await.pop().unwrap();
+    assert!(report.1.contains("multipart/report"), "{}", report.1);
+    assert!(report.0.contains(&"$istrusted".to_string()) && report.0.len() == 2, "{:?}", report.0);
+    s.state.db.sieve_activate(bob_id, None).await.unwrap();
+    s.state.db.sieve_put(id, "main", "require [\"vacation\", \"fcc\", \"mailbox\", \"imap4flags\"]; vacation :from \"team@example.test\" :fcc \"Sent\" :create :flags [\"\\\\Seen\", \"$istrusted\"] \"Away\";").await.unwrap();
+    s.state.db.sieve_activate(id, Some("main")).await.unwrap();
+    assert!(send(&mut bob, "bob@example.test", "amy@example.test", "From: bob@example.test\r\nTo: amy@example.test\r\nSubject: there?\r\n\r\nhi").await.starts_with("250"));
+    let reply = filed(&s, "bob@example.test", "INBOX").await.pop().unwrap();
+    assert!(reply.1.contains("Away") && reply.0 == [PLAIN], "{:?}", reply.0);
+    assert_eq!(filed(&s, "amy@example.test", "Sent").await.pop().unwrap().0, ["$autosent", PLAIN, "\\Seen"]);
+}
+
+#[tokio::test]
+async fn keywords_say_how_mail_came_and_what_it_holds() {
+    let _za = ZA_SERIAL.lock().await;
+    let s = server().await;
+    let (bob, _) = Jmap::new(&s, "bob@example.test").await;
+    let r = bob.one("MaskedEmail/set", json!({"create": {"m": {"state": "enabled", "forDomain": "shop.example", "emailPrefix": "shop"}}})).await;
+    let masked = r["created"]["m"]["email"].as_str().unwrap().to_string();
+    let with = "From: x@far.test\r\nSubject: with\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nhi\r\n--b\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\r\nx\r\n--b--";
+    let mut m = Smtp::connect(s.smtp).await;
+    m.cmd("EHLO c").await;
+    for to in ["bob@example.test", &masked, &masked.replace('@', "+tag@")] {
+        assert!(send(&mut m, "x@far.test", to, with).await.starts_with("250"), "{to}");
+    }
+    assert!(send(&mut m, "x@far.test", "bob@example.test", "From: x@far.test\r\nSubject: without\r\n\r\nhi").await.starts_with("250"));
+    // Through Cloudflare as over SMTP.
+    picacho_server::cloudflare::ingest(&s.state, "x@far.test", &masked, with.as_bytes()).await.unwrap();
+    let flags: Vec<_> = filed(&s, "bob@example.test", "INBOX").await.into_iter().map(|f| f.0).collect();
+    let through = ["$hasattachment", "$maskedemail"];
+    assert_eq!(flags, [&["$hasattachment"][..], &through, &through, &[PLAIN], &through]);
+    // JMAP says the same of each (RFC 9979 §4.1).
+    let q = bob.one("Email/query", json!({})).await;
+    let g = bob.one("Email/get", json!({"ids": q["ids"], "properties": ["hasAttachment", "keywords"]})).await;
+    for e in g["list"].as_array().unwrap() {
+        assert_eq!(e["hasAttachment"] == true, e["keywords"]["$hasattachment"] == true, "{e}");
+        assert_eq!(e["hasAttachment"] == false, e["keywords"][PLAIN] == true, "{e}");
+    }
+    // What people file themselves gets none; what's imported says so.
+    let mut c = Imap::login(s.imap, "bob@example.test").await;
+    c.cmd("CREATE Mine").await;
+    assert!(tagged_ok(&c.append("Mine", &msg("own", "x")).await));
+    let id = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id;
+    let mbox = format!("From x@far.test Thu Jan  1 00:00:00 2026\n{}\n", msg("old", "x").replace("\r\n", "\n"));
+    picacho_server::ops::import_account(&s.state, id, mbox.into_bytes(), "Old").await.unwrap();
+    assert!(filed(&s, "bob@example.test", "Mine").await[0].0.is_empty());
+    assert_eq!(filed(&s, "bob@example.test", "Old").await[0].0, ["$imported", "\\Seen"]);
+    c.cmd("SELECT INBOX").await;
+    assert!(c.cmd("SEARCH KEYWORD $MaskedEmail").await.contains("* SEARCH 2 3 5\r\n"));
+
+    // Zero-access: nothing in the clear about what's sealed, not even by a
+    // script.
+    zero_access_bob(&s).await;
+    s.state.db.sieve_put(id, "main", "require \"imap4flags\"; addflag [\"$hasattachment\", \"Mine\"];").await.unwrap();
+    s.state.db.sieve_activate(id, Some("main")).await.unwrap();
+    assert!(send(&mut m, "x@far.test", &masked, with).await.starts_with("250"));
+    let last = filed(&s, "bob@example.test", "INBOX").await.pop().unwrap();
+    assert_eq!((last.0, last.1.len()), (vec!["Mine".to_string()], 0));
+}

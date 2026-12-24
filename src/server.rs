@@ -51,18 +51,20 @@ pub async fn store_message(
     flags: &str,
     internal_date: Option<i64>,
 ) -> Result<i64, StoreError> {
-    store_message_snoozed(state, account_id, mb, raw, flags, internal_date, None).await
+    store_message_as(state, account_id, mb, raw, &Filing { flags, internal_date, ..Default::default() }).await
 }
 
-pub async fn store_message_snoozed(
-    state: &State,
-    account_id: i64,
-    mb: &Mailbox,
-    raw: &[u8],
-    flags: &str,
-    internal_date: Option<i64>,
-    snooze: Option<&crate::snooze::Snooze>,
-) -> Result<i64, StoreError> {
+/// How a message is stored.
+#[derive(Default)]
+pub struct Filing<'a> {
+    pub flags: &'a str,
+    pub internal_date: Option<i64>,
+    pub snooze: Option<&'a crate::snooze::Snooze>,
+    /// Keywords of the server's; without them, `flags` is stored as it is.
+    pub marks: Option<&'a crate::keywords::Marks>,
+}
+
+pub async fn store_message_as(state: &State, account_id: i64, mb: &Mailbox, raw: &[u8], filing: &Filing<'_>) -> Result<i64, StoreError> {
     let size = raw.len() as i64;
     let account = state.db.get_account(account_id).await?;
     if let Some(a) = &account {
@@ -106,12 +108,19 @@ pub async fn store_message_snoozed(
         }
         None => state.blobs.put_message(raw).await?,
     };
+    let marked = filing.marks.map(|m| {
+        // What JMAP's hasAttachment is read from (RFC 9979 §4).
+        let has = sealed.is_none().then(|| serde_json::from_str::<crate::mime::Meta>(&summary.meta).unwrap_or_default().has_attachment);
+        m.on(filing.flags, has)
+    });
+    let flags = marked.as_deref().unwrap_or(filing.flags);
+    let internal_date = filing.internal_date.unwrap_or_else(crate::util::now);
     let message = match &sealed {
         // Only the sealed index and hashed Message-IDs (for threading) are stored.
         Some(s) => NewMessage {
             blob: &key,
             size,
-            internal_date: internal_date.unwrap_or_else(crate::util::now),
+            internal_date,
             flags,
             envelope: &s.row,
             bodystructure: "",
@@ -126,7 +135,7 @@ pub async fn store_message_snoozed(
         None => NewMessage {
             blob: &key,
             size,
-            internal_date: internal_date.unwrap_or_else(crate::util::now),
+            internal_date,
             flags,
             envelope: &summary.envelope,
             bodystructure: &summary.bodystructure,
@@ -139,7 +148,7 @@ pub async fn store_message_snoozed(
             thread_id: 0,
         },
     };
-    let inserted = state.db.insert_message_snoozed(mb.id, &message, snooze).await;
+    let inserted = state.db.insert_message_snoozed(mb.id, &message, filing.snooze).await;
     let (uid, _, _) = match inserted {
         Ok(v) => v,
         Err(e) => {

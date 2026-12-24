@@ -1,27 +1,51 @@
-//! Changes a script makes to a message's header (`editheader`, RFC 5293).
-//! Fields that aren't touched keep their bytes, so signatures over them
-//! still hold.
+//! Changes a script makes to a message: to its header (`editheader`, RFC
+//! 5293), whose untouched fields keep their bytes, so signatures over them
+//! still hold, or to all of it (compose.rs).
 use super::interp::is_field_name;
+use std::borrow::Cow;
+use std::sync::Arc;
 
 /// A script may loop over parts: without a limit, it could grow the header
 /// for as long as it's let run.
 const MAX_CHANGES: usize = 64;
 /// The longest value `addheader` takes (RFC 5293 §4: at least 998).
-const MAX_VALUE: usize = 8 * 1024;
+pub(super) const MAX_VALUE: usize = 8 * 1024;
 /// A line folded before this many characters (RFC 5322 §2.1.1).
 const LINE: usize = 76;
 
 /// Fields a script can't delete: RFC 5293 §6 names the first two, and
 /// Delivered-To is how a forwarding loop is noticed (RFC 9228).
 const KEPT: [&str; 3] = ["received", "auto-submitted", "delivered-to"];
+/// What `replace` keeps the old fields as, which a script can't touch (RFC
+/// 5703 §5).
+const ORIGINALS: [&str; 2] = ["original-subject", "original-from"];
+
+/// A message as a script changed it: another header on the message that
+/// came, or a new message, whose header may have been changed again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Edit {
+    pub(crate) message: Option<Arc<Vec<u8>>>,
+    pub(crate) header: Option<Arc<Vec<u8>>>,
+    /// How often its body was changed. With only the header changed it's
+    /// still the same message (RFC 5293 §7).
+    pub version: usize,
+}
+
+impl Edit {
+    /// The message, where `raw` is the one that came.
+    pub fn apply<'a>(&'a self, raw: &'a [u8]) -> Cow<'a, [u8]> {
+        let message = self.message.as_ref().map_or(raw, |m| m.as_slice());
+        self.header.as_ref().map_or(Cow::Borrowed(message), |h| Cow::Owned(with_header(message, h)))
+    }
+}
 
 pub struct Header {
     fields: Vec<(String, Vec<u8>)>,
-    changes: usize,
+    pub(super) changes: usize,
 }
 
 /// Where the header's lines end: before the empty line.
-fn end_of(raw: &[u8]) -> usize {
+pub(super) fn end_of(raw: &[u8]) -> usize {
     if raw.starts_with(b"\r\n") {
         return 0;
     }
@@ -63,6 +87,9 @@ impl Header {
         if value.len() > MAX_VALUE {
             return Err(format!("addheader: the value is longer than {MAX_VALUE} bytes"));
         }
+        if ORIGINALS.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+            return Ok(());
+        }
         let field = (name.to_ascii_lowercase(), format!("{name}: {}\r\n", folded(value, name.len() + 2)).into_bytes());
         if last { self.fields.push(field) } else { self.fields.insert(0, field) }
         Ok(())
@@ -76,7 +103,7 @@ impl Header {
             return Err(format!("deleteheader: \"{name}\" isn't a header field name"));
         }
         let name = name.to_ascii_lowercase();
-        if KEPT.contains(&name.as_str()) {
+        if KEPT.contains(&name.as_str()) || ORIGINALS.contains(&name.as_str()) {
             return Ok(());
         }
         let mut at: Vec<usize> = (0..self.fields.len()).filter(|i| self.fields[*i].0 == name).collect();
@@ -97,7 +124,7 @@ impl Header {
 
 /// `value` as a header field's: on one line or folded, and encoded (RFC
 /// 2047) where it isn't ASCII. `used` is what its first line already has.
-fn folded(value: &str, used: usize) -> String {
+pub(super) fn folded(value: &str, used: usize) -> String {
     use base64::Engine;
     let value: String = value.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let words: Vec<String> = if value.is_ascii() {

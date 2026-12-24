@@ -115,7 +115,7 @@ pub async fn send(state: &State, account: i64, sender: &str, hdrs: &[(String, St
         for t in targets {
             match t {
                 // Server-made mail skips filters, as vacation replies do.
-                Target::Local(a) => crate::smtp::store_in(state, a, "INBOX", &signed, "").await?,
+                Target::Local(a) => crate::smtp::store_in(state, a, "INBOX", &signed, "", &crate::keywords::Marks::system()).await?,
                 Target::Remote(r) => drop(crate::queue::enqueue(state, from, &[r], &signed, "").await?),
                 Target::Transport(r, tr) => drop(crate::queue::enqueue(state, from, &[r], &signed, &format!("transport:{tr}")).await?),
                 Target::Peer(r, p) => crate::relay::hold_for_peer(state, &p, from, &[r], &signed).await?,

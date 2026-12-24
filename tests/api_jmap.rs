@@ -214,7 +214,7 @@ async fn jmap_compose_send_and_receive() {
     assert_eq!(e["to"][0]["name"], "Alice Ünïcode", "{r}");
     let part = e["textBody"][0]["partId"].as_str().unwrap();
     assert!(e["bodyValues"][part]["value"].as_str().unwrap().contains("new place = near"), "{r}");
-    assert!(e["keywords"].as_object().unwrap().is_empty());
+    assert_eq!(e["keywords"], json!({"$hasnoattachment": true}));
     let id = e["id"].as_str().unwrap().to_string();
     let r = jmap(&c, &s.base, "alice@example.test", json!([
         ["Email/set", {"accountId": alice, "update": {id.clone(): {"keywords/$seen": true}}}, "u"],

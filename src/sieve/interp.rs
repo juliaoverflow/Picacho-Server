@@ -1,12 +1,15 @@
 //! Sieve interpreter: runs a parsed script against one message and returns
 //! the actions to take. Pure (no I/O): everything the script may look at is
 //! in `Env`.
-use super::edit::Header;
+mod body;
+
+use super::edit::{Edit, Header};
 use super::parse::{Arg, Command, Known, Script, Test};
 use super::stored::{Seen, DEFAULT_SECONDS, MAX_SECONDS};
 use jiff::tz::{Offset, TimeZone};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use body::{mime_parts, Loop, MimePart};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -124,7 +127,14 @@ pub struct Env<'a> {
     /// Whether an id was seen before; `None` where no mail is delivered
     /// (RFC 7352 §3.4).
     pub seen: Option<SeenReader<'a>>,
+    /// The address of the account whose script it is.
+    pub owner: String,
+    /// Converts a body part; where there's none, `convert` fails.
+    pub convert: Option<Converter<'a>>,
 }
+
+/// Makes one part of a message into what's asked for; `None` if it can't.
+pub type Converter<'a> = &'a dyn Fn(&[u8], &crate::mime::Part, &crate::imap::transcode::Target) -> Option<crate::imap::transcode::Converted>;
 
 /// Reads an annotation of a folder, or of the server.
 pub type AnnotationReader<'a> = &'a dyn Fn(Option<&str>, &str) -> Result<Option<String>, String>;
@@ -132,15 +142,12 @@ pub type AnnotationReader<'a> = &'a dyn Fn(Option<&str>, &str) -> Result<Option<
 /// Whether an id was seen before, by its key (`stored::key`).
 pub type SeenReader<'a> = &'a dyn Fn(&str) -> Result<bool, String>;
 
-/// A message's header as a script changed it.
-pub type EditedHeader = Arc<Vec<u8>>;
-
 pub struct Outcome {
     pub actions: Vec<Action>,
-    /// For each action, the header as the script had changed it by then.
-    pub edited: Vec<Option<EditedHeader>>,
+    /// For each action, the message as the script had changed it by then.
+    pub edited: Vec<Option<Edit>>,
     /// The same for the implicit keep.
-    pub kept: Option<EditedHeader>,
+    pub kept: Option<Edit>,
     /// Ids `duplicate` tests looked at, to note once the mail is delivered.
     pub seen: Vec<Seen>,
     /// Implicit keep still applies.
@@ -154,15 +161,32 @@ struct Run<'a, 'e> {
     env: &'e Env<'a>,
     requires: BTreeSet<String>,
     vars: HashMap<String, String>,
+    /// The bytes in `vars`.
+    stored: usize,
     matches: Vec<String>,
     flags: BTreeSet<String>,
     actions: Vec<Action>,
-    edited: Vec<Option<EditedHeader>>,
+    edited: Vec<Option<Edit>>,
     /// The header fields as the script has changed them.
     headers: Vec<(String, String)>,
+    /// The message, once the script changed its body.
+    message: Option<Arc<Vec<u8>>>,
+    /// Its header as changed since then.
     header: Option<Header>,
+    header_changes: usize,
     /// `header` as last given to an action, until it changes again.
-    snapshot: Option<EditedHeader>,
+    snapshot: Option<Arc<Vec<u8>>>,
+    /// The body's text, read again after a change.
+    text: Option<String>,
+    /// The message before the first `enclose`.
+    unenclosed: Option<Option<Edit>>,
+    /// Body changes, and what they cost (`body::MAX_WORK`, `MAX_HELD`).
+    changes: usize,
+    work: usize,
+    held: usize,
+    conversions: usize,
+    converting: std::time::Duration,
+    extracted: usize,
     seen: Vec<Seen>,
     cancel_keep: bool,
     stopped: bool,
@@ -172,47 +196,14 @@ struct Run<'a, 'e> {
     returned: bool,
     calendar_done: bool,
     /// The message's MIME parts in depth-first order, the message itself
-    /// first (RFC 5703; filled when the script requires mime/foreverypart).
+    /// first (RFC 5703; filled for the extensions in `NEED_PARTS`).
     parts: Vec<MimePart>,
     /// The part the innermost foreverypart is on.
     cur: Option<usize>,
-    /// Names of the enclosing foreverypart loops, innermost last.
-    loops: Vec<Option<String>>,
+    /// The enclosing foreverypart loops, innermost last.
+    loops: Vec<Loop>,
     /// A `break` on its way out: the loop name it names, if any.
     breaking: Option<Option<String>>,
-}
-
-/// One MIME part for RFC 5703 tests.
-struct MimePart {
-    /// (lower-case name, decoded unfolded value) in order.
-    headers: Vec<(String, String)>,
-    ctype: String,
-    csub: String,
-    /// One past the last part nested in this one.
-    end: usize,
-}
-
-fn mime_parts(raw: &[u8]) -> Vec<MimePart> {
-    fn walk(raw: &[u8], p: &crate::mime::Part, out: &mut Vec<MimePart>) {
-        let i = out.len();
-        let headers = p
-            .fields
-            .iter()
-            .map(|f| (f.name.to_ascii_lowercase(), crate::mime::decode_rfc2047(&crate::mime::unfold(&raw[f.value_start..f.end])).trim().to_string()))
-            .collect();
-        let (ctype, csub) = if p.explicit_type { (p.ctype.to_ascii_lowercase(), p.csub.to_ascii_lowercase()) } else { ("text".into(), "plain".into()) };
-        out.push(MimePart { headers, ctype, csub, end: 0 });
-        for c in &p.children {
-            walk(raw, c, out);
-        }
-        if let Some(m) = &p.message {
-            walk(raw, m, out);
-        }
-        out[i].end = out.len();
-    }
-    let mut out = vec![];
-    walk(raw, &crate::mime::parse(raw), &mut out);
-    out
 }
 
 /// Parameters of a structured header value (`type/sub; a=b; c="d"`).
@@ -232,19 +223,37 @@ const MAX_STEPS: usize = 100_000;
 const MAX_ACTIONS: usize = 64;
 /// Addresses `redirect :list` sends to.
 const MAX_LIST_REDIRECTS: usize = 8;
+/// The longest variable, all of them, and the longest string with variables
+/// in it, in bytes.
+const MAX_VARIABLE: usize = 64 * 1024;
+const MAX_STORED: usize = 8 << 20;
+const MAX_EXPANDED: usize = 1 << 20;
+/// Extensions that look at the message's MIME parts.
+const NEED_PARTS: [&str; 6] = ["mime", "foreverypart", "extracttext", "replace", "enclose", "convert"];
 
 pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
     let mut r = Run {
         env,
         requires: script.requires.iter().cloned().collect(),
         vars: HashMap::new(),
+        stored: 0,
         matches: vec![],
         flags: env.initial_flags.iter().cloned().collect(),
         actions: vec![],
         edited: vec![],
         headers: env.headers.clone(),
+        message: None,
         header: None,
+        header_changes: 0,
         snapshot: None,
+        text: None,
+        unenclosed: None,
+        changes: 0,
+        work: 0,
+        held: 0,
+        conversions: 0,
+        converting: Default::default(),
+        extracted: 0,
         seen: vec![],
         cancel_keep: false,
         stopped: false,
@@ -253,7 +262,7 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         depth: 0,
         returned: false,
         calendar_done: false,
-        parts: if script.uses("mime") || script.uses("foreverypart") { mime_parts(env.raw) } else { vec![] },
+        parts: if NEED_PARTS.iter().any(|e| script.uses(e)) || env.scripts.values().any(|s| NEED_PARTS.iter().any(|e| s.uses(e))) { mime_parts(env.raw) } else { vec![] },
         cur: None,
         loops: vec![],
         breaking: None,
@@ -264,14 +273,15 @@ pub fn run(script: &Script, env: &Env<'_>) -> Outcome {
         // RFC 5228 2.10.6: on a runtime error, fall back to implicit keep.
         (r.actions, r.edited) = r.actions.into_iter().zip(r.edited).filter(|(a, _)| !matches!(a, Action::Discard)).unzip();
         r.cancel_keep = false;
-        // RFC 5293 §7: that keep has the original header; RFC 7352 §3: and
-        // the message isn't noted as seen.
+        // RFC 5293 §7: that keep has the original message; RFC 7352 §3: and
+        // it isn't noted as seen.
+        r.message = None;
         r.header = None;
         r.snapshot = None;
         r.seen.clear();
     }
     let flags: Vec<String> = r.flags.iter().cloned().collect();
-    let kept = r.edited_header();
+    let kept = r.edit_now();
     Outcome { actions: r.actions, edited: r.edited, kept, seen: r.seen, keep: !r.cancel_keep, flags, errors }
 }
 
@@ -353,6 +363,37 @@ pub(super) fn opts(args: &[Arg], with_value: &[&str]) -> Opts {
         i += 1;
     }
     o
+}
+
+/// `v` with the modifiers of `set` and `extracttext`, in their order of
+/// precedence (RFC 5229 §4.1).
+fn modified(o: &Opts, mut v: String) -> String {
+    let has = |m: &str| o.tags.iter().any(|t| t == m);
+    if has("lower") {
+        v = v.to_lowercase();
+    }
+    if has("upper") {
+        v = v.to_uppercase();
+    }
+    if has("lowerfirst") {
+        let mut ch = v.chars();
+        v = ch.next().map(|f| f.to_lowercase().collect::<String>() + ch.as_str()).unwrap_or_default();
+    }
+    if has("upperfirst") {
+        let mut ch = v.chars();
+        v = ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default();
+    }
+    if has("quotewildcard") {
+        v = v.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?");
+    }
+    if has("encodeurl") {
+        // RFC 5435 §6: all but unreserved characters.
+        v = v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    }
+    if has("length") {
+        v = v.chars().count().to_string();
+    }
+    v
 }
 
 fn numeric(s: &str) -> Option<u64> {
@@ -601,7 +642,7 @@ impl Run<'_, '_> {
         let mut out = String::with_capacity(s.len());
         let b: Vec<char> = s.chars().collect();
         let mut i = 0;
-        while i < b.len() {
+        while i < b.len() && out.len() < MAX_EXPANDED {
             if b[i] == '$' && b.get(i + 1) == Some(&'{') {
                 if let Some(end) = b[i + 2..].iter().position(|c| *c == '}') {
                     let inner: String = b[i + 2..i + 2 + end].iter().collect();
@@ -659,7 +700,8 @@ impl Run<'_, '_> {
             return self.header_values(names);
         }
         let at = self.cur.unwrap_or(0);
-        let range = if has("anychild") { at..self.parts[at].end } else { at..at + 1 };
+        let Some(part) = self.parts.get(at) else { return vec![] };
+        let range = if has("anychild") { at..part.end } else { at..at + 1 };
         let names: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
         let params: Option<Vec<String>> = o.tag_values.get("param").map(|a| self.strs(Some(a)).iter().map(|s| s.to_ascii_lowercase()).collect());
         let mut out = vec![];
@@ -738,9 +780,9 @@ impl Run<'_, '_> {
                     _ => return Err("size needs a number".into()),
                 };
                 if o.tags.iter().any(|x| x == "over") {
-                    self.env.size > n
+                    self.size() > n
                 } else {
-                    self.env.size < n
+                    self.size() < n
                 }
             }
             "header" => {
@@ -779,11 +821,9 @@ impl Run<'_, '_> {
                 let o = opts(&t.args, &["content"]);
                 let keys = self.strs(o.positional.first());
                 let text = if o.tags.iter().any(|x| x == "raw") {
-                    let raw = self.env.raw;
-                    let start = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(raw.len());
-                    String::from_utf8_lossy(&raw[start..]).to_string()
+                    self.raw_body()
                 } else {
-                    self.env.body_text.to_string()
+                    self.body_text().into_owned()
                 };
                 let mut o2 = o;
                 if o2.mtype == MatchType::Is {
@@ -896,6 +936,7 @@ impl Run<'_, '_> {
                 }
                 all
             }
+            "convert" => self.convert(&t.args),
             "duplicate" => self.duplicate(&opts(&t.args, DUPLICATE_TAGS))?,
             "metadata" | "servermetadata" => {
                 let o = opts(&t.args, &[]);
@@ -968,8 +1009,15 @@ impl Run<'_, '_> {
     /// Changes the header, and what tests read of it from here on (RFC 5293
     /// §7).
     fn edit(&mut self, change: impl FnOnce(&mut Header) -> Result<(), String>) -> Result<(), String> {
-        let raw = self.env.raw;
-        change(self.header.get_or_insert_with(|| Header::of(raw)))?;
+        if self.header.is_none() {
+            let raw = self.message.as_ref().map_or(self.env.raw, |m| m.as_slice());
+            let mut header = Header::of(raw);
+            header.changes = self.header_changes;
+            self.header = Some(header);
+        }
+        if let Some(h) = &mut self.header {
+            change(h)?;
+        }
         self.snapshot = None;
         let mut bytes = self.header.as_ref().map(Header::bytes).unwrap_or_default();
         bytes.extend_from_slice(b"\r\n");
@@ -980,9 +1028,22 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    fn edited_header(&mut self) -> Option<EditedHeader> {
-        let header = self.header.as_ref()?;
-        Some(self.snapshot.get_or_insert_with(|| Arc::new(header.bytes())).clone())
+    /// The message as it stands, if the script changed it.
+    fn edit_now(&mut self) -> Option<Edit> {
+        let header = match &self.header {
+            Some(h) => Some(self.snapshot.get_or_insert_with(|| Arc::new(h.bytes())).clone()),
+            None => None,
+        };
+        (header.is_some() || self.message.is_some()).then(|| Edit { message: self.message.clone(), header, version: self.changes })
+    }
+
+    /// Sets a variable, cut to what there's room for (RFC 5229 §6).
+    fn store(&mut self, name: &str, value: String) {
+        let name = name.to_ascii_lowercase();
+        self.stored -= self.vars.get(&name).map_or(0, String::len);
+        let value = super::compose::cut(&value, MAX_VARIABLE.min(MAX_STORED - self.stored));
+        self.stored += value.len();
+        self.vars.insert(name, value.to_string());
     }
 
     /// `match_any`, or for `:list` whether a value is in one of the lists.
@@ -1028,9 +1089,15 @@ impl Run<'_, '_> {
         if self.actions.len() >= MAX_ACTIONS {
             return Err("too many actions".into());
         }
-        if !self.actions.contains(&a) {
+        // RFC 5703 §6 says so of redirect; what notify and vacation answer is
+        // the message that came, too.
+        let edited = match (&a, &self.unenclosed) {
+            (Action::Redirect(_) | Action::Notify(_) | Action::Vacation(_), Some(before)) => before.clone(),
+            _ => self.edit_now(),
+        };
+        let version = |e: &Option<Edit>| e.as_ref().map_or(0, |e| e.version);
+        if !self.actions.iter().zip(&self.edited).any(|(b, e)| *b == a && version(e) == version(&edited)) {
             self.actions.push(a);
-            let edited = self.edited_header();
             self.edited.push(edited);
         }
         Ok(())
@@ -1107,13 +1174,24 @@ impl Run<'_, '_> {
                         return Err("foreverypart nested too deeply".into());
                     }
                     let name = opts(&c.args, &["name"]).tag_values.get("name").map(|a| self.str1(Some(a)));
-                    let at = self.cur.unwrap_or(0);
-                    let (from, to) = (at + 1, self.parts.get(at).map_or(at + 1, |p| p.end));
-                    let saved = self.cur;
-                    self.loops.push(name.clone());
+                    let (next, end) = match self.cur {
+                        // A message without parts is its own only one.
+                        None if self.parts.len() == 1 => (0, 1),
+                        at => {
+                            let at = at.unwrap_or(0);
+                            (at + 1, self.parts.get(at).map_or(0, |p| p.end))
+                        }
+                    };
+                    self.loops.push(Loop { name: name.clone(), next, end, began: self.changes, outer: self.cur });
                     let mut r = Ok(());
-                    for i in from..to {
-                        self.cur = Some(i);
+                    while let Some(l) = self.loops.last_mut().filter(|l| l.next < l.end) {
+                        let (at, began) = (l.next, l.began);
+                        l.next += 1;
+                        let Some(part) = self.parts.get(at) else { break };
+                        if part.since > began {
+                            continue;
+                        }
+                        self.cur = Some(at);
                         r = self.block(c.block.as_deref().unwrap_or(&[]));
                         if r.is_err() || self.stopped || self.returned {
                             break;
@@ -1125,16 +1203,19 @@ impl Run<'_, '_> {
                             break;
                         }
                     }
-                    self.loops.pop();
-                    self.cur = saved;
+                    self.cur = self.loops.pop().and_then(|l| l.outer);
                     r?;
                 }
+                "extracttext" => self.extract_text(c),
+                "replace" => self.replace(c)?,
+                "enclose" => self.enclose(c)?,
+                "convert" => drop(self.convert(&c.args)),
                 "break" => {
                     let name = opts(&c.args, &["name"]).tag_values.get("name").map(|a| self.str1(Some(a)));
                     if self.loops.is_empty() {
                         return Err("break outside foreverypart".into());
                     }
-                    if name.is_some() && !self.loops.contains(&name) {
+                    if name.is_some() && !self.loops.iter().any(|l| l.name == name) {
                         return Err(format!("break names no enclosing loop {:?}", name.unwrap_or_default()));
                     }
                     self.breaking = Some(name);
@@ -1169,7 +1250,7 @@ impl Run<'_, '_> {
                     }
                     let o = opts(&c.args, super::snooze::TAGS_WITH_VALUE);
                     let list = |k: &str| o.tag_values.get(k).map(|a| self.strs(Some(a)));
-                    let flags = |k: &str| list(k).unwrap_or_default().iter().flat_map(|s| crate::imap::seq::split_flags(s)).collect();
+                    let flags = |k: &str| -> Vec<String> { list(k).unwrap_or_default().iter().flat_map(|s| crate::imap::seq::split_flags(s)).collect() };
                     let tzid = o.tag_values.get("tzid").map(|a| self.str1(Some(a)));
                     let s = super::snooze::Snooze {
                         until: super::snooze::next(self.env.now.as_second(), tzid.as_deref(), list("weekdays").as_deref(), &self.strs(o.positional.first()))?,
@@ -1177,8 +1258,8 @@ impl Run<'_, '_> {
                         special_use: self.special_use_arg(&o)?,
                         create: o.tags.iter().any(|t| t == "create"),
                         flags: self.flags.iter().cloned().collect(),
-                        add: flags("addflags"),
-                        remove: flags("removeflags"),
+                        add: crate::keywords::by_script(flags("addflags")),
+                        remove: crate::keywords::by_script(flags("removeflags")),
                     };
                     self.add_action(Action::Snooze(s))?;
                     self.cancel_keep = true;
@@ -1240,7 +1321,7 @@ impl Run<'_, '_> {
                     }
                     match var {
                         Some(v) => {
-                            self.vars.insert(v, set.into_iter().collect::<Vec<_>>().join(" "));
+                            self.store(&v, set.into_iter().collect::<Vec<_>>().join(" "));
                         }
                         None => self.flags = set,
                     }
@@ -1248,34 +1329,7 @@ impl Run<'_, '_> {
                 "set" => {
                     let o = opts(&c.args, &[]);
                     let name = self.str1(o.positional.first()).to_ascii_lowercase();
-                    let mut v = self.str1(o.positional.get(1));
-                    // Modifiers apply in precedence order (RFC 5229 4.1).
-                    let has = |m: &str| o.tags.iter().any(|t| t == m);
-                    if has("lower") {
-                        v = v.to_lowercase();
-                    }
-                    if has("upper") {
-                        v = v.to_uppercase();
-                    }
-                    if has("lowerfirst") {
-                        let mut ch = v.chars();
-                        v = ch.next().map(|f| f.to_lowercase().collect::<String>() + ch.as_str()).unwrap_or_default();
-                    }
-                    if has("upperfirst") {
-                        let mut ch = v.chars();
-                        v = ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default();
-                    }
-                    if has("quotewildcard") {
-                        v = v.replace('\\', "\\\\").replace('*', "\\*").replace('?', "\\?");
-                    }
-                    if has("encodeurl") {
-                        // RFC 5435 §6: all but unreserved characters.
-                        v = v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-                    }
-                    if has("length") {
-                        v = v.chars().count().to_string();
-                    }
-                    self.vars.insert(name, v);
+                    self.store(&name, modified(&o, self.str1(o.positional.get(1))));
                 }
                 "notify" => {
                     let o = opts(&c.args, &["from", "importance", "options", "message", "fcc"]);
@@ -1315,7 +1369,7 @@ impl Run<'_, '_> {
                     };
                     for (name, value) in [(sv("outcome"), outcome), (sv("reason"), reason)] {
                         if let Some(n) = name {
-                            self.vars.insert(n.to_ascii_lowercase(), value);
+                            self.store(&n, value);
                         }
                     }
                 }
@@ -1435,6 +1489,8 @@ mod tests {
             calendar: None,
             annotation: None,
             seen: Some(&|_| Ok(false)),
+            owner: "bob@example.org".into(),
+            convert: None,
         }
     }
 
@@ -1604,3 +1660,7 @@ mod date_tests {
 #[cfg(test)]
 #[path = "interp_ext_tests.rs"]
 mod ext_tests;
+
+#[cfg(test)]
+#[path = "interp_body_tests.rs"]
+mod body_tests;

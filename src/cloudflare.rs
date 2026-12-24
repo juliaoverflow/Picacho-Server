@@ -213,6 +213,10 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
         Err(RcptError::Disabled) => return Ok(Ingested::Rejected("Mailbox disabled".into())),
         Err(_) => return Ok(Ingested::Rejected("No such user here".into())),
     };
+    let refused = crate::solicit::matched(&state.settings().security.no_soliciting, &crate::solicit::of_message(&raw));
+    if !refused.is_empty() {
+        return Ok(Ingested::Rejected(crate::solicit::refusal(&refused)));
+    }
     let auth = cloudflare_results(&raw);
     let sec = state.settings().security.clone();
     // BIMI, on Cloudflare's DMARC result; then a sender's BIMI-Location and
@@ -260,7 +264,7 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
         return Ok(Ingested::Rejected(msg.clone()));
     }
     let junk = verdict.junk || (sec.quarantine_to_junk && auth.as_ref().is_some_and(|a| a.dmarc == "fail"));
-    let author = auth.as_ref().filter(|a| a.dmarc == "pass").and_then(|_| crate::dav::imip::author_of(&raw));
+    let arrival = crate::keywords::Arrival { author: auth.as_ref().filter(|a| a.dmarc == "pass").and_then(|_| crate::dav::imip::author_of(&raw)), ..Default::default() };
     let host = state.hostname();
     let id = uuid::Uuid::new_v4().simple().to_string();
     let mut message = format!("Return-Path: <{sender}>\r\n").into_bytes();
@@ -270,8 +274,8 @@ pub async fn ingest(state: &State, sender: &str, rcpt: &str, raw: &[u8]) -> anyh
     message.extend_from_slice(&raw);
     for t in targets {
         match t {
-            Target::Local(acc) => crate::smtp::deliver_vouched(state, acc, sender, rcpt, &message, junk, author.as_deref()).await?,
-            other => crate::smtp::deliver_target(state, sender, &message, other, junk).await?,
+            Target::Local(acc) => crate::smtp::deliver_vouched(state, acc, sender, rcpt, &message, junk, &arrival).await?,
+            other => crate::smtp::deliver_target(state, sender, &message, other, junk, &arrival).await?,
         }
     }
     crate::reports::maybe_ingest(state, &[rcpt.to_string()], &raw).await;

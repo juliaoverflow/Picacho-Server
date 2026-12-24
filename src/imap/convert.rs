@@ -171,6 +171,13 @@ async fn run<T: Send + 'static>(work: impl FnOnce() -> Result<T, Failure> + Send
     }
 }
 
+/// Runs `work` on this thread, which may block, as one of the conversions the
+/// server runs at once; `None` if there's no room within `wait`.
+pub fn run_here<T>(runtime: &tokio::runtime::Handle, wait: Duration, work: impl FnOnce() -> T) -> Option<T> {
+    let _permit = runtime.block_on(async { tokio::time::timeout(wait, RUNNING.acquire()).await }).ok()?.ok()?;
+    Some(work())
+}
+
 impl Session {
     /// CONVERSIONS from to (5.1).
     pub(super) fn conversions(&mut self, args: &[Arg]) -> Resp {

@@ -408,7 +408,7 @@ async fn mail(state: &State, from: &Principal, from_addr: &str, to: &str, msg: &
     match crate::smtp::delivery::resolve(state, to, true).await {
         Ok(targets) => {
             for t in targets {
-                crate::smtp::deliver_target(state, from_addr, &signed, t, false).await?;
+                crate::smtp::deliver_target(state, from_addr, &signed, t, false, &Default::default()).await?;
             }
             Ok(true)
         }

@@ -3,7 +3,9 @@ pub mod delivery;
 
 use crate::db::Account;
 use crate::imap::proto::{Conn, ReadError};
+use crate::keywords::{Arrival, Marks};
 use crate::net::Stream;
+use crate::server::Filing;
 use crate::state::State;
 use base64::Engine;
 use delivery::{RcptError, Target};
@@ -53,6 +55,8 @@ struct Session {
     scram: crate::scram::Offer,
     /// Accounts reached through a disabled masked address: their copy goes to Junk.
     masked_junk: BTreeSet<i64>,
+    /// SOLICIT= on MAIL FROM (RFC 3865).
+    solicit: Vec<String>,
 }
 
 pub async fn handle(state: State, stream: Stream, peer: SocketAddr, mode: Mode) {
@@ -80,6 +84,7 @@ pub async fn handle(state: State, stream: Stream, peer: SocketAddr, mode: Mode) 
         hold: None,
         scram: Default::default(),
         masked_junk: BTreeSet::new(),
+        solicit: vec![],
     };
     s.scram = crate::scram::offered(&s.state).await;
     if let Err(e) = s.run().await {
@@ -291,6 +296,9 @@ impl Session {
             "RRVS".into(),
             "ETRN".into(),
         ];
+        // RFC 3865 §2.2: with no keywords, for the ones of SOLICIT=.
+        let refused = if self.mode == Mode::Mx { self.state.settings().security.no_soliciting.join(",") } else { String::new() };
+        lines.push(format!("NO-SOLICITING {refused}").trim_end().into());
         // RFC 3885: where tracking queries are answered (MTQP).
         if crate::mtrk::offered(&self.state) {
             lines.push("MTRK".into());
@@ -649,6 +657,7 @@ impl Session {
         self.dsn = Default::default();
         self.requiretls = false;
         self.hold = None;
+        self.solicit.clear();
         let max = self.state.settings().limits.max_message_bytes;
         for (k, v) in &params {
             match k.as_str() {
@@ -695,6 +704,13 @@ impl Session {
                     }
                 }
                 "SMTPUTF8" | "AUTH" => {}
+                "SOLICIT" => match crate::solicit::parse(v).filter(|_| self.solicit.is_empty()) {
+                    Some(l) => self.solicit = l,
+                    None => {
+                        self.reply(501, "5.5.4 SOLICIT needs one list of keywords");
+                        return;
+                    }
+                },
                 // RFC 4405: the purported responsible address (passed on).
                 "SUBMITTER" => {
                     let a = crate::outbound::xtext_decode(v);
@@ -798,6 +814,7 @@ impl Session {
         self.dsn = Default::default();
         self.requiretls = false;
         self.hold = None;
+        self.solicit.clear();
         self.bdat = None;
         self.bdat_too_big = false;
     }
@@ -965,6 +982,13 @@ impl Session {
                     self.reply(555, &format!("5.5.4 Unsupported parameter {k}"));
                     return;
                 }
+            }
+        }
+        if self.account.is_none() {
+            let refused = crate::solicit::matched(&self.state.settings().security.no_soliciting, &self.solicit);
+            if !refused.is_empty() {
+                self.reply(550, &format!("5.7.1 {}", crate::solicit::refusal(&refused)));
+                return;
             }
         }
         let relay_ok = self.account.as_ref().is_some_and(|a| a.can_send_external);
@@ -1241,6 +1265,18 @@ impl Session {
         let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
         let sender = self.from.clone().unwrap_or_default();
         let authed = self.account.is_some();
+        let mut solicit = crate::solicit::of_message(&body);
+        if !authed {
+            let refused = crate::solicit::matched(&self.state.settings().security.no_soliciting, &solicit);
+            if !refused.is_empty() {
+                return Err(DataError::Reject(550, format!("5.7.1 {}", crate::solicit::refusal(&refused))));
+            }
+        }
+        if !self.solicit.is_empty() {
+            solicit = self.solicit.clone();
+        }
+        // RFC 3865 §2.6.
+        let solicit = if solicit.is_empty() { " ".into() } else { format!("\r\n\t{}\r\n\t", crate::solicit::comment(&solicit)) };
         let tls = self.conn.stream().tls_info();
         let with = match (tls.is_some(), authed) {
             (true, true) => "ESMTPSA",
@@ -1252,7 +1288,7 @@ impl Session {
         let rdns = self.rdns.clone().unwrap_or_else(|| "unknown".into());
         let date = crate::time::rfc2822_now();
         let mut received = format!(
-            "Received: from {helo} ({rdns} [{}])\r\n\tby {} (Picacho Server) with {with} id {id}",
+            "Received: from {helo} ({rdns} [{}])\r\n\tby {} (Picacho Server) with {with}{solicit}id {id}",
             self.peer, self.hostname
         );
         if let Some(t) = &tls {
@@ -1350,10 +1386,10 @@ impl Session {
         if let Some(stripped) = crate::bimi::strip_own_results(&body, &self.hostname) {
             body = stripped;
         }
-        let author = match &self.account {
-            Some(a) => sent_by(&self.state, a, &body),
-            None if summary.as_ref().is_some_and(|s: &crate::filter::AuthSummary| s.dmarc == "pass") => crate::dav::imip::author_of(&body),
-            None => None,
+        let arrival = match &self.account {
+            Some(a) => sent_by(&self.state, a, &body).await,
+            None if summary.as_ref().is_some_and(|s: &crate::filter::AuthSummary| s.dmarc == "pass") => Arrival { author: crate::dav::imip::author_of(&body), ..Default::default() },
+            None => Arrival::default(),
         };
         // Content filter.
         let ctx = crate::filter::Context {
@@ -1395,7 +1431,7 @@ impl Session {
 
         let mut delivered_local = vec![];
         for acc in local {
-            deliver_vouched(&self.state, acc, &sender, local_rcpt.get(&acc).map(|s| s.as_str()).unwrap_or(""), &message, junk || self.masked_junk.contains(&acc), author.as_deref())
+            deliver_vouched(&self.state, acc, &sender, local_rcpt.get(&acc).map(|s| s.as_str()).unwrap_or(""), &message, junk || self.masked_junk.contains(&acc), &arrival)
                 .await
                 .map_err(DataError::Internal)?;
             delivered_local.push(acc);
@@ -1435,7 +1471,7 @@ impl Session {
                 .collect();
             if !notes.is_empty() {
                 let d = crate::queue::build_dsn(&self.state, &sender, &body, &self.dsn, &notes);
-                let _ = crate::queue::send_report(&self.state, &sender, &d).await;
+                let _ = crate::queue::send_bounce(&self.state, &sender, &d).await;
             }
         }
         let who = self.account.as_ref().map(|a| a.email.clone()).unwrap_or_else(|| self.peer.to_string());
@@ -1600,22 +1636,23 @@ pub async fn deliver_local(state: &State, account_id: i64, message: &[u8], junk:
     deliver_local_from(state, account_id, "", "", message, junk).await
 }
 
-/// The author of mail `account` sent signed in, where that vouches for the
-/// From address: it's the account's own, or its right to it was checked.
-pub fn sent_by(state: &State, account: &crate::db::Account, message: &[u8]) -> Option<String> {
+/// What `account` sending the message signed in says of it: its author,
+/// where the From address is the account's own or its right to it was
+/// checked, and whether that's a trusted sender.
+pub async fn sent_by(state: &State, account: &crate::db::Account, message: &[u8]) -> Arrival {
     let checked = state.settings().security.enforce_sender_ownership && !account.is_admin();
-    crate::dav::imip::author_of(message).filter(|a| checked || a.eq_ignore_ascii_case(&account.email))
+    let author = crate::dav::imip::author_of(message).filter(|a| checked || a.eq_ignore_ascii_case(&account.email));
+    Arrival { author, trusted: crate::keywords::trusted_sender(state, account, message).await, ..Default::default() }
 }
 
 /// Local delivery with the envelope: runs the account's Sieve script (and
 /// vacation responder), then stores the message where it says.
 pub async fn deliver_local_from(state: &State, account_id: i64, sender: &str, rcpt: &str, message: &[u8], junk: bool) -> anyhow::Result<()> {
-    deliver_vouched(state, account_id, sender, rcpt, message, junk, None).await
+    deliver_vouched(state, account_id, sender, rcpt, message, junk, &Arrival::default()).await
 }
 
-/// `deliver_local_from` for mail whose From address is known to be right
-/// (`author`): it passed DMARC, or its owner sent it from here.
-pub async fn deliver_vouched(state: &State, account_id: i64, sender: &str, rcpt: &str, message: &[u8], junk: bool, author: Option<&str>) -> anyhow::Result<()> {
+/// `deliver_local_from` for mail something is known of.
+pub async fn deliver_vouched(state: &State, account_id: i64, sender: &str, rcpt: &str, message: &[u8], junk: bool, arrival: &Arrival) -> anyhow::Result<()> {
     // RFC 9228: the address the message was delivered to, which also shows
     // when the same message comes back around (a forwarding loop).
     let with_header;
@@ -1627,8 +1664,9 @@ pub async fn deliver_vouched(state: &State, account_id: i64, sender: &str, rcpt:
         with_header = m;
         &with_header[..]
     };
-    let plan = crate::sieve::deliver::plan(state, account_id, sender, rcpt, message, junk, author).await;
-    crate::sieve::deliver::execute(state, account_id, sender, message, plan).await
+    let arrival = Arrival { masked: arrival.masked || (!rcpt.is_empty() && crate::keywords::masked(state, rcpt).await), ..arrival.clone() };
+    let plan = crate::sieve::deliver::plan(state, account_id, sender, rcpt, message, junk, arrival.author.as_deref()).await;
+    crate::sieve::deliver::execute(state, account_id, sender, message, plan, &arrival).await
 }
 
 /// How often a message already says it was delivered to `rcpt` (RFC 9228).
@@ -1642,7 +1680,7 @@ pub fn delivered_to_count(message: &[u8], rcpt: &str) -> usize {
 }
 
 /// Store in a named folder (created when missing), falling back to INBOX.
-pub async fn store_in(state: &State, account_id: i64, folder: &str, message: &[u8], flags: &str) -> anyhow::Result<()> {
+pub async fn store_in(state: &State, account_id: i64, folder: &str, message: &[u8], flags: &str, marks: &Marks) -> anyhow::Result<()> {
     let mb = match state.db.mailbox(account_id, folder).await? {
         Some(m) => Some(m),
         None if folder.eq_ignore_ascii_case("INBOX") => None,
@@ -1671,12 +1709,12 @@ pub async fn store_in(state: &State, account_id: i64, folder: &str, message: &[u
             }
         },
     };
-    store_to(state, account_id, &mb, message, flags, None).await
+    store_to(state, account_id, &mb, message, &Filing { flags, marks: Some(marks), ..Default::default() }).await
 }
 
-/// `store_in` for a mailbox already found, snoozed if asked.
-pub async fn store_to(state: &State, account_id: i64, mb: &crate::db::Mailbox, message: &[u8], flags: &str, snooze: Option<&crate::snooze::Snooze>) -> anyhow::Result<()> {
-    match crate::server::store_message_snoozed(state, account_id, mb, message, flags, None, snooze).await {
+/// `store_in` for a mailbox already found.
+pub async fn store_to(state: &State, account_id: i64, mb: &crate::db::Mailbox, message: &[u8], filing: &Filing<'_>) -> anyhow::Result<()> {
+    match crate::server::store_message_as(state, account_id, mb, message, filing).await {
         Ok(_) => {
             crate::metrics::LOCAL_DELIVERIES.inc();
             Ok(())
@@ -1690,9 +1728,9 @@ pub async fn store_to(state: &State, account_id: i64, mb: &crate::db::Mailbox, m
 }
 
 /// Deliver a message to one resolved target (relay link, reports).
-pub async fn deliver_target(state: &State, sender: &str, raw: &[u8], t: Target, junk: bool) -> anyhow::Result<()> {
+pub async fn deliver_target(state: &State, sender: &str, raw: &[u8], t: Target, junk: bool, arrival: &Arrival) -> anyhow::Result<()> {
     match t {
-        Target::Local(acc) => deliver_local_from(state, acc, sender, "", raw, junk).await,
+        Target::Local(acc) => deliver_vouched(state, acc, sender, "", raw, junk, arrival).await,
         Target::Remote(r) => crate::queue::enqueue(state, sender, &[r], raw, "").await.map(|_| ()),
         Target::Transport(r, tr) => crate::queue::enqueue(state, sender, &[r], raw, &format!("transport:{tr}")).await.map(|_| ()),
         Target::Peer(r, p) => crate::relay::hold_for_peer(state, &p, sender, &[r], raw).await,

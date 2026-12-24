@@ -239,11 +239,13 @@ async fn send(AxState(state): AxState<State>, headers: HeaderMap, Json(m): Json<
     let raw = crate::util::normalize_crlf(&raw);
     // Recipients on this server are delivered here; others go out.
     let mut remote = vec![];
+    let arrival = crate::keywords::Arrival::default();
     for r in rcpts {
         match crate::smtp::delivery::resolve(&state, &r, true).await {
             Ok(targets) => {
+                let arrival = crate::keywords::Arrival { masked: crate::keywords::masked(&state, &r).await, ..arrival.clone() };
                 for t in targets {
-                    if let Err(e) = crate::smtp::deliver_target(&state, &m.from, &raw, t, false).await {
+                    if let Err(e) = crate::smtp::deliver_target(&state, &m.from, &raw, t, false, &arrival).await {
                         tracing::warn!("relay peer {}: {e:#}", p.name);
                         return err(StatusCode::SERVICE_UNAVAILABLE, "Temporary failure, try again.");
                     }
@@ -496,11 +498,13 @@ async fn ingest(state: &State, sender: &str, rcpts: &[String], raw: &[u8]) -> Re
     let mut unknown = vec![];
     let verdict = crate::filter::scan(state, &crate::filter::Context::relayed(sender, rcpts), &raw).await;
     let raw = crate::filter::apply_headers(&verdict, raw);
+    let arrival = crate::keywords::Arrival::default();
     for r in rcpts {
         match crate::smtp::delivery::resolve(state, r, false).await {
             Ok(targets) => {
+                let arrival = crate::keywords::Arrival { masked: crate::keywords::masked(state, r).await, ..arrival.clone() };
                 for t in targets {
-                    crate::smtp::deliver_target(state, sender, &raw, t, verdict.junk).await?;
+                    crate::smtp::deliver_target(state, sender, &raw, t, verdict.junk, &arrival).await?;
                 }
             }
             Err(crate::smtp::delivery::RcptError::Temporary) => anyhow::bail!("temporary lookup failure"),
@@ -513,7 +517,7 @@ async fn ingest(state: &State, sender: &str, rcpts: &[String], raw: &[u8]) -> Re
             .map(|r| crate::queue::Notice { rcpt: r.clone(), action: "failed", status: "5.1.1".into(), diag: "550 5.1.1 user unknown".into() })
             .collect();
         let dsn = crate::queue::build_dsn(state, sender, &raw, &Dsn::default(), &notes);
-        crate::queue::send_report(state, sender, &dsn).await?;
+        crate::queue::send_bounce(state, sender, &dsn).await?;
     }
     state.event("info", "relay", &format!("received <{sender}> for {} recipient(s) via upstream", rcpts.len()));
     Ok(())

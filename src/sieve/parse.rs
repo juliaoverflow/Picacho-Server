@@ -426,6 +426,10 @@ pub const EXTENSIONS: &[&str] = &[
     "duplicate",
     "mboxmetadata",
     "servermetadata",
+    "extracttext",
+    "replace",
+    "enclose",
+    "convert",
 ];
 
 /// Extensions that change how a script is read, which `ihave` can't turn on
@@ -519,7 +523,7 @@ pub fn parse(src: &str) -> Result<Script, Error> {
         // guards it: it never runs.
         foreign: maybe.iter().any(|m| !EXTENSIONS.contains(&m.as_str())),
     };
-    validate(&known, &script.commands)?;
+    validate(&known, &script.commands, false)?;
     Ok(script)
 }
 
@@ -530,11 +534,16 @@ pub struct Known<'a> {
     pub foreign: bool,
 }
 
-fn validate(known: &Known, cmds: &[Command]) -> Result<(), Error> {
+/// `looped`: inside a `foreverypart`.
+fn validate(known: &Known, cmds: &[Command], looped: bool) -> Result<(), Error> {
     for c in cmds {
         check_command(known, c)?;
+        // RFC 5703 §7.
+        if c.name == "extracttext" && !looped {
+            return Err(Error { line: c.line, msg: "extracttext is for the parts of a foreverypart".into() });
+        }
         validate_tests(known, &c.tests)?;
-        validate(known, c.block.as_deref().unwrap_or_default())?;
+        validate(known, c.block.as_deref().unwrap_or_default(), looped || c.name == "foreverypart")?;
     }
     Ok(())
 }
@@ -584,6 +593,18 @@ pub fn check_command(known: &Known, c: &Command) -> Result<(), Error> {
             }
         }
         "break" => need(c, "foreverypart")?,
+        "extracttext" => {
+            ["extracttext", "variables", "foreverypart"].into_iter().try_for_each(|e| need(c, e))?;
+            check_body_action(c)?;
+        }
+        "replace" | "enclose" => {
+            need(c, &c.name)?;
+            check_body_action(c)?;
+        }
+        "convert" => {
+            need(c, "convert")?;
+            check_convert(&c.args, c.line)?;
+        }
         // RFC 5435 §3.
         "notify" => {
             need(c, "enotify")?;
@@ -712,6 +733,63 @@ fn check_edit(c: &Command) -> Result<(), Error> {
     Ok(())
 }
 
+/// The arguments of `extracttext`, `replace` and `enclose` (RFC 5703 §5 to
+/// §7).
+fn check_body_action(c: &Command) -> Result<(), Error> {
+    let bad = |msg: String| Err(Error { line: c.line, msg });
+    let (with_value, flags): (&[&str], &[&str]) = match c.name.as_str() {
+        "extracttext" => (&["first"], &["lower", "upper", "lowerfirst", "upperfirst", "quotewildcard", "encodeurl", "length"]),
+        "replace" => (&["subject", "from"], &["mime"]),
+        _ => (&["subject", "headers"], &[]),
+    };
+    let (mut given, mut strings) = (vec![], vec![]);
+    let mut args = c.args.iter();
+    while let Some(a) = args.next() {
+        let t = match a {
+            Arg::Tag(t) => t.as_str(),
+            Arg::Str(s) => {
+                strings.push(s.as_str());
+                continue;
+            }
+            _ => return bad(format!("{} has an argument it can't", c.name)),
+        };
+        if given.contains(&t) || !(with_value.contains(&t) || flags.contains(&t)) {
+            return bad(format!("{} can't have this :{t}", c.name));
+        }
+        given.push(t);
+        if with_value.contains(&t) {
+            match (t, args.next()) {
+                ("first", Some(Arg::Num(_))) | ("headers", Some(Arg::List(_))) | ("subject" | "from" | "headers", Some(Arg::Str(_))) => {}
+                _ => return bad(format!(":{t} needs a value")),
+            }
+        }
+    }
+    let [text] = strings[..] else { return bad(format!("{} needs one string", c.name)) };
+    if c.name == "extracttext" && !is_variable(text) {
+        return bad(format!("\"{text}\" isn't a variable's name"));
+    }
+    if given.contains(&"mime") && given.len() > 1 {
+        return bad("replace :mime takes no :subject or :from".into());
+    }
+    if tag_string(&c.args, "from").is_some_and(|f| !f.contains("${") && super::compose::mailboxes(f).is_none()) {
+        return bad(":from isn't a list of addresses".into());
+    }
+    Ok(())
+}
+
+/// RFC 5229 §3, without namespaces.
+fn is_variable(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `convert`'s two types and its parameters (RFC 6558 §2).
+fn check_convert(args: &[Arg], line: usize) -> Result<(), Error> {
+    match args {
+        [Arg::Str(_), Arg::Str(_), Arg::Str(_) | Arg::List(_)] => Ok(()),
+        _ => Err(Error { line, msg: "convert needs two media types and a list of parameters".into() }),
+    }
+}
+
 /// Checks `t` alone, not the tests inside it.
 pub fn check_test(known: &Known, t: &Test) -> Result<(), Error> {
     let bad = |msg: &str| Err(Error { line: t.line, msg: msg.into() });
@@ -756,6 +834,10 @@ pub fn check_test(known: &Known, t: &Test) -> Result<(), Error> {
             if !o.positional.is_empty() || !["header", "uniqueid", "handle"].into_iter().all(text) || !matches!(o.tag_values.get("seconds"), None | Some(Arg::Num(_))) {
                 return bad("duplicate has an argument it can't");
             }
+        }
+        "convert" => {
+            need("convert")?;
+            check_convert(&t.args, t.line)?;
         }
         "metadata" | "metadataexists" => need("mboxmetadata")?,
         "servermetadata" | "servermetadataexists" => need("servermetadata")?,

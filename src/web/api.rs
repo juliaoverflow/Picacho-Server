@@ -1616,7 +1616,7 @@ async fn test_message(AxState(state): AxState<State>, headers: HeaderMap, Json(b
     let targets = crate::smtp::delivery::resolve(&state, &to, true).await.map_err(|e| bad(format!("Can't deliver: {e:?}")))?;
     let signed = crate::smtp::delivery::dkim_sign(&state, crate::util::domain_of(&who.email), body.into_bytes()).await;
     for t in targets {
-        crate::smtp::deliver_target(&state, &who.email, &signed, t, false).await?;
+        crate::smtp::deliver_target(&state, &who.email, &signed, t, false, &Default::default()).await?;
     }
     state.event("info", "admin", &format!("{} sent a test message to {to}", who.email));
     Ok(Json(json!({"ok": true})))

@@ -201,21 +201,25 @@ pub fn binary_bytes(data: &[u8], root: &Part, path: &[usize]) -> Option<Result<V
     if path.is_empty() {
         return Some(Ok(data.to_vec()));
     }
-    let part = mime::find_part(root, path)?;
+    Some(part_bytes(data, mime::find_part(root, path)?))
+}
+
+/// A part's body without its Content-Transfer-Encoding, if that's known.
+pub(crate) fn part_bytes(data: &[u8], part: &Part) -> Result<Vec<u8>, ()> {
     let body = part.body_bytes(data);
     if part.is_multipart() || part.message.is_some() {
-        return Some(Ok(body.to_vec()));
+        return Ok(body.to_vec());
     }
     let enc = part
         .header(data, "content-transfer-encoding")
         .map(|v| String::from_utf8_lossy(&v).trim().to_ascii_lowercase())
         .unwrap_or_default();
-    Some(match enc.as_str() {
+    match enc.as_str() {
         "" | "7bit" | "8bit" | "binary" => Ok(body.to_vec()),
         "base64" => Ok(mime::decode_base64(body)),
         "quoted-printable" => Ok(mime::decode_qp(body)),
         _ => Err(()),
-    })
+    }
 }
 
 pub fn parse_section_spec(s: &str) -> Result<(Vec<usize>, Spec), String> {

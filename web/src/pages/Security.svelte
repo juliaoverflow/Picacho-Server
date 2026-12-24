@@ -39,9 +39,9 @@
       toast.error(err);
     }
   }
-  let listText = $state({ dnsbl: '', allowlist: '' });
+  let listText = $state({ dnsbl: '', allowlist: '', no_soliciting: '', trusted_senders: '' });
   $effect(() => {
-    if (sec) listText = { dnsbl: sec.dnsbl.join('\n'), allowlist: sec.allowlist.join('\n') };
+    if (sec) listText = { dnsbl: sec.dnsbl.join('\n'), allowlist: sec.allowlist.join('\n'), no_soliciting: sec.no_soliciting.join('\n'), trusted_senders: sec.trusted_senders.join('\n') };
   });
   const lines = (v) => v.split(/[\n,\s]+/).map((x) => x.trim()).filter(Boolean);
 </script>
@@ -80,6 +80,7 @@
     <div class="card">
       <h3>Sending</h3>
       <Toggle bind:checked={sec.enforce_sender_ownership} label="Users may only send as their own addresses" hint="The envelope sender, From and Sender must be the account, one of its aliases, or a mailbox it may send as or on behalf of. Admins are exempt." />
+      <label class="field" style="margin-top:10px"><span>Trusted senders (one address per line)</span><textarea class="input mono" rows="2" placeholder="support@example.com" bind:value={listText.trusted_senders} onchange={() => (sec.trusted_senders = lines(listText.trusted_senders))}></textarea><span class="hint">Mail apps can show a check mark on mail sent from here by these addresses.</span></label>
     </div>
     <div class="card">
       <h3>Incoming mail checks</h3>
@@ -88,6 +89,7 @@
       <Toggle bind:checked={sec.quarantine_to_junk} label="File DMARC failures in Junk" disabled={!sec.verify_inbound} />
       <Toggle bind:checked={sec.require_rdns} label="Require reverse DNS on connecting servers" />
       <label class="field" style="margin-top:10px"><span>DNS block lists (one per line)</span><textarea class="input mono" rows="2" placeholder="zen.spamhaus.org" bind:value={listText.dnsbl} onchange={() => (sec.dnsbl = lines(listText.dnsbl))}></textarea></label>
+      <label class="field" style="margin-top:10px"><span>Refused solicitations (one class per line)</span><textarea class="input mono" rows="2" placeholder="com.example:ADV" bind:value={listText.no_soliciting} onchange={() => (sec.no_soliciting = lines(listText.no_soliciting))}></textarea><span class="hint">Senders that label their advertising are told which classes this server refuses (RFC 3865).</span></label>
     </div>
     <SaveBar {s} />
   {/if}

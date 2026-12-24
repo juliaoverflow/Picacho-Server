@@ -69,7 +69,7 @@ pub enum Failure {
 }
 
 /// The part's type, told by its name where the sender didn't know it.
-fn source_type(raw: &[u8], part: &Part) -> String {
+pub(crate) fn source_type(raw: &[u8], part: &Part) -> String {
     let declared = format!("{}/{}", part.ctype, part.csub).to_ascii_lowercase();
     if !matches!(declared.as_str(), "application/octet-stream" | "application/zip" | "application/x-zip-compressed") {
         return declared;
@@ -104,12 +104,16 @@ impl Source<'_> {
     }
 }
 
-fn source<'a>(raw: &[u8], root: &'a Part, path: &[usize], want: &Target) -> Result<Source<'a>, Failure> {
+fn named<'a>(root: &'a Part, path: &[usize], want: &Target) -> Result<&'a Part, Failure> {
     let to = want.to.clone().unwrap_or_else(|| "text/plain".into());
-    let part = match path {
-        [] => return Err(Failure::Bad { why: "Whole messages can't be converted.", from: Some("message/rfc822".into()), to, params: vec![] }),
-        _ => mime::find_part(root, path).ok_or_else(|| Failure::Bad { why: "No such part.", from: None, to: to.clone(), params: vec![] })?,
-    };
+    match path {
+        [] => Err(Failure::Bad { why: "Whole messages can't be converted.", from: Some("message/rfc822".into()), to, params: vec![] }),
+        _ => mime::find_part(root, path).ok_or(Failure::Bad { why: "No such part.", from: None, to, params: vec![] }),
+    }
+}
+
+fn source<'a>(raw: &[u8], part: &'a Part, want: &Target) -> Result<Source<'a>, Failure> {
+    let to = want.to.clone().unwrap_or_else(|| "text/plain".into());
     let from = source_type(raw, part);
     let bad = |why, params| Failure::Bad { why, from: Some(from.clone()), to: to.clone(), params };
     let conversion = CONVERSIONS
@@ -125,9 +129,9 @@ fn source<'a>(raw: &[u8], root: &'a Part, path: &[usize], want: &Target) -> Resu
     if part.body_bytes(raw).len() > most + most / 2 {
         return Err(bad("This part is too large to convert.", vec![]));
     }
-    let body = match fetch::binary_bytes(raw, root, path) {
-        Some(Ok(b)) if b.len() <= most => b,
-        Some(Ok(_)) => return Err(bad("This part is too large to convert.", vec![])),
+    let body = match fetch::part_bytes(raw, part) {
+        Ok(b) if b.len() <= most => b,
+        Ok(_) => return Err(bad("This part is too large to convert.", vec![])),
         _ => return Err(bad("Unknown Content-Transfer-Encoding.", vec![])),
     };
     Ok(Source { from, conversion, part, body })
@@ -136,7 +140,7 @@ fn source<'a>(raw: &[u8], root: &'a Part, path: &[usize], want: &Target) -> Resu
 /// The types a part can be converted to (8.4). Reads no more than it must.
 pub fn available(raw: &[u8], path: &[usize], want: &Target) -> Result<Vec<&'static str>, Failure> {
     let root = mime::parse(raw);
-    let s = match source(raw, &root, path, want) {
+    let s = match named(&root, path, want).and_then(|p| source(raw, p, want)) {
         Ok(s) => s,
         // An empty list, unless it's the request that rules everything out.
         Err(Failure::Bad { from: Some(_), ref params, .. }) if want.to.is_none() && params.is_empty() => return Ok(vec![]),
@@ -149,8 +153,12 @@ pub fn available(raw: &[u8], path: &[usize], want: &Target) -> Result<Vec<&'stat
 }
 
 pub fn convert(raw: &[u8], path: &[usize], want: &Target) -> Result<Converted, Failure> {
-    let root = mime::parse(raw);
-    let s = source(raw, &root, path, want)?;
+    convert_part(raw, named(&mime::parse(raw), path, want)?, want)
+}
+
+/// `convert` for a part already found.
+pub fn convert_part(raw: &[u8], part: &Part, want: &Target) -> Result<Converted, Failure> {
+    let s = source(raw, part, want)?;
     if s.conversion.to == "application/pdf" {
         return Ok(Converted { to: s.conversion.to, params: vec![], data: iwork_preview(&s)? });
     }

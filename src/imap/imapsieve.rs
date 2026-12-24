@@ -6,9 +6,10 @@
 //!
 //! The script sees `environment "location" "MS"`, `"phase" "post"` and
 //! `imap.cause`, `imap.mailbox`, `imap.changedflags`, `imap.user`. Its
-//! `editheader` changes what `fileinto` and `redirect` send on, not the
-//! message itself (RFC 6785 §3.1), and `duplicate` isn't offered. Its
-//! imap4flags actions change the message's flags in place; `fileinto`
+//! `editheader`, `replace`, `enclose` and `convert` change what `fileinto`
+//! and `redirect` send on, not the message itself (RFC 6785 §3.1), and
+//! `duplicate` isn't offered. Its imap4flags actions change the message's
+//! flags in place, but for the server's (src/keywords.rs); `fileinto`
 //! copies the message, `snooze` files it to come back later, `redirect`
 //! sends a copy, and `discard` (or a `fileinto` or `snooze` without keep)
 //! removes it from the mailbox. `reject` and `vacation` don't apply to
@@ -73,6 +74,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
     let special_uses: Vec<(String, String)> = boxes.iter().flat_map(|m| super::utf7::script_names(&m.name).into_iter().flat_map(|n| m.special_use.split_whitespace().map(move |u| (n.clone(), u.to_string())))).collect();
     let ids: Vec<(String, String)> = boxes.iter().map(|m| (format!("m{}", m.id), m.name.clone())).collect();
     let book = if script.uses("extlists") { crate::sieve::lists::address_book(state, owner).await? } else { None };
+    let address = if script.uses("enclose") { state.db.get_account(owner).await?.map(|a| a.email).unwrap_or_default() } else { String::new() };
     let real = state.db.mailbox_by_id(mb.id).await?.unwrap_or_else(|| mb.clone());
     let lo = *uids.iter().min().unwrap_or(&0);
     let hi = *uids.iter().max().unwrap_or(&0);
@@ -99,13 +101,14 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
         let before: Vec<String> = crate::imap::flags_without_recent(&row.flags).split_whitespace().map(String::from).collect();
         let raw_owned = raw.to_vec();
         let (f2, s2, sc, ids, book) = (folders.clone(), special_uses.clone(), script.clone(), ids.clone(), book.clone());
-        let initial = before.clone();
+        let (initial, address) = (before.clone(), address.clone());
         let (db, annotated, runtime) = (state.db.clone(), boxes.clone(), tokio::runtime::Handle::current());
         let outcome = tokio::task::spawn_blocking(move || {
             let text = crate::sieve::deliver::body_text(&raw_owned);
             let annotation = |folder: Option<&str>, entry: &str| {
                 runtime.block_on(crate::sieve::stored::annotation(&db, owner, &annotated, folder, entry)).map_err(|e| format!("annotations can't be read: {e:#}"))
             };
+            let convert = |raw: &[u8], part: &crate::mime::Part, want: &super::transcode::Target| crate::sieve::deliver::convert_part(&runtime, raw, part, want);
             let env = Env {
                 headers: crate::sieve::deliver::headers(&raw_owned),
                 body_text: &text,
@@ -126,6 +129,8 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                 calendar: None,
                 annotation: Some(&annotation),
                 seen: None,
+                owner: address,
+                convert: Some(&convert),
             };
             interp::run(&sc, &env)
         })
@@ -135,9 +140,10 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
         }
         let mut keep = outcome.keep;
         let mut flags = outcome.flags.clone();
-        for (a, header) in outcome.actions.into_iter().zip(outcome.edited) {
-            // A sealed message (`z/`) has no header here to change.
-            let changed = header.filter(|_| !row.blob.starts_with("z/")).map(|h| crate::sieve::edit::with_header(&raw, &h));
+        for (a, edit) in outcome.actions.into_iter().zip(outcome.edited) {
+            // A sealed message (`z/`) isn't stored or sent changed.
+            let edit = edit.filter(|_| !row.blob.starts_with("z/"));
+            let changed = edit.as_ref().map(|e| e.apply(&raw));
             match a {
                 Action::Keep { flags: f } => {
                     keep = true;
@@ -160,15 +166,16 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                         state.event("warn", "sieve", &format!("imapsieve: account {owner}: fileinto {folder}: too many messages"));
                         continue;
                     }
+                    let copied = crate::keywords::kept(&before, if f.is_empty() { &before } else { &f }, &raw, edit.as_ref()).join(" ");
                     if let Some(changed) = changed {
-                        crate::smtp::store_to(state, owner, &dst, &changed, &if f.is_empty() { before.join(" ") } else { f.join(" ") }, None).await?;
+                        crate::smtp::store_to(state, owner, &dst, &changed, &crate::server::Filing { flags: &copied, ..Default::default() }).await?;
                         continue;
                     }
                     let (pairs, added) = state.db.copy_messages(mb.id, &[row.uid], dst.id).await?;
                     state.db.add_usage(owner, added).await?;
                     crate::za::reseal_soon(state, owner, crate::za::Scope::Mailbox(dst.id));
                     if !f.is_empty() {
-                        let ups: Vec<FlagUpdate> = pairs.iter().map(|p| FlagUpdate { uid: p.1, flags: f.join(" ") }).collect();
+                        let ups: Vec<FlagUpdate> = pairs.iter().map(|p| FlagUpdate { uid: p.1, flags: copied.clone() }).collect();
                         state.db.set_flags(dst.id, &ups).await?;
                     }
                     state.hub.notify(dst.id);
@@ -189,7 +196,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                     let (pairs, added) = state.db.copy_messages(mb.id, &[row.uid], dst.id).await?;
                     state.db.add_usage(owner, added).await?;
                     for (_, uid) in pairs {
-                        state.db.set_flags(dst.id, &[FlagUpdate { uid, flags: s.flags.join(" ") }]).await?;
+                        state.db.set_flags(dst.id, &[FlagUpdate { uid, flags: crate::keywords::kept(&before, &s.flags, &raw, None).join(" ") }]).await?;
                         for copy in state.db.messages_by_uids(dst.id, uid, uid).await? {
                             state.db.set_snooze(copy.id, &details).await?;
                         }
@@ -201,7 +208,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
                     crate::queue::enqueue_ext(state, &user.email, std::slice::from_ref(&r.addr), changed.as_deref().unwrap_or(&raw), "", &r.dsn(), false).await?;
                 }
                 Action::Notify(n) => {
-                    if let Err(e) = crate::sieve::notify::send(state, owner, &user.email, &crate::sieve::deliver::headers(&raw), &n).await {
+                    if let Err(e) = crate::sieve::notify::send(state, owner, &user.email, &crate::sieve::deliver::headers(changed.as_deref().unwrap_or(&raw)), &n).await {
                         state.event("warn", "sieve", &format!("imapsieve: account {owner}: notify: {e:#}"));
                     }
                 }
@@ -215,6 +222,7 @@ async fn run_parsed(state: &State, user: &Account, mb: &Mailbox, uids: &[i64], c
             remove.push(row.uid);
             continue;
         }
+        let flags = crate::keywords::kept(&before, &flags, &raw, None);
         let norm = |v: &[String]| crate::imap::seq::norm_flags(&v.join(" "));
         if norm(&flags) != norm(&before) {
             set_flags.push(FlagUpdate { uid: row.uid, flags: flags.join(" ") });

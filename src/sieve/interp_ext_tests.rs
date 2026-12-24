@@ -33,6 +33,8 @@ fn go_with(script: &str, seen: Option<SeenReader>) -> Outcome {
         calendar: None,
         annotation: Some(&annotation),
         seen,
+        owner: "b@example.org".into(),
+        convert: None,
     };
     run(&s, &env)
 }
@@ -47,8 +49,8 @@ fn discards(script: &str) -> bool {
     o.actions == [Action::Discard]
 }
 
-fn head(h: &Option<EditedHeader>) -> String {
-    String::from_utf8(h.as_ref().unwrap().to_vec()).unwrap()
+fn head(e: &Option<Edit>) -> String {
+    String::from_utf8(e.as_ref().unwrap().header.as_ref().unwrap().to_vec()).unwrap()
 }
 
 #[test]

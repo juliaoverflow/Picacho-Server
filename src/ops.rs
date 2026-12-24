@@ -370,7 +370,8 @@ async fn import_one(state: &State, account_id: i64, mb: &crate::db::Mailbox, raw
         stats.skipped += 1;
         return;
     }
-    match crate::server::store_message(state, account_id, mb, &raw, flags, date).await {
+    let filing = crate::server::Filing { flags, internal_date: date, marks: Some(&crate::keywords::Marks::imported()), ..Default::default() };
+    match crate::server::store_message_as(state, account_id, mb, &raw, &filing).await {
         Ok(_) => stats.messages += 1,
         Err(e) => {
             if stats.errors.len() < 50 {

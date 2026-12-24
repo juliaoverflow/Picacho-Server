@@ -514,3 +514,72 @@ async fn the_directory_can_be_for_searching_only() {
     s.state.save_settings(st).await.unwrap();
     assert_eq!(of().await, (true, true));
 }
+
+// ------------------------------------------------- Sieve body actions
+
+const WITH_EXE: &str = "From: Amy <amy@example.test>\r\nTo: bob@example.test\r\nSubject: tool\r\nMessage-ID: <x@x>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nGr=FC=DFe\r\n--b\r\nContent-Type: application/x-msdownload\r\nContent-Disposition: attachment; filename=\"a.exe\"\r\n\r\nMZ\r\n--b--\r\n";
+
+async fn flags(s: &Srv, email: &str, folder: &str) -> Vec<String> {
+    let m = s.state.db.mailbox(s.id(email).await, folder).await.unwrap().unwrap();
+    s.state.db.messages_by_uids(m.id, 0, i64::from(u32::MAX)).await.unwrap().into_iter().map(|r| r.flags).collect()
+}
+
+#[tokio::test]
+async fn sieve_changes_message_bodies() {
+    let s = server().await;
+    let v = session(&s, BOB).await;
+    let mail_caps = v["accounts"].as_object().unwrap().values().next().unwrap()["accountCapabilities"].to_string();
+    let sieve = spawn_listener(s.state.clone(), "127.0.0.1:0".parse().unwrap(), Proto::ManageSieve).await.unwrap();
+    let mut r = BufReader::new(TcpStream::connect(sieve).await.unwrap());
+    let mut greeting = String::new();
+    while !greeting.lines().last().is_some_and(|l| l.starts_with("OK")) {
+        assert!(r.read_line(&mut greeting).await.unwrap() > 0, "{greeting}");
+    }
+    for e in ["extracttext", "replace", "enclose", "convert"] {
+        assert!(mail_caps.contains(&format!("\"{e}\"")) && greeting.contains(&format!(" {e}")), "{e}: {greeting} {mail_caps}");
+    }
+    s.script(BOB, "require [\"foreverypart\", \"mime\", \"variables\", \"extracttext\", \"replace\", \"enclose\", \"convert\", \"fileinto\", \"mailbox\", \"copy\", \"imap4flags\"];
+foreverypart {
+  if header :mime :type \"Content-Type\" \"text\" { extracttext :first 5 :upper \"said\"; }
+  if header :mime :param \"filename\" :matches \"Content-Disposition\" \"*.exe\" { replace \"Removed.\"; }
+}
+if not convert \"text/plain\" \"text/plain\" [\"charset=utf-8\"] { addflag \"Failed\"; }
+fileinto :create \"Clean/${said}\";
+redirect :copy \"c@elsewhere.test\";
+enclose :subject \"Look out\" \"This had a program in it.\";
+redirect :copy \"d@elsewhere.test\";
+keep;").await;
+    s.deliver(BOB, WITH_EXE).await;
+    let clean = s.folder(BOB, "Clean/GR&ANw-SSE").await.remove(0);
+    assert!(clean.contains("Subject: tool\r\n") && clean.contains("R3LDvMOfZQ==") && clean.contains("UmVtb3ZlZC4=") && !clean.contains("a.exe"), "{clean}");
+    let inbox = s.folder(BOB, "INBOX").await.remove(0);
+    assert!(inbox.starts_with(&format!("From: <{BOB}>\r\n")) && inbox.contains("Subject: Look out\r\n") && inbox.contains(&clean), "{inbox}");
+    // Bob sent himself nothing: the server's words don't speak for Amy.
+    assert_eq!(flags(&s, BOB, "INBOX").await, ["$hasattachment"]);
+    // Neither redirect has the cover.
+    let q = s.state.db.list_queue().await.unwrap();
+    assert_eq!(q.len(), 2);
+    for item in q {
+        assert_eq!(String::from_utf8_lossy(&s.state.blobs.get(&item.blob).await.unwrap()), clean);
+    }
+    // A script that fails leaves the message as it came.
+    s.script(BOB, "require [\"replace\", \"variables\"]; replace \"x\"; set \"f\" \"nobody\"; replace :from \"${f}\" \"y\";").await;
+    s.deliver(BOB, WITH_EXE).await;
+    assert!(s.folder(BOB, "INBOX").await[1].ends_with(WITH_EXE));
+}
+
+#[tokio::test]
+async fn imapsieve_changes_bodies_of_copies_only() {
+    let s = server().await;
+    let mut c = Imap::login(&s, BOB).await;
+    c.ok("CREATE Copies").await;
+    let script = "require [\"imapsieve\", \"replace\", \"enclose\", \"fileinto\", \"copy\", \"imap4flags\"]; replace \"short\"; fileinto :copy :flags [\"$istrusted\", \"Mine\"] \"Copies\"; enclose \"e\"; setflag \"$autosent\";";
+    s.state.db.sieve_put(s.id(BOB).await, "cut", script).await.unwrap();
+    c.ok("SETMETADATA INBOX (/shared/imapsieve/script \"cut\")").await;
+    c.ok(&format!("APPEND INBOX (\\Seen $hasattachment $istrusted) {{{}+}}\r\n{WITH_EXE}", WITH_EXE.len())).await;
+    let copies = s.folder(BOB, "Copies").await;
+    assert!(copies.len() == 1 && copies[0].contains("Subject: tool\r\n") && copies[0].ends_with("\r\n\r\nshort\r\n"), "{copies:?}");
+    assert_eq!(flags(&s, BOB, "Copies").await, ["Mine $hasnoattachment"]);
+    assert_eq!(s.folder(BOB, "INBOX").await, [WITH_EXE]);
+    assert_eq!(flags(&s, BOB, "INBOX").await, ["$hasattachment $istrusted"]);
+}

@@ -727,6 +727,12 @@ pub struct SecuritySettings {
     /// (src/scram.rs): "auto" (each hash offered once every password and
     /// app password has its keys), "on" (SHA-256 always), "off".
     pub scram: String,
+    /// Classes of solicitations refused from other servers (NO-SOLICITING,
+    /// RFC 3865), such as "com.example:ADV". None by default (§2.8).
+    pub no_soliciting: Vec<String>,
+    /// Addresses here whose mail, sent signed in, is marked `$istrusted`
+    /// for its recipients here (RFC 9979 §7.4).
+    pub trusted_senders: Vec<String>,
 }
 
 impl Default for SecuritySettings {
@@ -746,6 +752,8 @@ impl Default for SecuritySettings {
             require_rdns: false,
             allowlist: vec![],
             scram: "auto".into(),
+            no_soliciting: vec![],
+            trusted_senders: vec![],
         }
     }
 }
@@ -1018,6 +1026,14 @@ impl LiveSettings {
         }
         if self.security.password_min_length < 8 {
             return Err("minimum password length must be at least 8".into());
+        }
+        let refused = &self.security.no_soliciting;
+        let bad = refused.iter().any(|k| k.contains(',')) || crate::solicit::parse(&refused.join(",")).is_none();
+        if bad && !refused.is_empty() {
+            return Err(format!("Solicitation classes look like com.example:ADV, and take at most {} characters together.", crate::solicit::MAX));
+        }
+        if let Some(a) = self.security.trusted_senders.iter().find(|a| crate::util::normalize_address(a).is_none()) {
+            return Err(format!("'{a}' isn't an address."));
         }
         self.branding.validate()?;
         self.dav.validate()?;

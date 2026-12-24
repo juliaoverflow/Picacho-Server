@@ -1,25 +1,33 @@
 //! Local delivery through Sieve: decide where a message goes (plan), then
 //! do it (execute): store, redirect, reject, discard and vacation replies.
-use super::interp::{self, Action, EditedHeader, Env, Notice, Redirect, Vacation};
+use super::edit::Edit;
+use super::interp::{self, Action, Env, Notice, Redirect, Vacation};
 use crate::imap::utf7::{script_names, stored_name};
+use crate::keywords::{self, Arrival};
+use crate::server::Filing;
 use crate::state::State;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::time::Duration;
+
+/// How long `convert` waits for its turn.
+const CONVERT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 pub struct Plan {
     /// Where to store the message.
     pub stores: Vec<Store>,
-    pub snoozes: Vec<(super::snooze::Snooze, Option<EditedHeader>)>,
-    pub redirects: Vec<(Redirect, Option<EditedHeader>)>,
-    pub notices: Vec<(Notice, Option<EditedHeader>)>,
+    pub snoozes: Vec<(super::snooze::Snooze, Option<Edit>)>,
+    pub redirects: Vec<(Redirect, Option<Edit>)>,
+    pub notices: Vec<(Notice, Option<Edit>)>,
     pub reject: Option<String>,
-    pub vacation: Option<(Vacation, Option<EditedHeader>)>,
+    pub vacation: Option<(Vacation, Option<Edit>)>,
     /// Noted once all of it is done, so a delivery tried again isn't taken
     /// for a duplicate.
     pub seen: Vec<super::stored::Seen>,
     /// Account address the message arrived for (vacation From).
     pub rcpt: String,
+    pub junk: bool,
 }
 
 #[derive(Debug, Default)]
@@ -31,7 +39,7 @@ pub struct Store {
     pub special_use: Option<String>,
     /// RFC 5490 `:create`.
     pub create: bool,
-    pub header: Option<EditedHeader>,
+    pub edit: Option<Edit>,
 }
 
 impl Store {
@@ -40,29 +48,38 @@ impl Store {
     }
 }
 
-/// `raw` with the header a script gave it, if it changed it.
-fn edited<'a>(raw: &'a [u8], header: &Option<EditedHeader>) -> Cow<'a, [u8]> {
-    header.as_ref().map_or(Cow::Borrowed(raw), |h| Cow::Owned(super::edit::with_header(raw, h)))
+/// `raw` as a script changed it, if it did.
+fn edited<'a>(raw: &'a [u8], edit: &'a Option<Edit>) -> Cow<'a, [u8]> {
+    edit.as_ref().map_or(Cow::Borrowed(raw), |e| e.apply(raw))
 }
 
-/// What's stored of one message, by the header it has: encrypted once for
+/// One version of a message as it's stored.
+struct Version {
+    edit: Option<Edit>,
+    bytes: Vec<u8>,
+    encrypted: bool,
+}
+
+/// What's stored of one message, by how it was changed: encrypted once for
 /// all the folders it goes to.
 struct Stored<'a> {
     raw: &'a [u8],
-    made: Vec<(Option<EditedHeader>, Vec<u8>)>,
+    made: Vec<Version>,
 }
 
 impl Stored<'_> {
-    async fn get(&mut self, state: &State, account_id: i64, header: &Option<EditedHeader>) -> anyhow::Result<&[u8]> {
-        let at = match self.made.iter().position(|(h, _)| h == header) {
+    async fn get(&mut self, state: &State, account_id: i64, edit: &Option<Edit>) -> anyhow::Result<&Version> {
+        let at = match self.made.iter().position(|v| v.edit == *edit) {
             Some(i) => i,
             None => {
-                let bytes = crate::encryption::for_storage(state, account_id, &edited(self.raw, header)).await?.into_owned();
-                self.made.push((header.clone(), bytes));
+                let message = edited(self.raw, edit);
+                let bytes = crate::encryption::for_storage(state, account_id, &message).await?.into_owned();
+                let encrypted = bytes != *message;
+                self.made.push(Version { edit: edit.clone(), bytes, encrypted });
                 self.made.len() - 1
             }
         };
-        Ok(&self.made[at].1)
+        Ok(&self.made[at])
     }
 }
 
@@ -87,6 +104,11 @@ pub(super) async fn special_use_folder(state: &State, account_id: i64, folder: &
         }
     }
     Ok(folder.to_string())
+}
+
+/// `convert` on the thread a script runs on.
+pub(crate) fn convert_part(runtime: &tokio::runtime::Handle, raw: &[u8], part: &crate::mime::Part, want: &crate::imap::transcode::Target) -> Option<crate::imap::transcode::Converted> {
+    crate::imap::convert::run_here(runtime, CONVERT_WAIT, || crate::imap::transcode::convert_part(raw, part, want).ok()).flatten()
 }
 
 fn default_folder(junk: bool) -> String {
@@ -138,7 +160,7 @@ fn spamtest(state: &State, hdrs: &[(String, String)]) -> u8 {
 
 /// `author`: the From address, where it's vouched for (`dav::imip::Mail`).
 pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw: &[u8], junk: bool, author: Option<&str>) -> Plan {
-    let mut plan = Plan { rcpt: rcpt.to_string(), ..Default::default() };
+    let mut plan = Plan { rcpt: rcpt.to_string(), junk, ..Default::default() };
     let active = state.db.sieve_active(account_id).await.ok().flatten();
     let vac = state.db.vacation(account_id).await.unwrap_or_default();
     let Some(active) = active else {
@@ -178,6 +200,7 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
     } else {
         None
     };
+    let owner = if script.uses("enclose") { state.db.get_account(account_id).await.ok().flatten().map(|a| a.email).unwrap_or_default() } else { String::new() };
     let raw_owned = raw.to_vec();
     let hdrs = headers(raw);
     let spam = spamtest(state, &hdrs);
@@ -209,6 +232,7 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
             runtime.block_on(super::stored::annotation(&st.db, account_id, &mailboxes, folder, entry)).map_err(|e| format!("annotations can't be read: {e:#}"))
         };
         let seen = |key: &str| runtime.block_on(st.db.sieve_seen(account_id, key)).map_err(|e| format!("duplicates can't be looked up: {e:#}"));
+        let convert = |raw: &[u8], part: &crate::mime::Part, want: &crate::imap::transcode::Target| convert_part(&runtime, raw, part, want);
         let env = Env {
             headers: hdrs,
             body_text: &text,
@@ -229,6 +253,8 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
             calendar: Some(&calendar),
             annotation: Some(&annotation),
             seen: Some(&seen),
+            owner,
+            convert: Some(&convert),
         };
         interp::run(&script, &env)
     })
@@ -241,24 +267,24 @@ pub async fn plan(state: &State, account_id: i64, sender: &str, rcpt: &str, raw:
         state.event("warn", "sieve", &format!("account {account_id}: {e}; keeping message"));
     }
     plan.seen = outcome.seen;
-    for (a, header) in outcome.actions.into_iter().zip(outcome.edited) {
+    for (a, edit) in outcome.actions.into_iter().zip(outcome.edited) {
         crate::metrics::SIEVE_ACTIONS.inc();
         match a {
-            Action::FileInto { folder, flags, create, special_use } => plan.stores.push(Store { folder, flags, special_use, create, header }),
-            Action::Keep { flags } => plan.stores.push(Store { header, ..Store::kept(junk, flags) }),
-            Action::Redirect(r) => plan.redirects.push((r, header)),
-            Action::Notify(n) => plan.notices.push((n, header)),
+            Action::FileInto { folder, flags, create, special_use } => plan.stores.push(Store { folder, flags, special_use, create, edit }),
+            Action::Keep { flags } => plan.stores.push(Store { edit, ..Store::kept(junk, flags) }),
+            Action::Redirect(r) => plan.redirects.push((r, edit)),
+            Action::Notify(n) => plan.notices.push((n, edit)),
             Action::Reject { reason } => plan.reject = Some(reason),
             Action::Discard => {}
-            Action::Vacation(v) => plan.vacation = Some((v, header)),
+            Action::Vacation(v) => plan.vacation = Some((v, edit)),
             // Junk with no folder named stays in Junk: it would come back
             // to INBOX.
-            Action::Snooze(s) if junk && s.folder.is_none() && s.special_use.is_none() => plan.stores.push(Store { header, ..Store::kept(junk, s.flags) }),
-            Action::Snooze(s) => plan.snoozes.push((s, header)),
+            Action::Snooze(s) if junk && s.folder.is_none() && s.special_use.is_none() => plan.stores.push(Store { edit, ..Store::kept(junk, s.flags) }),
+            Action::Snooze(s) => plan.snoozes.push((s, edit)),
         }
     }
     if outcome.keep {
-        plan.stores.push(Store { header: outcome.kept, ..Store::kept(junk, outcome.flags) });
+        plan.stores.push(Store { edit: outcome.kept, ..Store::kept(junk, outcome.flags) });
     }
     // A JMAP/console vacation reply applies when the script has none.
     if plan.vacation.is_none() && vac.active_at(crate::util::now()) && plan.reject.is_none() {
@@ -280,27 +306,34 @@ fn jmap_vacation(v: &super::VacationSettings) -> Vacation {
     }
 }
 
-pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], plan: Plan) -> anyhow::Result<()> {
+pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], plan: Plan, arrival: &Arrival) -> anyhow::Result<()> {
     let mut seen = std::collections::BTreeSet::new();
+    let junk = state.db.mailbox_by_special(account_id, "\\Junk").await?.map_or("Junk".into(), |m| m.name);
     // Filters have seen the message; what's kept is encrypted to the owner's
     // key when they have one (forwards and replies below use the original).
     let mut stored = Stored { raw, made: vec![] };
     for store in &plan.stores {
         let folder = special_use_folder(state, account_id, &store.folder, store.special_use.as_deref(), store.create).await?;
-        if !seen.insert(folder.to_ascii_lowercase()) {
+        // RFC 6558 §2.1: each version of its body is a message of its own.
+        if !seen.insert((folder.to_ascii_lowercase(), store.edit.as_ref().map_or(0, |e| e.version))) {
             continue;
         }
-        crate::smtp::store_in(state, account_id, &folder, stored.get(state, account_id, &store.header).await?, &store.flags.join(" ")).await?;
+        let v = stored.get(state, account_id, &store.edit).await?;
+        let in_junk = plan.junk || folder.eq_ignore_ascii_case(&junk) || folder.eq_ignore_ascii_case("Junk");
+        let marks = keywords::delivered(state, arrival, raw, store.edit.as_ref(), v.encrypted, in_junk).await;
+        crate::smtp::store_in(state, account_id, &folder, &v.bytes, &store.flags.join(" "), &marks).await?;
     }
-    for (s, header) in &plan.snoozes {
+    for (s, edit) in &plan.snoozes {
         let details = super::snooze::details(state, account_id, s).await?;
         let mb = state.db.snoozed_mailbox(account_id).await?;
-        crate::smtp::store_to(state, account_id, &mb, stored.get(state, account_id, header).await?, &s.flags.join(" "), Some(&details)).await?;
+        let v = stored.get(state, account_id, edit).await?;
+        let marks = keywords::delivered(state, arrival, raw, edit.as_ref(), v.encrypted, plan.junk).await;
+        crate::smtp::store_to(state, account_id, &mb, &v.bytes, &Filing { flags: &s.flags.join(" "), snooze: Some(&details), marks: Some(&marks), ..Default::default() }).await?;
     }
     // One filed as junk isn't believed.
-    let believed = plan.stores.iter().find(|s| s.folder != default_folder(true)).map(|s| &s.header).or(plan.snoozes.first().map(|(_, h)| h));
-    if let Some(header) = believed {
-        crate::submission_reports::received(state, account_id, raw, stored.get(state, account_id, header).await?).await;
+    let believed = plan.stores.iter().find(|s| s.folder != default_folder(true)).map(|s| &s.edit).or(plan.snoozes.first().map(|(_, e)| e));
+    if let Some(edit) = believed {
+        crate::submission_reports::received(state, account_id, raw, &stored.get(state, account_id, edit).await?.bytes).await;
     }
     // RFC 9228: a message that already came through here for this address
     // is in a forwarding loop; it's kept but not sent on again.
@@ -308,13 +341,13 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
     if looping && !plan.redirects.is_empty() {
         state.event("warn", "sieve", &format!("account {account_id}: not forwarding a message that already came through for {} (loop)", plan.rcpt));
     }
-    for (r, header) in plan.redirects.iter().filter(|_| !looping) {
+    for (r, edit) in plan.redirects.iter().filter(|_| !looping) {
         let env_from = if sender.is_empty() { String::new() } else { crate::smtp::delivery::srs_forward(state, sender).await };
-        crate::queue::enqueue_ext(state, &env_from, std::slice::from_ref(&r.addr), &edited(raw, header), "", &r.dsn(), false).await?;
+        crate::queue::enqueue_ext(state, &env_from, std::slice::from_ref(&r.addr), &edited(raw, edit), "", &r.dsn(), false).await?;
     }
     if !looping && !plan.notices.is_empty() {
-        for (n, header) in &plan.notices {
-            let hdrs = headers(&edited(raw, header));
+        for (n, edit) in &plan.notices {
+            let hdrs = headers(&edited(raw, edit));
             if let Err(e) = super::notify::send(state, account_id, sender, &hdrs, n).await {
                 state.event("warn", "sieve", &format!("account {account_id}: notify: {e:#}"));
             }
@@ -327,8 +360,8 @@ pub async fn execute(state: &State, account_id: i64, sender: &str, raw: &[u8], p
             let _ = crate::queue::send_report(state, sender, &dsn).await;
         }
     }
-    if let Some((v, header)) = &plan.vacation {
-        if let Err(e) = vacation_reply(state, account_id, sender, &plan.rcpt, &edited(raw, header), v).await {
+    if let Some((v, edit)) = &plan.vacation {
+        if let Err(e) = vacation_reply(state, account_id, sender, &plan.rcpt, &edited(raw, edit), v).await {
             tracing::debug!("vacation reply: {e:#}");
         }
     }
@@ -429,7 +462,7 @@ async fn vacation_reply(state: &State, account_id: i64, sender: &str, rcpt: &str
     if let Some(fcc) = &v.fcc {
         let filed = async {
             let folder = special_use_folder(state, account_id, &fcc.folder, fcc.special_use.as_deref(), fcc.create).await?;
-            crate::smtp::store_in(state, account_id, &folder, &signed, &fcc.flags.join(" ")).await
+            crate::smtp::store_in(state, account_id, &folder, &signed, &fcc.flags.join(" "), &keywords::Marks::autosent()).await
         };
         if let Err(e) = filed.await {
             state.event("warn", "sieve", &format!("account {account_id}: vacation :fcc \"{}\": {e:#}", fcc.folder));

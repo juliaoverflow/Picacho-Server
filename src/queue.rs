@@ -524,7 +524,7 @@ pub struct Notice {
 /// Build and send a delivery status notification (RFC 3464) to the sender.
 pub async fn notify(state: &State, item: &QueueItem, raw: &[u8], dsn: &Dsn, notes: &[Notice]) -> anyhow::Result<()> {
     let bytes = build_dsn_for(state, &item.sender, raw, dsn, notes, item.created_at);
-    send_report(state, &item.sender, &bytes).await
+    send_bounce(state, &item.sender, &bytes).await
 }
 
 pub fn build_dsn(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice]) -> Vec<u8> {
@@ -594,13 +594,22 @@ fn build_dsn_for(state: &State, to: &str, raw: &[u8], dsn: &Dsn, notes: &[Notice
 
 /// Deliver a server-generated message (null sender) to `to`, wherever it lives.
 pub async fn send_report(state: &State, to: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    send_marked(state, to, bytes, &crate::keywords::Marks::system()).await
+}
+
+/// `send_report` for a delivery report this server alone wrote.
+pub async fn send_bounce(state: &State, to: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    send_marked(state, to, bytes, &crate::keywords::Marks::bounce()).await
+}
+
+async fn send_marked(state: &State, to: &str, bytes: &[u8], marks: &crate::keywords::Marks) -> anyhow::Result<()> {
     match crate::smtp::delivery::resolve(state, to, true).await {
         Ok(targets) => {
             for t in targets {
                 match t {
                     crate::smtp::delivery::Target::Local(acc) => {
                         // Server-generated mail skips Sieve (no reply loops).
-                        crate::smtp::store_in(state, acc, "INBOX", bytes, "").await?;
+                        crate::smtp::store_in(state, acc, "INBOX", bytes, "", marks).await?;
                         crate::submission_reports::received(state, acc, bytes, bytes).await;
                     }
                     crate::smtp::delivery::Target::Remote(r) => {

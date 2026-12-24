@@ -1,4 +1,5 @@
-//! DELIVERBY (RFC 2852) as the next server is told of it.
+//! DELIVERBY (RFC 2852) and SOLICIT= (RFC 3865) as the next server is told
+//! of them.
 use super::*;
 use crate::util::now;
 
@@ -16,6 +17,10 @@ fn dsn(by: &str, notify: &str) -> Dsn {
 /// Sends a message to a server with these EHLO keywords; its MAIL and RCPT
 /// lines, and the outcome.
 async fn relayed(keywords: &str, dsn: &Dsn) -> (String, String, RcptOutcome) {
+    relay(keywords, dsn, b"Subject: x\r\n\r\nbody\r\n").await
+}
+
+async fn relay(keywords: &str, dsn: &Dsn, raw: &[u8]) -> (String, String, RcptOutcome) {
     let (ours, theirs) = tokio::io::duplex(16 * 1024);
     let ehlo = format!("250-far.test\r\n{}", keywords.split(',').map(|k| format!("250-{k}\r\n")).collect::<String>()) + "250 8BITMIME\r\n";
     let server = tokio::spawn(async move {
@@ -44,7 +49,7 @@ async fn relayed(keywords: &str, dsn: &Dsn) -> (String, String, RcptOutcome) {
     let mut c = Client::over(crate::net::Stream::Duplex(ours), "far.test");
     c.ehlo("mx.test").await.unwrap();
     let rcpts = [TO.to_string()];
-    let m = Message { sender: "bob@example.test", rcpts: &rcpts, raw: b"Subject: x\r\n\r\nbody\r\n", dsn, requiretls: false };
+    let m = Message { sender: "bob@example.test", rcpts: &rcpts, raw, dsn, requiretls: false };
     let out = c.transaction(&m).await.unwrap().remove(0).1;
     drop(c);
     let (mail, rcpt) = server.await.unwrap();
@@ -109,4 +114,13 @@ fn queued_limits_from_before_traces_still_read() {
     let d = Dsn::from_json(r#"{"by":1,"by_mode":"N"}"#);
     assert!(d.late() && !d.by_trace && !d.by_notified);
     assert_eq!(d.to_json(), r#"{"by":1,"by_mode":"N"}"#);
+}
+
+#[tokio::test]
+async fn solicitations_are_named_where_thats_understood() {
+    let raw = b"Subject: x\r\nSolicitation: net.example:ADV,\r\n org.example:ADV:ADLT, a b>SIZE=1\r\n\r\nSolicitation: c.d:E\r\n";
+    let mail = |keywords: &'static str, raw: &'static [u8]| async move { relay(keywords, &Dsn::default(), raw).await.0 };
+    assert_eq!(mail("NO-SOLICITING com.example:X", raw).await, "MAIL FROM:<bob@example.test> SOLICIT=net.example:ADV,org.example:ADV:ADLT");
+    assert_eq!(mail("DSN", raw).await, "MAIL FROM:<bob@example.test>");
+    assert_eq!(mail("NO-SOLICITING", b"Subject: x\r\n\r\nSolicitation: c.d:E\r\n").await, "MAIL FROM:<bob@example.test>");
 }

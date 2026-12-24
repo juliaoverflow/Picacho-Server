@@ -574,6 +574,20 @@ fn public_key() -> String {
     SignedPublicKey::from(params.build().unwrap().generate(&mut rand::rng()).unwrap()).to_armored_string(Default::default()).unwrap()
 }
 
+/// The server can't say what's in mail it keeps encrypted.
+#[tokio::test]
+async fn encrypted_mail_isnt_said_to_have_attachments() {
+    let s = server().await;
+    let id = s.id(BOB).await;
+    s.state.db.set_encryption_key(id, Some((&public_key(), "fp"))).await.unwrap();
+    let mail = format!("From: {CY}\r\nTo: {BOB}\r\nSubject: x\r\n\r\nhi\r\n");
+    picacho_server::smtp::deliver_local_from(&s.state, id, CY, BOB, mail.as_bytes(), false).await.unwrap();
+    let inbox = s.state.db.mailbox(id, "INBOX").await.unwrap().unwrap();
+    let row = s.state.db.messages_by_uids(inbox.id, 1, i64::MAX).await.unwrap().remove(0);
+    let raw = s.state.blobs.get(&row.blob).await.unwrap();
+    assert!(String::from_utf8_lossy(&raw).contains("BEGIN PGP MESSAGE") && row.flags.is_empty(), "{}", row.flags);
+}
+
 #[tokio::test]
 async fn reports_in_encrypted_junk_and_zero_access_mail() {
     let s = server().await;

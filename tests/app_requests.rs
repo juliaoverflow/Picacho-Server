@@ -622,11 +622,11 @@ async fn a_shared_mailbox_is_worked_in_as_its_rights_allow() {
     // Seen alone.
     db.set_acl(inbox, ALICE, "lrs").await.unwrap();
     let r = s.jmap(ALICE, update(json!({"keywords/$seen": true}))).await;
-    assert_eq!(r[1][1]["list"][0]["keywords"], json!({"$seen": true}), "{r}");
+    assert_eq!(r[1][1]["list"][0]["keywords"], json!({"$hasnoattachment": true, "$seen": true}), "{r}");
     for patch in [json!({"keywords/$flagged": true}), json!({"keywords": {"$flagged": true}}), json!({"mailboxIds": {m(done): true}})] {
         let r = s.jmap(ALICE, update(patch.clone())).await;
         assert!(["forbidden", "invalidProperties"].contains(&refused(&r).as_str().unwrap_or_default()), "{patch}: {r}");
-        assert_eq!(r[1][1]["list"][0], json!({"id": ids[0], "keywords": {"$seen": true}, "mailboxIds": {m(inbox): true}}), "{patch}");
+        assert_eq!(r[1][1]["list"][0], json!({"id": ids[0], "keywords": {"$hasnoattachment": true, "$seen": true}, "mailboxIds": {m(inbox): true}}), "{patch}");
     }
     // The same over IMAP.
     let mut c = Imap::login(&s, ALICE).await;
@@ -636,12 +636,13 @@ async fn a_shared_mailbox_is_worked_in_as_its_rights_allow() {
     }
     let r = c.ok("STORE 2 +FLAGS (\\Seen \\Flagged)").await;
     assert!(r.contains("\\Seen") && !r.contains("\\Flagged"), "{r}");
-    c.ok("STORE 2 FLAGS ()").await;
+    assert!(c.cmd("STORE 2 FLAGS ()").await.contains("NOPERM"), "it has a keyword of the server's");
+    c.ok("STORE 2 FLAGS ($hasnoattachment)").await;
 
     // Keywords, as the app marks a team's status and assignee.
     db.set_acl(inbox, ALICE, "lrsw").await.unwrap();
     let r = s.jmap(ALICE, update(json!({"keywords/$flagged": true, "keywords/picacho-assigned": true}))).await;
-    assert_eq!(r[1][1]["list"][0]["keywords"], json!({"$seen": true, "$flagged": true, "picacho-assigned": true}), "{r}");
+    assert_eq!(r[1][1]["list"][0]["keywords"], json!({"$hasnoattachment": true, "$seen": true, "$flagged": true, "picacho-assigned": true}), "{r}");
 
     // Moving takes removing here and adding there.
     db.set_acl(done, ALICE, "lr").await.unwrap();
@@ -732,10 +733,10 @@ async fn snoozed_mail_comes_back_by_itself() {
     assert_eq!(picacho_server::snooze::wake_due(&s.state).await.unwrap(), 0);
     let r = s.jmap(BOB, json!([get])).await;
     let l = &r[0][1]["list"];
-    assert_eq!((&l[0]["mailboxIds"], &l[0]["keywords"]), (&json!({inbox.clone(): true}), &json!({"$flagged": true})), "{r}");
+    assert_eq!((&l[0]["mailboxIds"], &l[0]["keywords"]), (&json!({inbox.clone(): true}), &json!({"$flagged": true, "$hasnoattachment": true})), "{r}");
     assert!(l[0]["snoozed"]["until"].is_string(), "a record of it stays: {r}");
     assert_eq!(l[1]["mailboxIds"], json!({z.clone(): true}), "{r}");
-    assert_eq!((&l[2]["snoozed"], &l[2]["keywords"]), (&Value::Null, &json!({})), "{r}");
+    assert_eq!((&l[2]["snoozed"], &l[2]["keywords"]), (&Value::Null, &json!({"$hasnoattachment": true})), "{r}");
     // Unsnoozed by moving it, as the app does.
     let r = s.jmap(BOB, json!([["Email/set", {"accountId": bob, "update": {ids[1].clone(): {"mailboxIds": {inbox.clone(): true}}}}, "u"], get])).await;
     assert_eq!(r[1][1]["list"][1]["snoozed"], Value::Null, "{r}");
@@ -917,7 +918,7 @@ async fn filters_snooze_mail() {
     assert_eq!((count("INBOX").await.len(), count("Snoozed").await.len()), (1, 0));
     let work = count("Work").await;
     assert_eq!(work.len(), 1);
-    assert_eq!(work[0].flags, "\\Flagged");
+    assert_eq!(work[0].flags, "$hasnoattachment \\Flagged");
 }
 
 #[tokio::test]

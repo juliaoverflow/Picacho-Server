@@ -2,10 +2,12 @@
 //! imap4flags, body, variables, vacation (+seconds), relational,
 //! subaddress, copy, regex, date, index, mailbox, special-use, fcc,
 //! spamtest/virustest, include, encoded-character, snooze, ihave, editheader,
-//! duplicate, mboxmetadata and servermetadata. Scripts are managed with ManageSieve
+//! duplicate, mboxmetadata, servermetadata, mime, foreverypart, extracttext,
+//! replace, enclose and convert. Scripts are managed with ManageSieve
 //! (RFC 5804), JMAP (RFC 9661 SieveScript) or the account API.
 pub mod lists;
 pub mod notify;
+pub mod compose;
 pub mod deliver;
 pub mod edit;
 pub mod interp;
