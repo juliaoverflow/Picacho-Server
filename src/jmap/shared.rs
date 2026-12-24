@@ -465,7 +465,7 @@ async fn call_in(sub: &mut Ctx, name: &str, args: &Value) -> Result<Vec<(String,
 /// A method on shared calendars, task lists and address books or what's
 /// in them (Principals, identities and notifications are one's own).
 pub fn is_dav_method(name: &str) -> bool {
-    matches!(name.split('/').next().unwrap_or(""), "Calendar" | "CalendarEvent" | "TaskList" | "Task" | "AddressBook" | "ContactCard") && !name.ends_with("/parse")
+    matches!(name.split('/').next().unwrap_or(""), "Calendar" | "CalendarEvent" | "TaskList" | "Task" | "AddressBook" | "ContactCard" | "CalendarPreferences") && !name.ends_with("/parse")
 }
 
 /// A blob of a shared account the sign-in may read: a message in a
@@ -542,6 +542,7 @@ pub fn session_account(me: &Account, owner: &Account, view: &SharedView, kinds: 
     if kinds.calendars {
         caps.insert(super::CALENDARS.into(), json!({"maxCalendarsPerEvent": 1, "minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00",
             "maxExpandedQueryDuration": "P400D", "maxParticipantsPerEvent": 1000, "mayCreateCalendar": false}));
+        caps.insert(super::CALENDAR_PREFERENCES.into(), json!({}));
     }
     if kinds.tasks {
         caps.insert(super::TASKS.into(), json!({"minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00", "mayCreateTaskList": false}));

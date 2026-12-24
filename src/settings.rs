@@ -595,6 +595,9 @@ pub struct OidcSettings {
     /// This server's resource identifier (RFC 8707): tokens must carry it in
     /// `aud`. Apps request it with `resource=`.
     pub resource: String,
+    /// DPoP proofs must carry this server's nonce (RFC 9449 §9), so one made
+    /// ahead of time is no use later. Apps that can't would be locked out.
+    pub dpop_nonce: bool,
 }
 
 impl Default for OidcSettings {
@@ -619,6 +622,7 @@ impl Default for OidcSettings {
             require_verified_email: true,
             access_tokens: false,
             resource: String::new(),
+            dpop_nonce: false,
         }
     }
 }

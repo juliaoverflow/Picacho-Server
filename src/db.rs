@@ -646,6 +646,19 @@ impl Db {
         Ok(())
     }
 
+    /// The value kept under `name`, or `value`, kept from now on: servers on
+    /// one database that ask at once all get the same.
+    pub async fn setting_or(&self, name: &str, value: &str) -> Result<String> {
+        if let Some(v) = self.get_setting(name).await? {
+            return Ok(v);
+        }
+        {
+            let _g = self.wl().await;
+            sqlx::query("INSERT INTO settings (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING").bind(name).bind(value).execute(&self.pool).await?;
+        }
+        self.get_setting(name).await?.ok_or_else(|| anyhow::anyhow!("setting {name} wasn't kept"))
+    }
+
     // ---------- domains ----------
     pub async fn list_domains(&self) -> Result<Vec<Domain>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {DOMAIN_COLS} FROM domains ORDER BY name")))

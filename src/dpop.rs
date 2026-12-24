@@ -8,6 +8,11 @@
 //! header, so a client can't claim one. A bound token without a proof is
 //! refused everywhere (§7.2), IMAP and SMTP included: SASL has no place
 //! for one.
+//!
+//! With `auth.oidc.dpop_nonce` a proof must carry a nonce from here (§8,
+//! §9): a MAC of the time under a key the servers on one database share, so
+//! nothing is kept about the ones given out. Only the request's own proof
+//! is asked: what is already open (event streams, WebSockets) stays so.
 use crate::state::State;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
@@ -25,12 +30,17 @@ pub const ALGS: [&str; 6] = ["ES256", "ES384", "EdDSA", "PS256", "PS384", "RS256
 /// it short.
 const WINDOW: i64 = 300;
 const MAX_PROOF: usize = 8192;
+/// How long, in seconds, one nonce is given out. It's taken for as long
+/// again, while answers offer the next.
+const NONCE_PERIOD: i64 = 300;
+const NONCE_HEADER: &str = "dpop-nonce";
 
 /// A checked proof: its key's thumbprint and its `jti`, used up by the
 /// first token it is found to go with.
 pub struct Proof {
     jkt: String,
     id: String,
+    nonce: Option<String>,
     fresh: OnceLock<bool>,
 }
 
@@ -191,7 +201,64 @@ fn check(proof: &str, method: &str, bases: &[String], request: &str, token: &str
     }
     let jti = claims["jti"].as_str().filter(|j| !j.is_empty()).ok_or("no jti")?;
     let id = sha256(format!("{jkt}.{jti}").as_bytes());
-    Ok(Proof { jkt, id, fresh: OnceLock::new() })
+    Ok(Proof { jkt, id, nonce: claims["nonce"].as_str().map(String::from), fresh: OnceLock::new() })
+}
+
+/// The key nonces are made with, kept in the database.
+async fn nonce_key(state: &State) -> anyhow::Result<&ring::hmac::Key> {
+    state
+        .dpop_nonce_key
+        .get_or_try_init(|| async {
+            let kept = state.db.setting_or("dpop_nonce_secret", &hex::encode(crate::util::random_bytes::<48>())).await?;
+            Ok(ring::hmac::Key::new(ring::hmac::HMAC_SHA384, &hex::decode(kept)?))
+        })
+        .await
+}
+
+fn nonce_text(period: i64) -> [u8; 18] {
+    let mut t = *b"dpop-nonce\0\0\0\0\0\0\0\0";
+    t[10..].copy_from_slice(&period.to_be_bytes());
+    t
+}
+
+fn nonce_at(key: &ring::hmac::Key, now: i64) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::hmac::sign(key, &nonce_text(now / NONCE_PERIOD)))
+}
+
+/// Whether `nonce` is taken at `now`, and if so whether it's the last
+/// period's. The next period's comes from a server whose clock is ahead.
+fn nonce_taken(key: &ring::hmac::Key, nonce: &str, now: i64) -> Option<bool> {
+    let given = b64(nonce)?;
+    // `verify` compares in constant time.
+    let of = |period| ring::hmac::verify(key, &nonce_text(period), &given).is_ok();
+    let period = now / NONCE_PERIOD;
+    if of(period) || of(period + 1) {
+        return Some(false);
+    }
+    of(period - 1).then_some(true)
+}
+
+/// Gives the client the nonce for its next proof. A cached one would be
+/// stale (§8.2).
+fn offer_nonce(h: &mut HeaderMap, key: &ring::hmac::Key) {
+    if let Ok(v) = HeaderValue::try_from(nonce_at(key, crate::util::now())) {
+        h.insert(NONCE_HEADER, v);
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+}
+
+/// A 401 for a proof that can't be taken. Apps on other sites get to read
+/// it, as they do the answers of the routes they may call.
+fn refuse(error: &'static str, why: &str, nonces: Option<&ring::hmac::Key>) -> Response {
+    let body = serde_json::json!({"error": error, "error_description": why});
+    let mut r = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
+    let h = r.headers_mut();
+    h.insert(header::WWW_AUTHENTICATE, challenge(Some(error)));
+    crate::jmap::rest::readable_anywhere(h);
+    if let Some(k) = nonces {
+        offer_nonce(h, k);
+    }
+    r
 }
 
 fn challenge(error: Option<&str>) -> HeaderValue {
@@ -209,6 +276,23 @@ pub async fn layer(axum::extract::State(state): axum::extract::State<State>, mut
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("dpop"))
         .map(|(_, t)| t.trim().to_string());
+    let settings = state.settings();
+    let oidc = &settings.auth.oidc;
+    let nonces = if oidc.access_tokens && oidc.dpop_nonce {
+        match nonce_key(&state).await {
+            Ok(k) => Some(k),
+            Err(e) => {
+                tracing::error!("DPoP nonces: {e:#}");
+                if token.is_some() {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut renew = false;
     let proof = match &token {
         None => None,
         Some(token) => {
@@ -221,15 +305,18 @@ pub async fn layer(axum::extract::State(state): axum::extract::State<State>, mut
             };
             match checked.and_then(|p| Ok((p, HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "malformed token")?))) {
                 Ok((p, bearer)) => {
+                    if let Some(k) = nonces {
+                        match p.nonce.as_deref().and_then(|n| nonce_taken(k, n, crate::util::now())) {
+                            Some(old) => renew = old,
+                            None => return refuse("use_dpop_nonce", "The proof needs this server's nonce", Some(k)),
+                        }
+                    }
                     req.headers_mut().insert(header::AUTHORIZATION, bearer);
                     Some(Arc::new(p))
                 }
                 Err(why) => {
                     tracing::debug!("DPoP proof refused: {why}");
-                    let body = serde_json::json!({"error": "invalid_dpop_proof", "error_description": why});
-                    let mut r = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
-                    r.headers_mut().insert(header::WWW_AUTHENTICATE, challenge(Some("invalid_dpop_proof")));
-                    return r;
+                    return refuse("invalid_dpop_proof", why, nonces);
                 }
             }
         }
@@ -237,9 +324,13 @@ pub async fn layer(axum::extract::State(state): axum::extract::State<State>, mut
     let mut r = with(proof, next.run(req)).await;
     if r.status() == StatusCode::UNAUTHORIZED {
         let bearer = r.headers().get_all(header::WWW_AUTHENTICATE).iter().any(|v| v.as_bytes().starts_with(b"Bearer"));
-        if token.is_some() || (bearer && state.settings().auth.oidc.access_tokens) {
+        if token.is_some() || (bearer && oidc.access_tokens) {
             r.headers_mut().append(header::WWW_AUTHENTICATE, challenge(token.map(|_| "invalid_token")));
+            renew = true;
         }
+    }
+    if let Some(k) = nonces.filter(|_| renew) {
+        offer_nonce(r.headers_mut(), k);
     }
     r
 }

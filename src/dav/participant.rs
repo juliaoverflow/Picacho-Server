@@ -96,6 +96,12 @@ impl crate::db::Db {
         sqlx::query("DELETE FROM participant_identities WHERE principal_id = $1 AND id = $2").bind(principal).bind(id).execute(&self.pool).await?;
         Ok(())
     }
+    /// No address is chosen as the default.
+    pub async fn clear_default_participant(&self, principal: i64) -> Result<()> {
+        let _g = self.wl().await;
+        sqlx::query("UPDATE participant_identities SET is_default = 0 WHERE principal_id = $1 AND is_default <> 0").bind(principal).execute(&self.pool).await?;
+        Ok(())
+    }
     /// Make one address the default, and no other.
     pub async fn set_default_participant(&self, principal: i64, address: &str) -> Result<()> {
         let mut tx = self.begin().await?;

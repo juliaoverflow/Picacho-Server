@@ -26,7 +26,7 @@ fn addresses() {
 
 #[tokio::test]
 async fn a_proof_goes_with_its_tokens_once() {
-    let proof = |jkt: &str, id: &str| Some(Arc::new(Proof { jkt: jkt.into(), id: id.into(), fresh: OnceLock::new() }));
+    let proof = |jkt: &str, id: &str| Some(Arc::new(Proof { jkt: jkt.into(), id: id.into(), nonce: None, fresh: OnceLock::new() }));
     assert!(binds(None) && !binds(Some("k")));
     with(proof("k", "dpop-test-1"), async {
         assert!(binds(Some("k")) && binds(Some("k")), "asked twice in one request");
@@ -34,4 +34,20 @@ async fn a_proof_goes_with_its_tokens_once() {
     })
     .await;
     with(proof("k", "dpop-test-1"), async { assert!(!binds(Some("k")), "replayed") }).await;
+}
+
+#[test]
+fn nonces_last_two_periods() {
+    let key = |s: &[u8]| ring::hmac::Key::new(ring::hmac::HMAC_SHA384, s);
+    let (k, t) = (key(b"one"), 1_800_000_000 / NONCE_PERIOD * NONCE_PERIOD);
+    let n = nonce_at(&k, t);
+    assert_eq!(n, nonce_at(&key(b"one"), t + NONCE_PERIOD - 1), "the same on every server, all period long");
+    assert_ne!(n, nonce_at(&k, t + NONCE_PERIOD));
+    assert!(n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    for (at, taken) in [(-NONCE_PERIOD - 1, None), (-1, Some(false)), (0, Some(false)), (NONCE_PERIOD - 1, Some(false)), (NONCE_PERIOD, Some(true)), (2 * NONCE_PERIOD - 1, Some(true)), (2 * NONCE_PERIOD, None)] {
+        assert_eq!(nonce_taken(&k, &n, t + at), taken, "{at}");
+    }
+    for other in ["", "x", "not base64!", &n[..63], &nonce_at(&key(b"two"), t)] {
+        assert_eq!(nonce_taken(&k, other, t), None, "{other}");
+    }
 }

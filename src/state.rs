@@ -47,6 +47,8 @@ pub struct AppState {
     pub za_kicked: dashmap::DashMap<i64, std::time::Instant>,
     /// SCRAM: (when checked, which hashes every credential has) (src/scram.rs).
     pub scram_offer: parking_lot::Mutex<(i64, u8)>,
+    /// The key of DPoP nonces, once read (src/dpop.rs).
+    pub dpop_nonce_key: tokio::sync::OnceCell<ring::hmac::Key>,
 }
 
 pub type State = Arc<AppState>;
@@ -103,6 +105,7 @@ impl AppState {
             dav,
             za_kicked: Default::default(),
             scram_offer: Default::default(),
+            dpop_nonce_key: Default::default(),
         }))
     }
 

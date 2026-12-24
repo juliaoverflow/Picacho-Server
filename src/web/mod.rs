@@ -48,6 +48,10 @@ async fn guard(
     next: Next,
 ) -> Response<Body> {
     crate::metrics::HTTP_REQUESTS.inc();
+    // Extended CONNECT opens WebSockets (RFC 8441); nothing is tunnelled.
+    if req.method() == Method::CONNECT && req.uri().path() != "/jmap/ws" {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     // Relay peers and the Cloudflare Worker sign their requests instead.
     let is_api = req.uri().path().starts_with("/api/") && !req.uri().path().starts_with("/api/relay/") && !req.uri().path().starts_with("/api/inbound/");
     if is_api && req.method() != Method::GET && req.method() != Method::HEAD {
@@ -166,7 +170,8 @@ pub async fn serve(state: State, addr: SocketAddr) -> Result<SocketAddr, String>
                         async move { app.call(req.map(Body::new)).await }
                     })
                 };
-                let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                builder.http2().enable_connect_protocol();
                 if tls {
                     let Ok(Ok(s)) = tokio::time::timeout(std::time::Duration::from_secs(15), state.tls.web_acceptor.accept(tcp)).await else {
                         return;

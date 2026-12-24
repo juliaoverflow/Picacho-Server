@@ -2343,6 +2343,15 @@ fn value_params(name: &str, x: &Value, old: Option<&Prop>) -> Vec<(String, Strin
     params
 }
 
+/// The JSContact version cards are given in (RFC 9982). 1.0 cards are valid
+/// 2.0 ones, so both are taken.
+pub const CARD_VERSION: &str = "2.0";
+
+/// Whether a card's `version` can be written.
+pub fn takes_card_version(v: &Value) -> bool {
+    matches!(v.as_str(), Some("1.0" | CARD_VERSION))
+}
+
 /// A vCard as a JSContact Card, with other languages' versions of its
 /// lines as `localizations` (RFC 9553 2.7.1), and what only one of the two
 /// has (src/dav/jscal/card_fields.rs).
@@ -2377,9 +2386,10 @@ fn card_json(c: &Comp) -> Map<String, Value> {
 fn card_json_at(c: &Comp, places: &mut Places) -> Map<String, Value> {
     let mut o = Map::new();
     o.insert("@type".into(), json!("Card"));
-    o.insert("version".into(), json!("1.0"));
-    if let Some(u) = c.prop("UID") {
-        o.insert("uid".into(), json!(u.value.trim_start_matches("urn:uuid:")));
+    o.insert("version".into(), json!(CARD_VERSION));
+    // RFC 9982 5: a vCard without a UID gets none made up here.
+    if let Some(u) = c.prop("UID").map(|u| u.value.trim_start_matches("urn:uuid:")).filter(|u| !u.is_empty()) {
+        o.insert("uid".into(), json!(u));
     }
     if let Some(k) = c.prop("KIND").or(c.prop("X-ADDRESSBOOKSERVER-KIND")) {
         o.insert("kind".into(), json!(k.value.to_ascii_lowercase()));

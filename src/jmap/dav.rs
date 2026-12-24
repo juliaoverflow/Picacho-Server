@@ -83,7 +83,7 @@ impl Kind {
     }
 }
 
-async fn principal(ctx: &Ctx) -> Result<Principal, MethodError> {
+pub(super) async fn principal(ctx: &Ctx) -> Result<Principal, MethodError> {
     store::principal(&ctx.state, &ctx.account).await?.ok_or_else(|| MethodError("accountNotSupportedByMethod", "Calendars and contacts aren't on for this account.".into()))
 }
 
@@ -339,6 +339,54 @@ async fn set_default(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node) -> Resul
     ctx.state.db.dav_set_props(n.id, &props).await?;
     let _ = ctx.state.db.dav_change(n.id, "", false).await;
     Ok(())
+}
+
+/// Notes that a kind's default is another collection than `before`: both
+/// changed, for Calendar/changes and the like.
+async fn default_moved(ctx: &Ctx, p: &Principal, kind: Kind, colls: &[Node], before: Option<i64>) -> Result<(), MethodError> {
+    let after = default_in(kind, colls, chosen_default(ctx, p, kind).await?.as_deref());
+    for c in colls.iter().filter(|c| after != before && (Some(c.id) == after || Some(c.id) == before)) {
+        crate::dav::jmap_collection_updated(&ctx.state, p.id, c).await;
+    }
+    Ok(())
+}
+
+/// The id of the calendar with `isDefault` (none in another's account),
+/// for CalendarPreferences.
+pub(super) async fn default_calendar(ctx: &Ctx, p: &Principal) -> Result<Option<String>, MethodError> {
+    if ctx.view.is_some() {
+        return Ok(None);
+    }
+    let colls = collections(ctx, p, Kind::Calendar).await?;
+    Ok(default_in(Kind::Calendar, &colls, chosen_default(ctx, p, Kind::Calendar).await?.as_deref()).map(|n| format!("c{n}")))
+}
+
+/// Whether `id` is one of the account's calendars.
+pub(super) async fn has_calendar(ctx: &Ctx, p: &Principal, id: &str) -> Result<bool, MethodError> {
+    let id = num_id(id, 'c');
+    Ok(collections(ctx, p, Kind::Calendar).await?.iter().any(|c| Some(c.id) == id))
+}
+
+/// Makes calendar `id` the default, or (None) leaves it to the server.
+pub(super) async fn set_default_calendar(ctx: &Ctx, p: &Principal, id: Option<&str>) -> Result<(), MethodError> {
+    let colls = collections(ctx, p, Kind::Calendar).await?;
+    let before = default_in(Kind::Calendar, &colls, chosen_default(ctx, p, Kind::Calendar).await?.as_deref());
+    match id {
+        Some(id) => {
+            if let Some(c) = colls.iter().find(|c| Some(c.id) == num_id(id, 'c')) {
+                set_default(ctx, p, Kind::Calendar, c).await?;
+            }
+        }
+        None => {
+            let (node, prop) = default_pref(Kind::Calendar);
+            if let Some(mut n) = ctx.state.db.dav_node(p.id, node).await?.filter(|n| n.props.contains_key(prop)) {
+                n.props.remove(prop);
+                ctx.state.db.dav_set_props(n.id, &n.props).await?;
+                let _ = ctx.state.db.dav_change(n.id, "", false).await;
+            }
+        }
+    }
+    default_moved(ctx, p, Kind::Calendar, &colls, before).await
 }
 
 /// The longest name, description and color a collection takes.
@@ -733,6 +781,8 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         "ParticipantIdentity/get" => one(super::participants::get(ctx, args).await?),
         "ParticipantIdentity/changes" => one(super::participants::changes(ctx, args).await?),
         "ParticipantIdentity/set" => one(super::participants::set(ctx, args).await?),
+        "CalendarPreferences/get" => one(super::preferences::get(ctx, args).await?),
+        "CalendarPreferences/set" => one(super::preferences::set(ctx, args).await?),
         "ShareNotification/get" | "CalendarEventNotification/get" | "TaskNotification/get" => one(super::notify::get(ctx, name, args).await?),
         "ShareNotification/set" | "CalendarEventNotification/set" | "TaskNotification/set" => one(super::notify::set(ctx, name, args).await?),
         "CalendarEvent/parse" => one(event_parse(ctx, args).await?),
@@ -831,7 +881,7 @@ async fn get(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodErr
 /// The state of calendars, tasks and contacts here (contacts in one's own
 /// account add the directory's: `contacts_state`): the account's, or in
 /// an account shared with the sign-in `<owner's>.<the sign-in's own>`.
-async fn base_state(ctx: &Ctx) -> Result<String, MethodError> {
+pub(super) async fn base_state(ctx: &Ctx) -> Result<String, MethodError> {
     match &ctx.view {
         Some(v) if v.has_dav() => Ok(super::shared::dav_state(&ctx.state, &ctx.account, v).await?),
         _ => state_str(ctx).await,
@@ -1301,7 +1351,17 @@ async fn embed_media(ctx: &Ctx, o: &mut Map<String, Value>) -> Result<Result<(),
     Ok(Ok(()))
 }
 
+/// RFC 8620 5.3: a card's version where it isn't what the client `sent`.
+fn note_card_version(sent: Option<&Value>, server_set: &mut Value) {
+    if sent.and_then(Value::as_str) != Some(jscal::CARD_VERSION) {
+        server_set["version"] = json!(jscal::CARD_VERSION);
+    }
+}
+
 async fn write_object(ctx: &Ctx, p: &Principal, kind: Kind, coll: &Node, existing: Option<&Node>, o: &Map<String, Value>, schedule: bool) -> Result<Result<Node, Value>, MethodError> {
+    if kind == Kind::Card && o.get("version").is_some_and(|v| !jscal::takes_card_version(v)) {
+        return Ok(Err(invalid_props(vec!["version".into()], vec![format!("version must be \"1.0\" or \"{}\"", jscal::CARD_VERSION)])));
+    }
     let mut o = std::borrow::Cow::Borrowed(o);
     if kind == Kind::Card && o.contains_key("media") {
         if let Err(e) = embed_media(ctx, o.to_mut()).await? {
@@ -1526,6 +1586,9 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                     if organizers(stored.get("participants")) > organizers(o.get("participants")) {
                         made["participants"] = stored["participants"].clone();
                     }
+                    if kind == Kind::Card {
+                        note_card_version(o.get("version"), &mut made);
+                    }
                     created.insert(cid.clone(), made);
                 }
                 Err(e) => {
@@ -1677,7 +1740,17 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
             match write_object(ctx, &p, kind, &through_coll, Some(&through), &current, schedule).await? {
                 Ok(n) => match place(ctx, &p, kind, &n, &wanted).await? {
                     Ok(()) => {
-                        updated.insert(id, Value::Null);
+                        let mut server_set = json!({});
+                        if kind == Kind::Card {
+                            if patch.contains_key("version") {
+                                note_card_version(patch.get("version"), &mut server_set);
+                            }
+                            // Writing gives a card without a uid one.
+                            if !before.iter().any(|k| k == "uid") {
+                                server_set["uid"] = object_json(ctx, kind, &c, &n).await.and_then(|o| o.get("uid").cloned()).unwrap_or_default();
+                            }
+                        }
+                        updated.insert(id, if server_set == json!({}) { Value::Null } else { server_set });
                     }
                     Err(e) => {
                         not_updated.insert(id, e);
@@ -1755,14 +1828,8 @@ async fn set(ctx: &mut Ctx, kind: Kind, args: &Value) -> R {
                 set_default(ctx, &p, kind, c).await?;
             }
         }
-        // isDefault moved (chosen, or the default was destroyed): both
-        // collections changed for Calendar/changes and the like.
-        let after = default_in(kind, &colls, chosen_default(ctx, &p, kind).await?.as_deref());
-        if after != default_before {
-            for c in colls.iter().filter(|c| Some(c.id) == after || Some(c.id) == default_before) {
-                crate::dav::jmap_collection_updated(&ctx.state, p.id, c).await;
-            }
-        }
+        // Chosen, or the default was destroyed.
+        default_moved(ctx, &p, kind, &colls, default_before).await?;
     }
     Ok(vec![(
         name,
@@ -1860,7 +1927,11 @@ async fn copy(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodEr
                 }
                 let id = format!("{}{}", kind.prefix(), n.resource_id);
                 ctx.created.insert(cid.clone(), id.clone());
-                created.insert(cid.clone(), json!({"id": id}));
+                let mut made = json!({"id": id});
+                if kind == Kind::Card {
+                    note_card_version(o.get("version"), &mut made);
+                }
+                created.insert(cid.clone(), made);
             }
             Err(e) => {
                 not_created.insert(cid.clone(), e);

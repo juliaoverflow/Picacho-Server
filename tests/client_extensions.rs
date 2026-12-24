@@ -2134,6 +2134,296 @@ async fn jmap_query_changes_and_websocket_push() {
     assert!(push["changed"][&amy.account]["CalendarEvent"].is_string(), "{push}");
 }
 
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+
+/// A connection to `addr`, over TLS (offering `alpn`) where asked.
+async fn web_io(addr: SocketAddr, tls: bool, alpn: &[u8]) -> Box<dyn Io> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    if !tls {
+        return Box::new(tcp);
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(picacho_server::outbound::dane::AnyCert::default()))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![alpn.to_vec()];
+    let name = rustls::pki_types::ServerName::try_from("mx.example.test").unwrap();
+    let s = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg)).connect(name, tcp).await.unwrap();
+    assert_eq!(s.get_ref().1.alpn_protocol(), Some(alpn));
+    Box::new(s)
+}
+
+type H2 = hyper::client::conn::http2::SendRequest<axum::body::Body>;
+
+/// An HTTP/2 connection whose SETTINGS have come.
+async fn h2(addr: SocketAddr, tls: bool) -> H2 {
+    let io = hyper_util::rt::TokioIo::new(web_io(addr, tls, b"h2").await);
+    let (mut send, conn) = hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io).await.unwrap();
+    tokio::spawn(conn);
+    let r = axum::http::Request::get(format!("http://{addr}/healthz")).body(axum::body::Body::empty()).unwrap();
+    send.send_request(r).await.unwrap();
+    send
+}
+
+fn bob_basic() -> String {
+    use base64::Engine;
+    format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("bob@example.test:Correct-Horse-9"))
+}
+
+/// Extended CONNECT (RFC 8441), as the app sends it.
+async fn connect(h2: &mut H2, addr: SocketAddr, path: &str, protocol: &'static str, headers: &[(&str, &str)]) -> axum::http::Response<hyper::body::Incoming> {
+    let mut r = axum::http::Request::builder().method("CONNECT").uri(format!("http://{addr}{path}")).header("sec-websocket-version", "13").header("sec-websocket-protocol", "jmap");
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let mut r = r.body(axum::body::Body::empty()).unwrap();
+    r.extensions_mut().insert(hyper::ext::Protocol::from_static(protocol));
+    h2.send_request(r).await.unwrap()
+}
+
+/// What the app offers.
+const APP_OFFER: &str = "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
+
+struct Ws {
+    io: Box<dyn Io>,
+    deflate: bool,
+}
+
+impl Ws {
+    async fn over_h1(addr: SocketAddr, tls: bool, offer: Option<&str>) -> Ws {
+        let mut io = web_io(addr, tls, b"http/1.1").await;
+        let offer = offer.map(|o| format!("Sec-WebSocket-Extensions: {o}\r\n")).unwrap_or_default();
+        let auth = bob_basic();
+        io.write_all(format!("GET /jmap/ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: jmap\r\n{offer}Authorization: {auth}\r\n\r\n").as_bytes()).await.unwrap();
+        let head = http_head(&mut io).await;
+        assert!(head.starts_with("http/1.1 101") && head.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=") && head.contains("sec-websocket-protocol: jmap"), "{head}");
+        let deflate = head.contains(&format!("sec-websocket-extensions: {APP_OFFER}\r\n"));
+        assert_eq!(deflate, head.contains("sec-websocket-extensions"), "{head}");
+        Ws { io, deflate }
+    }
+
+    async fn over_h2(h2: &mut H2, addr: SocketAddr, offer: Option<&str>) -> Ws {
+        let auth = bob_basic();
+        let mut headers = vec![("authorization", auth.as_str())];
+        headers.extend(offer.map(|o| ("sec-websocket-extensions", o)));
+        let r = connect(h2, addr, "/jmap/ws", "websocket", &headers).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["sec-websocket-protocol"], "jmap");
+        assert!(r.headers().get("sec-websocket-accept").is_none());
+        let deflate = r.headers().get("sec-websocket-extensions").map(|v| v.to_str().unwrap().to_string());
+        assert!(deflate.as_deref().is_none_or(|d| d == APP_OFFER), "{deflate:?}");
+        Ws { io: Box::new(hyper_util::rt::TokioIo::new(hyper::upgrade::on(r).await.unwrap())), deflate: deflate.is_some() }
+    }
+
+    async fn frame(&mut self, b0: u8, payload: &[u8]) {
+        let mut f = vec![b0];
+        match payload.len() {
+            n if n < 126 => f.push(0x80 | n as u8),
+            n if n <= 0xffff => {
+                f.push(0x80 | 126);
+                f.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                f.push(0x80 | 127);
+                f.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        let mask = [9u8, 8, 7, 6];
+        f.extend_from_slice(&mask);
+        f.extend(payload.iter().enumerate().map(|(i, c)| c ^ mask[i % 4]));
+        self.io.write_all(&f).await.unwrap();
+        self.io.flush().await.unwrap();
+    }
+
+    /// Sends `v` in three fragments with a ping among them, compressed
+    /// where that was agreed.
+    async fn send(&mut self, v: &serde_json::Value) {
+        let mut data = v.to_string().into_bytes();
+        if self.deflate {
+            data = ws_deflate(&data);
+        }
+        let third = data.len() / 3;
+        self.frame(if self.deflate { 0x41 } else { 0x01 }, &data[..third]).await;
+        self.frame(0x89, b"among").await;
+        self.frame(0x00, &data[third..2 * third]).await;
+        self.frame(0x80, &data[2 * third..]).await;
+        assert_eq!(self.read().await, (0x8a, b"among".to_vec()), "a Pong before the answer");
+    }
+
+    /// The next frame, as it came.
+    async fn read(&mut self) -> (u8, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let b0 = self.io.read_u8().await.unwrap();
+            let len = match self.io.read_u8().await.unwrap() {
+                126 => self.io.read_u16().await.unwrap() as usize,
+                127 => self.io.read_u64().await.unwrap() as usize,
+                n => n as usize,
+            };
+            assert!(len < 1 << 24, "server frames aren't masked");
+            let mut payload = vec![0u8; len];
+            self.io.read_exact(&mut payload).await.unwrap();
+            (b0, payload)
+        })
+        .await
+        .expect("a frame")
+    }
+
+    /// The next message, and whether it came compressed.
+    async fn json(&mut self) -> (serde_json::Value, bool) {
+        let (b0, mut payload) = self.read().await;
+        if b0 == 0xc1 {
+            use std::io::Read;
+            assert!(self.deflate);
+            payload.extend_from_slice(&[0, 0, 0xff, 0xff]);
+            let mut out = vec![];
+            // Ends without a final block, which the reader calls an error.
+            let _ = flate2::read::DeflateDecoder::new(&payload[..]).read_to_end(&mut out);
+            payload = out;
+        } else {
+            assert_eq!(b0, 0x81);
+        }
+        (serde_json::from_slice(&payload).unwrap(), b0 == 0xc1)
+    }
+
+    /// The server's Close code, after which it ends the connection.
+    async fn closed(&mut self) -> u16 {
+        let (b0, payload) = self.read().await;
+        assert_eq!(b0, 0x88, "{:?}", String::from_utf8_lossy(&payload));
+        let mut rest = vec![];
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.io.read_to_end(&mut rest)).await.expect("closed").unwrap();
+        assert!(rest.is_empty());
+        u16::from_be_bytes([payload[0], payload[1]])
+    }
+}
+
+fn ws_deflate(data: &[u8]) -> Vec<u8> {
+    let mut z = flate2::write::DeflateEncoder::new(vec![], flate2::Compression::default());
+    std::io::Write::write_all(&mut z, data).unwrap();
+    std::io::Write::flush(&mut z).unwrap();
+    let out = z.get_ref().clone();
+    out.strip_suffix(&[0, 0, 0xff, 0xff]).unwrap().to_vec()
+}
+
+/// An HTTP/1.1 answer's head, in lower case.
+async fn http_head(io: &mut Box<dyn Io>) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut head = vec![];
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(tokio::time::timeout(std::time::Duration::from_secs(5), io.read_u8()).await.unwrap().unwrap());
+    }
+    String::from_utf8(head).unwrap().to_ascii_lowercase()
+}
+
+/// RFC 8887 over HTTP/1.1 and HTTP/2 (RFC 8441), plain and over TLS, with
+/// and without permessage-deflate (RFC 7692).
+#[tokio::test]
+async fn jmap_websocket_over_both_http_versions_compressed_or_not() {
+    use serde_json::json;
+    for tls in [false, true] {
+        let s = server_with(|c| c.web.tls = tls).await;
+        let inbox_id = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id;
+        let account = format!("a{inbox_id}");
+        let mut conn = h2(s.web, tls).await;
+        for (over_h2, offer) in [(false, None), (false, Some(APP_OFFER)), (true, None), (true, Some(APP_OFFER)), (true, Some("permessage-deflate; server_max_window_bits=10"))] {
+            let what = format!("tls {tls}, HTTP/2 {over_h2}, {offer:?}");
+            let mut ws = if over_h2 { Ws::over_h2(&mut conn, s.web, offer).await } else { Ws::over_h1(s.web, tls, offer).await };
+            assert_eq!(ws.deflate, offer == Some(APP_OFFER), "{what}");
+            // Larger than any window or buffer on the way, both ways.
+            let filler = "Mañana ".repeat(60_000);
+            ws.send(&json!({"@type": "Request", "id": "r1", "using": ["urn:ietf:params:jmap:core"], "methodCalls": [["Core/echo", {"x": filler}, "0"]]})).await;
+            let (r, compressed) = ws.json().await;
+            assert_eq!((r["requestId"].as_str(), r["methodResponses"][0][1]["x"].as_str()), (Some("r1"), Some(filler.as_str())), "{what}");
+            assert_eq!(compressed, ws.deflate, "{what}");
+            // Pushed to while nothing is asked.
+            ws.send(&json!({"@type": "WebSocketPushEnable", "dataTypes": ["Email"]})).await;
+            ws.send(&json!({"@type": "Request", "id": "r2", "using": [], "methodCalls": []})).await;
+            assert_eq!(ws.json().await.0["requestId"], "r2", "{what}");
+            s.state.db.log_jmap_change(inbox_id, "Email", 1, "u").await.unwrap();
+            let (push, _) = ws.json().await;
+            assert!(push["@type"] == "StateChange" && push["changed"][&account]["Email"].is_string(), "{what}: {push}");
+            ws.frame(0x82, b"binary").await;
+            assert_eq!(ws.json().await.0["type"], "urn:ietf:params:jmap:error:notJSON", "{what}");
+            ws.frame(0x88, &[&4000u16.to_be_bytes()[..], b"done"].concat()).await;
+            assert_eq!(ws.closed().await, 4000, "{what}");
+        }
+        // Each WebSocket was a stream of one connection, which goes on.
+        assert!(conn.is_ready());
+        let mut ws = Ws::over_h2(&mut conn, s.web, None).await;
+        s.state.shutdown.cancel();
+        assert_eq!(ws.closed().await, 1001);
+    }
+}
+
+#[tokio::test]
+async fn jmap_websocket_refuses_bombs_and_bad_frames() {
+    let s = server().await;
+    let mut conn = h2(s.web, false).await;
+    let bomb = ws_deflate(&vec![b' '; 200 << 20]);
+    assert!(bomb.len() < 1 << 20);
+    let long_header = [0x81, 0xff, 0, 0, 0, 0, 0x10, 0, 0, 0, 1, 2, 3, 4];
+    for over_h2 in [false, true] {
+        for (what, code) in [("bomb", 1009), ("long", 1009), ("unmasked", 1002), ("rsv", 1002), ("utf-8", 1007), ("fragmented control", 1002)] {
+            let mut ws = if over_h2 { Ws::over_h2(&mut conn, s.web, Some(APP_OFFER)).await } else { Ws::over_h1(s.web, false, Some(APP_OFFER)).await };
+            match what {
+                "bomb" => ws.frame(0xc1, &bomb).await,
+                "long" => ws.io.write_all(&long_header).await.unwrap(),
+                "unmasked" => ws.io.write_all(b"\x81\x02{}").await.unwrap(),
+                "rsv" => ws.frame(0xa1, b"{}").await,
+                "utf-8" => ws.frame(0x81, b"\"\xff\"").await,
+                _ => ws.frame(0x09, b"").await,
+            }
+            assert_eq!(ws.closed().await, code, "{what}, HTTP/2 {over_h2}");
+        }
+    }
+    // Zero-access revocation ends a WebSocket that is pushed to.
+    let mut ws = Ws::over_h2(&mut conn, s.web, None).await;
+    ws.send(&serde_json::json!({"@type": "WebSocketPushEnable", "dataTypes": null})).await;
+    let bob = s.state.db.account_by_email("bob@example.test").await.unwrap().unwrap().id;
+    s.state.za_kicked.insert(bob, std::time::Instant::now());
+    assert_eq!(ws.closed().await, 1008);
+}
+
+/// What isn't a WebSocket handshake, and CONNECT anywhere else.
+#[tokio::test]
+async fn connect_opens_only_the_jmap_websocket() {
+    let s = server().await;
+    let auth = bob_basic();
+    let mut conn = h2(s.web, false).await;
+    for path in ["/", "/index.html", "/jmap/api", "/jmap/ws/x", "/.well-known/jmap", "/dav/calendars/bob@example.test/", "/api/v1/me", "/v1/mail/labels"] {
+        assert_eq!(connect(&mut conn, s.web, path, "websocket", &[("authorization", &auth)]).await.status(), 405, "{path}");
+    }
+    let signed = ("authorization", auth.as_str());
+    assert_eq!(connect(&mut conn, s.web, "/jmap/ws", "connect-udp", &[signed]).await.status(), 501);
+    assert_eq!(connect(&mut conn, s.web, "/jmap/ws", "websocket", &[]).await.status(), 401);
+    assert_eq!(connect(&mut conn, s.web, "/jmap/ws", "websocket", &[signed, ("sec-websocket-extensions", "permessage-deflate; =")]).await.status(), 400);
+    // Several offers in several headers: the first that can be had.
+    let r = connect(&mut conn, s.web, "/jmap/ws", "websocket", &[signed, ("sec-websocket-extensions", "permessage-deflate; server_max_window_bits=9"), ("sec-websocket-extensions", "x, permessage-deflate; server_max_window_bits=15")]).await;
+    assert_eq!(r.headers()["sec-websocket-extensions"], format!("{APP_OFFER}; server_max_window_bits=15"));
+    let get = axum::http::Request::get(format!("http://{}/jmap/ws", s.web)).header("authorization", &auth).body(axum::body::Body::empty()).unwrap();
+    assert_eq!(conn.send_request(get).await.unwrap().status(), 405);
+
+    let good = "Host: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for (line, headers, status) in [
+        ("CONNECT mx.example.test:25 HTTP/1.1", "Host: x\r\n".to_string(), "405"),
+        ("GET /jmap/ws HTTP/1.1", "Host: x\r\n".into(), "400"),
+        ("POST /jmap/ws HTTP/1.1", good.into(), "405"),
+        ("GET /jmap/ws HTTP/1.1", good.into(), "401"),
+        ("GET /jmap/ws HTTP/1.1", good.replace("13", "8"), "426"),
+        ("GET /jmap/ws HTTP/1.1", good.replace("dGhlIHNhbXBsZSBub25jZQ==", "c2hvcnQ="), "400"),
+    ] {
+        let mut io = web_io(s.web, false, b"").await;
+        io.write_all(format!("{line}\r\n{headers}\r\n").as_bytes()).await.unwrap();
+        let head = http_head(&mut io).await;
+        assert!(head.starts_with(&format!("http/1.1 {status}")), "{line}: {head}");
+        assert!(status != "426" || head.contains("sec-websocket-version: 13"), "{head}");
+    }
+}
+
 // ------------------------------------------------------------ JMAP full-body search and SearchSnippet
 
 #[tokio::test]
@@ -2654,7 +2944,7 @@ async fn jmap_calendars_and_contacts_share_the_dav_store() {
     // Contacts: the app's card, then CardDAV sees it.
     let books = bob.one("AddressBook/get", json!({"ids": null})).await;
     let book = books["list"][0]["id"].as_str().unwrap().to_string();
-    let card = json!({"@type": "Card", "version": "1.0", "uid": "card-1", "addressBookIds": {&book: true},
+    let card = json!({"@type": "Card", "version": "2.0", "uid": "card-1", "addressBookIds": {&book: true},
         "name": {"@type": "Name", "full": "Amy Lee", "components": [{"kind": "given", "value": "Amy"}, {"kind": "surname", "value": "Lee"}]},
         "emails": {"emails1": {"@type": "EmailAddress", "address": "amy@example.test"}},
         "phones": {"phones1": {"@type": "Phone", "number": "+1 555 0100"}},
@@ -2754,4 +3044,15 @@ async fn jmap_contacts_phonetic_and_derived() {
     let g = bob.one("ContactCard/get", json!({"ids": [&id4]})).await;
     assert_eq!(g["list"][0]["localizations"]["fr"]["titles/t1/name"], "Chercheuse", "{g}");
     assert_eq!(g["list"][0]["titles"]["t1"]["name"], "Researcher", "{g}");
+}
+
+/// Servers on one database that make a secret at once end up with the same.
+#[tokio::test]
+async fn a_shared_secret_is_kept_once() {
+    let s = server().await;
+    let db = &s.state.db;
+    let (a, b, c) = tokio::join!(db.setting_or("secret_x", "a"), db.setting_or("secret_x", "b"), db.setting_or("secret_x", "c"));
+    let kept = db.get_setting("secret_x").await.unwrap().unwrap();
+    assert_eq!([a.unwrap(), b.unwrap(), c.unwrap()], [kept.clone(), kept.clone(), kept.clone()]);
+    assert_eq!(db.setting_or("secret_x", "d").await.unwrap(), kept);
 }

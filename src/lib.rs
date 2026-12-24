@@ -59,6 +59,7 @@ pub mod time;
 pub mod tls;
 pub mod util;
 pub mod web;
+pub mod websocket;
 pub mod xml;
 pub mod za;
 pub mod za_collections;

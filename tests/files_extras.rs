@@ -652,3 +652,48 @@ async fn contact_fields_survive_both_ways() {
     let v = bob.call("ContactCard/set", json!({"update": {&id: {"media/s": {"@type": "Media", "kind": "sound", "blobId": "u999999"}}}})).await;
     assert_eq!(v["notUpdated"][&id]["type"], "invalidProperties");
 }
+
+/// RFC 9982: cards are JSContact 2.0; 1.0 ones are taken and said to have
+/// become 2.0, and no uid is made up for a vCard without one.
+#[tokio::test]
+async fn cards_are_jscontact_2() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let card = |version: Value| json!({"@type": "Card", "version": version, "uid": "v-1", "name": {"@type": "Name", "full": "Ana Ek"}});
+    for bad in [json!("1.1"), json!("3.0"), json!(""), json!(2.0), Value::Null] {
+        let v = bob.call("ContactCard/set", json!({"create": {"c": card(bad.clone())}})).await;
+        assert_eq!((&v["notCreated"]["c"]["type"], &v["notCreated"]["c"]["properties"]), (&json!("invalidProperties"), &json!(["version"])), "{bad}: {v}");
+    }
+    let v = bob.call("ContactCard/set", json!({"create": {"c": card(json!("1.0"))}})).await;
+    assert_eq!((&v["created"]["c"]["version"], &v["created"]["c"]["uid"]), (&json!("2.0"), &json!("v-1")), "{v}");
+    let id = v["created"]["c"]["id"].as_str().unwrap().to_string();
+    assert_eq!(contact(&bob).await["version"], "2.0");
+    let set = |patch: Value| bob.call("ContactCard/set", json!({"update": {&id: patch}}));
+    assert_eq!(set(json!({"version": "1.0", "keywords": {"x": true}})).await["updated"][&id], json!({"version": "2.0"}));
+    assert_eq!(set(json!({"version": "2.0", "keywords": null})).await["updated"][&id], Value::Null);
+    for bad in [json!({"version": "9.0"}), json!({"version": null}), json!({"version/x": "2.0"})] {
+        let v = set(bad.clone()).await;
+        assert_eq!(v["notUpdated"][&id]["properties"], json!(["version"]), "{bad}: {v}");
+    }
+    let v = bob.call("ContactCard/set", json!({"destroy": [&id]})).await;
+    assert_eq!(v["destroyed"], json!([id]));
+
+    // Without a uid: 2.0 needs none, and one is made for storing it.
+    let v = bob.call("ContactCard/set", json!({"create": {"c": {"@type": "Card", "version": "2.0", "name": {"full": "Bo"}}}})).await;
+    let made = &v["created"]["c"];
+    assert!(made["uid"].as_str().is_some_and(|u| u.len() == 36) && made.get("version").is_none(), "{v}");
+    bob.call("ContactCard/set", json!({"destroy": [made["id"]]})).await;
+    assert_eq!(carddav(&bob, "PUT", "no-uid.vcf", "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Cy\r\nN:Cy;;;;\r\nEND:VCARD\r\n").await.0, 201);
+    let c = contact(&bob).await;
+    assert!(c.get("uid").is_none() && c["version"] == "2.0", "{c}");
+    assert_eq!(contact(&bob).await, c, "the same each time it's read");
+    let id = c["id"].as_str().unwrap();
+    let v = bob.call("ContactCard/set", json!({"update": {id: {"keywords": {"x": true}}}})).await;
+    let uid = v["updated"][id]["uid"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert_eq!(contact(&bob).await["uid"], json!(uid));
+    assert!(carddav(&bob, "GET", "no-uid.vcf", "").await.1.contains(&format!("UID:{uid}\r\n")));
+
+    // The directory's cards.
+    let v = bob.call("ContactCard/get", json!({"ids": null})).await;
+    assert!(v["list"].as_array().unwrap().iter().all(|c| c["version"] == "2.0"), "{v}");
+}

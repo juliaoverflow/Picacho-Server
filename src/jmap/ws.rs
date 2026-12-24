@@ -1,31 +1,35 @@
 //! JMAP over WebSocket (RFC 8887), subprotocol `jmap`: Request objects in,
 //! Response objects out (with the request's `id`), and pushed StateChange
-//! objects after WebSocketPushEnable until WebSocketPushDisable.
+//! objects after WebSocketPushEnable until WebSocketPushDisable. The
+//! handshake and frames are src/websocket.rs.
 use super::authenticate_access;
 use crate::state::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use crate::websocket::{self, Fail, Handshake, Incoming, Socket};
+use axum::body::Body;
 use axum::extract::{ConnectInfo, State as AxState};
-use axum::http::HeaderMap;
-use axum::response::{IntoResponse, Response};
+use axum::http::Request;
+use axum::response::Response;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub async fn upgrade(
     AxState(state): AxState<State>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     cert: crate::external::PeerCert,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
+    req: Request<Body>,
 ) -> Response {
-    let (account, level, reach) = match authenticate_access(&state, &headers, peer, &cert, false).await {
+    let (mut parts, _) = req.into_parts();
+    let handshake = match Handshake::read(&mut parts, "jmap") {
+        Ok(h) => h,
+        Err(r) => return *r,
+    };
+    let (account, level, reach) = match authenticate_access(&state, &parts.headers, peer, &cert, false).await {
         Ok(a) => a,
         Err(r) => return r,
     };
-    ws.protocols(["jmap"])
-        .max_message_size(super::MAX_REQUEST)
-        .on_upgrade(move |socket| session(state, account, level, reach, socket))
-        .into_response()
+    handshake.open(super::MAX_REQUEST, move |socket| session(state, account, level, reach, socket))
 }
 
 fn problem(kind: &str, detail: &str, id: Option<&Value>) -> String {
@@ -36,7 +40,7 @@ fn problem(kind: &str, detail: &str, id: Option<&Value>) -> String {
     p.to_string()
 }
 
-async fn session(state: State, account: crate::db::Account, level: crate::auth::Access, reach: crate::auth::Reach, mut socket: WebSocket) {
+async fn session<S: AsyncRead + AsyncWrite + Unpin>(state: State, account: crate::db::Account, level: crate::auth::Access, reach: crate::auth::Reach, mut socket: Socket<S>) {
     let mut push: Option<i64> = None;
     // The contact directory changes when other people do; look every few seconds.
     let mut dir_seen: Option<i64> = None;
@@ -55,28 +59,34 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
         // Zero-access revocation ends push connections too (the tick below
         // comes round every second).
         if crate::za::kicked_since(&state, account.id, started) {
-            let _ = socket.send(Message::Close(None)).await;
-            return;
+            return socket.close(Some(websocket::POLICY), "Signed out").await;
         }
         tokio::select! {
             m = socket.recv() => {
                 let text = match m {
-                    Some(Ok(Message::Text(t))) => t.to_string(),
-                    Some(Ok(Message::Ping(p))) => {
-                        let _ = socket.send(Message::Pong(p)).await;
-                        continue;
-                    }
-                    Some(Ok(Message::Binary(_))) => {
-                        let _ = socket.send(Message::Text(problem("urn:ietf:params:jmap:error:notJSON", "Send text messages.", None).into())).await;
-                        continue;
-                    }
-                    Some(Ok(_)) => continue,
-                    _ => return,
+                    Incoming::Text(t) => t,
+                    Incoming::Ping(p) => match socket.pong(&p).await {
+                        Ok(()) => continue,
+                        Err(_) => return,
+                    },
+                    Incoming::Quiet => match socket.ping().await {
+                        Ok(()) => continue,
+                        Err(_) => return,
+                    },
+                    Incoming::Binary => match socket.send(problem("urn:ietf:params:jmap:error:notJSON", "Send text messages.", None)).await {
+                        Ok(()) => continue,
+                        Err(_) => return,
+                    },
+                    Incoming::Close(code) => return socket.close(code, "").await,
+                    Incoming::Bad(Fail(code, why)) => return socket.close(Some(code), why).await,
+                    Incoming::Gone => return,
                 };
                 let v: Value = match serde_json::from_str(&text) {
                     Ok(v) => v,
                     Err(e) => {
-                        let _ = socket.send(Message::Text(problem("urn:ietf:params:jmap:error:notJSON", &e.to_string(), None).into())).await;
+                        if socket.send(problem("urn:ietf:params:jmap:error:notJSON", &e.to_string(), None)).await.is_err() {
+                            return;
+                        }
                         continue;
                     }
                 };
@@ -85,7 +95,7 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
                         let id = v.get("id").cloned();
                         // Accounts can be disabled while connected.
                         let fresh = state.db.get_account(account.id).await.ok().flatten().filter(|a| a.active);
-                        let Some(acc) = fresh else { return };
+                        let Some(acc) = fresh else { return socket.close(Some(websocket::POLICY), "Account turned off").await };
                         match super::call::run(&state, acc, level, reach, &v).await {
                             Ok(mut out) => {
                                 out["@type"] = json!("Response");
@@ -118,7 +128,7 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
                     }
                     _ => problem("urn:ietf:params:jmap:error:notRequest", "Unknown @type.", v.get("id")),
                 };
-                if socket.send(Message::Text(reply.into())).await.is_err() {
+                if socket.send(reply).await.is_err() {
                     return;
                 }
             }
@@ -154,14 +164,13 @@ async fn session(state: State, account: crate::db::Account, level: crate::auth::
                         continue;
                     }
                     let ev = json!({"@type": "StateChange", "changed": changed, "pushState": super::shared::push_state_text(now, &shared_seen)});
-                    if socket.send(Message::Text(ev.to_string().into())).await.is_err() {
+                    if socket.send(ev.to_string()).await.is_err() {
                         return;
                     }
                 }
             }
             _ = shutdown.cancelled() => {
-                let _ = socket.send(Message::Close(None)).await;
-                return;
+                return socket.close(Some(websocket::GOING_AWAY), "Shutting down").await;
             }
         }
     }

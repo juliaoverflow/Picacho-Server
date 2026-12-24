@@ -49,8 +49,15 @@ pub(super) const CORS_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 /// to resume the zero-access event stream, `ZA-Proof` to register a
 /// zero-access folder key.
 pub(super) const CORS_REQUEST_HEADERS: &str = "Authorization, Content-Type, If-Match, If-None-Match, Range, Last-Event-ID, ZA-Proof, DPoP";
-/// Response headers apps may read: entity tags and byte ranges.
-pub(super) const CORS_EXPOSED_HEADERS: &str = "WWW-Authenticate, ETag, Content-Range, Accept-Ranges";
+/// Response headers apps may read: entity tags, byte ranges and the nonce
+/// for their next DPoP proof (RFC 9449 §8).
+pub(super) const CORS_EXPOSED_HEADERS: &str = "WWW-Authenticate, ETag, Content-Range, Accept-Ranges, DPoP-Nonce";
+
+/// Lets any origin read a response.
+pub(crate) fn readable_anywhere(h: &mut HeaderMap) {
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(CORS_EXPOSED_HEADERS));
+}
 
 /// Bearer-only, so any origin may call it.
 pub(super) async fn cors(req: Request<Body>, next: Next) -> Response {
@@ -61,14 +68,7 @@ pub(super) async fn cors(req: Request<Body>, next: Next) -> Response {
         next.run(req).await
     };
     let h = r.headers_mut();
-    h.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    h.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(CORS_EXPOSED_HEADERS),
-    );
+    readable_anywhere(h);
     if preflight {
         h.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,

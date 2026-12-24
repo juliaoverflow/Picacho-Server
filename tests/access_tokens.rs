@@ -471,6 +471,8 @@ async fn provisioning_and_protocol_access() {
             ["Blob/get", {"accountId": aid, "ids": blobs}, "10"],
             ["Principal/get", {"accountId": aid}, "11"],
             ["Mailbox/get", {"accountId": aid}, "12"],
+            ["CalendarPreferences/get", {"accountId": aid}, "13"],
+            ["CalendarPreferences/set", {"accountId": aid, "update": {"singleton": {}}}, "14"],
         ]);
         let body = json!({"using": caps, "methodCalls": calls});
         for basic in [false, true] {
@@ -478,7 +480,7 @@ async fn provisioning_and_protocol_access() {
             let r = if basic { r.basic_auth("sam@sonoran.exchange", Some(&t)) } else { r.bearer_auth(&t) };
             let r: Value = r.json(&body).send().await.unwrap().json().await.unwrap();
             let ok = |i: usize| r["methodResponses"][i][0] != "error";
-            for (i, may) in [(0, cal.0), (1, cal.0), (2, cal.0), (3, cal.0), (4, cal.0), (5, con.0), (6, con.0), (7, cal.1), (8, con.1), (9, cal.0 && con.0), (11, true), (12, true)] {
+            for (i, may) in [(0, cal.0), (1, cal.0), (2, cal.0), (3, cal.0), (4, cal.0), (5, con.0), (6, con.0), (7, cal.1), (8, con.1), (9, cal.0 && con.0), (11, true), (12, true), (13, cal.0), (14, cal.1)] {
                 assert_eq!(ok(i), may, "{scopes}: {}", r["methodResponses"][i]);
             }
             let found: Vec<bool> = blobs.iter().map(|b| r["methodResponses"][10][1]["list"].as_array().unwrap().iter().any(|x| x["id"] == **b)).collect();
@@ -489,7 +491,7 @@ async fn provisioning_and_protocol_access() {
             assert_eq!(r.status().as_u16(), if may { 200 } else { 404 }, "{scopes}: {b}");
         }
         let session: Value = http.get(format!("{}/.well-known/jmap", s.base)).bearer_auth(&t).send().await.unwrap().json().await.unwrap();
-        for (cap, may) in [("calendars", cal.0), ("tasks", cal.0), ("principals:availability", cal.0), ("contacts", con.0), ("mail", true), ("principals", true)] {
+        for (cap, may) in [("calendars", cal.0), ("calendars:preferences", cal.0), ("tasks", cal.0), ("principals:availability", cal.0), ("contacts", con.0), ("mail", true), ("principals", true)] {
             let cap = format!("urn:ietf:params:jmap:{cap}");
             for listed in [&session["capabilities"], &session["accounts"][&aid]["accountCapabilities"], &session["primaryAccounts"]] {
                 assert_eq!(listed.get(&cap).is_some(), may, "{scopes}: {cap}");
@@ -1397,5 +1399,113 @@ async fn webfinger() {
         set.auth.oidc.allowed_domains = allowed.iter().map(|d| d.to_string()).collect();
         s.state.save_settings(set).await.unwrap();
         assert_eq!(ask(q).await.unwrap().status(), want, "{tokens} {enabled} {allowed:?}");
+    }
+}
+
+/// RFC 9449 §8, §9: with `dpop_nonce` a proof carries this server's nonce,
+/// as the Picacho app does it (sync/oauth/dpop.rs `send`).
+#[tokio::test]
+async fn dpop_proofs_carry_the_servers_nonce_where_asked() {
+    let idp = Idp::start().await;
+    let s = start(&idp).await;
+    let http = reqwest::Client::new();
+    let r = http.post(format!("{}/api/v1/accounts", s.base)).bearer_auth(&s.admin).json(&json!({"email": "sam@sonoran.exchange", "display_name": "Sam", "oidc_subject": "user-sam"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let key = DpopKey::new();
+    let now = picacho_server::time::Utc::now().timestamp();
+    let bound = idp.sign(
+        json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"}),
+        json!({"iss": idp.issuer, "aud": RESOURCE, "sub": "user-sam", "scope": "mail.read calendar.write mail.settings", "iat": now, "exp": now + 600, "cnf": {"jkt": key.jkt}}),
+    );
+    let send = |method: &str, url: String, nonce: Option<Value>, spoil: Option<(&str, Value)>| {
+        let mut c = key.claims(method, &url, &bound);
+        if let Some(n) = nonce {
+            c["nonce"] = n;
+        }
+        if let Some((k, v)) = spoil {
+            c[k] = v;
+        }
+        http.request(method.parse().unwrap(), &url).header("Authorization", format!("DPoP {bound}")).header("DPoP", key.proof(c)).header("Depth", "0").send()
+    };
+    let nonce_of = |r: &reqwest::Response| r.headers().get("dpop-nonce").map(|v| v.to_str().unwrap().to_string());
+    let session = format!("{}/.well-known/jmap", s.base);
+
+    // Off, as it is at first: no nonces, asked for or given.
+    assert!(!s.state.settings().auth.oidc.dpop_nonce);
+    let r = send("GET", session.clone(), None, None).await.unwrap();
+    assert_eq!((r.status().as_u16(), nonce_of(&r)), (200, None));
+    assert_eq!(s.state.db.get_setting("dpop_nonce_secret").await.unwrap(), None);
+
+    let mut live = (*s.state.settings()).clone();
+    live.auth.oidc.dpop_nonce = true;
+    s.state.save_settings(live).await.unwrap();
+    // Without one, or with one made up: 401 and the nonce to use.
+    let mut nonce = String::new();
+    for given in [None, Some(json!("")), Some(json!("made-up")), Some(json!(b64(&[0; 48]))), Some(json!(7))] {
+        for url in [&session, &format!("{}/v1/mail/labels", s.base), &format!("{}/dav/", s.base)] {
+            let r = send("GET", url.clone(), given.clone(), None).await.unwrap();
+            assert_eq!(r.status(), 401, "{given:?}");
+            let asked = r.headers()["www-authenticate"].to_str().unwrap().to_string();
+            assert!(asked.starts_with("DPoP error=\"use_dpop_nonce\""), "{asked}");
+            // Readable by an app on another site.
+            assert!(r.headers()["access-control-allow-origin"] == "*" && r.headers()["cache-control"] == "no-store");
+            assert!(r.headers()["access-control-expose-headers"].to_str().unwrap().contains("DPoP-Nonce"));
+            assert_eq!(r.headers().get_all("dpop-nonce").iter().count(), 1);
+            nonce = nonce_of(&r).unwrap();
+        }
+    }
+    // With it, the request goes through; while it's current no other is given.
+    let r = send("GET", session.clone(), Some(json!(nonce)), None).await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let r = send("PROPFIND", format!("{}/dav/calendars/sam@sonoran.exchange/default/", s.base), Some(json!(nonce)), None).await.unwrap();
+    assert_eq!(r.status(), 207);
+    // All else a proof must be, it still must.
+    for (k, v) in [("htm", json!("POST")), ("iat", json!(now - 3600)), ("ath", json!("x"))] {
+        let r = send("GET", session.clone(), Some(json!(nonce)), Some((k, v))).await.unwrap();
+        assert!(r.status() == 401 && r.headers()["www-authenticate"].to_str().unwrap().contains("invalid_dpop_proof"), "{k}");
+    }
+
+    // The last period's is taken, and the next offered along; older ones not.
+    use base64::Engine;
+    let secret = hex::decode(s.state.db.get_setting("dpop_nonce_secret").await.unwrap().unwrap()).unwrap();
+    let mac = ring::hmac::Key::new(ring::hmac::HMAC_SHA384, &secret);
+    let at = |ago: i64| {
+        let period = picacho_server::time::Utc::now().timestamp() / 300 - ago;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::hmac::sign(&mac, &[&b"dpop-nonce"[..], &period.to_be_bytes()].concat()))
+    };
+    let r = send("GET", session.clone(), Some(json!(at(1))), None).await.unwrap();
+    assert_eq!((r.status().as_u16(), &r.headers()["cache-control"]), (200, &reqwest::header::HeaderValue::from_static("no-store")));
+    let next = nonce_of(&r).expect("a new nonce");
+    assert_eq!(send("GET", session.clone(), Some(json!(next)), None).await.unwrap().status(), 200);
+    let r = send("GET", session.clone(), Some(json!(at(3))), None).await.unwrap();
+    assert!(r.status() == 401 && nonce_of(&r).is_some());
+
+    // Bearer tokens go on as they are; a 401 that offers DPoP brings a nonce.
+    let r = http.get(&session).bearer_auth(idp.token("user-sam", "mail.read")).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), nonce_of(&r)), (200, None));
+    let r = http.get(&session).bearer_auth("eyJ.x.y").send().await.unwrap();
+    assert!(r.status() == 401 && nonce_of(&r).is_some());
+
+    // A WebSocket over HTTP/2 is a CONNECT, and its proof says so.
+    let addr = s.base.trim_start_matches("http://").to_string();
+    let io = hyper_util::rt::TokioIo::new(tokio::net::TcpStream::connect(&addr).await.unwrap());
+    let (mut h2, conn) = hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io).await.unwrap();
+    tokio::spawn(conn);
+    h2.send_request(axum::http::Request::get(format!("{}/healthz", s.base)).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let ws = format!("{}/jmap/ws", s.base);
+    for (method, nonce, status) in [("CONNECT", Some(at(0)), 200), ("GET", Some(at(0)), 401), ("CONNECT", None, 401)] {
+        let mut c = key.claims(method, &ws, &bound);
+        if let Some(n) = &nonce {
+            c["nonce"] = json!(n);
+        }
+        let mut r = axum::http::Request::connect(&ws)
+            .header("authorization", format!("DPoP {bound}"))
+            .header("dpop", key.proof(c))
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-protocol", "jmap")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        r.extensions_mut().insert(hyper::ext::Protocol::from_static("websocket"));
+        assert_eq!(h2.send_request(r).await.unwrap().status(), status, "{method} {nonce:?}");
     }
 }

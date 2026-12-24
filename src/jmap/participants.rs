@@ -102,6 +102,23 @@ fn check_update(i: &Identity, patch: &Map<String, Value>) -> Result<Option<Strin
     }
 }
 
+/// Makes identity `id` the default, or (None) leaves it to the server.
+pub(super) async fn set_default(ctx: &Ctx, p: &Principal, id: Option<&str>) -> Result<(), MethodError> {
+    let all = participant::listed(&ctx.state, p).await?;
+    match id {
+        Some(id) => {
+            if let Some(i) = all.iter().find(|i| i.id() == id) {
+                ctx.state.db.set_default_participant(p.id, &i.address).await?;
+            }
+        }
+        None => ctx.state.db.clear_default_participant(p.id).await?,
+    }
+    if participant::listed(&ctx.state, p).await?.first().map(Identity::id) != all.first().map(Identity::id) {
+        ctx.state.db.log_jmap_change(ctx.account.id, "ParticipantIdentity", 1, "u").await?;
+    }
+    Ok(())
+}
+
 pub async fn set(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let p = me(ctx).await?;
     let old_state = state_str(ctx).await?;

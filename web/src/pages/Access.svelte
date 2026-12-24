@@ -271,6 +271,7 @@
             </ul>
           </div>
         </div>
+        <Toggle bind:checked={auth.oidc.dpop_nonce} label="Require this server's nonce in DPoP proofs" hint="Proofs made ahead of time stop working. Apps without nonce support can't connect." />
         <div class="redirect"><span class="small muted">Protected resource metadata (RFC 9728)</span><div class="row"><code>{metadataUrl}</code><Copy value={metadataUrl} /></div></div>
       {/if}
     </div>

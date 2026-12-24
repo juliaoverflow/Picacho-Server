@@ -27,6 +27,7 @@ mod shared;
 mod shared_mailbox;
 pub mod notify;
 mod participants;
+mod preferences;
 pub mod push;
 pub(crate) mod tasks;
 mod za_rest;
@@ -34,7 +35,7 @@ mod za_dav;
 mod za_events;
 mod submission;
 mod ws;
-mod rest;
+pub(crate) mod rest;
 
 pub(crate) use mail::{flag_to_keyword, keyword_to_flag};
 
@@ -46,7 +47,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State as AxState};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use serde_json::{json, Map, Value};
@@ -63,6 +64,8 @@ pub const BLOB: &str = "urn:ietf:params:jmap:blob";
 pub const MDN: &str = "urn:ietf:params:jmap:mdn";
 pub const WEBSOCKET: &str = "urn:ietf:params:jmap:websocket";
 pub const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
+/// CalendarPreferences (draft-ietf-jmap-calendars-09 §1.6.2, the last to have it).
+pub const CALENDAR_PREFERENCES: &str = "urn:ietf:params:jmap:calendars:preferences";
 pub const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 pub const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 /// RFC 9670 section 2.2: Principal/getAvailability.
@@ -83,7 +86,8 @@ pub const REST: &str = "urn:ietf:params:jmap:rest";
 pub const BACKEND_INFO: &str = "urn:ietf:params:jmap:backendinfo";
 pub const DEBUG: &str = "urn:ietf:params:jmap:debug";
 /// Capabilities a request may name in `using`.
-const KNOWN: [&str; 23] = [
+const KNOWN: [&str; 24] = [
+    CALENDAR_PREFERENCES,
     PRINCIPALS_OWNER, REST, BACKEND_INFO, DEBUG,
     SNOOZE,
     FILENODE,
@@ -105,7 +109,7 @@ pub fn routes(state: State) -> Router {
         .route("/jmap/upload/{account}/", post(upload).layer(DefaultBodyLimit::max(upload_limit)))
         .route("/jmap/download/{account}/{blob}/{name}", get(download))
         .route("/jmap/eventsource", get(eventsource))
-        .route("/jmap/ws", get(ws::upgrade))
+        .route("/jmap/ws", any(ws::upgrade))
         .with_state(state.clone());
     // The Pinal Mail REST API sits on the same engine, with its ciphertext
     // routes for zero-access accounts and their opaque push (JMAP's push
@@ -275,6 +279,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
             MDN: {},
             WEBSOCKET: {"url": ws_url(&base), "supportsPush": true},
             CALENDARS: {},
+            CALENDAR_PREFERENCES: {},
             CONTACTS: {},
             PRINCIPALS: {},
             PRINCIPALS_AVAILABILITY: {},
@@ -333,6 +338,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                     MDN: {},
                     CALENDARS: {"maxCalendarsPerEvent": 1, "minDateTime": "1970-01-01T00:00:00", "maxDateTime": "2200-01-01T00:00:00",
                         "maxExpandedQueryDuration": "P400D", "maxParticipantsPerEvent": 1000, "mayCreateCalendar": true},
+                    CALENDAR_PREFERENCES: {},
                     CONTACTS: {"maxAddressBooksPerCard": 1, "mayCreateAddressBook": true},
                     PRINCIPALS: {"currentUserPrincipalId": format!("P{}", a.id)},
                     // Principal/getAvailability takes at most 370 days.
@@ -356,7 +362,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
                 },
             },
         },
-        "primaryAccounts": {MAIL: id, SUBMISSION: id, QUOTA: id, CORE: id, VACATION: id, SIEVE: id, BLOB: id, MDN: id, CALENDARS: id, CONTACTS: id, PRINCIPALS: id, PRINCIPALS_AVAILABILITY: id, SMIME_VERIFY: id, TASKS: id, MASKED_EMAIL: id, SNOOZE: id},
+        "primaryAccounts": {MAIL: id, SUBMISSION: id, QUOTA: id, CORE: id, VACATION: id, SIEVE: id, BLOB: id, MDN: id, CALENDARS: id, CALENDAR_PREFERENCES: id, CONTACTS: id, PRINCIPALS: id, PRINCIPALS_AVAILABILITY: id, SMIME_VERIFY: id, TASKS: id, MASKED_EMAIL: id, SNOOZE: id},
         "username": a.email,
         "apiUrl": format!("{base}/jmap/api"),
         "apiUrlRest": call::url(&base),
@@ -372,7 +378,7 @@ async fn session(AxState(state): AxState<State>, ConnectInfo(peer): ConnectInfo<
     }
     let none = crate::auth::Access::None;
     let (calendars, contacts) = (reach.calendars > none, reach.contacts > none);
-    let offered = [(calendars, CALENDARS), (calendars, TASKS), (calendars, PRINCIPALS_AVAILABILITY), (contacts, CONTACTS), (reach.send, SUBMISSION), (reach.settings, VACATION), (reach.settings, SIEVE), (reach.settings, MASKED_EMAIL)];
+    let offered = [(calendars, CALENDARS), (calendars, CALENDAR_PREFERENCES), (calendars, TASKS), (calendars, PRINCIPALS_AVAILABILITY), (contacts, CONTACTS), (reach.send, SUBMISSION), (reach.settings, VACATION), (reach.settings, SIEVE), (reach.settings, MASKED_EMAIL)];
     for (_, cap) in offered.iter().filter(|(on, _)| !on) {
         let own = account_id(&a);
         for listed in ["/capabilities".to_string(), "/primaryAccounts".into(), format!("/accounts/{own}/accountCapabilities")] {
@@ -709,7 +715,7 @@ pub(crate) const SHARED_EVERY: u64 = 3;
 const PUSH_TYPES: &[&str] = &[
     "Email", "Mailbox", "Thread", "EmailDelivery", "EmailSubmission", "Identity", "Calendar", "CalendarEvent", "AddressBook", "ContactCard", "TaskList", "Task",
     "CalendarEventNotification", "TaskNotification", "ShareNotification", "MaskedEmail",
-    "FileNode",
+    "FileNode", "ParticipantIdentity", "CalendarPreferences",
 ];
 
 /// The StateChange `changed` map for one account. Contacts states carry the

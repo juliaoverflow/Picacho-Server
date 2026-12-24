@@ -1115,6 +1115,22 @@ pub async fn propfind(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Resu
     Ok(xml_response(StatusCode::MULTI_STATUS, w.finish()))
 }
 
+/// JMAP's isDefault is the inbox's schedule-default-calendar-URL: where a
+/// change to it names another calendar, both changed there.
+async fn note_default_calendar(ctx: &Ctx, inbox: &Node, props: &Map<String, Value>) -> Result<()> {
+    let (old, new) = (inbox.props.get("default-calendar"), props.get("default-calendar"));
+    if inbox.kind != "schedule-inbox" || old == new {
+        return Ok(());
+    }
+    let cals: Vec<Node> = ctx.state.db.dav_children(ctx.principal.id, "calendars").await?.into_iter().filter(|c| c.collection && c.is_calendar() && takes_component(c, "VEVENT")).collect();
+    let id = |v: Option<&Value>| pick_default(&cals, v.and_then(|v| v.as_str()), "calendars/default").map(|c| c.id);
+    let (old, new) = (id(old), id(new));
+    for c in cals.iter().filter(|c| old != new && (Some(c.id) == old || Some(c.id) == new)) {
+        jmap_collection_updated(&ctx.state, ctx.principal.id, c).await;
+    }
+    Ok(())
+}
+
 pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Result<Response> {
     let Target::Node(user, path) = t else { return Ok(empty(StatusCode::FORBIDDEN)) };
     let Some(n) = ctx.state.db.dav_node(ctx.principal.id, path).await? else { return Ok(empty(StatusCode::NOT_FOUND)) };
@@ -1188,6 +1204,9 @@ pub async fn proppatch(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8]) -> Res
         }
     }
     let failed = results.iter().any(|r| r.2 != StatusCode::OK);
+    if !failed {
+        note_default_calendar(ctx, &n, &props).await?;
+    }
     if !failed && ctx.minimal {
         // RFC 8144 3.1: success needs no details.
         ctx.state.db.dav_set_props(n.id, &props).await?;

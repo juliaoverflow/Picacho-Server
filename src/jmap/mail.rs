@@ -61,6 +61,9 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
     // JMAP for Calendars and Contacts, and Principals (RFC 9670).
     let dav_cap = match name.split('/').next().unwrap_or("") {
         "Calendar" | "CalendarEvent" | "ParticipantIdentity" | "CalendarEventNotification" => Some(super::CALENDARS),
+        // Its own capability in the draft that has it; the calendars' does too.
+        "CalendarPreferences" if ctx.using.iter().any(|u| u == super::CALENDAR_PREFERENCES) => Some(super::CALENDAR_PREFERENCES),
+        "CalendarPreferences" => Some(super::CALENDARS),
         "AddressBook" | "ContactCard" => Some(super::CONTACTS),
         "Principal" | "ShareNotification" => Some(super::PRINCIPALS),
         "TaskList" | "Task" | "TaskNotification" => Some(super::TASKS),

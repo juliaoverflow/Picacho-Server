@@ -576,3 +576,106 @@ async fn zero_access_calendars_cant_be_delegated() {
     let (status, text) = (r.status().as_u16(), r.text().await.unwrap());
     assert!(status == 207 && text.contains("Zero-access calendars can") && text.contains("be delegated") && text.contains("403 Forbidden"), "{status} {text}");
 }
+
+/// CalendarPreferences is the isDefault of calendars and identities, seen
+/// from the other side: over JMAP and CalDAV, whichever way it's set.
+#[tokio::test]
+async fn calendar_preferences_are_the_defaults() {
+    let s = with_aliases().await;
+    let made = s.jmap(BOB, "Calendar/set", json!({"create": {"w": {"name": "Work"}}})).await;
+    let work = made["created"]["w"]["id"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+    // What each view says: (calendar, identity), then the states.
+    let views = || async {
+        let p = s.jmap(BOB, "CalendarPreferences/get", json!({"ids": ["singleton"]})).await;
+        let c = s.jmap(BOB, "Calendar/get", json!({"ids": null})).await;
+        let i = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null})).await;
+        let marked = |v: &Value| v["list"].as_array().unwrap().iter().filter(|x| x["isDefault"] == true).map(|x| x["id"].clone()).collect::<Vec<_>>();
+        assert_eq!(marked(&c), [p["list"][0]["defaultCalendarId"].clone()], "{p} {c}");
+        assert_eq!(marked(&i), [p["list"][0]["defaultParticipantIdentityId"].clone()], "{p} {i}");
+        assert!(p["state"] == c["state"] && p["state"] == i["state"], "{p} {c} {i}");
+        (marked(&c).remove(0).as_str().unwrap().to_string(), marked(&i).remove(0).as_str().unwrap().to_string(), p["state"].clone())
+    };
+    let set = |patch: Value| s.jmap(BOB, "CalendarPreferences/set", json!({"update": {"singleton": patch}}));
+    let (own, main, state) = views().await;
+    assert_ne!(own, work);
+    let r = s.jmap(BOB, "ParticipantIdentity/get", json!({"ids": null})).await;
+    let boss = r["list"][2]["id"].as_str().unwrap().to_string();
+
+    // As the app sends it.
+    let r = set(json!({"defaultCalendarId": work, "defaultParticipantIdentityId": boss})).await;
+    assert_eq!((&r["updated"], &r["oldState"]), (&json!({"singleton": null}), &state), "{r}");
+    let (c, i, now) = views().await;
+    assert_eq!((&c, &i, &now), (&work, &boss, &r["newState"]));
+    assert_ne!(now, state);
+    let ch = s.jmap(BOB, "Calendar/changes", json!({"sinceState": state})).await;
+    let mut both: Vec<&str> = ch["updated"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    both.sort_unstable();
+    let mut want = [own.as_str(), work.as_str()];
+    want.sort_unstable();
+    assert_eq!(both, want, "{ch}");
+    let inbox = s.propfind(BOB, &cal(BOB, "inbox"), "0", "<c:schedule-default-calendar-URL/>").await.body;
+    assert!(!inbox.contains("/default/</"), "CalDAV has it too: {inbox}");
+
+    // Set the older ways, and over CalDAV.
+    s.jmap(BOB, "Calendar/set", json!({"onSuccessSetIsDefault": own})).await;
+    s.jmap(BOB, "ParticipantIdentity/set", json!({"onSuccessSetIsDefault": main})).await;
+    let (c, i, before) = views().await;
+    assert_eq!((&c, &i), (&own, &main));
+    let href = texts(&inbox, "href").into_iter().find(|h| !h.contains("/inbox/")).unwrap();
+    let body = format!("<d:propertyupdate xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:set><d:prop><c:schedule-default-calendar-URL><d:href>{href}</d:href></c:schedule-default-calendar-URL></d:prop></d:set></d:propertyupdate>");
+    assert_eq!(s.req(BOB, "PROPPATCH", &cal(BOB, "inbox"), &[("content-type", "application/xml")], &body).await.status, 207);
+    let (c, _, after) = views().await;
+    assert_eq!(c, work);
+    assert_ne!(after, before, "JMAP clients hear of it");
+
+    // Refused as a whole, naming what's wrong.
+    for (patch, bad) in [
+        (json!({"defaultCalendarId": "c999999", "defaultParticipantIdentityId": boss}), json!(["defaultCalendarId"])),
+        (json!({"defaultCalendarId": own, "defaultParticipantIdentityId": "pi999"}), json!(["defaultParticipantIdentityId"])),
+        (json!({"defaultCalendarId": 7}), json!(["defaultCalendarId"])),
+        (json!({"defaultCalendarId": boss}), json!(["defaultCalendarId"])),
+        (json!({"defaultTaskListId": "x", "defaultCalendarId": own}), json!(["defaultTaskListId"])),
+        (json!({"id": "other"}), json!(["id"])),
+    ] {
+        let r = set(patch.clone()).await;
+        assert_eq!((&r["notUpdated"]["singleton"]["type"], &r["notUpdated"]["singleton"]["properties"]), (&json!("invalidProperties"), &bad), "{patch}: {r}");
+        assert_eq!(views().await, (work.clone(), main.clone(), after.clone()), "{patch}");
+    }
+    let r = s.jmap(BOB, "CalendarPreferences/set", json!({"create": {"n": {}}, "update": {"other": {}}, "destroy": ["singleton", "other"]})).await;
+    assert_eq!((&r["notCreated"]["n"]["type"], &r["notUpdated"]["other"]["type"]), (&json!("singleton"), &json!("notFound")), "{r}");
+    assert_eq!((&r["notDestroyed"]["singleton"]["type"], &r["notDestroyed"]["other"]["type"]), (&json!("singleton"), &json!("notFound")), "{r}");
+    assert_eq!(s.jmap(BOB, "CalendarPreferences/set", json!({"ifInState": state, "update": {}})).await["type"], "stateMismatch");
+    assert_eq!(s.jmap(BOB, "CalendarPreferences/changes", json!({"sinceState": state})).await["type"], "unknownMethod", "the draft has none");
+    let r = s.jmap(BOB, "CalendarPreferences/get", json!({"ids": ["x", "singleton", "singleton"], "properties": ["defaultCalendarId"]})).await;
+    assert_eq!((&r["list"], &r["notFound"]), (&json!([{"id": "singleton", "defaultCalendarId": work}]), &json!(["x"])));
+
+    // Null leaves it to the server, which says what it takes.
+    set(json!({"defaultParticipantIdentityId": boss})).await;
+    let r = set(json!({"defaultCalendarId": null, "defaultParticipantIdentityId": null})).await;
+    assert_eq!(r["updated"]["singleton"], json!({"defaultCalendarId": own, "defaultParticipantIdentityId": main}), "{r}");
+    views().await;
+    // The default destroyed: another one is.
+    set(json!({"defaultCalendarId": work})).await;
+    s.jmap(BOB, "Calendar/set", json!({"destroy": [work]})).await;
+    assert_eq!(views().await.0, own);
+
+    // In an account shared with one, nothing is one's default.
+    let (bob, amy) = (s.id(BOB).await, s.id(AMY).await);
+    s.jmap(BOB, "Calendar/set", json!({"update": {&own: {"shareWith": {format!("P{amy}"): {"mayReadItems": true, "mayWriteAll": true}}}}})).await;
+    let s = &s;
+    let post = |using: Value, calls: Value| async move { s.http.post(format!("http://{}/jmap/api", s.web)).basic_auth(AMY, Some(PW)).json(&json!({"using": using, "methodCalls": calls})).send().await.unwrap().json::<Value>().await.unwrap()["methodResponses"].take() };
+    let shared = format!("a{bob}");
+    let r = post(json!(["urn:ietf:params:jmap:calendars:preferences"]), json!([
+        ["CalendarPreferences/get", {"accountId": shared, "ids": null}, "0"],
+        ["CalendarPreferences/set", {"accountId": shared, "update": {"singleton": {"defaultCalendarId": own}}}, "1"],
+        ["CalendarPreferences/set", {"accountId": shared, "update": {"singleton": {"defaultCalendarId": null}}}, "2"],
+        ["CalendarPreferences/get", {"accountId": format!("a{}", s.id(CAT).await)}, "3"],
+        ["Calendar/get", {"accountId": shared}, "4"],
+    ])).await;
+    assert_eq!(r[0][1]["list"], json!([{"id": "singleton", "defaultCalendarId": null, "defaultParticipantIdentityId": null}]), "{r}");
+    assert_eq!((&r[1][1]["notUpdated"]["singleton"]["type"], &r[2][1]["updated"]), (&json!("forbidden"), &json!({"singleton": null})), "{r}");
+    assert_eq!((&r[3][1]["type"], &r[4][1]["type"]), (&json!("accountNotFound"), &json!("unknownMethod")), "{r}");
+    let r = post(json!(["urn:ietf:params:jmap:core"]), json!([["CalendarPreferences/get", {"accountId": format!("a{amy}")}, "0"]])).await;
+    assert_eq!(r[0][1]["type"], "unknownMethod", "RFC 8620 3.3: only what `using` names");
+    assert_eq!(views().await.0, own);
+}
