@@ -31,7 +31,6 @@ mail-auth = { version = "0.17", default-features = false, features = ["dns-hicko
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config", "dnssec-ring"] }
 webpki-roots = "1"
 quick-xml = "0.43"
-async-compression = { version = "0.4", features = ["tokio", "deflate"] }
 # On zlib-rs, for deflate windows under 32 KiB (src/websocket.rs).
 flate2 = { version = "1", features = ["zlib-rs"] }
 # Pictures for CONVERT (src/imap/picture.rs): only what mail carries.
