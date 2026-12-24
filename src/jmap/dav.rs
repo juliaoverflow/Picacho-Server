@@ -957,7 +957,7 @@ async fn get(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodErr
 /// an account shared with the sign-in `<owner's>.<the sign-in's own>`.
 pub(super) async fn base_state(ctx: &Ctx) -> Result<String, MethodError> {
     match &ctx.view {
-        Some(v) if v.has_dav() => Ok(super::shared::dav_state(&ctx.state, &ctx.account, v).await?),
+        Some(v) if v.has_dav() => Ok(super::shared::dav_state(&ctx.state, &ctx.account, v, ctx.reach).await?),
         _ => state_str(ctx).await,
     }
 }
@@ -996,7 +996,7 @@ async fn changes_shared(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value
     let unknown = || MethodError("cannotCalculateChanges", "State too old or unknown; fetch everything again.".into());
     let (since, own_since) = split_state(since_s).filter(|_| since_s.contains('.')).ok_or_else(unknown)?;
     let max = args.get("maxChanges").and_then(|v| v.as_i64()).unwrap_or(5000).clamp(1, 50_000);
-    let (rows, owner_state, more) = ctx.state.db.changes_since(ctx.account.id, kind.type_name(), since, max).await?.ok_or_else(unknown)?;
+    let (rows, owner_state, more) = ctx.state.db.changes_for(ctx.account.id, ctx.reach, kind.type_name(), since, max).await?.ok_or_else(unknown)?;
     let (mut created, mut updated, mut destroyed) = fold_changes(rows, kind.prefix());
     // One's own changes are told once the owner's are done.
     let own_state = if more {
@@ -1034,7 +1034,7 @@ async fn changes(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, Metho
     let contacts = kind.home() == "addressbooks";
     let (since, dir_since) = if contacts { split_state(since_s) } else { since_s.parse().ok().map(|s| (s, 0)) }.ok_or_else(|| MethodError("cannotCalculateChanges", "Unknown state.".into()))?;
     let max = args.get("maxChanges").and_then(|v| v.as_i64()).unwrap_or(5000).clamp(1, 50_000);
-    let Some((rows, new_state, more)) = ctx.state.db.changes_since(ctx.account.id, kind.type_name(), since, max).await? else {
+    let Some((rows, new_state, more)) = ctx.state.db.changes_for(ctx.account.id, ctx.reach, kind.type_name(), since, max).await? else {
         return Err(MethodError("cannotCalculateChanges", "State too old; fetch everything again.".into()));
     };
     let (mut created, mut updated, mut destroyed) = fold_changes(rows, kind.prefix());
@@ -1268,7 +1268,7 @@ async fn query_changes(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value,
     }
     let since_s = args.get("sinceQueryState").and_then(|v| v.as_str()).ok_or_else(|| MethodError::invalid("sinceQueryState is required"))?;
     let (since, dir_since) = split_state(since_s).ok_or_else(|| MethodError("cannotCalculateChanges", "Unknown state.".into()))?;
-    let Some((rows, _, more)) = ctx.state.db.changes_since(ctx.account.id, kind.type_name(), since, 50_000).await? else {
+    let Some((rows, _, more)) = ctx.state.db.changes_for(ctx.account.id, ctx.reach, kind.type_name(), since, 50_000).await? else {
         return Err(MethodError("cannotCalculateChanges", "State too old; run the query again.".into()));
     };
     if more {
@@ -1971,7 +1971,7 @@ async fn copy(ctx: &mut Ctx, kind: Kind, args: &Value) -> Result<Value, MethodEr
     let from_ctx: Option<Ctx> = if from == account_id(&ctx.account) {
         None
     } else if ctx.view.is_none() {
-        match super::shared::shared_account(&ctx.state, &ctx.account, &from).await? {
+        match super::shared::shared_account(&ctx.state, &ctx.account, ctx.reach, &from).await? {
             Some((owner, view)) if view.has_dav() => Some(super::shared::ctx_for(ctx, owner, view)),
             _ => return Err(not_found()),
         }
@@ -2147,7 +2147,7 @@ async fn principal_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
         None => ctx.state.db.list_accounts().await?.into_iter().filter(|a| a.active).collect(),
         Some(mut ids) => {
             // The session names these as owners, whatever lookups allow.
-            ids.extend(super::shared::shared_accounts(&ctx.state, &ctx.account).await?.into_iter().map(|(o, _)| o.id).filter(|id| *id > 0));
+            ids.extend(super::shared::shared_accounts(&ctx.state, &ctx.account, ctx.reach).await?.into_iter().map(|(o, _)| o.id).filter(|id| *id > 0));
             ids.sort_unstable();
             ids.dedup();
             let mut v = vec![ctx.account.clone()];

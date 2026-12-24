@@ -228,10 +228,10 @@ async fn changes(ctx: &Ctx, me: &Principal, kind: Kind, args: &Value) -> Result<
     };
     let unknown = || MethodError("cannotCalculateChanges", "Unknown state; fetch everything again.".into());
     let since = since_s.parse::<i64>().ok().filter(|s| *s >= 0).ok_or_else(unknown)?;
-    if since > ctx.state.db.jmap_state(ctx.account.id).await? {
+    if since > ctx.state.db.state_for(ctx.account.id, ctx.reach).await? {
         return Err(unknown());
     }
-    let (rows, new_state, more) = ctx.state.db.changes_since(ctx.account.id, kind.name(), since, max).await?.ok_or_else(unknown)?;
+    let (rows, new_state, more) = ctx.state.db.changes_for(ctx.account.id, ctx.reach, kind.name(), since, max).await?.ok_or_else(unknown)?;
     let all = listed(ctx, me, kind).await?;
     let (created, updated, destroyed) = sort_changes(rows, |id| all.iter().any(|l| l.id == id));
     let ids = |v: Vec<i64>| v.into_iter().map(|n| kind.id(n)).collect::<Vec<_>>();

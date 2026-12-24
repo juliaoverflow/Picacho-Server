@@ -132,7 +132,7 @@ async fn put(state: &State, me: Account, level: Access, reach: Reach, account: &
     let (owner, view) = if account == account_id(&me) {
         (me, None)
     } else {
-        match shared::shared_account(state, &me, account).await? {
+        match shared::shared_account(state, &me, reach, account).await? {
             Some((owner, view)) if view.has_files() => (owner, Some(std::sync::Arc::new(view))),
             _ => return not_found(),
         }

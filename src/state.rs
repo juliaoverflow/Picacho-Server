@@ -53,6 +53,8 @@ pub struct AppState {
     pub dpop_nonce_key: tokio::sync::OnceCell<ring::hmac::Key>,
     /// Calendar, task and contact queries clients may follow (src/jmap/dav/remembered_queries.rs).
     pub(crate) remembered_queries: crate::jmap::RememberedQueries,
+    /// Encrypts the JMAP states of tokens without mail, once its key is read (src/jmap/without_mail.rs).
+    pub(crate) jmap_state_cipher: tokio::sync::OnceCell<Arc<crate::jmap::StateCipher>>,
 }
 
 pub type State = Arc<AppState>;
@@ -112,6 +114,7 @@ impl AppState {
             scram_offer: Default::default(),
             dpop_nonce_key: Default::default(),
             remembered_queries: Default::default(),
+            jmap_state_cipher: Default::default(),
         }))
     }
 

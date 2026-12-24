@@ -98,6 +98,7 @@
 # Live settings go in that file, not here. A few that are off by default:
 #   [auth.oidc]
 #   endpoint_resources = true       # /dav/, /dav/files/, /.well-known/jmap and /jmap/session are resources of their own (RFC 9728 §3.3); the provider must know them
+#   open_clients = true             # name the provider in domains' app setup (PACC), for apps nobody registered; needs endpoint_resources, and a provider that meets draft-ietf-mailmaint-oauth-public
 #   [reports]
 #   send_dmarc_failures = true      # DMARC failure reports (RFC 9991)
 #   send_partial_dmarc_failures = true  # also for mail that passed by SPF or DKIM alone, where fo= asks; shows domains where their mail is forwarded

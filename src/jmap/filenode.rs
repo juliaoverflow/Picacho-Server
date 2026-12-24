@@ -124,7 +124,7 @@ fn fid(id: i64) -> String {
 /// the sign-in is told of (shared.rs).
 async fn state_str(ctx: &Ctx) -> Result<String, MethodError> {
     match &ctx.view {
-        Some(v) => Ok(super::shared::dav_state(&ctx.state, &ctx.account, v).await?),
+        Some(v) => Ok(super::shared::dav_state(&ctx.state, &ctx.account, v, ctx.reach).await?),
         None => super::mail::state_str(ctx).await,
     }
 }
@@ -471,7 +471,7 @@ async fn changed(ctx: &Ctx, p: &Principal, sight: &Sight, since: &str, max: i64)
 async fn logged(ctx: &Ctx, since: &str, max: i64) -> Result<(Changed, String, bool), MethodError> {
     let gone = || MethodError("cannotCalculateChanges", "State too old or unknown; fetch everything again.".into());
     let from: i64 = since.parse().map_err(|_| gone())?;
-    let (rows, state, more) = ctx.state.db.changes_since(ctx.account.id, "FileNode", from, max).await?.ok_or_else(gone)?;
+    let (rows, state, more) = ctx.state.db.changes_for(ctx.account.id, ctx.reach, "FileNode", from, max).await?.ok_or_else(gone)?;
     let mut order: Vec<i64> = vec![];
     let mut ops: HashMap<i64, (bool, bool)> = HashMap::new();
     for (id, op) in rows {
@@ -969,7 +969,7 @@ async fn blob_size(ctx: &Ctx, blob: &str, sizes: &mut Sizes) -> Result<Option<i6
     }
     let size = if let Some(id) = num_id(blob, 'u') {
         // In a shared account, uploads are still the sign-in's own.
-        ctx.state.db.upload(ctx.view.as_ref().map_or(ctx.account.id, |v| v.me), id).await?.map(|u| u.1)
+        ctx.state.db.upload(ctx.view.as_ref().map_or(ctx.account.id, |v| v.me), ctx.reach, id).await?.map(|u| u.1)
     } else if blob.starts_with('F') {
         blob_node(&ctx.state, &ctx.account, ctx.view.as_ref().map(|v| &v.files), blob).await?.map(|n| n.size)
     } else {

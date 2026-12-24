@@ -71,8 +71,16 @@ fn kind_of(name: &str) -> &str {
     name.split('/').next().unwrap_or("")
 }
 
+/// The notifications of `kind` the app may read. ShareNotification alone
+/// tells of more than one kind of data.
+async fn told(ctx: &Ctx, kind: &str) -> Result<Vec<(i64, i64, Value)>, MethodError> {
+    let mut all = ctx.state.db.notifications(ctx.account.id, kind).await?;
+    all.retain(|(_, _, data)| kind != "ShareNotification" || super::without_mail::tells_of(ctx.reach, data));
+    Ok(all)
+}
+
 pub async fn get(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value, MethodError> {
-    let all = ctx.state.db.notifications(ctx.account.id, kind_of(name)).await?;
+    let all = told(ctx, kind_of(name)).await?;
     let ids = ids_arg(ctx, args)?;
     let (mut list, mut not_found) = (vec![], vec![]);
     match ids {
@@ -93,11 +101,12 @@ pub async fn get(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value, Metho
 pub async fn set(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value, MethodError> {
     let old = state_str(ctx).await?;
     let kind = kind_of(name).to_string();
+    let all: Vec<i64> = told(ctx, &kind).await?.into_iter().map(|n| n.0).collect();
     let mut destroyed = vec![];
     let mut not_destroyed = Map::new();
     for id in args.get("destroy").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
         match num_id(id, 'N') {
-            Some(n) if ctx.state.db.delete_notification(ctx.account.id, n).await? => {
+            Some(n) if all.contains(&n) && ctx.state.db.delete_notification(ctx.account.id, n).await? => {
                 let _ = ctx.state.db.log_jmap_change(ctx.account.id, &kind, n, "d").await;
                 destroyed.push(json!(id));
             }
@@ -122,7 +131,7 @@ pub async fn changes(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value, M
     let since_s = args.get("sinceState").and_then(|v| v.as_str()).ok_or_else(|| MethodError::invalid("sinceState is required"))?;
     let since: i64 = since_s.parse().map_err(|_| MethodError("cannotCalculateChanges", "Unknown state.".into()))?;
     let max = args.get("maxChanges").and_then(|v| v.as_i64()).unwrap_or(5000).clamp(1, 50_000);
-    let Some((rows, new_state, more)) = ctx.state.db.changes_since(ctx.account.id, kind_of(name), since, max).await? else {
+    let Some((rows, new_state, more)) = ctx.state.db.changes_for(ctx.account.id, ctx.reach, kind_of(name), since, max).await? else {
         return Err(MethodError("cannotCalculateChanges", "State too old; fetch everything again.".into()));
     };
     let (mut created, mut destroyed) = (vec![], vec![]);
@@ -135,12 +144,16 @@ pub async fn changes(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value, M
             created.push(sid);
         }
     }
+    if !ctx.reach.mail {
+        let all: Vec<String> = told(ctx, kind_of(name)).await?.into_iter().map(|n| format!("N{}", n.0)).collect();
+        created.retain(|id| all.contains(id));
+    }
     Ok(json!({"accountId": account_id(&ctx.account), "oldState": since_s, "newState": new_state.to_string(), "hasMoreChanges": more,
         "created": created, "updated": [], "destroyed": destroyed}))
 }
 
 pub async fn query(ctx: &mut Ctx, name: &str, args: &Value) -> Result<Value, MethodError> {
-    let all = ctx.state.db.notifications(ctx.account.id, kind_of(name)).await?;
+    let all = told(ctx, kind_of(name)).await?;
     let f = args.get("filter").cloned().unwrap_or(Value::Null);
     let after = f.get("after").and_then(|v| v.as_str()).and_then(crate::time::parse_rfc3339).map(|d| d.timestamp());
     let before = f.get("before").and_then(|v| v.as_str()).and_then(crate::time::parse_rfc3339).map(|d| d.timestamp());

@@ -120,6 +120,31 @@ impl SharedView {
         self.manages
     }
 
+    /// Leaves out what a token without mail doesn't reach.
+    async fn within(&mut self, state: &State, owner: &Account, reach: crate::auth::Reach) -> anyhow::Result<()> {
+        let none = crate::auth::Access::None;
+        self.rights.clear();
+        if reach.files == none {
+            self.files = Default::default();
+        }
+        self.manages &= reach.calendars > none;
+        if self.dav.is_empty() {
+            return Ok(());
+        }
+        let Some(p) = crate::dav::principal_for_account(state, owner).await? else {
+            self.dav.clear();
+            return Ok(());
+        };
+        let mut reached = HashMap::new();
+        for home in ["calendars", "addressbooks"].into_iter().filter(|h| reach.section(h) > none) {
+            for n in state.db.dav_children(p.id, home).await? {
+                reached.extend(self.dav.get(&n.id).map(|a| (n.id, *a)));
+            }
+        }
+        self.dav = reached;
+        Ok(())
+    }
+
     /// A calendar made in this request by one who runs them.
     pub(super) fn add_calendar(&mut self, node: i64) {
         self.dav.insert(node, crate::dav::share::Access::ReadWrite);
@@ -220,7 +245,8 @@ pub(super) fn is_inside(x: &Mailbox, m: &Mailbox) -> bool {
 /// Accounts that share mailboxes, calendars, address books or folders with `me`,
 /// each with what `me` may do there, by owner id. One query for the
 /// mailbox ACL entries, one for the DAV grants, one per owner.
-pub async fn shared_accounts(state: &State, me: &Account) -> anyhow::Result<Vec<(Account, SharedView)>> {
+/// Without mail in `reach`, only what's shared of the data it has.
+pub async fn shared_accounts(state: &State, me: &Account, reach: crate::auth::Reach) -> anyhow::Result<Vec<(Account, SharedView)>> {
     let mut by_owner: BTreeMap<i64, HashMap<i64, String>> = BTreeMap::new();
     for (_, mb, rights) in state.db.shared_with(&me.email, me.id).await? {
         by_owner.entry(mb.account_id).or_default().insert(mb.id, rights);
@@ -253,6 +279,9 @@ pub async fn shared_accounts(state: &State, me: &Account) -> anyhow::Result<Vec<
         if let (Some(p), Some(g)) = (reader, folders.get(&owner)) {
             view.me_principal = Some(p);
             view.files = g.clone();
+        }
+        if !reach.mail {
+            view.within(state, &a, reach).await?;
         }
         if view.has_mail() || view.has_dav() || view.has_files() {
             out.push((a, view));
@@ -311,22 +340,22 @@ async fn folder_grants(state: &State, me: &Account) -> anyhow::Result<(Option<i6
 }
 
 /// The shared account `id` names, if it's one `me` reaches.
-pub async fn shared_account(state: &State, me: &Account, id: &str) -> anyhow::Result<Option<(Account, SharedView)>> {
+pub async fn shared_account(state: &State, me: &Account, reach: crate::auth::Reach, id: &str) -> anyhow::Result<Option<(Account, SharedView)>> {
     match num_id(id, 'a') {
-        Some(n) if n != me.id => Ok(shared_accounts(state, me).await?.into_iter().find(|(a, _)| a.id == n)),
+        Some(n) if n != me.id => Ok(shared_accounts(state, me, reach).await?.into_iter().find(|(a, _)| a.id == n)),
         _ => Ok(None),
     }
 }
 
 /// A shared account's calendar, task and contact state: the owner's, and
 /// what the sign-in changed for itself there.
-pub async fn dav_state(state: &State, owner: &Account, view: &SharedView) -> anyhow::Result<String> {
-    Ok(format!("{}.{}", state.db.jmap_state(owner.id).await?, state.db.shared_state(view.me, owner.id).await?))
+pub async fn dav_state(state: &State, owner: &Account, view: &SharedView, reach: crate::auth::Reach) -> anyhow::Result<String> {
+    Ok(format!("{}.{}", state.db.state_for(owner.id, reach).await?, state.db.shared_state(view.me, owner.id).await?))
 }
 
 /// The types a shared account offers, at their states, for a StateChange
 /// (`wanted`: only these; None: all).
-pub async fn push_entry(state: &State, owner: &Account, view: &SharedView, wanted: Option<&[String]>) -> anyhow::Result<Map<String, Value>> {
+pub async fn push_entry(state: &State, owner: &Account, view: &SharedView, reach: crate::auth::Reach, wanted: Option<&[String]>) -> anyhow::Result<Map<String, Value>> {
     let mut m = Map::new();
     let want = |t: &str| wanted.is_none_or(|w| w.iter().any(|x| x == t));
     if view.has_mail() {
@@ -337,7 +366,7 @@ pub async fn push_entry(state: &State, owner: &Account, view: &SharedView, wante
     }
     if view.has_dav() {
         let kinds = dav_kinds(state, owner, view).await?;
-        let st = dav_state(state, owner, view).await?;
+        let st = dav_state(state, owner, view, reach).await?;
         let types: Vec<&str> = [(kinds.calendars, ["Calendar", "CalendarEvent"]), (kinds.tasks, ["TaskList", "Task"]), (kinds.books, ["AddressBook", "ContactCard"])]
             .into_iter()
             .filter(|(on, _)| *on)
@@ -348,17 +377,17 @@ pub async fn push_entry(state: &State, owner: &Account, view: &SharedView, wante
         }
     }
     if view.has_files() && want("FileNode") {
-        m.insert("FileNode".into(), json!(dav_state(state, owner, view).await?));
+        m.insert("FileNode".into(), json!(dav_state(state, owner, view, reach).await?));
     }
     Ok(m)
 }
 
 /// The StateChange entries of every account shared with `me`, by id.
-pub async fn push_states(state: &State, me: &Account, wanted: Option<&[String]>) -> Map<String, Value> {
+pub async fn push_states(state: &State, me: &Account, reach: crate::auth::Reach, wanted: Option<&[String]>) -> Map<String, Value> {
     let mut out = Map::new();
-    let Ok(shared) = shared_accounts(state, me).await else { return out };
+    let Ok(shared) = shared_accounts(state, me, reach).await else { return out };
     for (owner, view) in shared {
-        if let Ok(m) = push_entry(state, &owner, &view, wanted).await {
+        if let Ok(m) = push_entry(state, &owner, &view, reach, wanted).await {
             if !m.is_empty() {
                 out.insert(account_id(&owner), Value::Object(m));
             }
@@ -465,7 +494,7 @@ pub fn moved(old: &Map<String, Value>, new: &Map<String, Value>) -> Map<String, 
 /// The request's account, where it's a shared one.
 pub async fn resolve(ctx: &Ctx, args: &Value) -> Result<Option<(Account, SharedView)>, MethodError> {
     match args.get("accountId").and_then(|v| v.as_str()) {
-        Some(a) if a != account_id(&ctx.account) => Ok(shared_account(&ctx.state, &ctx.account, a).await?),
+        Some(a) if a != account_id(&ctx.account) => Ok(shared_account(&ctx.state, &ctx.account, ctx.reach, a).await?),
         _ => Ok(None),
     }
 }
@@ -539,7 +568,7 @@ pub fn is_dav_method(name: &str) -> bool {
 /// upload. Sieve scripts aren't shared this way.
 pub async fn blob_bytes(state: &State, owner: &Account, view: &SharedView, reach: crate::auth::Reach, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
     if let Some(id) = num_id(blob, 'u') {
-        let Some((key, _, _)) = state.db.upload(view.me, id).await? else { return Ok(None) };
+        let Some((key, _, _)) = state.db.upload(view.me, reach, id).await? else { return Ok(None) };
         return Ok(Some(state.blobs.get(&key).await?.to_vec()));
     }
     if blob.starts_with('F') {

@@ -427,7 +427,10 @@ impl Session {
                         None => return Ok(()),
                     },
                 };
-                let parsed = b64.decode(data.trim()).ok().and_then(|raw| crate::auth::parse_oauth_sasl(&mech, &raw));
+                let parsed = match b64.decode(data.trim()) {
+                    Ok(raw) => crate::resource::open_clients::credentials(&self.state, &mech, &raw).await,
+                    Err(_) => None,
+                };
                 let Some((u, t)) = parsed else {
                     self.reply(501, "5.5.2 Invalid OAuth response");
                     return Ok(());
@@ -439,7 +442,13 @@ impl Session {
                 return Ok(());
             }
         };
-        match crate::auth::login_service(&self.state, &user, &pass, self.peer, crate::auth::Service::Smtp).await.map(|x| x.0) {
+        let signed_in = crate::auth::login_service(&self.state, &user, &pass, self.peer, crate::auth::Service::Smtp).await.map(|x| x.0);
+        if let Some(why) = crate::resource::open_clients::failure(&self.state, &mech).filter(|_| signed_in.is_err()) {
+            if self.challenge(&why).await?.is_none() {
+                return Ok(());
+            }
+        }
+        match signed_in {
             Err(crate::auth::AuthError::PasswordDisabled) => {
                 self.reply(535, "5.7.8 Account passwords are turned off; use an app password or OAuth");
             }

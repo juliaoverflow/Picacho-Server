@@ -305,6 +305,11 @@ pub async fn migrate(db: &Db, full_text: bool) -> Result<()> {
     let _ = sqlx::query("ALTER TABLE za_push_subscriptions ADD COLUMN types TEXT NOT NULL DEFAULT 'mail'").execute(&db.pool).await;
     // Snoozed mail: the folder a script named, as JSON (src/sieve/snooze.rs).
     let _ = sqlx::query("ALTER TABLE snoozes ADD COLUMN target TEXT NOT NULL DEFAULT ''").execute(&db.pool).await;
+    // Uploads and push subscriptions: the data their maker reached, empty for
+    // mail and everything else (src/auth.rs `Reach::mark`).
+    for table in ["uploads", "push_subscriptions"] {
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE {table} ADD COLUMN reach TEXT NOT NULL DEFAULT ''"))).execute(&db.pool).await;
+    }
     sqlx::query("CREATE INDEX IF NOT EXISTS dav_nodes_resource ON dav_nodes (resource_id)").execute(&db.pool).await?;
     sqlx::query("UPDATE dav_nodes SET resource_id = id WHERE resource_id = 0").execute(&db.pool).await?;
     // Zero-access accounts' calendar objects don't say whether they're events,
