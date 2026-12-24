@@ -244,7 +244,11 @@ pub(super) fn valid_media_type(t: &str) -> bool {
 
 /// The media type of a file: its WebDAV content type without parameters.
 fn media_type(n: &Node) -> &str {
-    let t = n.ctype.split(';').next().unwrap_or("").trim();
+    media_type_of(&n.ctype)
+}
+
+pub(super) fn media_type_of(ctype: &str) -> &str {
+    let t = ctype.split(';').next().unwrap_or("").trim();
     if valid_media_type(t) {
         t
     } else {

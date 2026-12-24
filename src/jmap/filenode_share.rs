@@ -3,10 +3,12 @@
 //!
 //! A grant is to read, or to read and write. The four rights writing gives
 //! are one here, so `shareWith` must give them the same value (§3.1.2).
+//! Groups are shared with as people are (src/dav/file_groups.rs).
 //! Only the owner shares, sets roles and puts nodes at the top level.
 use super::filenode_plan::{Parent, Tree};
 use super::mail::set_error;
 use super::{Ctx, MethodError};
+use crate::dav::file_groups::{self, Grantee};
 use crate::dav::file_share::{self, Grants};
 use crate::dav::share::{self, Access, EntryEdit, SetErr, ShareEdit};
 use crate::dav::{Node, Principal};
@@ -108,6 +110,13 @@ pub(super) async fn share_with(ctx: &Ctx, p: &Principal, sight: &Sight, only: Op
             out.entry(node).or_insert_with(|| json!({}))[format!("P{acc}")] = file_share::jmap_rights(Some(a), false);
         }
     }
+    let groups = match only {
+        Some(id) => file_groups::grants_on(&ctx.state, id).await?.into_iter().map(|(g, a)| (id, g, a)).collect(),
+        None => file_groups::grants_by(&ctx.state, p.id).await?.into_iter().map(|(id, _, g, a)| (id, g, a)).collect::<Vec<_>>(),
+    };
+    for (node, g, a) in groups {
+        out.entry(node).or_insert_with(|| json!({}))[g.id()] = file_share::jmap_rights(Some(a), false);
+    }
     Ok(out)
 }
 
@@ -148,11 +157,11 @@ fn access_of(rights: &Map<String, Value>) -> Result<Option<Access>, SetErr> {
 }
 
 /// Grants to change: (grantee, access; None: no longer).
-pub(super) type Grantees = Vec<(i64, Option<Access>)>;
+pub(super) type Grantees = Vec<(Grantee, Option<Access>)>;
 
 /// What `patch`, the `shareWith` part of a create or of an update of
-/// `node`, changes. People shared with who have no account here can't be
-/// named, and stay as they are (§3.1.2).
+/// `node`, changes. People shared with who have no account here, and groups
+/// no longer listed, can't be named, and stay as they are (§3.1.2).
 pub(super) async fn changes(ctx: &Ctx, owner: &Principal, node: Option<&Node>, patch: &Map<String, Value>) -> Result<Result<Grantees, Value>, MethodError> {
     let refused = |e: SetErr| {
         let mut v = set_error(e.0, e.1);
@@ -167,18 +176,19 @@ pub(super) async fn changes(ctx: &Ctx, owner: &Principal, node: Option<&Node>, p
         Err(e) => return refused(e),
     };
     let db = &ctx.state.db;
-    let mut now: Vec<(String, i64, Access)> = vec![];
+    let mut now: Vec<(String, Grantee, Access)> = vec![];
     if let Some(n) = node {
         for (g, a) in db.dav_grants(n.id).await? {
             if let Some(acc) = db.dav_principal_by_id(g).await?.and_then(|p| p.account_id) {
-                now.push((format!("P{acc}"), g, a));
+                now.push((format!("P{acc}"), Grantee::Person(g), a));
             }
         }
+        now.extend(file_groups::grants_on(&ctx.state, n.id).await?.into_iter().map(|(g, a)| (g.id(), Grantee::Group(g.key), a)));
     }
     let mut out: Grantees = vec![];
     let entries = match edit {
         ShareEdit::Replace(m) => {
-            out.extend(now.iter().filter(|(p, ..)| !m.contains_key(p)).map(|(_, g, _)| (*g, None)));
+            out.extend(now.iter().filter(|(p, ..)| !m.contains_key(p)).map(|(_, g, _)| (g.clone(), None)));
             let mut entries = vec![];
             for (p, v) in m {
                 let Value::Object(r) = v else { return refused(("invalidProperties", "Rights are an object".into())) };
@@ -191,16 +201,16 @@ pub(super) async fn changes(ctx: &Ctx, owner: &Principal, node: Option<&Node>, p
         ShareEdit::Entries(e) => e,
     };
     for (p, edit) in entries {
-        let had = now.iter().find(|(x, ..)| *x == p).map(|(_, g, a)| (*g, *a));
-        let rights = match (edit, had) {
+        let had = now.iter().find(|(x, ..)| *x == p).map(|(_, g, a)| (g.clone(), *a));
+        let rights = match (edit, &had) {
             (EntryEdit::Remove, had) => {
-                out.extend(had.map(|(g, _)| (g, None)));
+                out.extend(had.iter().map(|(g, _)| (g.clone(), None)));
                 continue;
             }
             (EntryEdit::Set(r), _) => r,
             (EntryEdit::Rights(_), None) => return refused(("invalidPatch", format!("shareWith has no entry for {}", p.chars().take(64).collect::<String>()))),
             (EntryEdit::Rights(list), Some((_, a))) => {
-                let mut r = file_share::jmap_rights(Some(a), false).as_object().cloned().unwrap_or_default();
+                let mut r = file_share::jmap_rights(Some(*a), false).as_object().cloned().unwrap_or_default();
                 r.extend(list.into_iter().map(|(k, v)| (k, Value::Bool(v.unwrap_or(false)))));
                 r
             }
@@ -211,12 +221,15 @@ pub(super) async fn changes(ctx: &Ctx, owner: &Principal, node: Option<&Node>, p
         };
         let g = match had {
             Some((g, _)) => g,
-            None => match share::grantee_for(&ctx.state, &p).await? {
-                Ok(g) => g,
-                Err(e) => return refused(e),
+            None => match file_groups::by_id(&ctx.state, &p) {
+                Some(g) => Grantee::Group(g.key),
+                None => match share::grantee_for(&ctx.state, &p).await? {
+                    Ok(g) => Grantee::Person(g),
+                    Err(e) => return refused(e),
+                },
             },
         };
-        if g == owner.id {
+        if g == Grantee::Person(owner.id) {
             return refused(("invalidProperties", "A directory isn't shared with its owner".into()));
         }
         // `P1` and `P01` name the same account.
@@ -225,7 +238,7 @@ pub(super) async fn changes(ctx: &Ctx, owner: &Principal, node: Option<&Node>, p
         }
         out.push((g, access));
     }
-    let had = |g: &i64| now.iter().any(|(_, x, a)| x == g && *a == Access::ReadWrite);
+    let had = |g: &Grantee| now.iter().any(|(_, x, a)| x == g && *a == Access::ReadWrite);
     if ctx.reach.files < crate::auth::Access::Write && out.iter().any(|(g, a)| *a == Some(Access::ReadWrite) && !had(g)) {
         return refused(("forbidden", "This app may only read files, so it can't let others change them".into()));
     }
@@ -236,6 +249,13 @@ pub(super) async fn changes(ctx: &Ctx, owner: &Principal, node: Option<&Node>, p
 pub(super) async fn apply(ctx: &Ctx, owner: &Principal, n: &Node, want: &Grantees) -> Result<(), MethodError> {
     let old = ctx.state.db.dav_grants(n.id).await?;
     for (g, a) in want {
+        let g = match g {
+            Grantee::Person(g) => g,
+            Grantee::Group(k) => {
+                file_groups::set_grant(&ctx.state, owner, n, k, *a).await?;
+                continue;
+            }
+        };
         let before = old.iter().find(|(o, _)| o == g).map(|x| x.1);
         if before != *a {
             ctx.state.db.dav_set_grant(n.id, *g, *a).await?;

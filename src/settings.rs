@@ -373,6 +373,10 @@ pub struct DavSettings {
     /// Let people share folders of their files with each other (WebDAV ACL;
     /// JMAP FileNode shareWith). Off by default; needs `sharing` too.
     pub file_sharing: bool,
+    /// Groups folders can be shared with too, by name (src/dav/file_groups.rs).
+    /// Only groups set here per account count, not those from single sign-on
+    /// or LDAP. Empty by default: everyone who can share sees these names.
+    pub file_sharing_groups: Vec<String>,
     /// Days a link works when its maker doesn't say.
     pub link_default_days: u32,
     /// The most days ahead a link may expire (every link expires).
@@ -396,6 +400,7 @@ impl Default for DavSettings {
             public_links: false,
             public_folder_links: false,
             file_sharing: false,
+            file_sharing_groups: vec![],
             link_default_days: 7,
             link_max_days: 30,
         }
@@ -405,6 +410,7 @@ impl Default for DavSettings {
 impl DavSettings {
     /// The longest a link may be set to last.
     pub const LINK_DAYS_LIMIT: u32 = 3650;
+    const MAX_GROUPS: usize = 100;
 
     pub fn validate(&self) -> Result<(), String> {
         if self.link_max_days == 0 || self.link_max_days > Self::LINK_DAYS_LIMIT {
@@ -412,6 +418,17 @@ impl DavSettings {
         }
         if self.link_default_days == 0 || self.link_default_days > self.link_max_days {
             return Err("How long file links last by default must be at least 1 day and no more than the longest allowed.".into());
+        }
+        let groups = &self.file_sharing_groups;
+        if groups.len() > Self::MAX_GROUPS {
+            return Err(format!("Folders can be shared with at most {} groups.", Self::MAX_GROUPS));
+        }
+        if groups.iter().any(|g| g.trim().is_empty() || g.len() > 512 || g.chars().any(char::is_control)) {
+            return Err("A group's name is empty or too long.".into());
+        }
+        let keys: std::collections::BTreeSet<String> = groups.iter().map(|g| crate::dav::file_groups::key(g)).collect();
+        if keys.len() != groups.len() {
+            return Err("A group is listed twice.".into());
         }
         Ok(())
     }

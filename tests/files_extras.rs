@@ -722,7 +722,7 @@ async fn files_are_written_directly() {
         assert_eq!(put(headers.clone(), b"lost").await.0, status, "{headers:?}");
     }
     let link = bob.call("FileNode/set", json!({"create": {"l": {"@type": "SymLink", "name": "l", "target": ["a.txt"]}}})).await["created"]["l"]["id"].as_str().unwrap().to_string();
-    for (method, id, status) in [("PUT", ids[1].clone(), 400), ("PUT", link, 400), ("PUT", "f999999".into(), 404), ("PUT", "x".into(), 404), ("PATCH", ids[0].clone(), 415), ("PATCH", "f999999".into(), 404), ("POST", ids[0].clone(), 405)] {
+    for (method, id, status) in [("PUT", ids[1].clone(), 400), ("PUT", link, 400), ("PUT", "f999999".into(), 404), ("PUT", "x".into(), 404), ("PATCH", ids[1].clone(), 400), ("PATCH", "f999999".into(), 404), ("POST", ids[0].clone(), 405)] {
         assert_eq!(send(method, BOB, id.clone(), vec![("content-type", "text/x-diff".into())], b"lost").await.0, status, "{method} {id}");
     }
     // Someone else, no one, and a cookie-bearing browser.
@@ -752,6 +752,95 @@ async fn files_are_written_directly() {
     let all = futures::future::join_all(bodies.map(|b| put(vec![("if-match", tag.clone())], b))).await;
     assert_eq!(all.iter().filter(|r| r.0 == 200).count(), 1, "{all:?}");
     assert!(all.iter().all(|r| r.0 == 200 || r.0 == 412));
+}
+
+/// §5.3: PATCH at the write URL, by a unified diff.
+#[tokio::test]
+async fn files_are_patched_directly() {
+    let s = server().await;
+    let bob = Client::new(&s, BOB).await;
+    let id = bob.make(&["a.txt"]).await.remove(0);
+    let url = bob.session().await["accounts"][&bob.account]["accountCapabilities"][FILENODE]["webWriteUrlTemplate"].as_str().unwrap().replace("{id}", &id);
+    let patch = |headers: Vec<(&'static str, String)>, diff: &str| {
+        let mut r = bob.http.patch(&url).basic_auth(BOB, Some(PW)).body(diff.to_string());
+        if !headers.iter().any(|(k, _)| *k == "content-type") {
+            r = r.header("content-type", "text/x-diff; charset=utf-8");
+        }
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        async move {
+            let r = r.send().await.unwrap();
+            let header = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+            (r.status().as_u16(), header("etag"), header("accept-patch"), r.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    let used = || async { s.state.db.dav_principal(BOB).await.unwrap().unwrap().used_bytes };
+    let content = || async { bob.dav("GET", "a.txt", &[], "").await.1 };
+    assert_eq!(bob.dav("PUT", "a.txt", &[("content-type", "text/x-notes")], "one\ntwo\nthree\n").await.0, 204);
+    let tag = |v: &Value| format!("\"{}\"", v["blobId"].as_str().unwrap());
+    let before = bob.tree().await["a.txt"].clone();
+    let state = bob.state().await;
+
+    let diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n";
+    let (status, etag, _, v) = patch(vec![("if-match", tag(&before)), ("want-repr-digest", "sha-256=1".into())], diff).await;
+    assert_eq!((status, content().await), (200, "one\n2\nthree\n".into()), "{v}");
+    let after = bob.tree().await["a.txt"].clone();
+    assert_eq!((etag, &after["id"], &after["mediaType"]), (tag(&after), &before["id"], &json!("text/x-notes")));
+    use base64::Engine;
+    let sha = base64::engine::general_purpose::STANDARD.encode(<sha2::Sha256 as sha2::Digest>::digest(b"one\n2\nthree\n"));
+    assert_eq!(v, json!({"blobId": after["blobId"], "size": 12, "mediaType": "text/x-notes", "digest:sha-256": sha}));
+    assert_eq!(used().await, 12);
+    assert_eq!(bob.call("FileNode/changes", json!({ "sinceState": state })).await["updated"], json!([id]));
+
+    // Made for content that's gone; not a diff; nothing changes.
+    assert_eq!(patch(vec![("if-match", tag(&before))], diff).await.0, 412);
+    assert_eq!(patch(vec![], diff).await.0, 409);
+    for (diff, status) in [("", 400), ("hello", 400), ("@@ -1 +1 @@\n-one\n", 400), ("@@ -2 +2 @@\n-one\n+x\n", 409)] {
+        assert_eq!(patch(vec![], diff).await.0, status, "{diff:?}");
+    }
+    let ok = "@@ -1 +1 @@\n-one\n+1\n";
+    // The digest is the patch's, not the result's.
+    let digest = |b: &[u8]| format!("sha-256=:{}:", base64::engine::general_purpose::STANDARD.encode(<sha2::Sha256 as sha2::Digest>::digest(b)));
+    assert_eq!(patch(vec![("content-digest", digest(b"1\n2\nthree\n"))], ok).await.0, 400);
+    for other in ["application/x-rdiff-delta", "application/json-patch+json", "text/plain"] {
+        let r = patch(vec![("content-type", other.into())], ok).await;
+        assert_eq!((r.0, r.2.as_str()), (415, "text/x-diff"), "{other}");
+    }
+    let r = bob.http.request("OPTIONS".parse().unwrap(), &url).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["accept-patch"].to_str().unwrap()), (204, "text/x-diff"));
+    // Someone else, no one, a token that only reads.
+    let raw = || bob.http.patch(&url).header("content-type", "text/x-diff").body(ok);
+    assert_eq!(raw().basic_auth(AMY, Some(PW)).send().await.unwrap().status(), 404);
+    assert_eq!(raw().send().await.unwrap().status(), 401);
+    let acc = s.state.db.dav_principal(BOB).await.unwrap().unwrap().account_id.unwrap();
+    let (secret, hash, prefix) = picacho_server::auth::generate_token();
+    s.state.db.create_token(acc, "ro", &hash, &prefix, "jmap:read", None).await.unwrap();
+    assert_eq!(raw().bearer_auth(&secret).send().await.unwrap().status(), 403);
+    // Locked, over quota, and over the largest file.
+    let lock = "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    assert_eq!(bob.dav("LOCK", "a.txt", &[("timeout", "Second-60")], lock).await.0, 200);
+    assert_eq!(patch(vec![], ok).await.0, 423);
+    sqlx::query("DELETE FROM dav_locks").execute(&s.state.db.pool).await.unwrap();
+    let longer = "@@ -1 +1,2 @@\n one\n+more\n";
+    let mut p = s.state.db.dav_principal(BOB).await.unwrap().unwrap();
+    p.quota_bytes = 16;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+    assert_eq!(patch(vec![], longer).await.0, 507);
+    let mut set = (*s.state.settings()).clone();
+    set.dav.max_resource_bytes = 40;
+    s.state.save_settings(set).await.unwrap();
+    assert_eq!(patch(vec![], &format!("{longer}{}", " ".repeat(40))).await.0, 413, "the diff");
+    assert_eq!((content().await, used().await), ("one\n2\nthree\n".into(), 12), "nothing refused was written");
+
+    // Many at once, each to a line of its own: none undoes another's.
+    let mut set = (*s.state.settings()).clone();
+    set.dav.max_resource_bytes = 1 << 20;
+    s.state.save_settings(set).await.unwrap();
+    let diffs = ["@@ -1 +1 @@\n-one\n+A\n", "@@ -2 +2 @@\n-2\n+B\n", "@@ -3 +3 @@\n-three\n+C\n"];
+    let all = futures::future::join_all(diffs.map(|d| patch(vec![], d))).await;
+    assert!(all.iter().all(|r| r.0 == 200), "{all:?}");
+    assert_eq!(content().await, "A\nB\nC\n");
 }
 
 /// A CardDAV request on Bob's contacts; the status and body.

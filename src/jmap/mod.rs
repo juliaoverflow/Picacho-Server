@@ -37,6 +37,7 @@ mod za_rest;
 mod za_dav;
 mod za_events;
 mod submission;
+mod unified_diff;
 mod ws;
 pub(crate) mod rest;
 

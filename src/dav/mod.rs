@@ -25,6 +25,7 @@
 //! write updates in all of them.
 pub mod attach;
 mod bind;
+mod copy_across;
 pub mod ical;
 pub mod rrule;
 pub mod rscale;
@@ -34,6 +35,7 @@ pub mod itip;
 pub mod jcal;
 pub mod jscal;
 mod directory;
+pub(crate) mod file_groups;
 pub(crate) mod file_share;
 mod link_folder;
 mod link_password;
@@ -612,6 +614,12 @@ impl crate::db::Db {
     pub async fn dav_delete(&self, principal: i64, path: &str) -> Result<Vec<Node>> {
         let mut nodes = self.dav_subtree(principal, path).await?;
         let mut tx = self.begin().await?;
+        self.dav_delete_nodes(&mut tx, &mut nodes).await?;
+        tx.commit().await?;
+        Ok(nodes)
+    }
+    /// `dav_delete` of `nodes`, whole subtrees, as part of `tx`.
+    async fn dav_delete_nodes(&self, tx: &mut crate::db::WriteTx<'_>, nodes: &mut [Node]) -> Result<()> {
         let gone: std::collections::HashSet<i64> = nodes.iter().map(|n| n.id).collect();
         let mut resources: Vec<i64> = nodes.iter().filter(|n| !n.collection).map(|n| n.resource_id).collect();
         resources.sort_unstable();
@@ -633,18 +641,17 @@ impl crate::db::Db {
                 }
             }
         }
-        for n in &nodes {
+        for n in nodes.iter() {
             sqlx::query("DELETE FROM dav_nodes WHERE id = $1").bind(n.id).execute(&mut *tx.tx).await?;
             if n.collection {
                 sqlx::query("DELETE FROM dav_changes WHERE collection_id = $1").bind(n.id).execute(&mut *tx.tx).await?;
             }
         }
-        tx.commit().await?;
         for n in nodes.iter_mut().filter(|n| !n.collection && kept.contains(&n.resource_id)) {
             n.blob.clear();
             n.size = 0;
         }
-        Ok(nodes)
+        Ok(())
     }
     /// Record a change in a collection; returns the new sync token number.
     pub async fn dav_change(&self, collection_id: i64, name: &str, deleted: bool) -> Result<i64> {
@@ -741,6 +748,8 @@ pub enum Target {
     Principal(String),
     /// One of a principal's delegate groups (proxy.rs): the writing one or not.
     Proxy(String, bool),
+    /// A group folders are shared with, by its id (file_groups.rs).
+    Group(String),
     /// A principal's notifications (invites.rs), or one of them.
     Notifications(String, Option<invites::NoteId>),
     /// A user's section root listing (e.g. /dav/calendars/) without a user.
@@ -803,6 +812,7 @@ pub fn target(path: &str) -> Option<Target> {
         Some("principals") => match segs.get(1) {
             None => Some(Target::Principals),
             Some(u) if segs.len() == 2 => Some(Target::Principal(u.to_ascii_lowercase())),
+            Some(u) if segs.len() == 3 && u == "groups" && segs[2].starts_with('G') => Some(Target::Group(segs[2].clone())),
             Some(u) if segs.len() == 3 && segs[2] == proxy::READ => Some(Target::Proxy(u.to_ascii_lowercase(), false)),
             Some(u) if segs.len() == 3 && segs[2] == proxy::WRITE => Some(Target::Proxy(u.to_ascii_lowercase(), true)),
             Some(u) if segs.len() == 3 && segs[2] == invites::NOTIFICATIONS => Some(Target::Notifications(u.to_ascii_lowercase(), None)),
@@ -1115,6 +1125,7 @@ async fn answer(state: State, peer: SocketAddr, req: Request<Body>) -> Response 
                 Target::Node(_, p) => vec![p.split('/').next().unwrap_or("").to_string()],
                 // Who reaches one's calendars, as their ACL is.
                 Target::Proxy(..) => vec!["calendars".into()],
+                Target::Group(_) => vec!["files".into()],
                 _ => vec![],
             }
         };
@@ -2506,18 +2517,22 @@ async fn remove_tree(ctx: &Ctx, path: &str) -> Result<()> {
     let st = &ctx.state;
     let sharees = file_share::affected(st, &ctx.principal, path, None).await?;
     let nodes = st.db.dav_delete(ctx.principal.id, path).await?;
-    links::forget_deleted(st, ctx.principal.id, &nodes).await;
-    let mut freed = 0;
-    for n in &nodes {
-        delete_blob(st, n.section(), &n.blob).await;
-        freed += n.size;
-        jmap_change(st, ctx.principal.id, n, "d").await;
-    }
-    st.db.dav_usage(ctx.principal.id, -freed).await?;
-    record_change(st, ctx.principal.id, path, true).await;
-    file_share::tell(st, &ctx.principal, &sharees).await;
-    locks::drop_locks(st, ctx.principal.id, path).await;
+    st.db.dav_usage(ctx.principal.id, -nodes.iter().map(|n| n.size).sum::<i64>()).await?;
+    after_removal(st, &ctx.principal, path, &nodes, &sharees).await;
     Ok(())
+}
+
+/// What goes with `nodes`, which `dav_delete` took from `path`: their links,
+/// objects and locks. `sharees` (`file_share::affected`) are told.
+async fn after_removal(st: &State, owner: &Principal, path: &str, nodes: &[Node], sharees: &[i64]) {
+    links::forget_deleted(st, owner.id, nodes).await;
+    for n in nodes {
+        delete_blob(st, n.section(), &n.blob).await;
+        jmap_change(st, owner.id, n, "d").await;
+    }
+    record_change(st, owner.id, path, true).await;
+    file_share::tell(st, owner, sharees).await;
+    locks::drop_locks(st, owner.id, path).await;
 }
 
 async fn mkcol(ctx: &Ctx, t: &Target, h: &HeaderMap, body: &[u8], calendar: bool) -> Result<Response> {
@@ -2618,7 +2633,7 @@ async fn copy_move(ctx: &Ctx, t: &Target, h: &HeaderMap, mv: bool) -> Result<Res
     let Some(dest_h) = header_str(h, "destination") else { return Ok(empty(StatusCode::BAD_REQUEST)) };
     let Some(Target::Node(du, dst)) = target(dest_h) else { return Ok(empty(StatusCode::BAD_GATEWAY)) };
     if du != *user {
-        return Ok(empty(StatusCode::BAD_GATEWAY));
+        return copy_across::copy_move(ctx, (user, src), (&du, &dst), h, mv).await;
     }
     if dst.split('/').next() != src.split('/').next() || dst.split('/').count() < 2 {
         return Ok(empty(StatusCode::FORBIDDEN));

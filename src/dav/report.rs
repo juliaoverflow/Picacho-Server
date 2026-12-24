@@ -461,6 +461,12 @@ async fn principal_search(ctx: &Ctx, doc: &Element, directory: bool) -> Result<R
                 response(ctx, &Res::Principal(p), &want, &mut w).await;
             }
         }
+        for g in super::file_groups::listed(&ctx.state).into_iter().filter(|_| ctx.shares_files) {
+            let hay = g.name.to_lowercase();
+            if needles.iter().any(|n| !n.trim().is_empty() && hay.contains(n.trim())) {
+                response(ctx, &Res::Group(g), &want, &mut w).await;
+            }
+        }
     }
     w.close(DAV, "multistatus");
     Ok(xml_response(StatusCode::MULTI_STATUS, w.finish()))

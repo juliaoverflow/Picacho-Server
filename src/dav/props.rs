@@ -11,6 +11,7 @@ pub enum Res {
     Principal(Principal),
     /// One of a principal's delegate groups (proxy.rs).
     Proxy(Principal, bool),
+    Group(file_groups::Group),
     /// The signed-in principal's notifications (invites.rs), and one of them.
     Notifications,
     Notification(invites::Note),
@@ -25,6 +26,7 @@ impl Res {
             Res::Principals => "/dav/principals/".into(),
             Res::Principal(p) => href_principal(&p.username),
             Res::Proxy(p, writes) => proxy::href_group(&p.username, *writes),
+            Res::Group(g) => g.href(),
             Res::Notifications => invites::href_notifications(user),
             Res::Notification(i) => invites::href_notification(user, i.id()),
             Res::SectionRoot(s) => format!("/dav/{s}/"),
@@ -272,7 +274,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 w.empty(DAV, "collection");
             }
             match res {
-                Res::Principal(_) => w.empty(DAV, "principal"),
+                Res::Principal(_) | Res::Group(_) => w.empty(DAV, "principal"),
                 Res::Proxy(_, writes) => {
                     w.empty(DAV, "principal");
                     w.empty(CS, proxy::group_name(*writes));
@@ -296,6 +298,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             let v = match res {
                 Res::Principal(p) => if p.display_name.is_empty() { p.username.clone() } else { p.display_name.clone() },
                 Res::Proxy(_, writes) => proxy::group_name(*writes).to_string(),
+                Res::Group(g) => g.name.clone(),
                 Res::Node(n) => match n.prop_str("displayname") {
                     Some(d) => d,
                     None if n.collection && !n.is_home() => n.name().to_string(),
@@ -443,7 +446,7 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
             w.close(DAV, "current-user-principal");
         }
         (DAV, "principal-URL") => match res {
-            Res::Principal(_) | Res::Proxy(..) => {
+            Res::Principal(_) | Res::Proxy(..) | Res::Group(_) => {
                 w.open(DAV, "principal-URL");
                 w.text_el(DAV, "href", &res.href(&user));
                 w.close(DAV, "principal-URL");
@@ -646,9 +649,17 @@ pub async fn write_prop(ctx: &Ctx, res: &Res, ns: &str, name: &str, w: &mut Writ
                 }
                 if name == "group-membership" && p.id == ctx.me().id {
                     proxy::write_for(st, p, None, w).await;
+                    if ctx.shares_files {
+                        for g in file_groups::of(st, p.id).await.unwrap_or_default() {
+                            w.text_el(DAV, "href", &g.href());
+                        }
+                    }
                 }
                 w.close(DAV, name);
             }
+            // Who is in it isn't for everyone who can share with it.
+            Res::Group(_) if name == "group-member-set" => return false,
+            Res::Group(_) => w.empty(DAV, name),
             Res::Proxy(p, writes) => {
                 w.open(DAV, name);
                 if name == "group-member-set" {
@@ -1065,6 +1076,7 @@ pub async fn resolve(ctx: &Ctx, t: &Target) -> Result<Option<Res>> {
         Target::Principals => Some(Res::Principals),
         Target::Principal(u) => ctx.state.db.dav_principal(u).await?.map(Res::Principal),
         Target::Proxy(u, writes) => ctx.state.db.dav_principal(u).await?.map(|p| Res::Proxy(p, *writes)),
+        Target::Group(id) => file_groups::by_id(&ctx.state, id).filter(|_| ctx.shares_files).map(Res::Group),
         // Answered on their own (invites.rs).
         Target::Notifications(..) => None,
         Target::SectionRoot(s) => Some(Res::SectionRoot(s.clone())),

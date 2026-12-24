@@ -241,6 +241,7 @@ async fn webdav_readers_read_the_folder_only() {
         ("MOVE", "top/shared/a.txt", vec![("destination", to.as_str())]),
         ("MOVE", "top/shared/a.txt", vec![("destination", own.as_str())]),
         ("COPY", "private/p.txt", vec![("destination", own.as_str())]),
+        ("COPY", "top", vec![("destination", own.as_str())]),
         ("REPORT", "top", vec![]),
     ] {
         let r = dav(&s, AMY, method, &at(path), &headers, "x").await;
@@ -248,7 +249,7 @@ async fn webdav_readers_read_the_folder_only() {
     }
     // From one's own files into another's, or by naming another's.
     assert_eq!(dav(&s, AMY, "PUT", &own, &[], "mine").await.0, 201);
-    assert_eq!(dav(&s, AMY, "MOVE", &own, &[("destination", &to)], "").await.0, 502);
+    assert_eq!(dav(&s, AMY, "MOVE", &own, &[("destination", &to)], "").await.0, 403);
     assert_eq!(dav(&s, BOB, "GET", &at("top/shared/a.txt"), &[], "").await, (200, "text of top/shared/a.txt".into()));
 
     // Reports can't name what isn't shared.
@@ -595,4 +596,402 @@ async fn folders_are_shared_without_asking() {
     assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 200);
     assert_eq!(dav(&s, BOB, "MKCALENDAR", &format!("/dav/calendars/{BOB}/open/"), &[], "").await.0, 201);
     assert_eq!(dav(&s, BOB, "ACL", &format!("/dav/calendars/{BOB}/open/"), &[], &acl(&[(AMY, READ)])).await.0, 202);
+}
+
+/// Every node of someone's files: path, content (None: a folder), and the
+/// properties kept for it.
+async fn stored(s: &Srv, user: &str) -> BTreeMap<String, Option<String>> {
+    let p = s.state.db.dav_principal(user).await.unwrap().unwrap();
+    let mut out = BTreeMap::new();
+    // Files bound twice take their space once.
+    let mut sizes = BTreeMap::new();
+    for n in s.state.db.dav_subtree(p.id, "files").await.unwrap() {
+        let content = if n.collection { None } else { Some(String::from_utf8(picacho_server::dav::read_blob(&s.state, &n).await.unwrap()).unwrap()) };
+        sizes.insert(n.resource_id, content.as_ref().map_or(0, String::len));
+        out.insert(n.path, content);
+    }
+    // What's kept as used is what's there.
+    let size: usize = sizes.values().sum();
+    assert_eq!(p.used_bytes, size as i64, "{user}");
+    out
+}
+
+/// Stored objects no node has.
+async fn orphans(s: &Srv) -> usize {
+    let used: Vec<String> = sqlx::query_scalar("SELECT blob FROM dav_nodes").fetch_all(&s.state.db.pool).await.unwrap();
+    s.state.dav.files.list().await.unwrap().iter().filter(|k| !used.contains(k)).count()
+}
+
+/// RFC 4918 9.8, 9.9 between two people's files (src/dav/copy_across.rs).
+#[tokio::test]
+async fn webdav_copies_and_moves_between_people() {
+    let s = server(true).await;
+    fill(&s).await;
+    share(&s, "top/shared", &[(AMY, WRITE), (CAL, READ)]).await;
+    let mine = |p: &str| format!("/dav/files/{AMY}/{p}");
+    let go = async |user: &str, method: &str, from: String, to: String, more: &[(&str, &str)]| {
+        let mut h = vec![("destination", to.as_str())];
+        h.extend_from_slice(more);
+        dav(&s, user, method, &from, &h, "").await.0
+    };
+    let (bob, amy) = (Client { s: &s, user: BOB }, Client { s: &s, user: AMY });
+    let (b, a) = (format!("a{}", id_of(&s, BOB).await), format!("a{}", id_of(&s, AMY).await));
+    let set = "<D:propertyupdate xmlns:D=\"DAV:\"><D:set><D:prop><X:note xmlns:X=\"urn:x\">kept</X:note></D:prop></D:set></D:propertyupdate>";
+    assert_eq!(dav(&s, BOB, "PROPPATCH", &at("top/shared/a.txt"), &[], set).await.0, 207);
+
+    // Out of a shared folder: a copy of one's own, with its properties.
+    assert_eq!(go(AMY, "COPY", at("top/shared"), mine("got"), &[]).await, 201);
+    assert_eq!(go(AMY, "COPY", at("top/shared"), mine("empty"), &[("depth", "0")]).await, 201);
+    assert_eq!(stored(&s, AMY).await.keys().collect::<Vec<_>>(), ["files", "files/empty", "files/got", "files/got/a.txt", "files/got/in", "files/got/in/deep.txt"]);
+    assert_eq!(dav(&s, AMY, "GET", &mine("got/in/deep.txt"), &[], "").await, (200, "text of top/shared/in/deep.txt".into()));
+    let ask = "<D:propfind xmlns:D=\"DAV:\"><D:prop><X:note xmlns:X=\"urn:x\"/><D:getcontenttype/></D:prop></D:propfind>";
+    let (_, body) = dav(&s, AMY, "PROPFIND", &mine("got/a.txt"), &[("depth", "0")], ask).await;
+    assert!(body.contains(">kept<") && body.contains("text/plain"), "{body}");
+    // It's Amy's alone.
+    assert_eq!(dav(&s, BOB, "GET", &mine("got/a.txt"), &[], "").await.0, 403);
+    assert_eq!(amy.tree(&a).await["got"]["shareWith"], Value::Null);
+    assert_eq!(go(CAL, "COPY", at("top/shared/a.txt"), format!("/dav/files/{CAL}/a.txt"), &[]).await, 201, "reading is enough");
+
+    // Overwrite, and where nothing is above it.
+    assert_eq!(go(AMY, "COPY", at("top/shared/a.txt"), mine("got/in/deep.txt"), &[("overwrite", "F")]).await, 412);
+    assert_eq!(go(AMY, "COPY", at("top/shared/a.txt"), mine("got/in/deep.txt"), &[]).await, 204);
+    assert_eq!(dav(&s, AMY, "GET", &mine("got/in/deep.txt"), &[], "").await.1, "text of top/shared/a.txt");
+    assert_eq!(go(AMY, "COPY", at("top/shared/a.txt"), mine("none/a.txt"), &[]).await, 409);
+    assert_eq!(go(AMY, "COPY", at("top/shared/none"), mine("x"), &[]).await, 404);
+    assert_eq!(go(AMY, "MOVE", at("top/shared/in"), mine("x"), &[("depth", "0")]).await, 400);
+
+    // Refused, and nothing changes: out of reach, read only, one's home,
+    // someone unknown, and another server.
+    let before = (stored(&s, BOB).await, stored(&s, AMY).await, stored(&s, CAL).await);
+    let cals = |p: &str| format!("/dav/files/{CAL}/{p}");
+    for (user, method, from, to, status) in [
+        (AMY, "COPY", at("top/secret.txt"), mine("x"), 403),
+        (AMY, "MOVE", at("private/p.txt"), mine("x"), 403),
+        (AMY, "COPY", at("top"), mine("x"), 403),
+        (AMY, "MOVE", at("top/shared"), mine("x"), 403),
+        (AMY, "MOVE", mine("got"), at("top/got"), 403),
+        (AMY, "COPY", mine("got"), at("top/shared"), 403),
+        (AMY, "COPY", mine("got"), at("x"), 403),
+        (AMY, "COPY", mine("got"), at(""), 403),
+        (AMY, "COPY", mine(""), at("top/shared/x"), 403),
+        (AMY, "COPY", mine("got"), at("top/shared/../secret.txt"), 502),
+        (AMY, "COPY", mine("got"), cals("x"), 403),
+        (AMY, "COPY", mine("got"), "/dav/files/nobody/x".into(), 403),
+        (AMY, "COPY", mine("got"), format!("/dav/calendars/{BOB}/default/x"), 502),
+        (AMY, "COPY", mine("got"), format!("https://other.example{}", at("top/shared/x")), 502),
+        (CAL, "MOVE", at("top/shared/a.txt"), cals("b.txt"), 403),
+        (CAL, "COPY", cals("a.txt"), at("top/shared/x"), 403),
+        (CAL, "MOVE", cals("a.txt"), at("top/shared/a.txt"), 403),
+    ] {
+        assert_eq!(go(user, method, from.clone(), to.clone(), &[]).await, status, "{user} {method} {from} {to}");
+    }
+    assert_eq!((stored(&s, BOB).await, stored(&s, AMY).await, stored(&s, CAL).await), before);
+
+    // Into the shared folder: the owner's from then on, and theirs to pay for.
+    let here = format!("http://{}{}", s.web, at("top/shared/from amy").replace(' ', "%20"));
+    assert_eq!(go(AMY, "MOVE", mine("got"), here, &[]).await, 201);
+    assert_eq!(stored(&s, AMY).await.keys().collect::<Vec<_>>(), ["files", "files/empty"]);
+    assert_eq!(stored(&s, BOB).await["files/top/shared/from amy/a.txt"].as_deref(), Some("text of top/shared/a.txt"));
+    assert!(bob.tree(&b).await.contains_key("top/shared/from amy/in/deep.txt"));
+    assert_eq!(dav(&s, CAL, "GET", &at("top/shared/from%20amy/a.txt"), &[], "").await.0, 200, "shared as the folder is");
+    // Both hear of it.
+    let states = async || (bob.call(&b, "FileNode/get", json!({"ids": []})).await["state"].clone(), amy.call(&a, "FileNode/get", json!({"ids": []})).await["state"].clone());
+    let (sb, sa) = states().await;
+    let gone = bob.tree(&b).await["top/shared/from amy/a.txt"]["id"].clone();
+    assert_eq!(go(AMY, "MOVE", at("top/shared/from%20amy/a.txt"), mine("back.txt"), &[]).await, 201);
+    assert_eq!(bob.call(&b, "FileNode/changes", json!({"sinceState": sb})).await["destroyed"], json!([gone]));
+    let made = amy.tree(&a).await["back.txt"]["id"].clone();
+    assert_eq!(amy.call(&a, "FileNode/changes", json!({"sinceState": sa})).await["created"], json!([made]));
+    stored(&s, BOB).await;
+    assert_eq!(orphans(&s).await, 0);
+
+    // The owner takes and gives as well, where the other shares.
+    let gives = acl(&[(BOB, WRITE), (CAL, WRITE)]);
+    assert_eq!(dav(&s, AMY, "ACL", &mine("empty"), &[], &gives).await.0, 200);
+    assert_eq!(go(BOB, "MOVE", at("private"), mine("empty/private"), &[]).await, 201);
+    assert!(!stored(&s, BOB).await.contains_key("files/private"));
+    // Between two others' folders, by someone both share with.
+    assert_eq!(go(CAL, "COPY", at("top/shared/in"), mine("empty/in"), &[]).await, 201);
+    assert_eq!(go(CAL, "MOVE", mine("empty/in"), at("top/shared/in2"), &[]).await, 403);
+    assert_eq!(stored(&s, AMY).await["files/empty/in/deep.txt"].as_deref(), Some("text of top/shared/in/deep.txt"));
+
+    // Turned off, it's as if they were on different servers.
+    let mut v = (*s.state.settings()).clone();
+    v.dav.file_sharing = false;
+    s.state.save_settings(v).await.unwrap();
+    assert_eq!(go(BOB, "COPY", at("top/shared"), mine("empty/x"), &[]).await, 502);
+}
+
+/// What a move between people leaves behind, and what stops it.
+#[tokio::test]
+async fn webdav_moves_between_people_leave_shares_and_locks_behind() {
+    let s = server(true).await;
+    fill(&s).await;
+    let mut set = (*s.state.settings()).clone();
+    set.dav.public_links = true;
+    s.state.save_settings(set).await.unwrap();
+    share(&s, "top/shared", &[(AMY, WRITE)]).await;
+    share(&s, "top/shared/in", &[(CAL, READ)]).await;
+    let mine = |p: &str| format!("/dav/files/{AMY}/{p}");
+    let go = async |method: &str, from: String, to: String, more: &[(&str, &str)]| {
+        let mut h = vec![("destination", to.as_str())];
+        h.extend_from_slice(more);
+        dav(&s, AMY, method, &from, &h, "").await.0
+    };
+    let links = async || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM dav_links").fetch_one(&s.state.db.pool).await.unwrap();
+    let r = s.http.post(format!("http://{}/ocs/v2.php/apps/files_sharing/api/v1/shares", s.web)).basic_auth(BOB, Some(PW)).header("ocs-apirequest", "true");
+    assert_eq!(r.form(&[("path", "/top/shared/in/deep.txt"), ("shareType", "3")]).send().await.unwrap().status(), 200);
+    assert_eq!(links().await, 1);
+    // A role, a link that's followed nowhere, and a file bound outside too.
+    let bob = Client { s: &s, user: BOB };
+    let b = format!("a{}", id_of(&s, BOB).await);
+    let t = bob.tree(&b).await;
+    let dir = t["top/shared/in"]["id"].as_str().unwrap();
+    let v = bob.call(&b, "FileNode/set", json!({"update": {dir: {"role": "documents"}}, "create": {"l": {"@type": "SymLink", "name": "l", "parentId": dir, "target": ["..", "..", "secret.txt"]}}})).await;
+    assert!(v["created"]["l"].is_object() && v["notUpdated"].is_null(), "{v}");
+    let bind = format!("<D:bind xmlns:D=\"DAV:\"><D:segment>alias.txt</D:segment><D:href>{}</D:href></D:bind>", at("top/shared/in/deep.txt"));
+    assert_eq!(dav(&s, BOB, "BIND", &at("private/"), &[], &bind).await.0, 201);
+
+    // Locks hold on both sides, each opened by its token.
+    let lock = "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    let token = |body: &str| body.split("opaquelocktoken:").nth(1).unwrap().split('<').next().unwrap().to_string();
+    let (status, body) = dav(&s, BOB, "LOCK", &at("top/shared/in/deep.txt"), &[], lock).await;
+    assert_eq!(status, 200);
+    let theirs = token(&body);
+    let (status, body) = dav(&s, AMY, "LOCK", &mine("in"), &[], lock).await;
+    assert_eq!(status, 201);
+    let own = token(&body);
+    let both = format!("<{}> (<opaquelocktoken:{theirs}>) <{}> (<opaquelocktoken:{own}>)", at("top/shared/in/deep.txt"), mine("in"));
+    let wrong = format!("<{}> (<opaquelocktoken:{theirs}>)", mine("in"));
+    let one = format!("<{}> (<opaquelocktoken:{own}>)", mine("in"));
+    let before = (stored(&s, BOB).await.len(), stored(&s, AMY).await);
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[]).await, 423);
+    assert_eq!(go("COPY", at("top/shared/in"), mine("in"), &[]).await, 423);
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[("if", &one)]).await, 423);
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[("if", &wrong)]).await, 412);
+    // Amy's quota.
+    let mut p = s.state.db.dav_principal(AMY).await.unwrap().unwrap();
+    p.quota_bytes = 10;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[("if", &both)]).await, 507);
+    assert_eq!((stored(&s, BOB).await.len(), stored(&s, AMY).await), before);
+    p.quota_bytes = 0;
+    s.state.db.update_dav_principal(&p).await.unwrap();
+
+    assert_eq!(go("MOVE", at("top/shared/in"), mine("in"), &[("if", &both)]).await, 204);
+    let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dav_locks").fetch_one(&s.state.db.pool).await.unwrap();
+    assert_eq!((locks, links().await), (0, 1), "the link follows the file still bound at Bob's");
+    assert_eq!(dav(&s, CAL, "GET", &mine("in/deep.txt"), &[], "").await.0, 403);
+    let amy = Client { s: &s, user: AMY };
+    let t = amy.tree(&format!("a{}", id_of(&s, AMY).await)).await;
+    assert_eq!((&t["in"]["role"], &t["in"]["shareWith"], &t["in/l"]["target"]), (&Value::Null, &Value::Null, &json!(["..", "..", "secret.txt"])));
+    // Bob's other binding is untouched, and another resource now.
+    assert_eq!(stored(&s, AMY).await["files/in/deep.txt"].as_deref(), Some("text of top/shared/in/deep.txt"));
+    assert_eq!(dav(&s, AMY, "PUT", &mine("in/deep.txt"), &[], "Amy's").await.0, 204);
+    assert_eq!(dav(&s, BOB, "GET", &at("private/alias.txt"), &[], "").await, (200, "text of top/shared/in/deep.txt".into()));
+    // Its last binding goes, and the link with it.
+    share(&s, "private", &[(AMY, WRITE)]).await;
+    assert_eq!(go("MOVE", at("private/alias.txt"), mine("alias.txt"), &[]).await, 201);
+    assert_eq!(links().await, 0);
+    assert_eq!(orphans(&s).await, 0);
+
+    // Two at once for the same file: one gets it, and it's nowhere twice.
+    let moves = futures::future::join_all((0..6).map(|i| go("MOVE", at("top/shared/a.txt"), mine(&format!("m{i}")), &[]))).await;
+    assert_eq!(moves.iter().filter(|m| **m == 201).count(), 1, "{moves:?}");
+    assert!(moves.iter().all(|m| matches!(m, 201 | 404 | 409)), "{moves:?}");
+    assert_eq!(stored(&s, AMY).await.keys().filter(|k| k.starts_with("files/m")).count(), 1);
+    assert!(!stored(&s, BOB).await.contains_key("files/top/shared/a.txt"));
+}
+
+/// The administrator's API.
+struct Admin<'a> {
+    s: &'a Srv,
+    token: String,
+}
+
+impl Admin<'_> {
+    async fn new(s: &Srv) -> Admin<'_> {
+        let d = s.state.db.domain_by_name("example.test").await.unwrap().unwrap().id;
+        let id = s.state.db.create_account("admin@example.test", d, &picacho_server::auth::hash_password(PW).unwrap(), "Admin", "admin", 0).await.unwrap();
+        let (token, hash, prefix) = picacho_server::auth::generate_token();
+        s.state.db.create_token(id, "t", &hash, &prefix, "admin", None).await.unwrap();
+        Admin { s, token }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let r = self.s.http.request(method.parse().unwrap(), format!("http://{}/api/v1{path}", self.s.web)).bearer_auth(&self.token).json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or_default())
+    }
+
+    /// The groups set here for someone.
+    async fn groups(&self, who: &str, names: &[&str]) {
+        assert_eq!(self.send("PUT", &format!("/accounts/{who}/groups"), json!({ "groups": names })).await.0, 200);
+    }
+
+    /// The groups folders can be shared with.
+    async fn list(&self, names: &[&str]) -> u16 {
+        let mut v = self.send("GET", "/settings", Value::Null).await.1["settings"].clone();
+        v["dav"]["file_sharing_groups"] = json!(names);
+        self.send("PUT", "/settings", v).await.0
+    }
+}
+
+/// `dav.file_sharing_groups` (src/dav/file_groups.rs): who's in a group now
+/// has what it's given, and no one else.
+#[tokio::test]
+async fn folders_are_shared_with_groups() {
+    let s = server(true).await;
+    fill(&s).await;
+    let admin = Admin::new(&s).await;
+    let (bob, amy, cal) = (Client { s: &s, user: BOB }, Client { s: &s, user: AMY }, Client { s: &s, user: CAL });
+    let b = format!("a{}", id_of(&s, BOB).await);
+    let pa = format!("P{}", id_of(&s, AMY).await);
+    let reads = async |who: &str| dav(&s, who, "GET", &at("top/shared/a.txt"), &[], "").await.0;
+    let writes = async |who: &str| dav(&s, who, "PUT", &at("top/shared/w.txt"), &[], "x").await.0;
+    let groups = async |c: &Client<'_>, filter: Value| {
+        let me = format!("a{}", id_of(&s, c.user).await);
+        let ids = c.call(&me, "Principal/query", json!({ "filter": filter })).await["ids"].clone();
+        let v = c.call(&me, "Principal/get", json!({ "ids": ids })).await;
+        assert_eq!(v["notFound"], json!([]), "{v}");
+        v["list"].as_array().unwrap().iter().filter(|p| p["type"] == "group").cloned().collect::<Vec<_>>()
+    };
+
+    // Nothing until the administrator lists one.
+    admin.groups(AMY, &["Team", "secret plans"]).await;
+    admin.groups(BOB, &["Team"]).await;
+    assert!(groups(&bob, json!({})).await.is_empty());
+    for bad in [vec!["a", "A "], vec![" "], vec!["a\nb"]] {
+        assert_eq!(admin.list(&bad).await, 400, "{bad:?}");
+    }
+    assert_eq!(admin.list(&["Other"]).await, 200);
+    let other = groups(&bob, json!({})).await[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(admin.list(&["team", "Unused"]).await, 200);
+    let found = groups(&bob, json!({"text": "TEA"})).await;
+    assert_eq!((found.len(), &found[0]["name"], &found[0]["accounts"]), (1, &json!("team"), &json!({})), "{found:?}");
+    let team = found[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(groups(&bob, json!({"type": "group"})).await.len(), 2);
+    assert!(groups(&bob, json!({"type": "individual"})).await.is_empty());
+    assert!(groups(&bob, json!({"email": "team"})).await.is_empty());
+
+    // Over JMAP, by the rules people have.
+    let t = bob.tree(&b).await;
+    let id = t["top/shared"]["id"].as_str().unwrap().to_string();
+    let set = |patch: Value| bob.call(&b, "FileNode/set", json!({"update": {&id: patch}}));
+    let with = async || bob.tree(&b).await["top/shared"]["shareWith"].clone();
+    assert_eq!(set(json!({"shareWith": {&other: {"mayRead": true}}})).await["notUpdated"][&id]["type"], "invalidProperties", "not listed");
+    assert_eq!(set(json!({"shareWith": {&team: {"mayRead": true, "mayDelete": true}}})).await["notUpdated"][&id]["type"], "invalidProperties");
+    assert_eq!(set(json!({"shareWith": {&team: {"mayRead": true}}})).await["notUpdated"], Value::Null);
+    let mut read = file_rights();
+    read["mayRead"] = json!(true);
+    assert_eq!(with().await, json!({&team: read}));
+    assert_eq!((reads(AMY).await, writes(AMY).await, reads(CAL).await), (200, 403, 403));
+    assert_eq!(amy.tree(&b).await["top/shared"]["myRights"], read);
+    assert_eq!(amy.tree(&b).await["top/shared"]["shareWith"], Value::Null);
+    assert!(cal.session().await["accounts"].get(&b).is_none());
+    assert!(bob.session().await["accounts"].as_object().unwrap().keys().all(|a| *a == b), "one's own isn't shared with oneself");
+    let n = amy.calls(json!([["ShareNotification/get", {"accountId": pa.replace('P', "a"), "ids": null}, "0"]])).await;
+    assert_eq!((&n[0][1]["list"][0]["objectId"], &n[0][1]["list"][0]["newRights"]["mayRead"]), (&json!(id), &json!(true)), "{n:?}");
+    // What someone has themselves and through a group, whichever is more.
+    assert_eq!(set(json!({format!("shareWith/{pa}"): full()})).await["notUpdated"], Value::Null);
+    assert_eq!(writes(AMY).await, 201);
+    assert_eq!(set(json!({format!("shareWith/{pa}"): null, format!("shareWith/{team}"): full()})).await["notUpdated"], Value::Null);
+    assert_eq!((with().await, writes(AMY).await), (json!({&team: full()}), 204));
+    assert_eq!(dav(&s, AMY, "DELETE", &at("top/shared"), &[], "").await.0, 403, "only an administrator takes someone out of a group");
+
+    // Joining and leaving count at once, and the app reads all again.
+    share(&s, "private", &[(AMY, READ), (CAL, READ)]).await;
+    let state = async |c: &Client<'_>| c.call(&b, "FileNode/get", json!({"ids": []})).await["state"].clone();
+    let (sa, sc) = (state(&amy).await, state(&cal).await);
+    admin.groups(AMY, &["secret plans"]).await;
+    admin.groups(CAL, &["TEAM"]).await;
+    assert_eq!((reads(AMY).await, writes(AMY).await, writes(CAL).await), (403, 403, 204));
+    for (c, st) in [(&amy, sa), (&cal, sc)] {
+        assert_eq!(c.call(&b, "FileNode/changes", json!({ "sinceState": st })).await["type"], "cannotCalculateChanges", "{}", c.user);
+    }
+    // Groups from elsewhere are as old as the last sign-in there.
+    let a = id_of(&s, AMY).await;
+    for source in ["oidc", "ldap"] {
+        s.state.db.set_account_groups(a, source, &["team".into()]).await.unwrap();
+    }
+    assert_eq!(reads(AMY).await, 403);
+
+    // Off the list it's hidden, not forgotten.
+    let sc = state(&cal).await;
+    assert_eq!(admin.list(&[]).await, 200);
+    assert_eq!((reads(CAL).await, with().await), (403, Value::Null));
+    assert_eq!(cal.call(&b, "FileNode/changes", json!({ "sinceState": sc })).await["type"], "cannotCalculateChanges");
+    assert!(groups(&bob, json!({})).await.is_empty());
+    assert_eq!(admin.list(&["Team"]).await, 200);
+    assert_eq!((reads(CAL).await, with().await), (200, json!({&team: full()})));
+    // A move in one's own files keeps it, a copy doesn't have it.
+    assert_eq!(dav(&s, BOB, "MOVE", &at("top/shared"), &[("destination", &at("moved"))], "").await.0, 201);
+    assert_eq!(dav(&s, CAL, "GET", &at("moved/a.txt"), &[], "").await.0, 200);
+    assert_eq!(dav(&s, BOB, "COPY", &at("moved"), &[("destination", &at("copied"))], "").await.0, 201);
+    assert_eq!(dav(&s, CAL, "GET", &at("copied/a.txt"), &[], "").await.0, 403);
+    // An account that shares nothing any more, or is zero-access by now.
+    sqlx::query("INSERT INTO za_accounts (account_id, version, public_key, mode, updated) VALUES ($1, 1, '', 'open', 0)").bind(id_of(&s, BOB).await).execute(&s.state.db.pool).await.unwrap();
+    assert_eq!(dav(&s, CAL, "GET", &at("moved/a.txt"), &[], "").await.0, 403);
+}
+
+/// The same over WebDAV: groups as principals in ACLs (RFC 3744).
+#[tokio::test]
+async fn webdav_acls_name_groups() {
+    let s = server(true).await;
+    fill(&s).await;
+    let admin = Admin::new(&s).await;
+    assert_eq!(admin.list(&["Team", "Board"]).await, 200);
+    admin.groups(AMY, &["team"]).await;
+    // Lookups between people off: sharing is what makes them known.
+    let mut v = (*s.state.settings()).clone();
+    v.dav.free_busy_lookup = false;
+    s.state.save_settings(v).await.unwrap();
+    let ask = |props: &str| format!("<D:propfind xmlns:D=\"DAV:\"><D:prop>{props}</D:prop></D:propfind>");
+    let href_in = |body: &str| body.split("/dav/principals/groups/").nth(1).map(|x| format!("groups/{}", x.split('/').next().unwrap()));
+
+    // Found by searching, and by who's in it.
+    let search = "<D:principal-property-search xmlns:D=\"DAV:\"><D:property-search><D:prop><D:displayname/></D:prop><D:match>tea</D:match></D:property-search><D:prop><D:displayname/></D:prop></D:principal-property-search>";
+    let (status, body) = dav(&s, BOB, "REPORT", "/dav/principals/", &[], search).await;
+    assert!(status == 207 && body.contains(">Team<") && !body.contains("Board"), "{body}");
+    let team = href_in(&body).unwrap();
+    let member = ask("<D:group-membership/>");
+    let (_, body) = dav(&s, AMY, "PROPFIND", &format!("/dav/principals/{AMY}/"), &[("depth", "0")], &member).await;
+    assert_eq!(href_in(&body).as_ref(), Some(&team), "{body}");
+    assert_eq!(href_in(&dav(&s, BOB, "PROPFIND", &format!("/dav/principals/{BOB}/"), &[("depth", "0")], &member).await.1), None);
+    let (status, body) = dav(&s, BOB, "PROPFIND", &format!("/dav/principals/{team}/"), &[("depth", "0")], &ask("<D:resourcetype/><D:displayname/><D:group-member-set/>")).await;
+    assert!(status == 207 && body.contains("<D:principal/>") && body.contains(">Team<") && body.contains("404") && !body.contains(AMY), "{body}");
+    assert_eq!(dav(&s, BOB, "PROPFIND", "/dav/principals/groups/G00/", &[("depth", "0")], "").await.0, 404);
+    assert_eq!(dav(&s, BOB, "PROPPATCH", &format!("/dav/principals/{team}/"), &[], "").await.0, 403);
+
+    assert_eq!(dav(&s, AMY, "PROPFIND", &format!("/dav/principals/{BOB}/"), &[("depth", "0")], "").await.0, 403);
+    share(&s, "top/shared", &[(&team, WRITE), (CAL, READ)]).await;
+    assert_eq!(dav(&s, AMY, "PUT", &at("top/shared/n.txt"), &[], "x").await.0, 201);
+    assert_eq!(dav(&s, AMY, "PROPFIND", &format!("/dav/principals/{BOB}/"), &[("depth", "0")], "").await.0, 207);
+    assert!(dav(&s, AMY, "PROPFIND", "/dav/files/", &[("depth", "1")], "").await.1.contains(&at("")));
+    // The owner's app reads it, also from below, and can send it back.
+    let (_, body) = dav(&s, BOB, "PROPFIND", &at("top/shared/in"), &[("depth", "0")], &ask("<D:acl/>")).await;
+    assert!(body.contains(&team) && body.contains(CAL) && body.matches("<D:inherited>").count() == 2, "{body}");
+    let (_, body) = dav(&s, BOB, "PROPFIND", &at("top/shared"), &[("depth", "0")], &ask("<D:acl/>")).await;
+    let again = format!("<D:acl xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">{}</D:acl>", body.split_once("<D:acl>").unwrap().1.split_once("</D:acl>").unwrap().0);
+    let r = dav(&s, BOB, "ACL", &at("top/shared"), &[], &again).await;
+    assert_eq!(r.0, 200, "{} {again}", r.1);
+    assert_eq!(dav(&s, AMY, "PUT", &at("top/shared/n.txt"), &[], "x").await.0, 204);
+    let set = "<D:acl-principal-prop-set xmlns:D=\"DAV:\"><D:prop><D:displayname/></D:prop></D:acl-principal-prop-set>";
+    let (status, body) = dav(&s, BOB, "REPORT", &at("top/shared"), &[], set).await;
+    assert!(status == 207 && body.contains(">Team<") && body.contains(">Cal<"), "{body}");
+
+    // Refused, and then nothing is changed.
+    for (path, who, why) in [
+        (at("top/shared"), "groups/G00", "recognized-principal"),
+        (format!("/dav/calendars/{BOB}/default/"), team.as_str(), "allowed-principal"),
+    ] {
+        let (status, body) = dav(&s, BOB, "ACL", &path, &[], &acl(&[(who, READ)])).await;
+        assert!(status == 403 && body.contains(why), "{path}: {status} {body}");
+    }
+    assert_eq!(dav(&s, BOB, "ACL", &at("top/shared"), &[], &acl(&[(&team, READ), (&team, WRITE)])).await.0, 403);
+    assert_eq!(dav(&s, AMY, "ACL", &at("top/shared"), &[], &acl(&[(&team, READ)])).await.0, 403);
+    assert_eq!(dav(&s, AMY, "PUT", &at("top/shared/n.txt"), &[], "x").await.0, 204);
+    // An ACL without it takes it away.
+    share(&s, "top/shared", &[(CAL, READ)]).await;
+    assert_eq!(dav(&s, AMY, "GET", &at("top/shared/a.txt"), &[], "").await.0, 403);
+    assert_eq!(dav(&s, CAL, "GET", &at("top/shared/a.txt"), &[], "").await.0, 200);
 }
