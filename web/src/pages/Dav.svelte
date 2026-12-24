@@ -182,6 +182,11 @@
       <Toggle bind:checked={dav.delegates_manage_calendars} label="Let delegates manage calendars" hint="Delegates who can edit may also add, delete and share the owner's calendars." disabled={!dav.enabled || !dav.sharing} />
       <Toggle bind:checked={dav.zero_access_sharing} label="Show shared zero-access calendars in calendar apps" hint="Calendars and address books zero-access accounts share with each other then work over CalDAV and CardDAV, when both people use Open mode." disabled={!dav.enabled || !dav.sharing} />
       <Toggle bind:checked={dav.file_sharing} label="Let people share folders" hint="Owners can let others here read, or read and change, a folder of their files. What others add counts against the owner's quota." disabled={!dav.enabled || !dav.sharing} />
+      {#if dav.file_sharing}
+        <label class="field" style="margin-top:10px"><span>Groups folders can be shared with</span>
+          <input class="input" value={list(dav.file_sharing_groups)} onchange={(e) => (dav.file_sharing_groups = parse(e.target.value))} placeholder="family, team" disabled={!dav.enabled || !dav.sharing} />
+          <span class="hint">Comma-separated. Only groups set on accounts here count, not those from single sign-on or LDAP. Everyone who can share sees these names.</span></label>
+      {/if}
       <Toggle bind:checked={dav.public_links} label="Let people share files by public link" hint="Mail apps that support Nextcloud (such as Picacho) can upload large attachments to someone's files and send a read-only download link instead. Anyone with a link can download that file until the link expires. Turning it off stops every link at once." disabled={!dav.enabled} />
       {#if dav.public_links}
         <Toggle bind:checked={dav.public_folder_links} label="Links to folders too" hint="Such a link also shows what's added to the folder later." disabled={!dav.enabled} />

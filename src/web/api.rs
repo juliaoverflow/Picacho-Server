@@ -1503,6 +1503,7 @@ async fn put_settings(AxState(state): AxState<State>, headers: HeaderMap, Json(m
     }
     s.validate().map_err(bad)?;
     state.save_settings(s).await?;
+    crate::dav::file_groups::relisted(&state, &old.dav.file_sharing_groups).await?;
     state.event("info", "admin", &format!("{} saved settings", who.email));
     Ok(Json(json!({"settings": state.settings().redacted()})))
 }
@@ -2332,7 +2333,9 @@ async fn admin_put_groups(AxState(state): AxState<State>, headers: HeaderMap, Pa
     if b.groups.len() > 500 || b.groups.iter().any(|g| g.len() > 512 || g.chars().any(|c| c.is_control())) {
         return Err(bad("Too many groups, or a group name is too long."));
     }
+    let before: Vec<String> = state.db.account_group_sources(acc.id).await?.into_iter().filter(|(_, s)| s == "manual").map(|(n, _)| n).collect();
     state.db.set_account_groups(acc.id, "manual", &b.groups).await?;
+    crate::dav::file_groups::regrouped(&state, acc.id, &before, &b.groups).await?;
     groups_json(&state, acc.id).await
 }
 

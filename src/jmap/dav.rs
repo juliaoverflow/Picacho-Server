@@ -2096,6 +2096,15 @@ fn principal_json(a: &crate::db::Account) -> Value {
         "description": Value::Null, "email": a.email, "timeZone": Value::Null, "capabilities": {}, "accounts": {account_id(a): {}}})
 }
 
+/// The groups folders can be shared with, for a sign-in that may share.
+fn visible_groups(ctx: &Ctx) -> Vec<crate::dav::file_groups::Group> {
+    if ctx.reach.share_files { crate::dav::file_groups::listed(&ctx.state) } else { vec![] }
+}
+
+fn group_json(g: &crate::dav::file_groups::Group) -> Value {
+    json!({"id": g.id(), "type": "group", "name": g.name, "description": Value::Null, "email": Value::Null, "timeZone": Value::Null, "capabilities": {}, "accounts": {}})
+}
+
 async fn principal_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError> {
     let ids = ids_arg(ctx, args)?;
     let visible = visible_principals(ctx).await?;
@@ -2115,14 +2124,18 @@ async fn principal_get(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodError
             v
         }
     };
+    let groups = visible_groups(ctx);
     let (mut list, mut nf) = (vec![], vec![]);
     match ids {
-        None => list = all.iter().map(principal_json).collect(),
+        None => list = all.iter().map(principal_json).chain(groups.iter().map(group_json)).collect(),
         Some(ids) => {
             for id in ids {
                 match num_id(&id, 'P').and_then(|n| all.iter().find(|a| a.id == n)) {
                     Some(a) => list.push(principal_json(a)),
-                    None => nf.push(id),
+                    None => match groups.iter().find(|g| g.id() == id) {
+                        Some(g) => list.push(group_json(g)),
+                        None => nf.push(id),
+                    },
                 }
             }
         }
@@ -2134,7 +2147,8 @@ async fn principal_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodErr
     let f = args.get("filter").cloned().unwrap_or(Value::Null);
     let visible = visible_principals(ctx).await?;
     let mut ids = vec![];
-    for a in ctx.state.db.list_accounts().await?.into_iter().filter(|a| a.active) {
+    let of_type = |t: &str| f.get("type").and_then(|v| v.as_str()).is_none_or(|x| x == t);
+    for a in ctx.state.db.list_accounts().await?.into_iter().filter(|a| a.active && of_type("individual")) {
         if a.id != ctx.account.id && visible.as_ref().is_some_and(|v| !v.contains(&a.id)) {
             continue;
         }
@@ -2153,6 +2167,11 @@ async fn principal_query(ctx: &mut Ctx, args: &Value) -> Result<Value, MethodErr
             }
         }
         ids.push(format!("P{}", a.id));
+    }
+    // Groups have no address, time zone or accounts to find them by.
+    if of_type("group") && ["email", "timeZone", "accountIds"].iter().all(|k| f.get(k).is_none()) {
+        let text = f.get("text").or(f.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        ids.extend(visible_groups(ctx).iter().filter(|g| g.name.to_lowercase().contains(&text)).map(|g| g.id()));
     }
     let total = ids.len();
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;

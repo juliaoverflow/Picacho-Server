@@ -35,6 +35,7 @@ pub mod itip;
 pub mod jcal;
 pub mod jscal;
 mod directory;
+pub(crate) mod file_groups;
 pub(crate) mod file_share;
 mod link_folder;
 mod link_password;
@@ -747,6 +748,8 @@ pub enum Target {
     Principal(String),
     /// One of a principal's delegate groups (proxy.rs): the writing one or not.
     Proxy(String, bool),
+    /// A group folders are shared with, by its id (file_groups.rs).
+    Group(String),
     /// A principal's notifications (invites.rs), or one of them.
     Notifications(String, Option<invites::NoteId>),
     /// A user's section root listing (e.g. /dav/calendars/) without a user.
@@ -809,6 +812,7 @@ pub fn target(path: &str) -> Option<Target> {
         Some("principals") => match segs.get(1) {
             None => Some(Target::Principals),
             Some(u) if segs.len() == 2 => Some(Target::Principal(u.to_ascii_lowercase())),
+            Some(u) if segs.len() == 3 && u == "groups" && segs[2].starts_with('G') => Some(Target::Group(segs[2].clone())),
             Some(u) if segs.len() == 3 && segs[2] == proxy::READ => Some(Target::Proxy(u.to_ascii_lowercase(), false)),
             Some(u) if segs.len() == 3 && segs[2] == proxy::WRITE => Some(Target::Proxy(u.to_ascii_lowercase(), true)),
             Some(u) if segs.len() == 3 && segs[2] == invites::NOTIFICATIONS => Some(Target::Notifications(u.to_ascii_lowercase(), None)),
@@ -1121,6 +1125,7 @@ async fn answer(state: State, peer: SocketAddr, req: Request<Body>) -> Response 
                 Target::Node(_, p) => vec![p.split('/').next().unwrap_or("").to_string()],
                 // Who reaches one's calendars, as their ACL is.
                 Target::Proxy(..) => vec!["calendars".into()],
+                Target::Group(_) => vec!["files".into()],
                 _ => vec![],
             }
         };

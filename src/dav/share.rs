@@ -19,6 +19,7 @@
 //! Changes a sharee makes are announced to the owner (JMAP
 //! CalendarEventNotification and TaskNotification), and new or changed
 //! grants to the sharee (ShareNotification).
+use super::file_groups::Grantee;
 use super::*;
 use crate::xml::Element;
 
@@ -301,6 +302,9 @@ pub async fn shares_with(state: &State, me: &Principal, other: &Principal) -> bo
     if proxy::between(state, me.id, other.id).await || crate::za_dav_shares::between(state, me, other).await {
         return true;
     }
+    if file_share::between(state, me.id, other.id).await.unwrap_or(false) {
+        return true;
+    }
     state.db.dav_grants_by(me.id).await.unwrap_or_default().iter().any(|(_, g, _)| *g == other.id) || state.db.dav_shared_with(me.id).await.unwrap_or_default().iter().any(|(_, o, _)| *o == other.id)
 }
 
@@ -346,6 +350,7 @@ pub async fn acl_method(ctx: &Ctx, t: &Target, body: &[u8]) -> Result<Response> 
         _ => return Ok(empty(StatusCode::BAD_REQUEST)),
     };
     let mut want: Vec<(Principal, Access)> = vec![];
+    let mut groups: Vec<(file_groups::Group, Access)> = vec![];
     for ace in doc.children_named(DAV, "ace") {
         if ace.child(DAV, "invert").is_some() {
             return Ok(precondition(StatusCode::FORBIDDEN, DAV, "no-invert"));
@@ -369,6 +374,19 @@ pub async fn acl_method(ctx: &Ctx, t: &Target, body: &[u8]) -> Result<Response> 
         let Some(href) = pr.child(DAV, "href").map(|h| h.text()) else { return Ok(precondition(StatusCode::FORBIDDEN, DAV, "allowed-principal")) };
         let who = match target(href.trim()) {
             Some(Target::Principal(u)) => ctx.state.db.dav_principal(&u).await?,
+            Some(Target::Group(id)) => {
+                let Some(g) = file_groups::by_id(&ctx.state, &id) else { return Ok(precondition(StatusCode::FORBIDDEN, DAV, "recognized-principal")) };
+                if !file_share::in_files(&n.path) {
+                    return Ok(precondition(StatusCode::FORBIDDEN, DAV, "allowed-principal"));
+                }
+                match Access::of(&privs) {
+                    Ok(Access::FreeBusy) => return Ok(precondition(StatusCode::FORBIDDEN, DAV, "not-supported-privilege")),
+                    Ok(_) if groups.iter().any(|(x, _)| *x == g) => return Ok(precondition(StatusCode::FORBIDDEN, DAV, "no-ace-conflict")),
+                    Ok(a) => groups.push((g, a)),
+                    Err(cond) => return Ok(precondition(StatusCode::FORBIDDEN, DAV, cond)),
+                }
+                continue;
+            }
             _ => None,
         };
         let Some(who) = who.filter(|p| p.active) else { return Ok(precondition(StatusCode::FORBIDDEN, DAV, "recognized-principal")) };
@@ -395,13 +413,21 @@ pub async fn acl_method(ctx: &Ctx, t: &Target, body: &[u8]) -> Result<Response> 
     }
     // Only files get here read-only (`shares_files`): what a sign-in can't
     // change, it can't let others change.
-    if ctx.read_only && want.iter().any(|(g, a)| *a == Some(Access::ReadWrite) && !old.contains(&(*g, Access::ReadWrite))) {
+    let old_groups = if file_share::in_files(&n.path) { file_groups::grants_on(&ctx.state, n.id).await? } else { vec![] };
+    let more = want.iter().any(|(g, a)| *a == Some(Access::ReadWrite) && !old.contains(&(*g, Access::ReadWrite)));
+    if ctx.read_only && (more || groups.iter().any(|g| g.1 == Access::ReadWrite && !old_groups.contains(g))) {
         return Ok(precondition(StatusCode::FORBIDDEN, DAV, "need-privileges"));
     }
     if want.iter().all(|(_, a)| a.is_none()) {
         withdraw_all(&ctx.state, &n).await?;
     }
     let asked = apply_grants(&ctx.state, ctx.me(), &ctx.principal, &n, &old, &want).await?;
+    for (g, _) in old_groups.iter().filter(|(g, _)| !groups.iter().any(|(x, _)| x == g)) {
+        file_groups::set_grant(&ctx.state, &ctx.principal, &n, &g.key, None).await?;
+    }
+    for (g, a) in &groups {
+        file_groups::set_grant(&ctx.state, &ctx.principal, &n, &g.key, Some(*a)).await?;
+    }
     let _ = ctx.state.db.dav_change(n.id, "", false).await;
     jmap_change(&ctx.state, ctx.principal.id, &n, "u").await;
     Ok(empty(if asked { StatusCode::ACCEPTED } else { StatusCode::OK }))
@@ -483,13 +509,19 @@ pub async fn write_acl(ctx: &Ctx, n: &Node, w: &mut crate::xml::Writer) {
     w.close(DAV, "grant");
     w.empty(DAV, "protected");
     w.close(DAV, "ace");
-    let own = ctx.state.db.dav_grants(n.id).await.unwrap_or_default().into_iter().map(|(g, a)| (g, a, None));
+    let own = ctx.state.db.dav_grants(n.id).await.unwrap_or_default().into_iter().map(|(g, a)| (Grantee::Person(g), a, None));
+    let groups = if file_share::in_files(&n.path) { file_groups::grants_on(&ctx.state, n.id).await.unwrap_or_default() } else { vec![] };
+    let own = own.chain(groups.into_iter().map(|(g, a)| (Grantee::Group(g.key), a, None)));
     let above = file_share::inherited(ctx, n).await.into_iter().map(|(g, a, from)| (g, a, Some(from)));
     for (g, a, from) in own.chain(above) {
-        let Ok(Some(p)) = ctx.state.db.dav_principal_by_id(g).await else { continue };
+        let href = match g {
+            Grantee::Person(id) => ctx.state.db.dav_principal_by_id(id).await.ok().flatten().map(|p| href_principal(&p.username)),
+            Grantee::Group(k) => file_groups::by_key(&ctx.state, &k).map(|g| g.href()),
+        };
+        let Some(href) = href else { continue };
         w.open(DAV, "ace");
         w.open(DAV, "principal");
-        w.text_el(DAV, "href", &href_principal(&p.username));
+        w.text_el(DAV, "href", &href);
         w.close(DAV, "principal");
         w.open(DAV, "grant");
         for (ns, name) in a.privileges().into_iter().filter(|(_, n)| *n != "read-current-user-privilege-set") {
@@ -550,6 +582,11 @@ pub async fn acl_principal_prop_set(ctx: &Ctx, t: &Target, doc: &Element) -> Res
     let mut w = super::props::multistatus();
     for p in acl_principals(ctx, path).await? {
         super::props::response(ctx, &super::props::Res::Principal(p), &want, &mut w).await;
+    }
+    if file_share::in_files(path) {
+        for g in file_share::groups_at(ctx, path).await? {
+            super::props::response(ctx, &super::props::Res::Group(g), &want, &mut w).await;
+        }
     }
     w.close(DAV, "multistatus");
     Ok(xml_response(StatusCode::MULTI_STATUS, w.finish()))

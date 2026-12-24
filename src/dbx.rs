@@ -169,6 +169,10 @@ fn tables(kind: &DatabaseKind) -> Vec<String> {
         s("CREATE TABLE IF NOT EXISTS dav_acl (node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
             grantee_id {int} NOT NULL REFERENCES dav_principals(id) ON DELETE CASCADE, access TEXT NOT NULL, PRIMARY KEY (node_id, grantee_id))"),
         s("CREATE INDEX IF NOT EXISTS dav_acl_grantee ON dav_acl (grantee_id)"),
+        // Folders shared with groups (src/dav/file_groups.rs), by name in lower case.
+        s("CREATE TABLE IF NOT EXISTS dav_group_acl (node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
+            group_key TEXT NOT NULL, access TEXT NOT NULL, PRIMARY KEY (node_id, group_key))"),
+        s("CREATE INDEX IF NOT EXISTS dav_group_acl_group ON dav_group_acl (group_key)"),
         // Invitations not accepted (src/dav/invites.rs): one that is becomes
         // a row of dav_acl. `hidden`: removed by its receiver unanswered.
         s("CREATE TABLE IF NOT EXISTS dav_invites (id {id}, node_id {int} NOT NULL REFERENCES dav_nodes(id) ON DELETE CASCADE,
