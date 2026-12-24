@@ -47,6 +47,11 @@ pub async fn call(ctx: &mut Ctx, name: &str, args: &Value) -> R {
         ctx.check_account(args)?;
         return super::masked::call(ctx, name, args).await;
     }
+    if name.starts_with("ShareInvitation") {
+        need(super::SHARE_INVITATIONS)?;
+        ctx.check_account(args)?;
+        return super::invitations::call(ctx, name, args).await;
+    }
     if name.starts_with("FileNode/") {
         need(super::FILENODE)?;
         // Another's account sharing folders (filenode_share.rs).

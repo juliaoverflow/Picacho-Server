@@ -115,8 +115,9 @@ impl crate::db::Db {
                     .execute(&self.pool)
                     .await?;
                 // However it was given, it answers an invitation to it.
+                drop(_g);
                 if a >= Access::Read {
-                    sqlx::query("DELETE FROM dav_invites WHERE node_id = $1 AND grantee_id = $2").bind(node_id).bind(grantee).execute(&self.pool).await?;
+                    self.dav_uninvite(node_id, grantee).await?;
                 }
             }
             None => {
