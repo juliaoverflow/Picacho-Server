@@ -49,8 +49,8 @@ pub struct AppState {
     pub scram_offer: parking_lot::Mutex<(i64, u8)>,
     /// The key of DPoP nonces, once read (src/dpop.rs).
     pub dpop_nonce_key: tokio::sync::OnceCell<ring::hmac::Key>,
-    /// Expanded calendar queries clients may follow (src/jmap/dav/expanded_changes.rs).
-    pub(crate) expanded_queries: crate::jmap::ExpandedQueries,
+    /// Calendar, task and contact queries clients may follow (src/jmap/dav/remembered_queries.rs).
+    pub(crate) remembered_queries: crate::jmap::RememberedQueries,
 }
 
 pub type State = Arc<AppState>;
@@ -108,7 +108,7 @@ impl AppState {
             za_kicked: Default::default(),
             scram_offer: Default::default(),
             dpop_nonce_key: Default::default(),
-            expanded_queries: Default::default(),
+            remembered_queries: Default::default(),
         }))
     }
 
