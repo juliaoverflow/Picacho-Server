@@ -198,7 +198,7 @@ fn only_current_answers_about_the_certificate_count() {
     let until = |r: Reply| q.read(&r.by_issuer(&a), now).unwrap().until;
     assert_eq!(until(good()), now + 3600);
     assert_eq!(until(Reply { next_update: Some(now + 60), ..good() }), now + 60);
-    assert_eq!(until(Reply { next_update: None, ..good() }), now - 60 + 3600);
+    assert_eq!(until(Reply { next_update: None, this_update: now - 60, ..good() }), now - 60 + 3600);
     // The same serial number of another authority's.
     let other = Authority::new("answers");
     assert!(q.read(&good().signed(&other, &by_name(a.issuing.der()), a.issuing.key(), &[]), now).is_none());
